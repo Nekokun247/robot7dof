@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <!-- Gioi han khop (do) va van toc toi da (do/s) -->
+  <xacro:property name="J1_MIN" value="-90"/>  <xacro:property name="J1_MAX" value="90"/>  <xacro:property name="J1_VEL" value="40"/>
+  <xacro:property name="J2_MIN" value="-20"/>  <xacro:property name="J2_MAX" value="115"/>  <xacro:property name="J2_VEL" value="40"/>
+  <xacro:property name="J3_MIN" value="-40"/>  <xacro:property name="J3_MAX" value="120"/>  <xacro:property name="J3_VEL" value="50"/>
+  <xacro:property name="J4_MIN" value="-120"/>  <xacro:property name="J4_MAX" value="65"/>  <xacro:property name="J4_VEL" value="60"/>
+  <xacro:property name="J5_MIN" value="-120"/>  <xacro:property name="J5_MAX" value="120"/>  <xacro:property name="J5_VEL" value="90"/>
+  <xacro:property name="J6_MIN" value="-180"/>  <xacro:property name="J6_MAX" value="65"/>  <xacro:property name="J6_VEL" value="90"/>
+  <xacro:property name="J7_MIN" value="-125"/>  <xacro:property name="J7_MAX" value="125"/>  <xacro:property name="J7_VEL" value="90"/>
+
+  <!-- Vi tri base_link trong he world (m, do). Mac dinh: world trung base_link -->
+  <xacro:property name="BASE_X" value="0.0"/>
+  <xacro:property name="BASE_Y" value="0.0"/>
+  <xacro:property name="BASE_Z" value="0.0"/>
+  <xacro:property name="BASE_YAW" value="0"/>
+</robot>

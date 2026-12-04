@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<robot name="robot7dof" xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:include filename="properties.xacro"/>
+  <xacro:include filename="body.xacro"/>
+
+  <!-- He world: goc chung cho robot, camera, vat can -->
+  <link name="world"/>
+  <joint name="world_joint" type="fixed">
+    <parent link="world"/>
+    <child link="base_link"/>
+    <origin xyz="${BASE_X} ${BASE_Y} ${BASE_Z}" rpy="0 0 ${radians(BASE_YAW)}"/>
+  </joint>
+</robot>
