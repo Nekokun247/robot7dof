@@ -10,8 +10,8 @@
   <xacro:property name="J7_MIN" value="-125"/>  <xacro:property name="J7_MAX" value="125"/>  <xacro:property name="J7_VEL" value="90"/>
 
   <!-- Vi tri base_link trong he world (m, do). Mac dinh: world trung base_link -->
-  <xacro:property name="BASE_X" value="0.0"/>
-  <xacro:property name="BASE_Y" value="0.0"/>
+  <xacro:property name="BASE_X" value="0.070"/>
+  <xacro:property name="BASE_Y" value="0.250"/>
   <xacro:property name="BASE_Z" value="0.0"/>
   <xacro:property name="BASE_YAW" value="0"/>
 </robot>
