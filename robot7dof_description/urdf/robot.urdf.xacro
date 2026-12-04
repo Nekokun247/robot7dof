@@ -1,7 +1,12 @@
 <?xml version="1.0"?>
 <robot name="robot7dof" xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <!-- sim_mode: none (chi RViz) | mock (ros2_control gia lap, cho MoveIt) | gazebo -->
+  <xacro:arg name="sim_mode" default="none"/>
+  <xacro:property name="sim_mode" value="$(arg sim_mode)"/>
+
   <xacro:include filename="properties.xacro"/>
   <xacro:include filename="body.xacro"/>
+  <xacro:include filename="ros2_control.xacro"/>
 
   <!-- He world: goc chung cho robot, camera, vat can -->
   <link name="world"/>
@@ -10,4 +15,8 @@
     <child link="base_link"/>
     <origin xyz="${BASE_X} ${BASE_Y} ${BASE_Z}" rpy="0 0 ${radians(BASE_YAW)}"/>
   </joint>
+
+  <xacro:if value="${sim_mode != 'none'}">
+    <xacro:robot_ros2_control sim_mode="${sim_mode}"/>
+  </xacro:if>
 </robot>
