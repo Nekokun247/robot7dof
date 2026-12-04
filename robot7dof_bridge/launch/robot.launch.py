@@ -1,0 +1,44 @@
+"""
+robot.launch.py - MoveIt2 + node cầu nối, KHÔNG có ros2_control.
+
+    ros2 launch robot7dof_bridge robot.launch.py sim:=true                 # robot ảo trong node cầu nối
+    ros2 launch robot7dof_bridge robot.launch.py port:=/dev/ttyUSB0        # robot thật
+
+Không chạy cùng lúc với demo.launch.py (cả hai cùng mở arm_controller/follow_joint_trajectory).
+"""
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction
+from launch.conditions import IfCondition
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
+from moveit_configs_utils import MoveItConfigsBuilder
+from moveit_configs_utils.launches import (generate_move_group_launch, generate_moveit_rviz_launch,
+                                           generate_rsp_launch, generate_static_virtual_joint_tfs_launch)
+
+
+def generate_launch_description():
+    mc = MoveItConfigsBuilder("robot7dof", package_name="robot7dof_moveit_config").to_moveit_configs()
+
+    args = [
+        DeclareLaunchArgument("sim", default_value="false", description="true = robot ảo, không cần cổng UART"),
+        DeclareLaunchArgument("port", default_value="/dev/ttyUSB0", description="cổng UART nối STM32 (USART1)"),
+        DeclareLaunchArgument("rviz", default_value="true"),
+    ]
+
+    bridge = Node(
+        package="robot7dof_bridge", executable="bridge", name="robot_bridge", output="screen",
+        parameters=[{
+            "sim": ParameterValue(LaunchConfiguration("sim"), value_type=bool),
+            "port": LaunchConfiguration("port"),
+        }],
+    )
+
+    ld = LaunchDescription(args + [bridge])
+    for part in (generate_static_virtual_joint_tfs_launch(mc), generate_rsp_launch(mc),
+                 generate_move_group_launch(mc)):
+        for e in part.entities:
+            ld.add_action(e)
+    ld.add_action(GroupAction(actions=list(generate_moveit_rviz_launch(mc).entities), scoped=False,
+                              condition=IfCondition(LaunchConfiguration("rviz"))))
+    return ld

@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""
+traj_runner.py - gửi một quỹ đạo đã lập (trajectory.Trajectory) xuống STM32.
+
+StreamRunner (mặc định, firmware >= v0.14): QUỸ ĐẠO CÓ BỘ ĐỆM TRÊN MCU
+  1. TRAJ_BEGIN(dt): MCU chuẩn bị bộ đệm 64 điểm.
+  2. Gửi trước các điểm đã lấy mẫu đều dt (3 điểm / khung, có số thứ tự), giữ bộ đệm MCU
+     luôn có khoảng AHEAD_S giây điểm chờ. Lệnh gripper đi kèm đúng điểm của nó.
+  3. MCU tự phát từng điểm đúng nhịp dt (vTaskDelayUntil) - không còn phụ thuộc giờ giấc của
+     Windows / WSL / USB. v0.15 (chế độ 1): mỗi khớp bước nhận FB với đích ở trước ~100 ms trên
+     quỹ đạo và tốc độ tích phân chính xác + bù theo vị trí đọc về, nên motor chạy liền mạch,
+     không tới đích rồi phanh ở từng điểm như v0.14 (chế độ 0).
+  4. Gửi hết -> TRAJ_END: MCU phát nốt bộ đệm rồi dừng, hiệu chỉnh J7 một lần ở đích.
+  Mất kết nối giữa chừng: MCU hết điểm thì đứng yên tại điểm cuối (STARVED), không chạy lung tung.
+
+LegacyStreamRunner (firmware cũ): PC canh giờ, gửi STREAM_POINT mỗi dt (F1 + FC).
+"""
+from __future__ import annotations
+
+import threading
+import time
+from typing import Callable, Optional
+
+import numpy as np
+
+from trajectory import Trajectory
+
+DRIVER_VEL_FACTOR = 1.3      # vmax driver = 1.3 x đỉnh vận tốc của quỹ đạo
+DRIVER_ACC_FACTOR = 3.0      # gia tốc driver = 3 x gia tốc trong bảng khớp
+GRIPPER_MOVE_MS = 400
+
+
+def sleep_until(t_target: float):
+    """Ngủ tới thời điểm perf_counter() = t_target, sai số < 1 ms."""
+    while True:
+        r = t_target - time.perf_counter()
+        if r <= 0:
+            return
+        if r > 0.003:
+            time.sleep(r - 0.002)
+
+
+class LegacyStreamRunner(threading.Thread):
+    def __init__(self, link, traj: Trajectory, dt: float = 0.02,
+                 on_progress: Optional[Callable[[float, float], None]] = None,
+                 on_done: Optional[Callable[[bool, str], None]] = None):
+        super().__init__(daemon=True)
+        self.link, self.traj, self.dt = link, traj, dt
+        self.on_progress, self.on_done = on_progress, on_done
+        self._stop_evt = threading.Event()
+        self.max_late_ms = 0.0
+        self.late_ms = []
+
+    def stop(self):
+        self._stop_evt.set()
+
+    def _finish(self, ok: bool, msg: str):
+        if self.on_done:
+            self.on_done(ok, msg)
+
+    def run(self):
+        tr, dt = self.traj, self.dt
+        t, q, _, _ = tr.sample(dt)
+        vpk, _, _, _ = tr.peaks()
+        lim = tr.limits
+
+        vel = np.clip(vpk[:6] * DRIVER_VEL_FACTOR, 1.0, lim.vmax[:6])
+        acc = lim.amax[:6] * DRIVER_ACC_FACTOR
+        try:
+            st = self.link.stream_setup(list(vel), list(acc))[0]
+        except Exception as e:                       # noqa: BLE001
+            return self._finish(False, f"STREAM_SETUP lỗi: {e}")
+        if st != "OK":
+            return self._finish(False, f"STREAM_SETUP bị từ chối: {st}")
+
+        self.link.post_errors.clear()
+        events = sorted(tr.events)
+        ev = 0
+        j7_ms = int(round(dt * 1000))
+        t0 = time.perf_counter() + 0.05
+        n = len(t)
+
+        for i in range(n):
+            if self._stop_evt.is_set():
+                self.link.stop()
+                return self._finish(False, f"Đã dừng tại t = {t[i]:.2f} s")
+            target = t0 + t[i]
+            sleep_until(target)
+            late = (time.perf_counter() - target) * 1000.0
+            self.max_late_ms = max(self.max_late_ms, late)
+            self.late_ms.append(late)
+
+            self.link.post_stream_point(q[i], j7_ms)
+            while ev < len(events) and events[ev][0] <= t[i] + 1e-9:
+                _, kind, us = events[ev]
+                if kind == "gripper":
+                    self.link.post_servo_move(1, us, GRIPPER_MOVE_MS)
+                ev += 1
+
+            if self.link.post_errors:
+                name, status = self.link.post_errors[0]
+                if self._stop_evt.is_set():          # STOP từ người dùng huỷ stream -> lỗi là bình thường
+                    return self._finish(False, f"Đã dừng tại t = {t[i]:.2f} s")
+                self.link.stop()
+                return self._finish(False, f"MCU từ chối {name}: {status} tại t = {t[i]:.2f} s")
+            if self.on_progress and (i % 5 == 0 or i == n - 1):
+                self.on_progress(t[i], tr.duration)
+
+        p99 = float(np.percentile(self.late_ms, 99)) if self.late_ms else 0.0
+        self._finish(True, f"Xong {tr.duration:.2f} s, {n} điểm, trễ nhịp: 99% < {p99:.1f} ms, "
+                           f"lớn nhất {self.max_late_ms:.1f} ms")
+
+
+# ===================================================================== quỹ đạo có bộ đệm (v0.14)
+AHEAD_S = 1.10               # luôn giữ ~1.1 s điểm chờ trong bộ đệm MCU (64 điểm = 1.28 s ở 20 ms):
+                             # máy tính / USB khựng tới ~1 s robot vẫn chạy bình thường
+COMM_TIMEOUT_S = 0.15        # chờ mỗi câu trả lời (bình thường < 10 ms); quá thì gửi lại ngay
+COMM_GIVEUP_S = 3.0          # mất liên lạc liên tục quá 3 s mới bỏ (MCU tự dừng ở điểm cuối đã nhận)
+PREFILL = 8                  # MCU bắt đầu chạy khi có đủ 8 điểm (160 ms, > cửa sổ nhìn trước 100 ms)
+VEL_GAIN_X100 = 0            # chỉ chế độ 0 (v0.14): 0 = mặc định firmware 110
+MODE_DEFAULT = 3             # v0.16: 3 = F1/FC như v0.13, MCU canh nhịp (mặc định); 0/1/2 = các cách dùng FB/FD
+FB_PCT_DEFAULT = 60          # bù vòng kín theo vị trí đọc về (%)
+MODE_NAMES = {0: "FB v0.14", 1: "FB nhìn trước", 2: "FD nhìn trước", 3: "F1/FC như v0.13"}
+TRAJ_STATE = ["IDLE", "FILL", "RUN", "STARVED", "DONE", "ABORTED"]
+
+
+class StreamRunner(threading.Thread):
+    """Gửi quỹ đạo vào bộ đệm của MCU; MCU tự phát đúng nhịp. Cùng giao diện với LegacyStreamRunner."""
+
+    def __init__(self, link, traj: Trajectory, dt: float = 0.02,
+                 on_progress: Optional[Callable[[float, float], None]] = None,
+                 on_done: Optional[Callable[[bool, str], None]] = None,
+                 ahead_s: float = AHEAD_S, prefill: int = PREFILL, gain_x100: int = VEL_GAIN_X100,
+                 mode: Optional[int] = MODE_DEFAULT, look: int = 0, fb_pct: int = FB_PCT_DEFAULT):
+        super().__init__(daemon=True)
+        self.link, self.traj = link, traj
+        self.dt_ms = max(10, min(100, int(round(dt * 1000))))
+        self.dt = self.dt_ms / 1000.0
+        self.on_progress, self.on_done = on_progress, on_done
+        self.ahead_s, self.prefill, self.gain = ahead_s, prefill, gain_x100
+        self.mode, self.look, self.fb_pct = mode, look, fb_pct
+        self.final_status: Optional[dict] = None     # TRAJ_STATUS lúc xong (thống kê bám quỹ đạo của MCU)
+        self._stop_evt = threading.Event()
+        self.max_late_ms = 0.0                 # giữ cho tương thích (giờ giấc do MCU lo)
+        self.underruns = 0
+        self.resends = 0
+
+    def stop(self):
+        self._stop_evt.set()
+
+    def _finish(self, ok: bool, msg: str):
+        if self.on_done:
+            self.on_done(ok, msg)
+
+    def _points(self):
+        """Lấy mẫu quỹ đạo + gắn lệnh gripper vào điểm đầu tiên có t >= thời điểm sự kiện."""
+        t, q, _, _ = self.traj.sample(self.dt)
+        grip = np.zeros(len(t), dtype=int)
+        for te, kind, us in sorted(self.traj.events):
+            if kind == "gripper":
+                k = int(np.searchsorted(t, te - 1e-9))
+                grip[min(k, len(t) - 1)] = int(us)
+        return t, q, grip
+
+    def run(self):
+        L = self.link
+        t, q, grip = self._points()
+        n = len(t)
+        try:
+            if self.mode == 3:                       # F1 cho từng driver, tính y như v0.13
+                vpk, _, _, _ = self.traj.peaks()
+                lim = self.traj.limits
+                vel = np.clip(vpk[:6] * DRIVER_VEL_FACTOR, 1.0, lim.vmax[:6])
+                acc = lim.amax[:6] * DRIVER_ACC_FACTOR
+                st = L.stream_setup(list(vel), list(acc))[0]
+                if st != "OK":
+                    return self._finish(False, f"STREAM_SETUP bị từ chối: {st}")
+            st, info = L.traj_begin(self.dt_ms, self.prefill, self.gain, self.mode, self.look, self.fb_pct)
+        except Exception as e:                       # noqa: BLE001
+            return self._finish(False, f"TRAJ_BEGIN lỗi: {e}")
+        if st == "ERR_PARAM" and self.mode == 3:
+            return self._finish(False, "TRAJ_BEGIN: firmware chưa có chế độ 3 (F1/FC do MCU canh nhịp). "
+                                       "Hãy nạp firmware v0.16.")
+        if st == "ERR_LEN" and self.mode is not None:
+            return self._finish(False, "TRAJ_BEGIN: firmware trên STM32 cũ hơn v0.15, chưa có chọn chế độ phát. "
+                                       "Hãy nạp firmware v0.15.")
+        if st != "OK":
+            return self._finish(False, f"TRAJ_BEGIN bị từ chối: {st} (firmware < v0.14? robot chưa sẵn sàng?)")
+        per = (info or {}).get("per_frame", 3) or 3
+        ahead = max(self.prefill + 2, int(round(self.ahead_s / self.dt)))
+
+        idx, played, ended, state = 0, 0, False, 1
+        last_prog = -1
+        self.comm_retries = 0
+        fail_since = [None]
+
+        def call(fn, *a):
+            """Gọi lệnh có trả lời; mất trả lời thì báo None để vòng lặp gửi lại (các lệnh TRAJ_* gửi lại
+            không sao: điểm có số thứ tự, MCU bỏ điểm trùng). Chỉ bỏ cuộc khi mất liên lạc > COMM_GIVEUP_S."""
+            try:
+                r = fn(*a, timeout=COMM_TIMEOUT_S)
+                fail_since[0] = None
+                return r
+            except TimeoutError:
+                self.comm_retries += 1
+                now = time.perf_counter()
+                if fail_since[0] is None:
+                    fail_since[0] = now
+                elif now - fail_since[0] > COMM_GIVEUP_S:
+                    raise TimeoutError(f"mất liên lạc với MCU quá {COMM_GIVEUP_S:.0f} s")
+                return None
+        try:
+            while True:
+                if self._stop_evt.is_set():
+                    L.stop()
+                    return self._finish(False, f"Đã dừng tại t = {played * self.dt:.2f} s")
+
+                if idx < n and idx - played < ahead:
+                    k = min(per, n - idx)
+                    pts = [(q[i], grip[i]) for i in range(idx, idx + k)]
+                    r = call(L.traj_points, idx, pts)
+                    if r is None:
+                        continue                               # mất trả lời: gửi lại đúng các điểm này
+                    st, sh = r
+                    if sh is None:
+                        L.stop()
+                        return self._finish(False, f"TRAJ_POINTS: không có trả lời ({st})")
+                    played, state = sh["played"], sh["state"]
+                    if st == "OK" or st == "ERR_BUSY":
+                        idx = sh["next_index"]
+                        if st == "ERR_BUSY":
+                            time.sleep(self.dt)
+                    elif st == "ERR_PARAM" and state in (1, 2, 3):
+                        idx = sh["next_index"]                 # MCU thiếu điểm: gửi lại từ chỗ nó chờ
+                        self.resends += 1
+                    else:
+                        L.stop()
+                        why = "điểm vượt giới hạn / nhảy quá xa" if st == "ERR_LIMIT" else st
+                        return self._finish(False, f"MCU từ chối điểm {idx} (t = {t[idx]:.2f} s): {why}")
+                else:
+                    if idx >= n and not ended:
+                        r = call(L.traj_end)
+                        if r is None:
+                            continue
+                        st, sh = r
+                        if st != "OK" and not (sh and sh.get("state") == 4):   # đã DONE: END trước đó đã tới
+                            L.stop()
+                            return self._finish(False, f"TRAJ_END bị từ chối: {st}")
+                        ended = True
+                    time.sleep(self.dt)
+                    r = call(L.traj_status)
+                    if r is None:
+                        continue
+                    st, ss = r
+                    if ss is None:
+                        continue
+                    played, state = ss["played"], ss["state"]
+                    self.underruns = ss["underruns"]
+                    if state == 4:                                  # DONE
+                        self.final_status = ss
+                        break
+                    if state in (0, 5):                             # IDLE / ABORTED: bị huỷ bên MCU
+                        return self._finish(False, f"Quỹ đạo bị huỷ trên MCU tại t = {played * self.dt:.2f} s")
+
+                if self.on_progress and played != last_prog:
+                    last_prog = played
+                    self.on_progress(min(played * self.dt, self.traj.duration), self.traj.duration)
+        except Exception as e:                                       # noqa: BLE001
+            try:
+                L.stop()
+            except Exception:                                        # noqa: BLE001
+                pass
+            return self._finish(False, f"Lỗi liên lạc: {e}")
+
+        if self.on_progress:
+            self.on_progress(self.traj.duration, self.traj.duration)
+        extra = f", hụt điểm {self.underruns} lần" if self.underruns else ""
+        extra += f", gửi lại {self.resends} lần" if self.resends else ""
+        extra += f", mất trả lời {self.comm_retries} lần (đã gửi lại)" if self.comm_retries else ""
+        fs = self.final_status or {}
+        if fs.get("mode") == 3:
+            extra += f"\n   [F1/FC như v0.13, MCU canh nhịp] nhịp trễ {fs['late_ticks']}, lỗi gửi CAN {fs['tx_fail']}"
+        elif "mode" in fs:
+            extra += (f"\n   [{MODE_NAMES.get(fs['mode'], fs['mode'])}, nhìn trước {fs['look']} điểm, bù {fs['fb_pct']}%] "
+                      f"MCU đo sai lệch lớn nhất {fs['max_err_deg']:.2f}° (J{fs['max_err_joint']}), "
+                      f"bù {fs['fb_count']} lần, chạm trần tốc độ {fs['vcap_count']} lần, nhịp trễ {fs['late_ticks']}, "
+                      f"lỗi gửi CAN {fs['tx_fail']}")
+        self._finish(True, f"Xong {self.traj.duration:.2f} s, {n} điểm, MCU phát đúng nhịp {self.dt_ms} ms{extra}")
