@@ -1,0 +1,43 @@
+default_velocity_scaling_factor: 0.1
+default_acceleration_scaling_factor: 0.1
+joint_limits:
+  joint1:
+    has_velocity_limits: true
+    max_velocity: 0.6981317007977318
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  joint2:
+    has_velocity_limits: true
+    max_velocity: 0.6981317007977318
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  joint3:
+    has_velocity_limits: true
+    max_velocity: 0.8726646259971648
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  joint4:
+    has_velocity_limits: true
+    max_velocity: 1.0471975511965976
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  joint5:
+    has_velocity_limits: true
+    max_velocity: 1.5707963267948966
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  joint6:
+    has_velocity_limits: true
+    max_velocity: 1.5707963267948966
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  joint7:
+    has_velocity_limits: true
+    max_velocity: 1.5707963267948966
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  right_joint:
+    has_velocity_limits: true
+    max_velocity: 1.5708
+    has_acceleration_limits: true
+    max_acceleration: 1.0

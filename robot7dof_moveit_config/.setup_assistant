@@ -1,0 +1,26 @@
+moveit_setup_assistant_config:
+  urdf:
+    package: robot7dof_description
+    relative_path: urdf/robot.urdf.xacro
+    xacro_args: sim_mode:=mock
+  srdf:
+    relative_path: config/robot7dof.srdf
+  package_settings:
+    author_name: Nekokun247
+    author_email: huydoquang5204@gmail.com
+    generated_timestamp: 1796399901
+  control_xacro:
+    command:
+      - position
+    state:
+      - position
+      - velocity
+  modified_urdf:
+    xacros:
+      - control_xacro
+  control_xacro:
+    command:
+      - position
+    state:
+      - position
+      - velocity
