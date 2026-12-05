@@ -20,6 +20,9 @@ Tham số:
                                             (mặc định: 0 mm = 2300 µs = đóng hết, 25 mm = 1500 µs = mở như lúc khởi động;
                                              khớp SRDF: gripper_close = 0, gripper_open = 0.025)
   gripper_time_ms (400)                   - thời gian đóng/mở tối thiểu
+  goal_tol_deg (1.0), goal_tol_j7_deg (2.5) - sai lệch cho phép khi kết thúc quỹ đạo
+  settle_timeout_s (0.4), stale_s (0.5), require_homed (true)
+  Tất cả nằm trong config/bridge.yaml (launch tự nạp).
 
 Dựa trên tools/ros2_bridge_node.py (firmware v0.17). Thay đổi so với tools/: traj_runner.py đổi self._stop ->
 self._stop_evt (trùng hàm nội bộ Thread._stop, làm node chết ở goal thứ 2 trên Python 3.12);
@@ -64,6 +67,9 @@ class RobotBridgeNode(Node):
         dp("joint_names", [f"joint{i}" for i in range(1, 8)])
         dp("rate_hz", 50.0)
         dp("dt_ms", 20)
+        dp("driver_vel_factor", 1.3)       # F1: vmax driver = hệ số x đỉnh vận tốc quỹ đạo (traj_runner)
+        dp("driver_acc_factor", 3.0)       # F1: gia tốc driver = hệ số x gia tốc bảng khớp (traj_runner)
+        dp("timing", "moveit")             # "moveit" | "quintic" (giữ đường đi, lập lại thời gian bằng bậc 5)
         dp("finger_joint", "right_joint")
         dp("finger_mimic", "left_joint")
         dp("finger_min", 0.0)
@@ -71,6 +77,12 @@ class RobotBridgeNode(Node):
         dp("gripper_us_at_min", 2300)
         dp("gripper_us_at_max", 1500)
         dp("gripper_time_ms", 400)
+        dp("goal_tol_deg", 1.0)            # sai lệch cho phép J1..J6 khi kết thúc quỹ đạo
+        dp("goal_tol_j7_deg", 2.5)         # J7 (servo, telemetry nhiễu ±1°)
+        dp("settle_timeout_s", 0.4)        # chờ tối đa sau điểm cuối để vị trí đọc về kịp cập nhật
+        dp("stale_s", 0.5)                 # telemetry cũ hơn mức này = mất liên lạc
+        dp("j7_deadband_deg", 1.5)         # J7 đứng yên: chỉ cập nhật khi lệch quá mức nhiễu của servo
+        dp("require_homed", True)          # robot thật: từ chối quỹ đạo khi chưa homing (robot ảo bỏ qua)
 
         p = lambda n: self.get_parameter(n).value                    # noqa: E731
         self.names = list(p("joint_names"))
@@ -78,10 +90,21 @@ class RobotBridgeNode(Node):
         self.fmin, self.fmax = float(p("finger_min")), float(p("finger_max"))
         self.us_min, self.us_max = int(p("gripper_us_at_min")), int(p("gripper_us_at_max"))
         self.grip_ms = int(p("gripper_time_ms"))
+        import traj_runner                                           # hai hệ số F1/FC của firmware chế độ 3
+        traj_runner.DRIVER_VEL_FACTOR = float(p("driver_vel_factor"))
+        traj_runner.DRIVER_ACC_FACTOR = float(p("driver_acc_factor"))
         sim = bool(p("sim"))
+        self.sim = sim
+        self.tol = [float(p("goal_tol_deg"))] * 6 + [float(p("goal_tol_j7_deg"))]
+        self.settle_s = float(p("settle_timeout_s"))
+        self.stale_s = float(p("stale_s"))
+        self.require_homed = bool(p("require_homed")) and not sim
+        self.j7_db = float(p("j7_deadband_deg"))
+        self.j7_hold = None                  # góc J7 đang phát khi đứng yên (lọc nhiễu PRAD ±1°)
 
         try:
-            self.br = RobotBridge(p("port"), int(p("baud")), sim=sim, dt=int(p("dt_ms")) / 1000.0)
+            self.br = RobotBridge(p("port"), int(p("baud")), sim=sim, dt=int(p("dt_ms")) / 1000.0,
+                                  timing=str(p("timing")))
         except Exception as e:                                       # noqa: BLE001
             self.get_logger().fatal(f"không mở được cổng {p('port')}: {e}")
             raise
@@ -103,7 +126,10 @@ class RobotBridgeNode(Node):
             execute_callback=self._execute_gripper, goal_callback=self._goal_gripper,
             cancel_callback=lambda _g: CancelResponse.ACCEPT, callback_group=self.cb)
         self._warned_no_tlm = False
+        self._warned_stale = False
         self._t0 = time.time()
+        self.get_logger().info(f"F1: vel x{traj_runner.DRIVER_VEL_FACTOR}, acc x{traj_runner.DRIVER_ACC_FACTOR}, "
+                               f"dt {int(p('dt_ms'))} ms, timing {p('timing')}")
         self.get_logger().info(f"robot_bridge sẵn sàng ({'ROBOT ẢO' if sim else p('port')})")
 
     # ------------------------------------------------------------ đổi đơn vị gripper
@@ -126,12 +152,31 @@ class RobotBridgeNode(Node):
                 self.get_logger().warn("chưa nhận được telemetry: kiểm tra cổng UART / nguồn STM32")
                 self._warned_no_tlm = True
             return
+        if time.time() - s.stamp > 2 * self.stale_s:
+            if not self._warned_stale:
+                self.get_logger().error("MẤT telemetry từ MCU: kiểm tra cáp / nguồn STM32 (không phát /joint_states cũ)")
+                self._warned_stale = True
+            return
+        if self._warned_stale:
+            self.get_logger().info("telemetry đã trở lại")
+            self._warned_stale = False
         g = self.us_to_m(s.gripper_us) if s.gripper_us else self.fmin
+        q = list(s.position_deg)
+        v = list(s.velocity_dps)
+        # J7 (servo): vị trí đọc về nhiễu ±1° kể cả khi đứng yên, lớn hơn dung sai điểm xuất phát
+        # của MoveIt (0.01 rad = 0.57°) -> Execute bị từ chối ngẫu nhiên. Khi không chạy quỹ đạo: giữ giá trị,
+        # chỉ cập nhật khi lệch quá j7_deadband_deg. Khi đang chạy: dùng giá trị đọc về.
+        if self.br.busy():
+            self.j7_hold = None
+        else:
+            if self.j7_hold is None or abs(q[6] - self.j7_hold) > self.j7_db:
+                self.j7_hold = q[6]
+            q[6], v[6] = self.j7_hold, 0.0
         m = JointState()
         m.header.stamp = self.get_clock().now().to_msg()
         m.name = self.names + [self.finger, self.mimic]
-        m.position = [q * DEG for q in s.position_deg] + [g, g]
-        m.velocity = [v * DEG for v in s.velocity_dps] + [0.0, 0.0]
+        m.position = [x * DEG for x in q] + [g, g]
+        m.velocity = [x * DEG for x in v] + [0.0, 0.0]
         self.pub.publish(m)
 
     # ------------------------------------------------------------ services
@@ -157,6 +202,13 @@ class RobotBridgeNode(Node):
 
     # ------------------------------------------------------------ arm: FollowJointTrajectory
     def _goal(self, goal):
+        s = self.br.state()
+        if not s.stamp or time.time() - s.stamp > self.stale_s:
+            self.get_logger().error("từ chối goal: không có telemetry mới từ MCU")
+            return GoalResponse.REJECT
+        if self.require_homed and not s.homed:
+            self.get_logger().error("từ chối goal: robot CHƯA HOMING (bật công tắc START hoặc gọi /robot/home)")
+            return GoalResponse.REJECT
         if self.br.busy():
             self.get_logger().warn("đang chạy quỹ đạo khác: từ chối goal mới")
             return GoalResponse.REJECT
@@ -169,16 +221,19 @@ class RobotBridgeNode(Node):
     def _execute(self, gh):
         tr = gh.request.trajectory
         idx = [tr.joint_names.index(n) for n in self.names]
-        times, pos, vel = [], [], []
+        times, pos, vel, acc = [], [], [], []
         have_vel = all(len(pt.velocities) == len(tr.joint_names) for pt in tr.points)
+        have_acc = have_vel and all(len(pt.accelerations) == len(tr.joint_names) for pt in tr.points)
         for pt in tr.points:
             times.append(pt.time_from_start.sec + pt.time_from_start.nanosec * 1e-9)
             pos.append([pt.positions[i] / DEG for i in idx])
             if have_vel:
                 vel.append([pt.velocities[i] / DEG for i in idx])
+            if have_acc:
+                acc.append([pt.accelerations[i] / DEG for i in idx])
         res = FollowJointTrajectory.Result()
         if len(times) == 1:                                          # 1 điểm: thêm điểm hiện tại ở t = 0
-            times, pos, vel = [0.0, max(times[0], 0.5)], [self.br.state().position_deg, pos[0]], []
+            times, pos, vel, acc = [0.0, max(times[0], 0.5)], [self.br.state().position_deg, pos[0]], [], []
         elif not times:
             res.error_code = FollowJointTrajectory.Result.INVALID_GOAL
             gh.abort()
@@ -187,27 +242,33 @@ class RobotBridgeNode(Node):
             times = [0.0] + times
             pos = [self.br.state().position_deg] + pos
             vel = ([[0.0] * len(self.names)] + vel) if vel else []
+            acc = ([[0.0] * len(self.names)] + acc) if acc else []
 
         fb = FollowJointTrajectory.Feedback()
         fb.joint_names = self.names
 
         def progress(t, _total):
             tt = self.br.last_traj
+            des = None
             if tt is not None:                                       # điểm MCU vừa phát (để đo sai lệch bám)
+                des = [float(np.interp(t, tt._t, tt._q[:, j])) * DEG for j in range(len(self.names))]
                 d = JointState()
                 d.header.stamp = self.get_clock().now().to_msg()
                 d.name = self.names
-                d.position = [float(np.interp(t, tt._t, tt._q[:, j])) * DEG for j in range(len(self.names))]
+                d.position = des
                 self.pub_des.publish(d)
             s = self.br.state()
             fb.actual.positions = [q * DEG for q in s.position_deg]
+            if des is not None:
+                fb.desired.positions = des
+                fb.error.positions = [a - b for a, b in zip(des, fb.actual.positions)]
             fb.actual.time_from_start.sec = int(t)
             fb.actual.time_from_start.nanosec = int((t - int(t)) * 1e9)
             gh.publish_feedback(fb)
 
-        self.get_logger().info(f"arm: {len(tr.points)} điểm, {times[-1]:.2f} s")
         try:
-            self.br.execute(times, pos, vel or None, on_progress=progress, wait=False)
+            self.br.execute(times, pos, vel or None, acc or None, on_progress=progress, wait=False)
+            self.get_logger().info(f"arm: {len(tr.points)} điểm, {times[-1]:.2f} s, {self.br.interp}")
         except Exception as e:                                       # noqa: BLE001
             self.get_logger().error(f"không chạy được quỹ đạo: {e}")
             res.error_code = FollowJointTrajectory.Result.INVALID_GOAL
@@ -227,14 +288,35 @@ class RobotBridgeNode(Node):
         ok, msg = self.br.result()
         res.error_string = msg
         if ok:
+            err = self._settle(pos[-1])                              # đối chiếu vị trí thật với điểm cuối
+            bad = [(self.names[j], e) for j, e in enumerate(err) if e > self.tol[j]]
+            if bad:
+                txt = ", ".join(f"{n} lệch {e:.2f}°" for n, e in bad)
+                res.error_code = FollowJointTrajectory.Result.GOAL_TOLERANCE_VIOLATED
+                res.error_string = f"không tới đích: {txt}"
+                gh.abort()
+                self.get_logger().error(f"arm: {res.error_string}")
+                return res
+            self.j7_hold = pos[-1][6]                                # J7 đã tới đích: phát đúng góc đích
             res.error_code = FollowJointTrajectory.Result.SUCCESSFUL
             gh.succeed()
-            self.get_logger().info(f"arm: xong - {msg.splitlines()[0]}")
+            self.get_logger().info(f"arm: xong - {msg.splitlines()[0]}; sai lệch cuối lớn nhất {max(err):.2f}°")
         else:
             res.error_code = FollowJointTrajectory.Result.PATH_TOLERANCE_VIOLATED
             gh.abort()
             self.get_logger().error(f"arm: lỗi - {msg}")
         return res
+
+    def _settle(self, goal_deg):
+        """Chờ tới khi vị trí đọc về nằm trong dung sai, tối đa settle_timeout_s.
+        Lúc đang chạy quỹ đạo firmware chỉ đọc vị trí mỗi ~200 ms, nên ngay sau điểm cuối telemetry có thể còn cũ."""
+        t_end = time.time() + self.settle_s
+        while True:
+            q = self.br.state().position_deg
+            err = [abs(a - b) for a, b in zip(q, goal_deg)]
+            if all(e <= tol for e, tol in zip(err, self.tol)) or time.time() >= t_end:
+                return err
+            time.sleep(0.02)
 
     # ------------------------------------------------------------ gripper: FollowJointTrajectory
     def _goal_gripper(self, goal):

@@ -95,9 +95,84 @@ def hermite_resample(times: Sequence[float], pos: np.ndarray, vel: Optional[np.n
     return ts, out
 
 
+def quintic_resample(times: Sequence[float], pos: np.ndarray, vel: np.ndarray, acc: np.ndarray, dt: float):
+    """(robot7dof_bridge) Nội suy Hermite BẬC 5 từng đoạn: khớp vị trí, vận tốc VÀ gia tốc ở hai đầu mỗi đoạn
+    -> gia tốc liên tục (C2) qua mọi điểm của MoveIt. Giống JointTrajectoryController của ros2_control
+    khi điểm có đủ positions/velocities/accelerations. pos, vel, acc: (K, NJ)."""
+    t = np.asarray(times, float)
+    p, v, a = (np.asarray(x, float) for x in (pos, vel, acc))
+    ts = np.arange(0.0, t[-1] + 1e-9, dt)
+    if ts[-1] < t[-1] - 1e-9:
+        ts = np.r_[ts, t[-1]]
+    k = np.clip(np.searchsorted(t, ts, side="right") - 1, 0, len(t) - 2)
+    h = (t[k + 1] - t[k])[:, None]
+    s = ((ts - t[k]) / (t[k + 1] - t[k]))[:, None]
+    s2, s3, s4, s5 = s**2, s**3, s**4, s**5
+    H0 = 1 - 10 * s3 + 15 * s4 - 6 * s5
+    H1 = s - 6 * s3 + 8 * s4 - 3 * s5
+    H2 = 0.5 * s2 - 1.5 * s3 + 1.5 * s4 - 0.5 * s5
+    H3 = 0.5 * s3 - s4 + 0.5 * s5
+    H4 = -4 * s3 + 7 * s4 - 3 * s5
+    H5 = 10 * s3 - 15 * s4 + 6 * s5
+    out = (H0 * p[k] + H1 * h * v[k] + H2 * h**2 * a[k] + H3 * h**2 * a[k + 1] + H4 * h * v[k + 1] + H5 * p[k + 1])
+    return ts, out
+
+
+def retime_quintic(times: Sequence[float], pos: np.ndarray, vel: np.ndarray, acc: Optional[np.ndarray], dt: float):
+    """(robot7dof_bridge) Giữ nguyên ĐƯỜNG ĐI của MoveIt, lập lại LUẬT THỜI GIAN bằng đa thức bậc 5:
+        s(tau) = L (10 tau^3 - 15 tau^4 + 6 tau^5),  tau = t / T
+    -> vận tốc và gia tốc bằng 0 ở hai đầu, liên tục suốt quỹ đạo, độ giật hữu hạn (TOTG thì gia tốc nhảy bậc).
+    Giới hạn: |v_j|, |a_j| không vượt đỉnh vận tốc / gia tốc của chính quỹ đạo MoveIt (đã tính hệ số scaling),
+    T được kéo dài tới khi thoả. Trả về (ts, qs, T)."""
+    t = np.asarray(times, float)
+    P = np.asarray(pos, float)
+    V = np.asarray(vel, float)
+    fine = 0.005
+    if acc is not None:
+        _, Q = quintic_resample(t, P, V, np.asarray(acc, float), fine)    # đường đi dày, bám điểm MoveIt
+    else:
+        _, Q = hermite_resample(t, P, V, fine)
+    ds = np.linalg.norm(np.diff(Q, axis=0), axis=1)
+    S = np.r_[0.0, np.cumsum(ds)]
+    L = S[-1]
+    if L < 1e-6:
+        return np.array([0.0, dt]), np.vstack([Q[0], Q[-1]]), dt
+    keep = np.r_[True, ds > 1e-9]                                   # bỏ điểm trùng để S tăng ngặt
+    S, Q = S[keep], Q[keep]
+    vlim = np.maximum(np.abs(V).max(axis=0), 1e-3)
+    alim = np.maximum(np.abs(acc).max(axis=0), 1e-3) if acc is not None else vlim * 2.0
+    dQ = np.gradient(Q, S, axis=0)                                  # dq/ds
+    ddQ = np.gradient(dQ, S, axis=0)                                # d2q/ds2
+
+    def profile(T, n=400):
+        tau = np.linspace(0.0, 1.0, n)
+        sg = L * (10 * tau**3 - 15 * tau**4 + 6 * tau**5)
+        sd = L * (30 * tau**2 - 60 * tau**3 + 30 * tau**4) / T
+        sdd = L * (60 * tau - 180 * tau**2 + 120 * tau**3) / T**2
+        d1 = np.stack([np.interp(sg, S, dQ[:, j]) for j in range(Q.shape[1])], axis=1)
+        d2 = np.stack([np.interp(sg, S, ddQ[:, j]) for j in range(Q.shape[1])], axis=1)
+        qd = d1 * sd[:, None]
+        qdd = d2 * (sd**2)[:, None] + d1 * sdd[:, None]
+        return max((np.abs(qd) / vlim).max(), np.sqrt((np.abs(qdd) / alim).max()))
+
+    T = max(float(t[-1]), 0.3)
+    for _ in range(30):
+        r = profile(T)
+        if r <= 1.0:
+            break
+        T *= max(r, 1.02)
+    ts = np.arange(0.0, T + 1e-9, dt)
+    if ts[-1] < T - 1e-9:
+        ts = np.r_[ts, T]
+    tau = ts / T
+    sg = L * (10 * tau**3 - 15 * tau**4 + 6 * tau**5)
+    qs = np.stack([np.interp(sg, S, Q[:, j]) for j in range(Q.shape[1])], axis=1)
+    return ts, qs, T
+
+
 class RobotBridge:
     def __init__(self, port: Optional[str] = None, baud: int = 921600, sim: bool = False,
-                 telemetry_ms: int = 20, dt: float = 0.02):
+                 telemetry_ms: int = 20, dt: float = 0.02, timing: str = "moveit"):
         if sim:
             from sim_link import SimLink
             self.link = SimLink()
@@ -112,6 +187,8 @@ class RobotBridge:
         self._done = threading.Event()
         self._result = (False, "")
         self.last_traj: Optional[TimedTrajectory] = None
+        self.interp = ""
+        self.timing = timing                 # "moveit": giữ thời gian của MoveIt | "quintic": lập lại bằng bậc 5
         self.link.on_event = self._on_event
         try:
             self.link.telemetry(telemetry_ms)
@@ -157,7 +234,7 @@ class RobotBridge:
         return self._runner is not None and self._runner.is_alive()
 
     def execute(self, times: Sequence[float], positions_deg, velocities_dps=None,
-                gripper_events: Sequence[tuple] = (),
+                accelerations_dps2=None, gripper_events: Sequence[tuple] = (),
                 on_progress: Optional[Callable[[float, float], None]] = None,
                 wait: bool = True, timeout: Optional[float] = None):
         """Chạy quỹ đạo (t_k [s], q_k [°], tuỳ chọn v_k [°/s]). gripper_events: [(t, us), ...].
@@ -167,11 +244,20 @@ class RobotBridge:
         t = np.asarray(times, float)
         p = np.asarray(positions_deg, float).reshape(len(t), NJ)
         v = None if velocities_dps is None else np.asarray(velocities_dps, float).reshape(len(t), NJ)
+        a = None if accelerations_dps2 is None else np.asarray(accelerations_dps2, float).reshape(len(t), NJ)
         if len(t) < 2 or np.any(np.diff(t) <= 0):
             raise ValueError("thời gian các điểm phải tăng dần, ít nhất 2 điểm")
         t = t - t[0]
 
-        ts, qs = hermite_resample(t, p, v, self.dt)
+        if self.timing == "quintic" and v is not None:        # (robot7dof_bridge) đường MoveIt + luật thời gian bậc 5
+            ts, qs, T = retime_quintic(t, p, v, a, self.dt)
+            self.interp = f"luật thời gian bậc 5 ({t[-1]:.2f} s -> {T:.2f} s)"
+        elif v is not None and a is not None:                # đủ v, a -> nội suy bậc 5, C2
+            ts, qs = quintic_resample(t, p, v, a, self.dt)
+            self.interp = "nội suy bậc 5"
+        else:
+            ts, qs = hermite_resample(t, p, v, self.dt)
+            self.interp = "nội suy bậc 3"
         cur = np.asarray(self.wait_state().position_deg, float)
         lead = np.abs(qs[0] - cur).max()
         if lead > START_TOL_DEG:                              # chèn đoạn nối êm từ vị trí hiện tại

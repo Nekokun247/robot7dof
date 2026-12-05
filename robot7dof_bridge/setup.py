@@ -12,6 +12,7 @@ setup(
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
         ("share/" + package_name, ["package.xml"]),
         ("share/" + package_name + "/launch", glob("launch/*.launch.py")),
+        ("share/" + package_name + "/config", glob("config/*.yaml")),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
@@ -22,6 +23,7 @@ setup(
         "console_scripts": [
             "bridge = robot7dof_bridge.bridge_node:main",
             "pc_tool = robot7dof_bridge.pc_tool:main",
+            "move_pose = robot7dof_bridge.move_pose:main",
         ],
     },
 )

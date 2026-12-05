@@ -1,0 +1,34 @@
+# Tham số node robot_bridge (robot.launch.py tự nạp file này; sim và port lấy từ tham số launch).
+# Sửa xong chỉ cần chạy lại launch (build bằng --symlink-install).
+robot_bridge:
+  ros__parameters:
+    baud: 921600
+    rate_hz: 50.0            # tần số phát /joint_states
+    dt_ms: 20                # chu kỳ lấy mẫu quỹ đạo gửi xuống MCU (10..100)
+
+    # Lệnh F1 gửi cho driver ZDT trước mỗi quỹ đạo (firmware chế độ 3, README mục 10.5 / 15):
+    #   mỗi 20 ms driver chạy một hình thang nhỏ tới điểm kế, với vmax và gia tốc cố định dưới đây.
+    driver_vel_factor: 1.3   # vmax = hệ số x đỉnh vận tốc của quỹ đạo   (1.1..1.5)
+    driver_acc_factor: 2.0   # gia tốc = hệ số x gia tốc bảng khớp      (1.0..3.0; giảm khi rung ở đoạn chậm)
+
+    # Luật thời gian:
+    #   quintic: giữ ĐƯỜNG ĐI của MoveIt, lập lại thời gian bằng đa thức bậc 5 (v = a = 0 ở hai đầu,
+    #            độ giật nhỏ hơn ~10 lần, chậm hơn ~20-40 %). CẦN khối trajectory_execution trong
+    #            robot7dof_moveit_config/config/moveit_controllers.yaml, nếu không MoveIt báo TIMED_OUT.
+    #   moveit:  giữ nguyên thời gian của MoveIt (TOTG), chỉ nội suy bậc 5 giữa các điểm.
+    timing: quintic
+
+    # Gripper: right_joint 0 mm = đóng, 25 mm = mở (URDF đã đổi chiều bằng flip_gripper.py)
+    finger_min: 0.0
+    finger_max: 0.025
+    gripper_us_at_min: 2300  # xung servo khi right_joint = 0 mm (đóng hết)
+    gripper_us_at_max: 1500  # xung servo khi right_joint = 25 mm (mở, như lúc khởi động)
+    gripper_time_ms: 400
+
+    # Đối chiếu vị trí thật sau khi chạy xong quỹ đạo
+    goal_tol_deg: 1.0        # J1..J6
+    goal_tol_j7_deg: 2.5     # J7 servo (vị trí đọc về nhiễu khoảng ±1°)
+    settle_timeout_s: 0.4
+    stale_s: 0.5             # telemetry cũ hơn mức này = mất liên lạc, từ chối goal
+    j7_deadband_deg: 1.5     # J7 đứng yên: giữ giá trị, chỉ cập nhật khi lệch quá mức nhiễu servo
+    require_homed: true      # robot thật: từ chối quỹ đạo khi chưa homing
