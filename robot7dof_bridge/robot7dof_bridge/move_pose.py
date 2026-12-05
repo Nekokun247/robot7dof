@@ -29,6 +29,7 @@ Cách làm (không phải --cartesian):
 from __future__ import annotations
 
 import argparse
+import copy
 import math
 import sys
 import threading
@@ -146,7 +147,8 @@ class MovePose(Node):
                 raise RuntimeError("không nhận được /joint_states")
             time.sleep(0.05)
         st = RobotState()
-        st.joint_state = self.js
+        st.joint_state = copy.deepcopy(self.js)
+        st.is_diff = True                      # giữ vật đang cầm (attached object) của scene hiện tại
         return st
 
     def solve_ik(self, frame, p, R, tries=8):
@@ -184,22 +186,26 @@ class MovePose(Node):
                 best = (cost, qs)
         return None if best is None else best[1]
 
-    def go_joints(self, q, speed, plan_only):
+    def go_joints(self, q, speed, plan_only, group=GROUP, joints=None, replan=True, tol=1e-3):
         self.move.wait_for_server(timeout_sec=10.0)
         g = MoveGroup.Goal()
         r = g.request
-        r.group_name = GROUP
+        r.group_name = group
         r.num_planning_attempts, r.allowed_planning_time = 5, 5.0
         r.max_velocity_scaling_factor = r.max_acceleration_scaling_factor = speed
         c = Constraints()
-        for n, v in zip(ARM_JOINTS, q):
+        for n, v in zip(joints or ARM_JOINTS, q):
             jc = JointConstraint()
             jc.joint_name, jc.position = n, float(v)
-            jc.tolerance_above = jc.tolerance_below = 1e-3
+            jc.tolerance_above = jc.tolerance_below = tol
             jc.weight = 1.0
             c.joint_constraints.append(jc)
         r.goal_constraints = [c]
         g.planning_options.plan_only = plan_only
+        # Vật cản thay đổi trong lúc chạy làm quỹ đạo còn lại va chạm -> MoveIt dừng robot và lập kế hoạch lại
+        g.planning_options.replan = replan
+        g.planning_options.replan_attempts = 3
+        g.planning_options.replan_delay = 0.5
         gh = self.wait(self.move.send_goal_async(g))
         if not gh.accepted:
             raise RuntimeError("move_group từ chối goal")

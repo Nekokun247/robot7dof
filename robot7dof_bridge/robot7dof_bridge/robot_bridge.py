@@ -170,6 +170,30 @@ def retime_quintic(times: Sequence[float], pos: np.ndarray, vel: np.ndarray, acc
     return ts, qs, T
 
 
+def fir_smooth(qs: np.ndarray, dt: float, width_s: float = 0.2, passes: int = 2, max_dev_deg: float = 0.5):
+    """(robot7dof_bridge) Làm mượt quỹ đạo đã lấy mẫu đều bằng lọc trung bình trượt (FIR) lặp `passes` lần.
+    Bậc nhảy gia tốc của TOTG thành dốc tuyến tính (2 lần lọc: gia tốc và độ giật đều liên tục).
+    Điểm đầu và điểm cuối giữ nguyên; thời gian dài thêm passes * width_s. Đường đi bị "cắt góc" chút ít:
+    nếu lệch khỏi đường gốc quá max_dev_deg thì tự giảm width_s. Trả về (qs_mới, width_s_đã_dùng, lệch_lớn_nhất)."""
+    q0 = np.asarray(qs, float)
+    w = width_s
+    while True:
+        m = max(int(round(w / dt)), 1)
+        q = q0
+        for _ in range(passes):
+            pad = np.vstack([np.repeat(q[:1], m - 1, 0), q, np.repeat(q[-1:], m - 1, 0)])
+            k = np.ones(m) / m
+            q = np.stack([np.convolve(pad[:, j], k, mode="valid") for j in range(q.shape[1])], axis=1)
+        # độ lệch: khoảng cách từ mỗi điểm mới tới đường gốc (đa tuyến qua các điểm gốc)
+        dev = 0.0
+        step = max(len(q) // 400, 1)
+        for x in q[::step]:
+            dev = max(dev, float(np.min(np.linalg.norm(q0 - x, axis=1))))
+        if dev <= max_dev_deg or m <= 2:
+            return q, m * dt, dev
+        w *= 0.7
+
+
 class RobotBridge:
     def __init__(self, port: Optional[str] = None, baud: int = 921600, sim: bool = False,
                  telemetry_ms: int = 20, dt: float = 0.02, timing: str = "moveit"):
@@ -188,7 +212,10 @@ class RobotBridge:
         self._result = (False, "")
         self.last_traj: Optional[TimedTrajectory] = None
         self.interp = ""
-        self.timing = timing                 # "moveit": giữ thời gian của MoveIt | "quintic": lập lại bằng bậc 5
+        self.timing = timing                 # moveit | quintic | fir | auto (xem bridge.yaml)
+        self.quintic_max_ratio = 1.5         # auto: bậc 5 chỉ khi không kéo dài quá 1.5 lần thời gian MoveIt
+        self.fir_width_s = 0.2               # bề rộng mỗi lần lọc FIR
+        self.fir_max_dev_deg = 0.5           # lọc FIR không được làm lệch đường quá mức này
         self.link.on_event = self._on_event
         try:
             self.link.telemetry(telemetry_ms)
@@ -249,9 +276,24 @@ class RobotBridge:
             raise ValueError("thời gian các điểm phải tăng dần, ít nhất 2 điểm")
         t = t - t[0]
 
-        if self.timing == "quintic" and v is not None:        # (robot7dof_bridge) đường MoveIt + luật thời gian bậc 5
-            ts, qs, T = retime_quintic(t, p, v, a, self.dt)
-            self.interp = f"luật thời gian bậc 5 ({t[-1]:.2f} s -> {T:.2f} s)"
+        done = False
+        if self.timing in ("quintic", "auto") and v is not None:   # (robot7dof_bridge) đường MoveIt + luật bậc 5
+            ts_q, qs_q, T = retime_quintic(t, p, v, a, self.dt)
+            if self.timing == "quintic" or T <= self.quintic_max_ratio * t[-1]:
+                ts, qs = ts_q, qs_q
+                self.interp = f"luật thời gian bậc 5 ({t[-1]:.2f} s -> {T:.2f} s)"
+                done = True
+        if done:
+            pass
+        elif self.timing in ("fir", "auto") and v is not None:     # đường có góc gấp: thời gian MoveIt + lọc FIR
+            if a is not None:
+                ts, qs = quintic_resample(t, p, v, a, self.dt)
+            else:
+                ts, qs = hermite_resample(t, p, v, self.dt)
+            qs, w, dev = fir_smooth(qs, self.dt, self.fir_width_s, 2, self.fir_max_dev_deg)
+            ts = np.arange(len(qs)) * self.dt
+            self.interp = (f"thời gian MoveIt + lọc FIR 2x{w * 1000:.0f} ms ({t[-1]:.2f} s -> {ts[-1]:.2f} s, "
+                           f"lệch đường {dev:.2f}°)")
         elif v is not None and a is not None:                # đủ v, a -> nội suy bậc 5, C2
             ts, qs = quintic_resample(t, p, v, a, self.dt)
             self.interp = "nội suy bậc 5"

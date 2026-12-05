@@ -15,10 +15,9 @@ nên moveit_controllers.yaml giữ nguyên.
 Tham số:
   port (/dev/ttyUSB0), baud (921600), sim (false), rate_hz (50), dt_ms (20)
   joint_names ([joint1..joint7]), finger_joint (right_joint), finger_mimic (left_joint)
-  finger_min, finger_max (0.0, 0.025 m)   - giới hạn right_joint trong URDF
-  gripper_us_at_min, gripper_us_at_max    - xung servo khi right_joint = finger_min / finger_max
-                                            (mặc định: 0 mm = 2300 µs = đóng hết, 25 mm = 1500 µs = mở như lúc khởi động;
-                                             khớp SRDF: gripper_close = 0, gripper_open = 0.025)
+  gripper_map_us, gripper_map_mm          - bảng quy đổi xung servo <-> độ mở MỖI NGÓN (right_joint, mm),
+                                            nội suy tuyến tính từng đoạn. Mặc định đo trên gripper thật:
+                                            1500 µs = 30 mm (khe 60), 1800 µs = 25 mm (khe 50, lúc khởi động), 2300 µs = 5 mm (khe 10)
   gripper_time_ms (400)                   - thời gian đóng/mở tối thiểu
   goal_tol_deg (1.0), goal_tol_j7_deg (2.5) - sai lệch cho phép khi kết thúc quỹ đạo
   settle_timeout_s (0.4), stale_s (0.5), require_homed (true)
@@ -69,13 +68,14 @@ class RobotBridgeNode(Node):
         dp("dt_ms", 20)
         dp("driver_vel_factor", 1.3)       # F1: vmax driver = hệ số x đỉnh vận tốc quỹ đạo (traj_runner)
         dp("driver_acc_factor", 3.0)       # F1: gia tốc driver = hệ số x gia tốc bảng khớp (traj_runner)
-        dp("timing", "moveit")             # "moveit" | "quintic" (giữ đường đi, lập lại thời gian bằng bậc 5)
+        dp("timing", "moveit")             # moveit | quintic | fir | auto
+        dp("quintic_max_ratio", 1.5)
+        dp("fir_width_ms", 200)
+        dp("fir_max_dev_deg", 0.5)
         dp("finger_joint", "right_joint")
         dp("finger_mimic", "left_joint")
-        dp("finger_min", 0.0)
-        dp("finger_max", 0.025)
-        dp("gripper_us_at_min", 2300)
-        dp("gripper_us_at_max", 1500)
+        dp("gripper_map_us", [1500, 1800, 2300])
+        dp("gripper_map_mm", [30.0, 25.0, 5.0])
         dp("gripper_time_ms", 400)
         dp("goal_tol_deg", 1.0)            # sai lệch cho phép J1..J6 khi kết thúc quỹ đạo
         dp("goal_tol_j7_deg", 2.5)         # J7 (servo, telemetry nhiễu ±1°)
@@ -87,8 +87,14 @@ class RobotBridgeNode(Node):
         p = lambda n: self.get_parameter(n).value                    # noqa: E731
         self.names = list(p("joint_names"))
         self.finger, self.mimic = p("finger_joint"), p("finger_mimic")
-        self.fmin, self.fmax = float(p("finger_min")), float(p("finger_max"))
-        self.us_min, self.us_max = int(p("gripper_us_at_min")), int(p("gripper_us_at_max"))
+        mu = [float(x) for x in p("gripper_map_us")]
+        mm = [float(x) for x in p("gripper_map_mm")]
+        if len(mu) != len(mm) or len(mu) < 2:
+            raise ValueError("gripper_map_us và gripper_map_mm phải cùng số phần tử (>= 2)")
+        order = np.argsort(mu)
+        self.map_us = np.array(mu)[order]                    # xung tăng dần
+        self.map_m = np.array(mm)[order] / 1000.0            # độ mở mỗi ngón (m), giảm dần khi xung tăng
+        self.fmin, self.fmax = float(self.map_m.min()), float(self.map_m.max())
         self.grip_ms = int(p("gripper_time_ms"))
         import traj_runner                                           # hai hệ số F1/FC của firmware chế độ 3
         traj_runner.DRIVER_VEL_FACTOR = float(p("driver_vel_factor"))
@@ -108,6 +114,9 @@ class RobotBridgeNode(Node):
         except Exception as e:                                       # noqa: BLE001
             self.get_logger().fatal(f"không mở được cổng {p('port')}: {e}")
             raise
+        self.br.quintic_max_ratio = float(p("quintic_max_ratio"))
+        self.br.fir_width_s = int(p("fir_width_ms")) / 1000.0
+        self.br.fir_max_dev_deg = float(p("fir_max_dev_deg"))
         self.cb = ReentrantCallbackGroup()
 
         self.pub = self.create_publisher(JointState, "joint_states", 10)
@@ -134,14 +143,13 @@ class RobotBridgeNode(Node):
 
     # ------------------------------------------------------------ đổi đơn vị gripper
     def us_to_m(self, us: int) -> float:
-        if self.us_max == self.us_min:
-            return self.fmin
-        r = (us - self.us_min) / (self.us_max - self.us_min)
-        return self.fmin + min(max(r, 0.0), 1.0) * (self.fmax - self.fmin)
+        """Xung servo -> độ mở mỗi ngón (m), nội suy từng đoạn theo bảng gripper_map."""
+        return float(np.interp(us, self.map_us, self.map_m))
 
     def m_to_us(self, q: float) -> int:
-        r = (q - self.fmin) / (self.fmax - self.fmin)
-        us = self.us_min + min(max(r, 0.0), 1.0) * (self.us_max - self.us_min)
+        """Độ mở mỗi ngón (m) -> xung servo. Bảng giảm dần theo xung nên nội suy trên bảng đảo."""
+        q = min(max(q, self.fmin), self.fmax)
+        us = float(np.interp(q, self.map_m[::-1], self.map_us[::-1]))
         return int(round(min(max(us, US_MIN), US_MAX)))
 
     # ------------------------------------------------------------ /joint_states

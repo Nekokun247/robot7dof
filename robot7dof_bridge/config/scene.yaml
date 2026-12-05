@@ -1,0 +1,35 @@
+# Mô tả môi trường làm việc cho MoveIt (Planning Scene). ĐƠN VỊ: mm và độ, hệ world.
+# position = TÂM của hình hộp / hình trụ.  Nạp: ros2 run robot7dof_bridge scene load
+#
+# Bố trí MẪU: vật ở bên phải robot (y < 0), chỗ thả ở bên trái (y > 0), một bức tường chắn ở giữa.
+# Đo bàn thật rồi sửa các số dưới đây.
+
+table:                       # mặt ván gỗ (bỏ khối này nếu ván đã có trong URDF)
+  size: [800, 800, 20]
+  position: [200, 0, -12]    # mặt trên ở z = -2 mm (tránh chạm đúng mặt đáy base_link)
+
+obstacles:                   # vật cản tĩnh / bán tĩnh: robot và vật đang cầm phải tránh
+  - id: wall
+    type: box
+    size: [120, 40, 150]     # dài x, rộng y, cao z
+    position: [300, 0, 75]
+    yaw: 0
+
+objects:                     # vật để gắp (cũng là vật cản cho tới khi được gắp)
+  - id: cube
+    type: box
+    size: [30, 30, 40]       # cạnh hẹp: ≤ 42 mm khi open = 25 (≤ 52 khi open = 30); ≥ 18 mm để đủ lực kẹp
+    position: [300, -150, 20]
+    yaw: 0
+
+places:                      # chỗ thả: [x, y] tâm vật và yaw (độ); vật được đặt lên mặt bàn z = 0
+  place_a: [300, 150, 0]
+
+pick:                        # tham số kẹp
+  approach: 80               # mm: điểm chờ phía trên vật (tính từ mặt trên vật)
+  grasp_depth: 25            # mm: đầu ngón xuống dưới mặt trên vật (≤ 40: thân gripper cách đầu ngón 47 mm)
+  lift: 80                   # mm: nhấc thẳng lên sau khi kẹp
+  squeeze: 4                 # mm: ra lệnh đóng hẹp hơn bề rộng vật mỗi bên -> có lực kẹp (không dưới 5 mm/ngón)
+  open: 25                   # mm mỗi ngón khi mở: 25 = khe 50 (1800 µs, bình thường); 30 = khe 60 (mở hết)
+  speed: 0.3                 # Velocity/Accel Scaling cho đoạn di chuyển xa
+  speed_slow: 0.1            # cho đoạn hạ / nhấc thẳng

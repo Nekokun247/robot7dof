@@ -24,6 +24,8 @@ setup(
             "bridge = robot7dof_bridge.bridge_node:main",
             "pc_tool = robot7dof_bridge.pc_tool:main",
             "move_pose = robot7dof_bridge.move_pose:main",
+            "scene = robot7dof_bridge.scene:main",
+            "pick_place = robot7dof_bridge.pick_place:main",
         ],
     },
 )

@@ -35,8 +35,8 @@ class SimLink:
         self.v = np.zeros(NUM_JOINTS)
         self.target = self.q.copy()
         self.vcap = self.vmax.copy()
-        self.grip = 1500.0
-        self.grip_target = 1500.0
+        self.grip = 1800.0           # (robot7dof_bridge) gripper khởi động ở 1800 µs như servo thật
+        self.grip_target = 1800.0
         self.homed = False
         self.seq_busy = False
         self.parking = False
