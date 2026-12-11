@@ -1,8 +1,10 @@
-"""Sinh file world SDF: mặt đất, ánh sáng, khung camera chữ Γ (nhôm 2020) và camera độ sâu ảo nhìn thẳng xuống.
+"""Sinh file world SDF: mặt đất, ánh sáng, khung camera và camera độ sâu ảo nhìn thẳng xuống.
 
+Khung camera theo CAD của người dùng (meshes/cam_frame.STL, toạ độ world): cột 2020 đứng ở mép ván x = 580…600,
+tay đòn 2020 vươn tới camera. Hình khung (mesh) nằm trong workcell.urdf.xacro; ở đây chỉ có các HỘP bao của khung
+(id cam_*, mã hoá kích thước) để scene_sync đưa vào Planning Scene và để Gazebo có va chạm.
 Tham số (mm, hệ world của dự án: gốc ở góc ván, mặt ván z = 0):
-  cam_x, cam_y, cam_z   vị trí camera (tâm quang học), mặc định (300, 250, 700): giữa ván, cao 70 cm
-  col_x, col_y          chân cột, mặc định (300, 510): ngay sau mép ván y = 500
+  cam_x, cam_y, cam_z   gốc camera = giữa mặt kính, mặc định (393.13, 250, 706.6) theo CAD
 Camera ảo bắt chước Orbbec Gemini đã đo ở giai đoạn 6: 640×480, fx = fy ≈ 454 px (ngang ≈ 70°), 30 fps,
 độ sâu 0.25–2.5 m, nhiễu độ sâu σ ≈ 1.5 mm. Ảnh độ sâu đã căn theo ảnh màu (cùng khung camera_color_optical_frame).
 """
@@ -15,39 +17,37 @@ W, H = 640, 480
 HFOV = 2 * math.atan(W / 2 / FX)
 
 
-def column_parts(col_x, col_y, cam_x, cam_y, cam_z, prof=20.0):
-    """Các khối của khung Γ: cột đứng, tay đòn ngang tới camera. Trả về [(id, size, pos)] (mm)."""
-    top = cam_z + 40.0                                  # mặt dưới tay đòn cao hơn camera 40 mm (có gá)
-    col_h = top + prof
-    dx, dy = cam_x - col_x, cam_y - col_y
-    arm_len = math.hypot(dx, dy) + prof / 2
-    yaw = math.degrees(math.atan2(dy, dx))
-    return [
-        ("cam_column", [prof, prof, col_h], [col_x, col_y, col_h / 2], 0.0),
-        ("cam_arm", [arm_len, prof, prof], [col_x + dx / 2, col_y + dy / 2, top + prof / 2], yaw),
-        ("cam_mount", [70.0, 30.0, 30.0], [cam_x, cam_y, cam_z + 15.0], yaw),
-    ]
+# Hộp bao khung camera, đo từ meshes/cam_frame.STL (mm, hệ world): (id, kích thước, tâm)
+FRAME_PARTS = [
+    ("cam_foot", [48.0, 76.0, 30.0], [576.0, 250.0, 15.0]),          # đế + ke bắt xuống ván
+    ("cam_column", [20.0, 20.0, 801.0], [590.0, 250.0, 400.5]),      # cột 2020
+    ("cam_brace", [34.0, 16.0, 126.0], [563.5, 250.0, 737.5]),       # ke góc cột – tay đòn
+    ("cam_arm", [200.0, 20.0, 20.0], [480.0, 250.0, 737.7]),         # tay đòn 2020
+    ("cam_body", [27.0, 70.0, 23.0], [393.1, 250.0, 716.5]),         # camera + gá
+]
 
 
-def _static_box(name, size, pos, yaw, rgba="0.7 0.7 0.72 1"):
+def _static_box(name, size, pos, yaw=0.0, rgba="0.7 0.7 0.72 1", visible=True):
     sx, sy, sz = [v / 1000 for v in size]
     x, y, z = [v / 1000 for v in pos]
     g = f"<box><size>{sx:.4f} {sy:.4f} {sz:.4f}</size></box>"
+    vis = (f'<visual name="v"><geometry>{g}</geometry><material><ambient>{rgba}</ambient>'
+           f'<diffuse>{rgba}</diffuse></material></visual>') if visible else ""
     return f"""
     <model name="{name}">
       <static>true</static>
       <pose>{x:.4f} {y:.4f} {z:.4f} 0 0 {math.radians(yaw):.5f}</pose>
       <link name="link">
         <collision name="c"><geometry>{g}</geometry></collision>
-        <visual name="v"><geometry>{g}</geometry><material><ambient>{rgba}</ambient><diffuse>{rgba}</diffuse></material></visual>
+        {vis}
       </link>
     </model>"""
 
 
-def make_world(cam=(300.0, 250.0, 700.0), col=(300.0, 510.0), name="workcell", depth_noise_m=0.0015, fps=30):
+def make_world(cam=(393.13, 250.0, 706.6), name="workcell", depth_noise_m=0.0015, fps=30, frame_visible=False):
+    """frame_visible=False: khung đã vẽ bằng mesh trong URDF workcell, hộp bao chỉ có va chạm (không hiện)."""
     cx, cy, cz = cam
-    parts = column_parts(col[0], col[1], cx, cy, cz)
-    frame = "".join(_static_box(encode(i, "box", s), s, p, y) for i, s, p, y in parts)
+    frame = "".join(_static_box(encode(i, "box", sz), sz, p, 0.0, visible=frame_visible) for i, sz, p in FRAME_PARTS)
     # khung camera: x tới (nhìn), y trái, z lên. Quay sao cho x nhìn xuống (−z world), chiều ngang ảnh dọc +x world
     # (cạnh 600 mm của ván nằm theo chiều 640 px). R = Rz(90°)·Ry(90°) -> rpy = (0, π/2, π/2)
     cam = f"""
@@ -55,8 +55,6 @@ def make_world(cam=(300.0, 250.0, 700.0), col=(300.0, 510.0), name="workcell", d
       <static>true</static>
       <pose>{cx / 1000:.4f} {cy / 1000:.4f} {cz / 1000:.4f} 0 1.570796 1.570796</pose>
       <link name="camera_link">
-        <visual name="body"><geometry><box><size>0.019 0.068 0.025</size></box></geometry>
-          <material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.1 0.1 0.1 1</diffuse></material></visual>
         <sensor name="rgbd" type="rgbd_camera">
           <always_on>true</always_on>
           <update_rate>{fps}</update_rate>
