@@ -1,0 +1,27 @@
+# S06_nhieu_vat_can: Vật nằm giữa cụm vật cản: hai cột tròn và một hộp xoay 15° vây ba phía, chỉ chừa khe cho tay kẹp.
+# Đơn vị mm và độ, hệ WORLD (gốc ở góc ván; đế robot tại world (70, 250, 0)); position = tâm hình. Trụ: size = [cao, bán kính].
+# Chạy: ros2 run robot7dof_bridge pick_place --scene S06_nhieu_vat_can --line cbf
+obstacles:
+- id: pole_a
+  type: cylinder
+  size: [120, 15]
+  position: [450, 275, 60]
+- id: pole_b
+  type: cylinder
+  size: [120, 15]
+  position: [535, 360, 60]
+- id: box_c
+  type: box
+  size: [80, 30, 100]
+  position: [450, 450, 50]
+  yaw: 15
+objects:
+- id: cube
+  type: box
+  size: [30, 30, 50]
+  position: [450, 360, 25]
+  yaw: 0
+places:
+  place_a: [370, 90, 0]
+pick: {approach: 80, grasp_depth: 25, lift: 80, squeeze: 4, open: 25, speed: 0.5,
+  speed_slow: 0.2, max_tilt: 30, min_lift: 30, grasp: top}

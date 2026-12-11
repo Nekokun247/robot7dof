@@ -44,7 +44,8 @@
       </joint>
       <joint name="right_joint">
         <command_interface name="position"/>
-        <state_interface name="position"><param name="initial_value">0.0</param></state_interface>
+        <!-- state_interface name="position"><param name="initial_value">0.0</param></state_interface -->
+        <state_interface name="position"><param name="initial_value">0.025</param></state_interface>
         <state_interface name="velocity"/>
       </joint>
       <joint name="left_joint">

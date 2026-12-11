@@ -1,0 +1,19 @@
+# S01_tuong_chan: Tường cao chắn giữa chỗ gắp và chỗ thả: mang vật vòng qua tường (OMPL), gắp từ trên.
+# Đơn vị mm và độ, hệ WORLD (gốc ở góc ván; đế robot tại world (70, 250, 0)); position = tâm hình. Trụ: size = [cao, bán kính].
+# Chạy: ros2 run robot7dof_bridge pick_place --scene S01_tuong_chan --line cbf
+obstacles:
+- id: wall
+  type: box
+  size: [220, 40, 180]
+  position: [450, 260, 90]
+  yaw: 0
+objects:
+- id: cube
+  type: box
+  size: [30, 30, 50]
+  position: [470, 430, 25]
+  yaw: 0
+places:
+  place_a: [390, 80, 0]
+pick: {approach: 80, grasp_depth: 25, lift: 80, squeeze: 4, open: 25, speed: 0.5,
+  speed_slow: 0.2, max_tilt: 30, min_lift: 30, grasp: top}

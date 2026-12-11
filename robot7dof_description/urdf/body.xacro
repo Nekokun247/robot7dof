@@ -496,17 +496,17 @@
     name="left_joint"
     type="prismatic">
     <origin
-      xyz="0 0 0.1382"
+      xyz="0 -0.025 0.1382"
       rpy="${pi/2} 0 0" />
     <parent
       link="link7" />
     <child
       link="left_link" />
     <axis
-      xyz="0 0 1" />
+      xyz="0 0 -1" />
     <limit
-      lower="0"
-      upper="0.025"
+      lower="0.005"
+      upper="0.030"
       effort="1"
       velocity="1.5708" />
     <mimic
@@ -558,17 +558,17 @@
     name="right_joint"
     type="prismatic">
     <origin
-      xyz="0 0 0.1382"
+      xyz="0 0.025 0.1382"
       rpy="${pi/2} 0 0" />
     <parent
       link="link7" />
     <child
       link="right_link" />
     <axis
-      xyz="0 0 -1" />
+      xyz="0 0 1" />
     <limit
-      lower="0"
-      upper="0.025"
+      lower="0.005"
+      upper="0.030"
       effort="1"
       velocity="1.5708" />
   </joint>

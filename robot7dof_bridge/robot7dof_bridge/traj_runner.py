@@ -207,7 +207,7 @@ class StreamRunner(threading.Thread):
                 if fail_since[0] is None:
                     fail_since[0] = now
                 elif now - fail_since[0] > COMM_GIVEUP_S:
-                    raise TimeoutError(f"mất liên lạc với MCU quá {COMM_GIVEUP_S:.0f} s")
+                    raise TimeoutError(f"mất liên lạc với MCU quá {COMM_GIVEUP_S:.0f} s") from None
                 return None
         try:
             while True:

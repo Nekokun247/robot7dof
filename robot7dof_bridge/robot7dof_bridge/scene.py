@@ -48,8 +48,17 @@ def yaw_quat(yaw_deg):
     return 0.0, 0.0, math.sin(h), math.cos(h)
 
 
-def make_object(oid, kind, size_mm, pos_mm, yaw_deg=0.0, op=CollisionObject.ADD):
-    """Hộp: size = [x, y, z]; trụ: size = [cao, bán kính] (mm)."""
+def rpy_quat(rpy_deg):
+    """[roll, pitch, yaw] (độ, quy ước URDF R = Rz·Ry·Rx) -> quaternion (x, y, z, w)."""
+    r, p, y = (math.radians(v) / 2 for v in rpy_deg)
+    cr, sr, cp, sp, cy, sy = math.cos(r), math.sin(r), math.cos(p), math.sin(p), math.cos(y), math.sin(y)
+    return (sr * cp * cy - cr * sp * sy, cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy, cr * cp * cy + sr * sp * sy)
+
+
+def make_object(oid, kind, size_mm, pos_mm, yaw_deg=0.0, op=CollisionObject.ADD, rpy_deg=None):
+    """Hộp: size = [x, y, z]; trụ: size = [cao, bán kính] (mm), trục trụ theo z của hình.
+    rpy_deg = [roll, pitch, yaw] (độ): xoay tự do (vật cản nghiêng); bỏ trống = chỉ xoay yaw_deg quanh trục đứng."""
     co = CollisionObject()
     co.header.frame_id = FRAME
     co.id = oid
@@ -64,7 +73,8 @@ def make_object(oid, kind, size_mm, pos_mm, yaw_deg=0.0, op=CollisionObject.ADD)
         raise ValueError(f"kiểu '{kind}' chưa hỗ trợ (box, cylinder)")
     p = Pose()
     p.position.x, p.position.y, p.position.z = (v / 1000.0 for v in pos_mm[:3])
-    p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w = yaw_quat(yaw_deg)
+    q = rpy_quat(rpy_deg) if rpy_deg is not None else yaw_quat(yaw_deg)
+    p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w = q
     co.primitives = [sp]
     co.primitive_poses = [p]
     co.operation = op
@@ -77,7 +87,8 @@ def objects_from_yaml(cfg):
         t = cfg["table"]
         out.append(make_object("table", "box", t["size"], t["position"], t.get("yaw", 0)))
     for o in (cfg.get("obstacles") or []) + (cfg.get("objects") or []):
-        out.append(make_object(o["id"], o.get("type", "box"), o["size"], o["position"], o.get("yaw", 0)))
+        out.append(make_object(o["id"], o.get("type", "box"), o["size"], o["position"], o.get("yaw", 0),
+                               rpy_deg=o.get("rpy")))
     return out
 
 
@@ -120,6 +131,22 @@ class SceneClient(Node):
                                       | PlanningSceneComponents.ROBOT_STATE_ATTACHED_OBJECTS)
         return self._call(self.get_cli, req).scene
 
+    def load(self, objs):
+        """Nạp cảnh = THAY: xoá các vật đang có trong world mà file không còn, rồi thêm/cập nhật vật trong file.
+        Vật trong file mà đang gắn vào tay (lần chạy trước dừng giữa chừng) được tháo ra trước. Trả về id đã xoá."""
+        keep = {o.id for o in objs}
+        for k in self.attached_objects():
+            if k in keep:
+                self.detach(k)
+        gone = [k for k in self.world_objects() if k not in keep]
+        rm = []
+        for k in gone:
+            c = CollisionObject(id=k, operation=CollisionObject.REMOVE)
+            c.header.frame_id = FRAME
+            rm.append(c)
+        self.apply(list(rm) + list(objs))
+        return gone
+
     def world_objects(self):
         return {o.id: o for o in self.get().world.collision_objects}
 
@@ -127,12 +154,20 @@ class SceneClient(Node):
         return {a.object.id: a for a in self.get().robot_state.attached_collision_objects}
 
     # ---- gắn / tháo vật vào tay
-    def attach(self, oid, link="tool_link", touch=("tool_link", "right_link", "left_link", "link7")):
+    def attach(self, oid, link="tool_link", touch=("tool_link", "right_link", "left_link", "link7"),
+               co=None, pose_in_link=None):
+        """Gắn vật vào tay. Mặc định MoveIt giữ nguyên pose của vật trong world.
+        co + pose_in_link (geometry_msgs/Pose của hình trong hệ `link`): gắn với pose chỉ định."""
         a = AttachedCollisionObject()
         a.link_name = link
         a.object.id = oid
-        a.object.header.frame_id = FRAME
         a.object.operation = CollisionObject.ADD                   # vật đã có trong world -> chuyển sang tay
+        if co is not None and pose_in_link is not None:
+            a.object.header.frame_id = link
+            a.object.primitives = [co.primitives[0]]
+            a.object.primitive_poses = [pose_in_link]
+        else:
+            a.object.header.frame_id = FRAME                       # MoveIt chuyển bản trong world (cùng id) sang tay
         a.touch_links = list(touch)
         self.apply(attached=[a])
 
@@ -206,7 +241,9 @@ def main():
         if a.cmd == "load":
             cfg = load_yaml(a.file)
             objs = objects_from_yaml(cfg)
-            n.apply(objs)
+            gone = n.load(objs)
+            if gone:
+                print(f"đã xoá khỏi cảnh (không còn trong file): {', '.join(gone)}")
             print(f"đã nạp {len(objs)} đối tượng từ {a.file or default_scene_file()}")
             for o in objs:
                 print("  " + describe(o))
@@ -238,6 +275,9 @@ def main():
                 print(f"không có '{a.id}' trong world (vật đang cầm thì không dời được)")
                 return 1
             co = w[a.id]
+            if not co.primitives:
+                print(f"'{a.id}' là mesh: chỉ dời được hộp / trụ")
+                return 1
             _, yaw0 = obj_pose_mm(co)
             sp = co.primitives[0]
             kind = "box" if sp.type == SolidPrimitive.BOX else "cylinder"

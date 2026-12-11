@@ -1,0 +1,8 @@
+# Thay nội dung robot7dof_moveit_config/config/kinematics.yaml bằng khối dưới đây (giữ tên nhóm "arm").
+# TRAC-IK chỉ dùng để TÌM NGHIỆM ĐIỂM ĐÍCH (có kiểm tra va chạm trong MoveIt).
+# Việc giữ khớp xa giới hạn và khâu tay xa vật cản do IK vi phân tự viết (kin.py) đảm nhận.
+arm:
+  kinematics_solver: trac_ik_kinematics_plugin/TRAC_IKKinematicsPlugin
+  kinematics_solver_timeout: 0.05     # s cho mỗi lần gọi
+  solve_type: Speed                   # trả về nghiệm hợp lệ đầu tiên. Đo 300 tư thế: Speed 100 %, 10 ms;
+                                      # Distance 100 %, 54 ms (dùng hết thời hạn để tìm nghiệm gần điểm khởi đầu)

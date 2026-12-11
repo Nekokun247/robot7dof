@@ -1,0 +1,17 @@
+# Khoảng cách gần nhất (FCL, mesh thật trong Planning Scene) giữa các khâu robot (gồm gripper và vật đang cầm)
+# với vật cản, và giữa các khâu robot với nhau. Các khớp ngoài nhóm "arm" (gripper) lấy theo trạng thái hiện tại.
+float64[] positions        # 7 góc khớp nhóm arm (rad), theo thứ tự joint1..joint7
+float64 max_distance       # chỉ trả các cặp gần hơn mức này (m)
+bool include_self          # thêm các cặp khâu–khâu (theo ma trận va chạm cho phép của SRDF)
+string[] ignore            # "id": bỏ mọi cặp có dính tới vật id; "a:b": chỉ bỏ đúng cặp a–b
+---
+string frame               # hệ toạ độ của các điểm (planning frame, thường là world)
+string[] body              # vật thể phía robot: tên khâu, hoặc id vật đang cầm
+string[] link              # khâu robot mang vật thể đó (vật đang cầm -> khâu nó gắn vào)
+int32[] chain              # số khớp nhóm arm làm khâu đó chuyển động (0 = đứng yên .. 7)
+string[] other             # vật cản, hoặc khâu robot còn lại (cặp tự va chạm)
+int32[] other_chain        # -1 nếu "other" là vật cản trong world, ngược lại như chain
+float64[] distance         # m; <= 0 khi chạm / lún vào nhau
+geometry_msgs/Point[] point          # điểm gần nhất trên body
+geometry_msgs/Point[] other_point    # điểm gần nhất trên other
+geometry_msgs/Vector3[] normal       # đơn vị, từ other sang body (hướng làm khoảng cách tăng)

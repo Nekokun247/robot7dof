@@ -1,0 +1,34 @@
+from glob import glob
+
+from setuptools import find_packages, setup
+
+package_name = "robot7dof_vision"
+
+setup(
+    name=package_name,
+    version="0.1.0",
+    packages=find_packages(exclude=["test"]),
+    data_files=[
+        ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
+        ("share/" + package_name, ["package.xml"]),
+        ("share/" + package_name + "/launch", glob("launch/*.launch.py")),
+        ("share/" + package_name + "/config", glob("config/*.yaml")),
+    ],
+    install_requires=["setuptools"],
+    zip_safe=True,
+    maintainer="huydq",
+    description="Depth camera: kiểm tra ảnh, hiệu chuẩn camera -> world bằng ArUco",
+    license="Apache-2.0",
+    tests_require=["pytest"],
+    entry_points={
+        "console_scripts": [
+            "make_board = robot7dof_vision.make_board:main",
+            "check_depth = robot7dof_vision.check_depth:main",
+            "camera_calib = robot7dof_vision.camera_calib:main",
+            "verify_calib = robot7dof_vision.verify_calib:main",
+            "depth_filter = robot7dof_vision.depth_filter:main",
+            "color_enhance = robot7dof_vision.color_enhance:main",
+            "image_quality = robot7dof_vision.image_quality:main",
+        ],
+    },
+)

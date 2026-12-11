@@ -1,0 +1,18 @@
+# S02_tru_tron: Cột tròn đứng sát vật; vật xoay 30°.
+# Đơn vị mm và độ, hệ WORLD (gốc ở góc ván; đế robot tại world (70, 250, 0)); position = tâm hình. Trụ: size = [cao, bán kính].
+# Chạy: ros2 run robot7dof_bridge pick_place --scene S02_tru_tron --line cbf
+obstacles:
+- id: pole
+  type: cylinder
+  size: [200, 20]
+  position: [420, 360, 100]
+objects:
+- id: cube
+  type: box
+  size: [30, 30, 50]
+  position: [470, 420, 25]
+  yaw: 30
+places:
+  place_a: [350, 70, 45]
+pick: {approach: 80, grasp_depth: 25, lift: 80, squeeze: 4, open: 25, speed: 0.5,
+  speed_slow: 0.2, max_tilt: 30, min_lift: 30, grasp: top}
