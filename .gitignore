@@ -13,3 +13,7 @@ firmware/**/build/
 firmware/**/Debug/
 .vscode/*
 !.vscode/settings.json
+
+# log SDK camera, file sao luu
+Log/
+*.bak
