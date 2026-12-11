@@ -1,0 +1,46 @@
+"""Dịch vụ /robot/stop cho Gazebo. Trên robot thật, node cầu nối (bridge) cung cấp dịch vụ này để tầng giám sát
+dừng robot ngay; trong Gazebo không có node cầu nối, nên node này thay thế: gửi cho arm_controller một quỹ đạo
+một điểm giữ nguyên góc khớp hiện tại -> bộ điều khiển bỏ quỹ đạo đang chạy và đứng lại."""
+import rclpy
+from builtin_interfaces.msg import Duration
+from rclpy.node import Node
+from sensor_msgs.msg import JointState
+from std_srvs.srv import Trigger
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+
+ARM = [f"joint{i}" for i in range(1, 8)]
+
+
+class StopShim(Node):
+    def __init__(self):
+        super().__init__("stop_shim")
+        self.q = None
+        self.create_subscription(JointState, "/joint_states", self.on_js, 20)
+        self.pub = self.create_publisher(JointTrajectory, "/arm_controller/joint_trajectory", 10)
+        self.create_service(Trigger, "/robot/stop", self.on_stop)
+        self.get_logger().info("sẵn sàng: /robot/stop -> giữ góc khớp hiện tại")
+
+    def on_js(self, m):
+        idx = {k: i for i, k in enumerate(m.name)}
+        if all(j in idx for j in ARM):
+            self.q = [m.position[idx[j]] for j in ARM]
+
+    def on_stop(self, req, res):
+        if self.q is None:
+            res.success, res.message = False, "chưa có /joint_states"
+            return res
+        t = JointTrajectory()
+        t.joint_names = ARM
+        p = JointTrajectoryPoint()
+        p.positions = list(self.q)
+        p.velocities = [0.0] * 7
+        p.time_from_start = Duration(sec=0, nanosec=50_000_000)
+        t.points = [p]
+        self.pub.publish(t)
+        res.success, res.message = True, "đã giữ tại chỗ"
+        return res
+
+
+def main():
+    rclpy.init()
+    rclpy.spin(StopShim())

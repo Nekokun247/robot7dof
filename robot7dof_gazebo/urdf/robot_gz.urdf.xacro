@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<!-- Robot cho Gazebo: dùng NGUYÊN mô tả của robot7dof_description (robot + ván gỗ, xuất từ SolidWorks),
+     chỉ thêm plugin gz_ros2_control và ma sát cho hai ngón kẹp. Khung camera và camera KHÔNG nằm ở đây
+     mà là vật trong world (xem robot7dof_gazebo/world.py), nên không cần xuất lại URDF.
+     xacro robot_gz.urdf.xacro sim_mode:=gazebo controllers:=<đường dẫn controllers.yaml> -->
+<robot name="robot7dof" xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:arg name="sim_mode" default="gazebo"/>
+  <xacro:arg name="controllers" default="$(find robot7dof_gazebo)/config/controllers.yaml"/>
+  <xacro:include filename="$(find robot7dof_description)/urdf/robot.urdf.xacro"/>
+
+  <gazebo>
+    <plugin filename="gz_ros2_control-system" name="gz_ros2_control::GazeboSimROS2ControlPlugin">
+      <parameters>$(arg controllers)</parameters>
+    </plugin>
+  </gazebo>
+
+  <!-- ngón kẹp: ma sát cao để giữ được vật khi nhấc -->
+  <gazebo reference="left_link"><mu1>2.0</mu1><mu2>2.0</mu2><kp>1e6</kp><kd>100</kd><minDepth>0.0005</minDepth></gazebo>
+  <gazebo reference="right_link"><mu1>2.0</mu1><mu2>2.0</mu2><kp>1e6</kp><kd>100</kd><minDepth>0.0005</minDepth></gazebo>
+</robot>
