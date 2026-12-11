@@ -35,10 +35,16 @@
         <joint name="joint7" value="0"/>
     </group_state>
     <group_state name="gripper_open" group="gripper">
-        <joint name="right_joint" value="0"/>
+        <!-- joint name="right_joint" value="0"/ -->
+        <joint name="right_joint" value="0.025"/>
     </group_state>
     <group_state name="gripper_close" group="gripper">
-        <joint name="right_joint" value="0.025"/>
+        <!-- joint name="right_joint" value="0.025"/ -->
+        <!-- joint name="right_joint" value="0"/ -->
+        <joint name="right_joint" value="0.005"/>
+    </group_state>
+    <group_state name="gripper_open_full" group="gripper">
+        <joint name="right_joint" value="0.03"/>
     </group_state>
     <!--END EFFECTOR: Purpose: Represent information about an end effector.-->
     <end_effector name="gripper" parent_link="link7" group="gripper" parent_group="arm"/>
@@ -53,10 +59,8 @@
     <disable_collisions link1="link0" link2="link1" reason="Adjacent"/>
     <disable_collisions link1="link0" link2="link2" reason="Never"/>
     <disable_collisions link1="link0" link2="link3" reason="Never"/>
-    <disable_collisions link1="link0" link2="link4" reason="Never"/>
     <disable_collisions link1="link1" link2="link2" reason="Adjacent"/>
     <disable_collisions link1="link1" link2="link3" reason="Never"/>
-    <disable_collisions link1="link1" link2="link4" reason="Never"/>
     <disable_collisions link1="link2" link2="link3" reason="Adjacent"/>
     <disable_collisions link1="link2" link2="link4" reason="Never"/>
     <disable_collisions link1="link3" link2="link4" reason="Adjacent"/>

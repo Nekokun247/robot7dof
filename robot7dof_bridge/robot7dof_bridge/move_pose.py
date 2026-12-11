@@ -31,30 +31,47 @@ from __future__ import annotations
 import argparse
 import copy
 import math
+import os
 import sys
 import threading
 import time
 
 import numpy as np
 import rclpy
+from geometry_msgs.msg import Pose, PoseStamped
+from moveit_msgs.action import ExecuteTrajectory, MoveGroup
+from moveit_msgs.msg import Constraints, JointConstraint, MoveItErrorCodes, PlanningScene, RobotState
+from moveit_msgs.srv import (
+    GetCartesianPath,
+    GetMotionPlan,
+    GetPlanningScene,
+    GetPositionIK,
+)
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.time import Time
-
-from geometry_msgs.msg import Pose, PoseStamped
-from moveit_msgs.action import ExecuteTrajectory, MoveGroup
-from moveit_msgs.msg import Constraints, JointConstraint, MoveItErrorCodes, RobotState
-from moveit_msgs.srv import GetCartesianPath, GetPositionIK
+from robot7dof_scene_tools.srv import CheckStates, ComputeDistances
 from sensor_msgs.msg import JointState
+from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
+from trajectory_msgs.msg import JointTrajectoryPoint
+
+from robot7dof_bridge import cbf_qp, kin
+from robot7dof_bridge.trajectory import DEFAULT_VMAX
 
 GROUP = "arm"
 TIP = "tool_link"
 FRAMES = ("world", "base_link")
 ARM_JOINTS = [f"joint{i}" for i in range(1, 8)]
 ERR = {v: k for k, v in MoveItErrorCodes.__dict__.items() if isinstance(v, int) and k.isupper()}
+VMAX = np.radians(DEFAULT_VMAX)          # rad/s: giới hạn vận tốc khớp (= URDF = firmware)
+AMAX = np.full(7, 1.0)                   # rad/s²: giới hạn gia tốc (joint_limits.yaml của MoveIt)
+# Sau khi quỹ đạo báo xong, góc đọc về của robot thật còn cũ một lúc (J7 không được đọc trong lúc chạy quỹ đạo,
+# J1–J6 cũ tới ~200 ms). Chờ tới khi góc đọc về khớp đích (trong mức này) rồi mới làm bước tiếp theo.
+REACH_TOL = np.radians([1.5] * 6 + [3.0])
+REACH_TIMEOUT_S = 3.0
 
 
 # ---------------------------------------------------------------- quay
@@ -104,30 +121,106 @@ def fmt(p, R):
 
 
 # ---------------------------------------------------------------- node
+def make_executor():
+    """Executor cho luồng nền. Mọi lời gọi dịch vụ / action ở luồng chính chỉ CHỜ (threading.Event), không callback nào
+    chặn, nên một luồng là đủ. MultiThreadedExecutor(4) của rclpy (Python) dựng lại wait set mỗi lần đánh thức và
+    tranh GIL với luồng chính đang tính CBF-QP / IK: đo trên A01, chiếm phần lớn CPU (09/12/2026).
+    ROBOT7DOF_EXECUTOR = single (mặc định) | events (rclpy.experimental.EventsExecutor, nhanh hơn nữa) | multi."""
+    kind = os.environ.get("ROBOT7DOF_EXECUTOR", "single")
+    if kind == "events":
+        try:
+            from rclpy.experimental import EventsExecutor
+            return EventsExecutor()
+        except ImportError:
+            pass
+    if kind == "multi":
+        from rclpy.executors import MultiThreadedExecutor
+        return MultiThreadedExecutor(num_threads=4)
+    return SingleThreadedExecutor()
+
+
+def remaining_path(qs, ts, q_now, t_elapsed, back=5):
+    """Phần đường CÒN LẠI khi đang chạy: điểm gần q_now nhất (chuẩn ∞), nhưng không lùi quá `back` điểm so với điểm
+    lẽ ra đã tới theo thời gian (đường có thể đi qua gần một điểm cũ hai lần). Trả về (k, các bộ góc từ q_now)."""
+    qs, ts, q_now = np.asarray(qs, float), np.asarray(ts, float), np.asarray(q_now, float)
+    k = int(np.argmin(np.max(np.abs(qs - q_now), axis=1)))
+    k = max(k, int(np.searchsorted(ts, min(t_elapsed, ts[-1]))) - back, 0)
+    rem = np.vstack([q_now, qs[k + 1:]]) if k + 1 < len(qs) else q_now[None]
+    return k, rem
+
+
+def monitor_base(d_safe, d_plan, d_now):
+    """Ngưỡng khoảng cách của tầng giám sát: min(d_s, khoảng cách của đường lúc lập, lúc bắt đầu chạy). Đường được
+    phép sát hơn d_s (vd. đoạn hạ vật có d_s nới) thì không bị dừng oan vì chính khoảng cách đó."""
+    return min([d for d in (d_safe, d_plan, d_now) if d is not None])
+
+
+def path_invalid(collision, d_rem, base, tol=1e-3):
+    """Phần đường còn lại hỏng khi va chạm, hoặc khoảng cách nhỏ nhất < base − tol (1 mm: sai số mesh / FCL)."""
+    return bool(collision) or (d_rem is not None and d_rem < base - tol)
+
+
+MONITOR_FAST_S = 0.03     # chu kỳ kiểm lại phần đường còn lại ngay sau khi cảnh đổi
+RECHECK_S = 1.5           # kiểm lại liên tục trong ngần này giây sau mỗi lần cảnh đổi
+
 class MovePose(Node):
     def __init__(self):
         super().__init__("move_pose")
+        self.rec = None
         self.tf = Buffer()
         self.tfl = TransformListener(self.tf, self)
         self.js = None
         self.create_subscription(JointState, "joint_states", self._js, 10)
+        # giám sát vật cản bán tĩnh theo SỰ KIỆN: move_group phát mỗi thay đổi cảnh lên topic này (scene_tools cũng
+        # nghe chính topic này), nên biết cảnh đổi ngay khi tin tới thay vì chờ chu kỳ hỏi dịch vụ 10 Hz
+        self.scene_evt = threading.Event()
+        self.scene_evt_t = 0.0
+        self.create_subscription(PlanningScene, "/monitored_planning_scene", self._on_scene, 10)
         self.ik = self.create_client(GetPositionIK, "compute_ik")
         self.cart = self.create_client(GetCartesianPath, "compute_cartesian_path")
+        self.plan_cli = self.create_client(GetMotionPlan, "plan_kinematic_path")
+        self.ps_cli = self.create_client(GetPlanningScene, "get_planning_scene")
+        self.stop_cli = self.create_client(Trigger, "/robot/stop")   # dừng ngay qua bridge (huỷ goal của MoveIt
+                                                                      # ExecuteTrajectory không dừng được robot)
+        self.monitor_events = []        # các lần giám sát phát hiện vật cản mới chắn đường và dừng robot
         self.move = ActionClient(self, MoveGroup, "move_action")
         self.exe = ActionClient(self, ExecuteTrajectory, "execute_trajectory")
+        # robot7dof_scene_tools (C++): FCL của MoveIt trên mesh thật của Planning Scene
+        self.dist_cli = self.create_client(ComputeDistances, "/scene_tools/compute_distances")
+        self.chk_cli = self.create_client(CheckStates, "/scene_tools/check_states")
+        self.null_w = kin.NullWeights(manip=kin.MANIP_GAIN)   # trọng số null-space của IK vi phân (gồm tránh kỳ dị)
+        # luật lập đoạn đi thẳng: own = IK vi phân + null-space (giai đoạn 4); cbf = CBF-QP (giai đoạn 5, đề xuất);
+        # paper = tầng cao bài báo ICMT2025 mở rộng 7 bậc (đối chứng)
+        self.line_method = "own"
+        self.cbf_params = cbf_qp.CBFParams()
+        self.paper_params = cbf_qp.PaperParams()
+        self.last_line = None                   # kin.LineResult của lần đi thẳng gần nhất
 
     def _js(self, m):
         self.js = m
+        if self.rec is not None:                 # ghi lại góc khớp (pick_place: thống kê cả quá trình)
+            try:
+                d = dict(zip(m.name, m.position))
+                self.rec.append([d[j] for j in ARM_JOINTS])
+            except KeyError:
+                pass
 
     # chờ future ở luồng spin nền
     @staticmethod
     def wait(fut, timeout=30.0):
-        t_end = time.time() + timeout
-        while not fut.done():
-            if time.time() > t_end:
+        """Chờ future của dịch vụ / action (executor quay ở luồng khác). Đánh thức ngay khi xong bằng callback:
+        vòng sleep(0.01) cũ làm mỗi lần gọi mất tối thiểu ~10 ms, gấp ~3 lần thời gian tính của scene_tools."""
+        if not fut.done():
+            ev = threading.Event()
+            fut.add_done_callback(lambda _f: ev.set())
+            if not ev.wait(timeout) and not fut.done():
                 raise TimeoutError("hết thời gian chờ MoveIt (move_group có đang chạy không?)")
-            time.sleep(0.01)
         return fut.result()
+
+    @staticmethod
+    def need(cli, what, timeout=10.0):
+        if not cli.wait_for_service(timeout_sec=timeout):
+            raise RuntimeError(f"không thấy dịch vụ {what} của move_group (robot.launch.py có đang chạy không?)")
 
     def pose(self, frame):
         """Tư thế tool_link trong frame: (p[3], R[3x3])."""
@@ -151,43 +244,501 @@ class MovePose(Node):
         st.is_diff = True                      # giữ vật đang cầm (attached object) của scene hiện tại
         return st
 
-    def solve_ik(self, frame, p, R, tries=8):
-        """Giải IK nhiều lần, giữ nghiệm có tổng |Δq| nhỏ nhất so với tư thế hiện tại."""
-        self.ik.wait_for_service(timeout_sec=10.0)
-        cur = dict(zip(self.js.name, self.js.position))
-        q0 = np.array([cur[j] for j in ARM_JOINTS])
-        best = None
+    def with_arm(self, q):
+        """RobotState hiện tại (gồm vật đang cầm) với 7 khớp tay thay bằng q."""
+        st = self.current_state()
+        pos = list(st.joint_state.position)
+        for i, n in enumerate(st.joint_state.name):
+            if n in ARM_JOINTS:
+                pos[i] = float(q[ARM_JOINTS.index(n)])
+        st.joint_state.position = pos
+        return st
+
+    def solve_ik(self, frame, p, R, tries=8, seed=None, perturb=0.5, all_solutions=False):
+        """Gọi /compute_ik (TRAC-IK, có kiểm tra va chạm) `tries` lần. Lần đầu hạt giống = seed (mặc định tư thế
+        hiện tại), các lần sau lệch ngẫu nhiên đều ±perturb rad (kẹp trong giới hạn khớp) để rơi vào nhánh khác.
+        Bỏ nghiệm trùng (mọi khớp lệch < 0.02 rad). Trả về nghiệm gần hạt giống nhất (chuẩn 1),
+        hoặc mọi nghiệm xếp theo khoảng cách đó (all_solutions)."""
+        self.need(self.ik, "compute_ik")
+        q0 = self.arm_q() if seed is None else np.asarray(seed, float)
+        ori = mat_to_quat(R)
+        sols = []
         for k in range(tries):
             rq = GetPositionIK.Request()
             r = rq.ik_request
             r.group_name, r.ik_link_name, r.avoid_collisions = GROUP, TIP, True
-            r.robot_state = self.current_state()
-            if k > 0:                          # các lần sau: hạt giống lệch ngẫu nhiên để tìm nghiệm khác
-                js = r.robot_state.joint_state
-                pos = list(js.position)
-                for i, n in enumerate(js.name):
-                    if n in ARM_JOINTS:
-                        pos[i] += float(np.random.uniform(-0.5, 0.5))
-                js.position = pos
+            qs0 = q0 if k == 0 else np.clip(q0 + np.random.uniform(-perturb, perturb, 7), kin.Q_MIN, kin.Q_MAX)
+            r.robot_state = self.with_arm(qs0)
             r.timeout = Duration(seconds=0.2).to_msg()
             ps = PoseStamped()
             ps.header.frame_id = frame
             ps.pose.position.x, ps.pose.position.y, ps.pose.position.z = map(float, p)
-            q = mat_to_quat(R)
-            ps.pose.orientation.x, ps.pose.orientation.y, ps.pose.orientation.z, ps.pose.orientation.w = q
+            ps.pose.orientation.x, ps.pose.orientation.y, ps.pose.orientation.z, ps.pose.orientation.w = ori
             r.pose_stamped = ps
             res = self.wait(self.ik.call_async(rq))
             if res.error_code.val != MoveItErrorCodes.SUCCESS:
                 continue
             sol = dict(zip(res.solution.joint_state.name, res.solution.joint_state.position))
-            qs = np.array([sol[j] for j in ARM_JOINTS])
-            cost = float(np.abs(qs - q0).sum())
-            if best is None or cost < best[0]:
-                best = (cost, qs)
-        return None if best is None else best[1]
+            qk = np.array([sol[j] for j in ARM_JOINTS])
+            if any(np.max(np.abs(qk - qo)) < 0.02 for _, qo in sols):    # trùng nghiệm đã có (mọi khớp lệch < ~1°)
+                continue
+            sols.append((float(np.abs(qk - q0).sum()), qk))
+        sols.sort(key=lambda c: c[0])
+        if all_solutions:
+            return [qk for _, qk in sols]
+        return sols[0][1] if sols else None
+
+    def rank_solutions(self, sols, exclude=(), steps=60, with_score=False):
+        """Nắn từng nghiệm bằng chuyển động tự thân (giữ dáng gần tư thế hiện tại) rồi xếp hạng theo
+        kin.solution_score: (bậc, điểm phạt = thiếu khoảng cách giới hạn + đổi dáng + thiếu khoảng cách tự va chạm)."""
+        q0 = self.arm_q()
+        fn = self.dist_fn(exclude)
+        cand = []
+        for q in sols:
+            q1 = self.refine_q(q, exclude, steps=steps, dist_fn=fn, q_ref=q0)
+            tier, pen, info = kin.solution_score(q1, q0, fn(q1))
+            cand.append((tier, pen, q1, info))
+        cand.sort(key=lambda c: c[:2])
+        if with_score:
+            return [(c[2], c[0], c[1], c[3]) for c in cand]
+        return [c[2] for c in cand]
+
+    def solve_ik_best(self, frame, p, R, tries=8):
+        """IK điểm đích có chọn nhánh: nhiều nghiệm từ TRAC-IK (MoveIt) -> nắn bằng null-space -> xếp hạng."""
+        sols = self.solve_ik(frame, p, R, tries=tries, perturb=1.0, all_solutions=True)
+        if not sols:
+            return None
+        return self.rank_solutions(sols[:5])[0]
+
+    def cartesian_fraction(self, frame, p, R, start_q):
+        """Chỉ KIỂM TRA: từ bộ góc start_q đi thẳng tới (p, R) được bao nhiêu phần (0..1), có kiểm tra va chạm."""
+        self.need(self.cart, "compute_cartesian_path")
+        rq = GetCartesianPath.Request()
+        rq.header.frame_id = frame
+        rq.start_state = self.with_arm(start_q)
+        rq.group_name, rq.link_name = GROUP, TIP
+        w = Pose()
+        w.position.x, w.position.y, w.position.z = map(float, p)
+        w.orientation.x, w.orientation.y, w.orientation.z, w.orientation.w = mat_to_quat(R)
+        rq.waypoints = [w]
+        rq.max_step = 0.005
+        rq.revolute_jump_threshold = 0.2
+        rq.avoid_collisions = True
+        return float(self.wait(self.cart.call_async(rq)).fraction)
+
+    # ------------------------------------------------ IK vi phân tự viết (kin.py)
+    def arm_q(self):
+        js = self.current_state().joint_state
+        cur = dict(zip(js.name, js.position))
+        return np.array([cur[j] for j in ARM_JOINTS])
+
+    def T_base(self, frame):
+        """Ma trận 4×4 đổi toạ độ từ `frame` sang base_link (hệ {0} của bảng DH)."""
+        if frame == "base_link":
+            return np.eye(4)
+        tr = self.tf.lookup_transform("base_link", frame, Time(), Duration(seconds=2.0)).transform
+        T = np.eye(4)
+        T[:3, :3] = quat_to_mat(tr.rotation.x, tr.rotation.y, tr.rotation.z, tr.rotation.w)
+        T[:3, 3] = [tr.translation.x, tr.translation.y, tr.translation.z]
+        return T
+
+    # ------------------------------------------------ khoảng cách & va chạm: dịch vụ C++ robot7dof_scene_tools
+    def dist_fn(self, exclude=(), max_distance=None):
+        """Hàm q -> [kin.Proximity] (hệ base_link) cho IK vi phân. Mỗi lần gọi là một truy vấn FCL trên mesh thật:
+        cặp khâu–vật cản (kể cả gripper, vật đang cầm) và cặp khâu–khâu (self_pairs của scene_tools) gần hơn
+        max_distance (mặc định: vùng ảnh hưởng của null-space). exclude: id vật bỏ qua (vd. vật sắp gắp)."""
+        self.need(self.dist_cli, "/scene_tools/compute_distances (chạy robot.launch.py có scene_tools)")
+        dmax = kin.influence(self.null_w) if max_distance is None else max_distance
+        cache = {}
+
+        def T_of(frame):
+            if frame not in cache:
+                cache[frame] = self.T_base(frame)
+            return cache[frame]
+
+        def fn(q):
+            rq = ComputeDistances.Request()
+            rq.positions = [float(v) for v in q]
+            rq.max_distance, rq.include_self, rq.ignore = float(dmax), True, list(exclude)
+            r = self.wait(self.dist_cli.call_async(rq), timeout=5.0)
+            if not r.frame:
+                raise RuntimeError("scene_tools/compute_distances từ chối yêu cầu (xem log của node scene_tools)")
+            T = T_of(r.frame)
+            Rb, tb = T[:3, :3], T[:3, 3]
+            out = []
+            for i in range(len(r.distance)):
+                p = Rb @ np.array([r.point[i].x, r.point[i].y, r.point[i].z]) + tb
+                p2 = Rb @ np.array([r.other_point[i].x, r.other_point[i].y, r.other_point[i].z]) + tb
+                n = Rb @ np.array([r.normal[i].x, r.normal[i].y, r.normal[i].z])
+                out.append(kin.Proximity(float(r.distance[i]), int(r.chain[i]), p, n, int(r.other_chain[i]),
+                                         p2, r.body[i], r.other[i]))
+            return out
+        return fn
+
+    def check_states(self, qs, ignore=(), stop_at_first=True, compute_distance=False):
+        """Kiểm tra N bộ góc trong MỘT lần gọi (FCL, mesh thật + vật đang cầm + giới hạn khớp + self_pairs).
+        Trả về response CheckStates (valid[], contact[], first_invalid, min_distance[], ...)."""
+        self.need(self.chk_cli, "/scene_tools/check_states (chạy robot.launch.py có scene_tools)")
+        rq = CheckStates.Request()
+        rq.positions = [float(v) for q in qs for v in q]
+        rq.ignore, rq.stop_at_first, rq.compute_distance = list(ignore), stop_at_first, compute_distance
+        return self.wait(self.chk_cli.call_async(rq))
+
+    def state_valid(self, q, ignore=()):
+        """Bộ góc q có va chạm / vượt giới hạn không. ignore: bỏ qua va chạm có dính tới các vật này."""
+        r = self.check_states([q], ignore)
+        return bool(r.valid[0]), r.contact[0]
+
+    def robust_valid(self, q, ignore=(), delta_deg=0.2, n=6, seed=0):
+        """q hợp lệ VÀ vẫn hợp lệ khi các khớp lệch ngẫu nhiên ±delta_deg (n mẫu, dấu ngẫu nhiên từng khớp):
+        loại nghiệm nằm sát mép va chạm (độ sâu 0), vốn hỏng ngay khi robot thật dừng lệch một chút.
+        ignore: vật đang gắp / đang cầm (ngón kẹp cách vật vài mm là bình thường, lệch chút thì chạm)."""
+        ok, why = self.state_valid(q)
+        if not ok:
+            return ok, why
+        rng = np.random.default_rng(seed)
+        q = np.asarray(q, float)
+        qs = [np.clip(q + np.radians(delta_deg) * rng.choice([-1.0, 1.0], 7), kin.Q_MIN, kin.Q_MAX) for _ in range(n)]
+        r = self.check_states(qs, ignore)
+        return (True, "") if r.first_invalid < 0 else (False, r.contact[r.first_invalid])
+
+    def refine_q(self, q, exclude=(), steps=100, dist_fn=None, q_ref=None):
+        """Chuyển động tự thân: giữ nguyên tool, đẩy khớp khỏi giới hạn và khâu tay khỏi vật cản (Thuật toán 1).
+        Dùng để tinh chỉnh nghiệm điểm đích của TRAC-IK. Trả về q mới nếu MoveIt xác nhận không va chạm, không thì q cũ."""
+        q = np.asarray(q, float)
+        w = kin.NullWeights(**{**self.null_w.__dict__, "cap": max(self.null_w.cap, 0.05), "q_ref": q_ref})
+        if not (w.joint_limit or w.obstacle or w.manip or w.self_coll):
+            return q
+        if dist_fn is None and kin.needs_distance(w):
+            dist_fn = self.dist_fn(exclude)
+        q1 = kin.self_motion(q, w, dist_fn, steps=steps)
+        if np.max(np.abs(q1 - q)) < 1e-6:
+            return q
+        return q1 if self.state_valid(q1, exclude)[0] else q
+
+    def polish_clearance(self, q, exclude=(), steps=200, gain=15.0, d_infl=0.05):
+        """Chuyển động tự thân CHỈ để tăng khoảng cách tới vật cản (bỏ số hạng giữ dáng): robot 7 bậc có một bậc dư, giữ
+        nguyên tool vẫn xoay được khuỷu và cổ tay (link5, link6) ra xa vách. Dùng khi mọi nghiệm IK tại điểm đích đều
+        sát vật cản < d_s (lỗi S09). Trả về (q mới, d trước, d sau) nếu khoảng cách tăng ≥ 1 mm và không va chạm, không
+        thì None."""
+        q = np.asarray(q, float)
+        w = kin.NullWeights(**{**self.null_w.__dict__, "obstacle": gain, "d_infl": d_infl, "posture": 0.0,
+                               "q_ref": None, "cap": 0.05})
+        fn = self.dist_fn(exclude)
+
+        def dmin(x):
+            return min((y.d for y in fn(x) if not y.is_self), default=d_infl)
+
+        d0 = dmin(q)
+        q1 = kin.self_motion(q, w, fn, steps=steps)
+        if np.max(np.abs(q1 - q)) < math.radians(1.0) or not self.state_valid(q1, exclude)[0]:
+            return None
+        d1 = dmin(q1)
+        return (q1, d0, d1) if d1 > d0 + 1e-3 else None
+
+    def line_own(self, frame, p, R, start_q=None, exclude=(), check=True, every=1, partial=False, smooth=True):
+        """Lập đường thẳng (own: IK vi phân tự viết kin.follow_line, Thuật toán 4; cbf / paper: luật vận tốc khớp của
+        giai đoạn 5, cbf_qp.track_line — theo self.line_method), rồi kiểm tra va chạm mọi điểm
+        trong một lần gọi scene_tools/check_states. Trả về kin.LineResult: ok = bám được hết đường VÀ không va chạm.
+        Khi có va chạm, hoặc khi partial=True và đường chỉ bám được một phần, r.qs được cắt còn đoạn đầu đã kiểm tra
+        không va chạm và r.fraction là phần quãng đường của đoạn đó (dùng để chạy một phần đường, vd. nhấc vật)."""
+        q0 = self.arm_q() if start_q is None else np.asarray(start_q, float)
+        Tg = np.eye(4)
+        Tg[:3, :3], Tg[:3, 3] = R, p
+        Tg = self.T_base(frame) @ Tg
+        w = kin.NullWeights(**{**self.null_w.__dict__, "q_ref": q0})     # giữ dáng cánh tay như lúc bắt đầu
+        if self.line_method in ("cbf", "paper"):
+            # giai đoạn 5: luật vận tốc khớp, mô phỏng vòng kín trên mô hình với chu kỳ 20 ms (cbf_qp.track_line)
+            prm = self.cbf_params if self.line_method == "cbf" else self.paper_params
+            fn = self.dist_fn(exclude, max_distance=prm.d_act)
+            r = cbf_qp.track_line(q0, Tg, fn, self.line_method, prm, v_lin=0.05,
+                                  secondary=w if self.line_method == "cbf" else None)
+        else:
+            # smooth: làm trơn đường khớp (kin.smooth_line) cho đường sẽ chạy thật; đường chỉ để kiểm tra trước thì bỏ qua
+            fn = self.dist_fn(exclude) if kin.needs_distance(w) else None
+            r = kin.follow_line(q0, Tg, weights=w, dist_fn=fn, smooth_passes=20 if smooth else 0)
+        if check and (r.ok or partial) and r.qs:
+            n = r.info.get("n", max(len(r.qs) - 1, 1))
+            idx = list(range(0, len(r.qs), every))
+            if idx[-1] != len(r.qs) - 1:
+                idx.append(len(r.qs) - 1)
+            c = self.check_states([r.qs[i] for i in idx], exclude)
+            if c.first_invalid >= 0:
+                last_ok = idx[c.first_invalid - 1] if c.first_invalid > 0 else -1
+                r.qs = r.qs[:last_ok + 1]
+                r.ok, r.fraction = False, max(last_ok, 0) / n
+                r.reason = f"va chạm sau {r.fraction * 100:.0f} % quãng đường ({c.contact[c.first_invalid]})"
+        self.last_line = r
+        return r
+
+    def exec_joint_path(self, qs, speed, monitor=None):
+        """Gửi chuỗi bộ góc khớp thành quỹ đạo. Luật thời gian hình thang theo tham số đường (giống TOTG của MoveIt):
+        trên mỗi đoạn, khớp "chậm" nhất quyết định thời gian (vận tốc giới hạn × speed), tăng/giảm tốc với gia tốc
+        giới hạn × speed; v = a = 0 ở hai đầu. Bridge làm mượt lại (bậc 5 / FIR) như với quỹ đạo của MoveIt."""
+        qs = np.asarray(qs, float)
+        if len(qs) < 2:
+            return MoveItErrorCodes.SUCCESS
+        vmax, amax = VMAX, AMAX
+        sp = min(max(speed, 0.02), 1.0)
+        seg = np.max(np.abs(np.diff(qs, axis=0)) / vmax, axis=1)       # độ dài đoạn tính bằng "giây ở 100 % tốc độ"
+        p = np.concatenate([[0.0], np.cumsum(seg)])
+        D = max(p[-1], 1e-9)
+        v_s, a_s = sp, sp * float(np.min(amax / vmax))                  # vận tốc, gia tốc theo tham số p
+        t_acc = v_s / a_s
+        if D < v_s * t_acc:                                             # không kịp đạt vận tốc đỉnh: tam giác
+            t_acc = math.sqrt(D / a_s)
+            v_s = a_s * t_acc
+            T = 2 * t_acc
+        else:
+            T = 2 * t_acc + (D - v_s * t_acc) / v_s
+
+        def p_of_t(t):
+            if t < t_acc:
+                return 0.5 * a_s * t * t
+            if t > T - t_acc:
+                return D - 0.5 * a_s * (T - t) ** 2
+            return 0.5 * a_s * t_acc ** 2 + v_s * (t - t_acc)
+        tt = np.linspace(0.0, T, 4001)
+        pp = np.array([p_of_t(t) for t in tt])
+        ts = np.interp(p, pp, tt)
+        ts[0], ts[-1] = 0.0, max(T, 0.2)
+        for i in range(1, len(ts)):                                      # chống trùng thời điểm
+            ts[i] = max(ts[i], ts[i - 1] + 1e-3)
+        v = np.gradient(qs, ts, axis=0)
+        v[0] = v[-1] = 0.0
+        a = np.gradient(v, ts, axis=0)
+        a[0] = a[-1] = 0.0
+        g = ExecuteTrajectory.Goal()
+        jt = g.trajectory.joint_trajectory
+        jt.joint_names = list(ARM_JOINTS)
+        for t, q, vv, aa in zip(ts, qs, v, a):
+            pt = JointTrajectoryPoint()
+            pt.positions, pt.velocities, pt.accelerations = [float(x) for x in q], [float(x) for x in vv], [float(x) for x in aa]
+            pt.time_from_start = Duration(seconds=float(t)).to_msg()
+            jt.points.append(pt)
+        return self.execute(g, ts[-1], monitor=None if monitor is None else dict(monitor, qs=qs, ts=ts))
+
+    def settle_to(self, q_goal, min_deg=0.01, max_deg=3.0, speed_dps=2.0):
+        """Đoạn chạy chậm nhỏ cuối cùng: đưa robot từ vị trí đọc về hiện tại tới đúng q_goal.
+        Quỹ đạo khớp min-jerk, tốc độ đỉnh ≈ speed_dps, gửi thẳng qua ExecuteTrajectory (không lập kế hoạch OMPL:
+        MoveIt coi điểm đầu đã nằm trong dung sai đích 1e-3 rad nên không tạo chuyển động).
+        Chỉ chạy khi sai lệch lớn nhất J1..J6 nằm trong (min_deg, max_deg]; lệch lớn hơn thì không tự chạy.
+        Trả về (đã_chạy, sai_lệch_trước_độ, sai_lệch_sau_độ) của J1..J6."""
+        q_goal = np.asarray(q_goal, float)
+        q0 = self.arm_q()
+        e0 = float(np.degrees(np.max(np.abs(q0[:6] - q_goal[:6]))))
+        if e0 <= min_deg:
+            return False, e0, e0
+        if e0 > max_deg:
+            self.get_logger().warn(f"lệch home {e0:.2f}° > {max_deg:.1f}°: không tự chạy đoạn chỉnh cuối")
+            return False, e0, e0
+        dmax = float(np.degrees(np.max(np.abs(q0 - q_goal))))
+        T = max(1.0, 1.875 * dmax / speed_dps)                  # min-jerk: vận tốc đỉnh = 1.875·Δ/T
+        g = ExecuteTrajectory.Goal()
+        jt = g.trajectory.joint_trajectory
+        jt.joint_names = list(ARM_JOINTS)
+        for k in range(26):
+            s = k / 25
+            pos = 10 * s**3 - 15 * s**4 + 6 * s**5
+            vel = (30 * s**2 - 60 * s**3 + 30 * s**4) / T
+            acc = (60 * s - 180 * s**2 + 120 * s**3) / T**2
+            pt = JointTrajectoryPoint()
+            pt.positions = [float(x) for x in q0 + pos * (q_goal - q0)]
+            pt.velocities = [float(x) for x in vel * (q_goal - q0)]
+            pt.accelerations = [float(x) for x in acc * (q_goal - q0)]
+            pt.time_from_start = Duration(seconds=s * T).to_msg()
+            jt.points.append(pt)
+        code = self.execute(g, T)
+        e1 = float(np.degrees(np.max(np.abs(self.arm_q()[:6] - q_goal[:6]))))
+        if code != MoveItErrorCodes.SUCCESS:
+            self.get_logger().warn(f"đoạn chỉnh cuối không đạt (mã {code})")
+        return True, e0, e1
+
+    # ------------------------------------------------ giám sát vật cản bán tĩnh trong lúc chạy
+    def _on_scene(self, msg):
+        # chỉ quan tâm thay đổi vật cản (world); tin chỉ cập nhật trạng thái khớp có world rỗng
+        if msg.world.collision_objects or not msg.is_diff:
+            self.scene_evt_t = time.time()
+            self.scene_evt.set()
+
+    def scene_sig(self):
+        """Chữ ký của các vật cản trong world (id + vị trí, hướng, kích thước làm tròn): đổi khi vật được thêm, dời, xoá."""
+        from moveit_msgs.msg import PlanningSceneComponents
+        req = GetPlanningScene.Request()
+        req.components.components = (PlanningSceneComponents.WORLD_OBJECT_NAMES
+                                     | PlanningSceneComponents.WORLD_OBJECT_GEOMETRY)
+        sc = self.wait(self.ps_cli.call_async(req), timeout=5.0).scene
+        items = []
+        for o in sc.world.collision_objects:
+            p = o.pose
+            items.append((o.id, round(p.position.x, 3), round(p.position.y, 3), round(p.position.z, 3),
+                          round(p.orientation.z, 3), round(p.orientation.w, 3),
+                          tuple(round(d, 3) for pr in o.primitives for d in pr.dimensions),
+                          tuple((round(pp.position.x, 3), round(pp.position.y, 3), round(pp.position.z, 3))
+                                for pp in o.primitive_poses)))
+        return tuple(sorted(items))
+
+    def path_risk(self, qs, exclude, quick=False):
+        """Kiểm cả đường qs trong MỘT lần gọi check_states (C++/FCL): có va chạm không và khoảng cách nhỏ nhất
+        robot (gồm gripper, vật đang cầm) – vật cản. Trả về (d_min m hoặc None, có_va_chạm, cặp)."""
+        qs = np.asarray(qs, float)
+        if len(qs) == 0:
+            return None, False, ""
+        if quick:                                   # giám sát: kiểm va chạm trước (nhanh, dừng ở điểm đầu tiên)
+            c = self.check_states(list(qs), exclude, stop_at_first=True, compute_distance=False)
+            if c.first_invalid >= 0:
+                return 0.0, True, c.contact[c.first_invalid]
+            if len(qs) > 30:                        # khoảng cách: lấy mẫu ≤ 30 điểm
+                qs = qs[np.unique(np.linspace(0, len(qs) - 1, 30).round().astype(int))]
+        r = self.check_states(list(qs), exclude, stop_at_first=False, compute_distance=True)
+        coll = not all(r.valid)
+        d = np.asarray(r.min_distance, float) if len(r.min_distance) else np.array([np.inf])
+        k = int(np.argmin(d))
+        d_min = None if not np.isfinite(d[k]) else float(max(d[k], 0.0))
+        pair = r.contact[r.first_invalid] if coll and r.first_invalid >= 0 else (r.min_pair[k] if len(r.min_pair) else "")
+        return d_min, coll, pair
+
+    def execute(self, goal, duration, monitor=None):
+        """Gửi ExecuteTrajectory, chờ kết quả (thời hạn = thời gian quỹ đạo + 60 s), rồi chờ góc đọc về tới đích.
+        monitor = {"qs", "ts", "exclude", "what"}: giám sát vật cản bán tĩnh. Khi Planning Scene đổi (vật cản mới xuất
+        hiện / bị dời) trong lúc chạy, kiểm phần đường CÒN LẠI; nếu có va chạm, hoặc khoảng cách nhỏ nhất giảm xuống
+        dưới min(d_s, khoảng cách lúc bắt đầu) − 1 mm, huỷ quỹ đạo (robot dừng) và trả về
+        MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE để tầng trên lập lại từ vị trí đang đứng."""
+        if not self.exe.wait_for_server(timeout_sec=10.0):
+            raise RuntimeError("không thấy action execute_trajectory của move_group")
+        base = None
+        if monitor is not None:
+            sig0 = self.scene_sig()
+            qs_m, ts_m = np.asarray(monitor["qs"], float), np.asarray(monitor["ts"], float)
+            d0, coll0, pair0 = self.path_risk(qs_m, monitor.get("exclude", ()))
+            d_plan = monitor.get("d_plan")                      # khoảng cách lúc lập đường (nếu biết)
+            if coll0 or (d_plan is not None and path_invalid(False, d0, monitor_base(self.cbf_params.d_safe, d_plan, None))):
+                # vật cản mới xuất hiện SAU khi lập đường nhưng TRƯỚC khi chạy: không chạy, báo lập lại
+                ev = {"what": monitor.get("what", ""), "t_detect_s": 0.0, "t_check_ms": 0.0, "collision_ahead": coll0,
+                      "d_ahead_mm": None if d0 is None else d0 * 1000, "pair": pair0, "d_stop_mm": None,
+                      "pair_stop": "", "progress": 0.0}
+                self.monitor_events.append(ev)
+                print("  !! Planning Scene đã đổi sau khi lập đường: đường " + ("va chạm" if coll0 else
+                      f"chỉ cách vật cản {d0 * 1000:.0f} mm") + f" ({pair0}) -> không chạy, lập lại")
+                return MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE
+            base = monitor_base(self.cbf_params.d_safe, None, d0)
+        gh = self.wait(self.exe.send_goal_async(goal))
+        if not gh.accepted:
+            raise RuntimeError("move_group từ chối quỹ đạo")
+        fut = gh.get_result_async()
+        if monitor is not None:
+            t0, t_end, last, t_change = time.time(), time.time() + float(duration) + 60.0, 0.0, -1e9
+            print(f"  (chạy {monitor.get('what', '')} có giám sát: {time.strftime('%H:%M:%S')}"
+                  f".{int(t0 * 1000) % 1000:03d}, dài {float(duration):.1f} s)")
+            self.scene_evt.clear()
+            while not fut.done() and time.time() < t_end:
+                # hai nguồn báo cảnh đổi: (1) tin trên /monitored_planning_scene (sự kiện, trễ vài ms); (2) dự phòng:
+                # hỏi chữ ký cảnh qua dịch vụ get_planning_scene mỗi 0.5 s (khi topic không có / mất tin)
+                in_window = time.time() - t_change < RECHECK_S
+                got = self.scene_evt.wait(timeout=MONITOR_FAST_S if in_window else 0.1)
+                if got:
+                    self.scene_evt.clear()
+                    t_change = self.scene_evt_t
+                    sig0 = None                                     # chữ ký cũ không còn đúng
+                elif time.time() - last >= 0.5:
+                    last = time.time()
+                    try:
+                        sig = self.scene_sig()
+                    except Exception as e:                      # noqa: BLE001
+                        if os.environ.get("MONITOR_DEBUG"):
+                            print(f"  [giám sát] lỗi đọc Planning Scene: {type(e).__name__}: {e}")
+                        continue
+                    if os.environ.get("MONITOR_DEBUG") == "2":
+                        print(f"  [giám sát] {time.time() - t0:.2f} s: {len(sig)} vật")
+                    if sig0 is None:
+                        sig0 = sig
+                    elif sig != sig0:
+                        sig0, t_change = sig, time.time()
+                # dịch vụ khoảng cách (scene_tools) áp tin cảnh mới sau move_group vài chục ms: sau mỗi lần cảnh đổi,
+                # kiểm lại liên tục (chu kỳ MONITOR_FAST_S) trong RECHECK_S giây chứ không chỉ một lần
+                if time.time() - t_change > RECHECK_S:
+                    continue
+                t_det = time.time()
+                k, rem = remaining_path(qs_m, ts_m, self.arm_q(), t_det - t0)
+                d_rem, coll, pair = self.path_risk(rem, monitor.get("exclude", ()), quick=True)
+                bad = path_invalid(coll, d_rem, base)
+                if os.environ.get("MONITOR_DEBUG"):
+                    print(f"  [giám sát] cảnh đổi ở {t_det - t0:.2f} s, còn {len(rem)} điểm (từ {k}), va chạm={coll}, "
+                          f"d={None if d_rem is None else round(d_rem * 1000, 1)} mm, nền={base * 1000:.1f} mm, "
+                          f"kiểm mất {1000 * (time.time() - t_det):.0f} ms")
+                if not bad:
+                    continue
+                if self.stop_cli.wait_for_service(timeout_sec=0.5):
+                    self.wait(self.stop_cli.call_async(Trigger.Request()), timeout=2.0)
+                t_stop = time.time()
+                gh.cancel_goal_async()
+                try:
+                    self.wait(fut, timeout=10.0)
+                except (RuntimeError, TimeoutError):
+                    pass
+                self.wait_reached(None, timeout=10.0)
+                q_stop = self.arm_q()
+                d_stop, _, pair_stop = self.path_risk(q_stop[None], monitor.get("exclude", ()))
+                ev = {"what": monitor.get("what", ""), "t_detect_s": t_change - t0, "t_check_ms": (t_stop - t_change) * 1000,
+                      "collision_ahead": coll, "d_ahead_mm": None if d_rem is None else d_rem * 1000, "pair": pair,
+                      "d_stop_mm": None if d_stop is None else d_stop * 1000, "pair_stop": pair_stop,
+                      "progress": k / max(len(qs_m) - 1, 1)}
+                self.monitor_events.append(ev)
+                print(f"  !! Planning Scene đổi ở giây {ev['t_detect_s']:.1f} của đoạn: phần đường còn lại "
+                      + ("va chạm" if coll else f"chỉ cách vật cản {ev['d_ahead_mm']:.0f} mm") + f" ({pair}) -> DỪNG "
+                      f"{ev['t_check_ms']:.0f} ms sau khi cảnh đổi ở {100 * ev['progress']:.0f} % đường, đang cách vật cản "
+                      + (f"{ev['d_stop_mm']:.0f} mm" if ev["d_stop_mm"] is not None else "> 60 mm"))
+                return MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE
+        code = self.wait(fut, timeout=float(duration) + 60.0).result.error_code.val
+        jt = goal.trajectory.joint_trajectory
+        if code == MoveItErrorCodes.SUCCESS and jt.points:
+            end = dict(zip(jt.joint_names, jt.points[-1].positions))
+            if all(j in end for j in ARM_JOINTS):
+                self.wait_reached([end[j] for j in ARM_JOINTS])
+        return code
+
+    def wait_reached(self, q_goal, tol=REACH_TOL, timeout=REACH_TIMEOUT_S, quiet=0.4, still_deg=0.1):
+        """Chờ /joint_states báo robot đã ở q_goal (sai lệch <= tol từng khớp) VÀ đứng yên `quiet` giây
+        (J7 còn tự hiệu chỉnh vài lần sau khi tới nơi; MoveIt chỉ cho điểm đầu lệch 0.01 rad).
+        Trả về sai lệch lớn nhất (rad)."""
+        q_goal = None if q_goal is None else np.asarray(q_goal, float)     # None: chỉ chờ đứng yên
+        t_end = time.time() + timeout
+        q_prev, t_still = self.arm_q(), time.time()
+        while True:
+            q = self.arm_q()
+            if np.max(np.abs(q - q_prev)) > math.radians(still_deg):
+                t_still = time.time()
+            q_prev = q
+            err = np.zeros(7) if q_goal is None else np.abs(q - q_goal)
+            if np.all(err <= tol) and time.time() - t_still >= quiet:
+                return float(err.max())
+            if time.time() > t_end:
+                j = int(np.argmax(err))
+                self.get_logger().warn(f"sau {timeout:.0f} s robot chưa đứng yên" if q_goal is None else
+                                       f"sau {timeout:.0f} s góc đọc về vẫn lệch đích {np.degrees(err[j]):.2f}° "
+                                       f"(J{j + 1})")
+                return float(err.max())
+            time.sleep(0.05)
+
+    def go_line(self, frame, p, R, speed, plan_only, engine="own", exclude=()):
+        """Đi thẳng tới (p, R). engine = own: IK vi phân tự viết; moveit: compute_cartesian_path."""
+        if engine == "moveit":
+            return self.go_cartesian(frame, p, R, speed, plan_only)
+        r = self.line_own(frame, p, R, exclude=exclude)
+        print(f"  đường thẳng (IK vi phân tự viết): {r.fraction * 100:.1f} %, {len(r.qs)} điểm, "
+              f"bước khớp lớn nhất {math.degrees(r.max_jump):.2f}°, J7 cách giới hạn ≥ {r.min_j7_margin_deg:.0f}°"
+              + r.clear_text())
+        if not r.ok:
+            print(f"  -> KHÔNG chạy: {r.reason}")
+            return MoveItErrorCodes.PLANNING_FAILED
+        if plan_only:
+            return MoveItErrorCodes.SUCCESS
+        return self.exec_joint_path(r.qs, speed)
 
     def go_joints(self, q, speed, plan_only, group=GROUP, joints=None, replan=True, tol=1e-3):
-        self.move.wait_for_server(timeout_sec=10.0)
+        """Lập kế hoạch OMPL (tránh va chạm) tới bộ góc q rồi chạy (move_action)."""
+        if not self.move.wait_for_server(timeout_sec=10.0):
+            raise RuntimeError("không thấy action move_action của move_group")
         g = MoveGroup.Goal()
         r = g.request
         r.group_name = group
@@ -209,10 +760,123 @@ class MovePose(Node):
         gh = self.wait(self.move.send_goal_async(g))
         if not gh.accepted:
             raise RuntimeError("move_group từ chối goal")
-        return self.wait(gh.get_result_async(), timeout=120.0).result.error_code.val
+        code = self.wait(gh.get_result_async(), timeout=180.0).result.error_code.val
+        if code == MoveItErrorCodes.SUCCESS and not plan_only and group == GROUP and joints is None:
+            self.wait_reached(q)
+        return code
+
+    def plan_joints(self, q, speed, tol=1e-3):
+        """Chỉ LẬP kế hoạch OMPL tới bộ góc q (không chạy). Trả về (mã lỗi, mảng N×7 các điểm khớp của đường)."""
+        if not self.move.wait_for_server(timeout_sec=10.0):
+            raise RuntimeError("không thấy action move_action của move_group")
+        g = MoveGroup.Goal()
+        r = g.request
+        r.group_name = GROUP
+        r.num_planning_attempts, r.allowed_planning_time = 5, 5.0
+        r.max_velocity_scaling_factor = r.max_acceleration_scaling_factor = speed
+        c = Constraints()
+        for n, v in zip(ARM_JOINTS, q):
+            jc = JointConstraint()
+            jc.joint_name, jc.position = n, float(v)
+            jc.tolerance_above = jc.tolerance_below = tol
+            jc.weight = 1.0
+            c.joint_constraints.append(jc)
+        r.goal_constraints = [c]
+        g.planning_options.plan_only = True
+        gh = self.wait(self.move.send_goal_async(g))
+        if not gh.accepted:
+            raise RuntimeError("move_group từ chối goal")
+        res = self.wait(gh.get_result_async(), timeout=180.0).result
+        code = res.error_code.val
+        jt = res.planned_trajectory.joint_trajectory
+        if (code != MoveItErrorCodes.SUCCESS or not jt.points) and self.plan_cli.wait_for_service(timeout_sec=2.0):
+            # một số bản MoveIt trả FAILURE (99999) cho move_action khi plan_only: thử dịch vụ plan_kinematic_path,
+            # trạng thái đầu = trạng thái hiện tại (gồm vật đang cầm)
+            rq = GetMotionPlan.Request()
+            rq.motion_plan_request = r
+            rq.motion_plan_request.start_state = self.current_state()
+            sr = self.wait(self.plan_cli.call_async(rq), timeout=60.0)
+            mr = sr.motion_plan_response
+            self.get_logger().warn(f"move_action (plan_only) trả {code}; plan_kinematic_path trả {mr.error_code.val}")
+            code, jt = mr.error_code.val, mr.trajectory.joint_trajectory
+        if code != MoveItErrorCodes.SUCCESS or not jt.points:
+            return code, None
+        idx = [list(jt.joint_names).index(n) for n in ARM_JOINTS]
+        return code, np.array([[pt.positions[i] for i in idx] for pt in jt.points])
+
+    def go_joints_cbf(self, q, speed, mode, exclude=(), params=None, tries=3, log=print):
+        """Tới bộ góc q bằng đường đã qua CBF-QP (cbf_qp.follow_path), chạy bằng exec_joint_path.
+        mode "cbf":      CBF-QP một mình bám đường thẳng trong không gian khớp q_hiện_tại -> q (KHÔNG dùng OMPL);
+        mode "ompl+cbf": lập đường OMPL rồi dùng CBF-QP làm bộ lọc an toàn dọc đường đó (giữ ≥ d_s với vật cản).
+        Bị chặn: "cbf" trả về lỗi; "ompl+cbf" lập OMPL lại (tối đa `tries`), vẫn chặn thì chạy đường OMPL thô kèm cảnh
+        báo. Trả về (mã lỗi, dict số liệu)."""
+        prm = copy.copy(params or self.cbf_params)
+        q = np.asarray(q, float)
+        fn = self.dist_fn(exclude, max_distance=prm.d_act)
+        # điểm đích đã nằm trong biên d_s (vd. tư thế chờ chọn ở cảnh rất chật): hạ biên của đoạn này cho tới được đích
+        dg = [x.d for x in fn(q)]
+        if dg and min(dg) < prm.d_safe:
+            d_new = max(min(dg) - 0.002, 0.002)
+            log(f"  đích cách vật cản {min(dg) * 1000:.1f} mm < d_s {prm.d_safe * 1000:.0f} mm: đoạn này dùng "
+                f"d_s = {d_new * 1000:.1f} mm")
+            prm.d0, prm.e_track = d_new, 0.0
+        stat = {"mode": mode, "replans": 0}
+        cg = self.check_states([q], exclude)
+        if not all(cg.valid):                       # OMPL chỉ trả FAILURE (99999) khi đích va chạm: báo rõ hơn
+            log(f"  đích va chạm với cảnh hiện tại ({cg.contact[0]}): không lập đường")
+            stat["goal_in_collision"] = cg.contact[0]
+            return MoveItErrorCodes.GOAL_IN_COLLISION, stat
+        last_raw = None
+        n_try, k = (tries if mode == "ompl+cbf" else 1), -1
+        while k + 1 < n_try:
+            k += 1
+            q0 = self.arm_q()
+            if mode == "cbf":
+                ref = np.array([q0, q])
+            else:
+                code, path = self.plan_joints(q, speed)
+                if code != MoveItErrorCodes.SUCCESS:
+                    log(f"  OMPL lần {k + 1} không lập được ({code})")
+                    continue
+                ref = np.vstack([q0, path[1:]])
+                last_raw = ref
+                dr = cbf_qp.path_clearance(ref, fn)
+                stat["raw_clear_mm"] = None if dr[2] is None else dr[2] * 1000
+                stat["raw_clear_pair"] = dr[3]
+            t0 = time.perf_counter()
+            r = cbf_qp.follow_path(ref, fn, prm)
+            stat.update({"t_filter_s": time.perf_counter() - t0, "ok": r.ok, "reason": r.reason,
+                         "progress": r.fraction, "clear_mm": None if r.min_clear is None else r.min_clear * 1000,
+                         "clear_pair": r.min_clear_pair, "dev_max_deg": r.info["dev_max_deg"],
+                         "len_ref_rad": r.info["path_len_rad"],
+                         "len_out_rad": float(np.sum(np.linalg.norm(np.diff(np.asarray(r.qs), axis=0), axis=1)))})
+            if not r.ok:
+                log(f"  CBF-QP ({mode}) dừng ở {100 * r.fraction:.0f} % đường: {r.reason}; "
+                    f"cặp sát biên: {r.info['near_at_end'] or 'không'}, còn lệch đích {r.info['err_end_deg']:.2f}°")
+                continue
+            chk = self.check_states(r.qs, exclude)
+            if not all(chk.valid):
+                log(f"  đường đã lọc va chạm tại điểm {chk.first_invalid} -> bỏ")
+                stat["ok"] = False
+                continue
+            code = self.exec_joint_path(r.qs, speed, monitor={"exclude": exclude, "what": f"đi xa ({mode})",
+                                                              "d_plan": r.info.get("d_min")})
+            if code == MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE and stat["replans"] < 3:
+                stat["replans"] += 1                           # vật cản mới chắn đường: lập lại từ vị trí đang đứng
+                n_try += 1
+                log(f"  -> lập lại đoạn đi xa từ vị trí đang đứng (lần {stat['replans']})")
+                continue
+            if code == MoveItErrorCodes.SUCCESS:
+                self.wait_reached(q)
+            return code, stat
+        if mode == "ompl+cbf" and last_raw is not None:
+            log("  CẢNH BÁO: không lọc được đường OMPL bằng CBF-QP, chạy đường OMPL thô (không có biên d_s)")
+            stat["fallback"] = True
+            return self.go_joints(q, speed, False), stat
+        return MoveItErrorCodes.PLANNING_FAILED, stat
 
     def go_cartesian(self, frame, p, R, speed, plan_only):
-        self.cart.wait_for_service(timeout_sec=10.0)
+        self.need(self.cart, "compute_cartesian_path")
         rq = GetCartesianPath.Request()
         rq.header.frame_id = frame
         rq.start_state = self.current_state()
@@ -233,21 +897,27 @@ class MovePose(Node):
             return MoveItErrorCodes.PLANNING_FAILED
         if plan_only:
             return MoveItErrorCodes.SUCCESS
-        self.exe.wait_for_server(timeout_sec=10.0)
         g = ExecuteTrajectory.Goal()
         g.trajectory = res.solution
-        gh = self.wait(self.exe.send_goal_async(g))
-        return self.wait(gh.get_result_async(), timeout=120.0).result.error_code.val
+        pts = res.solution.joint_trajectory.points
+        dur = pts[-1].time_from_start.sec + pts[-1].time_from_start.nanosec * 1e-9 if pts else 0.0
+        return self.execute(g, dur)
 
 
 def main():
     ap = argparse.ArgumentParser(prog="move_pose", description="Điều khiển tool_link theo tọa độ Descartes")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("where", help="in tư thế tool_link hiện tại trong world và base_link")
+    nl = sub.add_parser("null", help="chuyển động tự thân: giữ nguyên tool, chỉ đổi tư thế cánh tay trong "
+                                     "không gian null (kéo khớp khỏi giới hạn, khâu xa vật cản)")
+    nl.add_argument("--plan-only", action="store_true")
+    nl.add_argument("--speed", type=float, default=0.2)
     g = sub.add_parser("go", help="đi tới tư thế: x y z [roll pitch yaw] (mm, độ)")
     g.add_argument("--frame", choices=FRAMES, default="base_link")
     g.add_argument("--rel", action="store_true", help="giá trị là độ dời so với tư thế hiện tại")
     g.add_argument("--cartesian", action="store_true", help="đi thẳng trong không gian Descartes")
+    g.add_argument("--line", choices=["own", "moveit"], default="own",
+                   help="với --cartesian: own = IK vi phân tự viết (mặc định), moveit = compute_cartesian_path")
     g.add_argument("--plan-only", action="store_true")
     g.add_argument("--speed", type=float, default=0.2)
     g.add_argument("vals", type=float, nargs="+", metavar="x y z [roll pitch yaw]")
@@ -255,7 +925,7 @@ def main():
 
     rclpy.init()
     node = MovePose()
-    ex = SingleThreadedExecutor()
+    ex = make_executor()
     ex.add_node(node)
     th = threading.Thread(target=ex.spin, daemon=True)
     th.start()
@@ -265,6 +935,44 @@ def main():
                 p, R = node.pose(f)
                 print(f"{f:>9} -> {TIP}:  {fmt(p, R)}")
             return 0
+
+        if a.cmd == "null":
+            q0 = node.arm_q()
+            w = kin.NullWeights(cap=0.01)
+            fn = node.dist_fn()
+            q1 = kin.self_motion(q0, w, fn, steps=300)
+            m0, m1 = kin.joint_margins_deg(q0), kin.joint_margins_deg(q1)
+            c = node.check_states([q0, q1], stop_at_first=False, compute_distance=True)
+            print("  góc khớp trước (độ): " + "  ".join(f"{math.degrees(v):7.2f}" for v in q0))
+            print("  góc khớp sau   (độ): " + "  ".join(f"{math.degrees(v):7.2f}" for v in q1))
+            print(f"  khớp gần giới hạn nhất: {m0.min():.1f}° -> {m1.min():.1f}°   J7: {m0[6]:.1f}° -> {m1[6]:.1f}°")
+            for what, d, pr in (("robot gần vật cản nhất", c.min_distance, c.min_pair),
+                                ("hai khâu gần nhau nhất", c.min_self_distance, c.min_self_pair)):
+                if d[0] < 1e6:                     # không có cặp nào: +inf (bản cũ: DBL_MAX)
+                    print(f"  {what}: {d[0] * 1000:.0f} mm ({pr[0]}) -> {d[1] * 1000:.0f} mm ({pr[1]})")
+            e = kin.pose_error(kin.fk(q0), kin.fk(q1))
+            print(f"  tool lệch: {np.linalg.norm(e[:3]) * 1000:.3f} mm, {math.degrees(np.linalg.norm(e[3:])):.3f}°")
+            # đường đi: nội suy trong không gian khớp rồi kéo từng điểm về đúng tư thế tool
+            Td = kin.fk(q0)
+            path = []
+            for s_ in np.linspace(0, 1, 30):
+                q = q0 + (q1 - q0) * s_
+                for _ in range(10):
+                    F = kin.fk_frames(q)
+                    e = kin.pose_error(Td, F[-1])
+                    if np.linalg.norm(e[:3]) < 1e-4:
+                        break
+                    q = np.clip(q + kin.dls_step(q, kin.jacobian(F), e, 1e-8)[0], kin.Q_MIN, kin.Q_MAX)
+                path.append(q)
+            c = node.check_states(path)
+            if c.first_invalid >= 0:
+                print(f"  -> KHÔNG chạy: va chạm trên đường đi ({c.contact[c.first_invalid]})")
+                return 1
+            if a.plan_only:
+                return 0
+            code = node.exec_joint_path(path, a.speed)
+            print(f"  kết quả: {ERR.get(code, code)}")
+            return 0 if code == MoveItErrorCodes.SUCCESS else 1
 
         if len(a.vals) not in (3, 6):
             print("cần 3 số (x y z) hoặc 6 số (x y z roll pitch yaw)")
@@ -282,13 +990,14 @@ def main():
         print(f"đích     ({a.frame}): {fmt(p, R)}")
 
         if a.cartesian:
-            code = node.go_cartesian(a.frame, p, R, a.speed, a.plan_only)
+            code = node.go_line(a.frame, p, R, a.speed, a.plan_only, engine=a.line)
         else:
-            q = node.solve_ik(a.frame, p, R)
+            q = node.solve_ik_best(a.frame, p, R)
             if q is None:
                 print("  -> KHÔNG có nghiệm IK: điểm ngoài tầm với, vượt giới hạn khớp, hoặc va chạm.")
                 return 1
-            print("  nghiệm IK (độ): " + "  ".join(f"{math.degrees(v):7.2f}" for v in q))
+            print("  nghiệm IK (độ): " + "  ".join(f"{math.degrees(v):7.2f}" for v in q)
+                  + f"   (khớp gần giới hạn nhất cách {kin.joint_margins_deg(q).min():.0f}°)")
             code = node.go_joints(q, a.speed, a.plan_only)
         print(f"  kết quả: {ERR.get(code, code)}")
         if code == MoveItErrorCodes.SUCCESS and not a.plan_only:

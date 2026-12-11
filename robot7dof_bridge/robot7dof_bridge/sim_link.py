@@ -258,13 +258,13 @@ class SimLink:
             if first_index > self.tj_next:
                 return "ERR_PARAM", self._tj_short()
             st = "OK"
-            for i, (q, g) in enumerate(points):
+            for i, (q_in, g) in enumerate(points):
                 if first_index + i < self.tj_next:
                     continue
                 if len(self.tj_buf) >= 64:
                     st = "ERR_BUSY" if first_index + i == self.tj_next else "OK"
                     break
-                q = np.asarray(q, float)
+                q = np.asarray(q_in, float)
                 if self.tj_last is not None:
                     bad = np.abs(q - self.tj_last) > self.vmax[:7] * self.tj_dt * 1.5 + 0.02
                 else:

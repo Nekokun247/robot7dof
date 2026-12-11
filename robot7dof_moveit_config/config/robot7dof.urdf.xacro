@@ -1,14 +1,9 @@
 <?xml version="1.0"?>
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="robot7dof">
-    <xacro:arg name="initial_positions_file" default="initial_positions.yaml" />
-
-    <!-- Import robot7dof urdf file -->
+    <!-- Mô tả robot lấy từ robot7dof_description. Khối ros2_control (mock_components/GenericSystem) do
+         description tự thêm khi sim_mode != none (.setup_assistant truyền sim_mode:=mock).
+         KHÔNG include thêm robot7dof.ros2_control.xacro: hai hệ ros2_control khai báo cùng khớp joint1..7, right_joint
+         làm controller_manager (demo.launch.py) báo lỗi giao diện trùng. robot.launch.py của robot7dof_bridge không
+         dùng ros2_control. -->
     <xacro:include filename="$(find robot7dof_description)/urdf/robot.urdf.xacro" />
-
-    <!-- Import control_xacro -->
-    <xacro:include filename="robot7dof.ros2_control.xacro" />
-
-
-    <xacro:robot7dof_ros2_control name="FakeSystem" initial_positions_file="$(arg initial_positions_file)"/>
-
 </robot>

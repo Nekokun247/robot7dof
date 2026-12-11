@@ -312,6 +312,10 @@ class RobotBridge:
             qs[0] = cur                                       # xuất phát đúng vị trí thực
             shift = 0.0
         ev = [(te + shift, "gripper", int(us)) for te, us in gripper_events]
+        # (robot7dof_bridge) nội suy Hermite bậc 3/5 có thể vọt nhẹ (vài phần trăm độ) qua điểm MoveIt nằm sát
+        # giới hạn khớp, làm MCU từ chối cả quỹ đạo -> kẹp vào giới hạn, chừa 0.02°
+        lim = JointLimits.default()
+        qs = np.clip(qs, lim.qmin + 0.02, lim.qmax - 0.02)
         tt = TimedTrajectory(ts, qs, ev)
         self.last_traj = tt                                   # (robot7dof_bridge) để node phát quỹ đạo đặt
 

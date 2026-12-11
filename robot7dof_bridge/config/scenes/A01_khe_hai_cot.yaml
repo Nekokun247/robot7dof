@@ -1,0 +1,23 @@
+# A01_khe_hai_cot: Vật nằm trong khe giữa hai cột tròn cao 250 mm (khe 80 mm): đoạn hạ và nhấc đi sát hai cột.
+# Đơn vị mm và độ, hệ WORLD (gốc ở góc ván; đế robot tại world (70, 250, 0)); position = tâm hình. Trụ: size = [cao, bán kính].
+# Kịch bản so sánh: CBF-QP (--line cbf --global ompl+cbf) với MoveIt thuần (--line moveit --global ompl).
+# Chạy: ros2 run robot7dof_bridge pick_place --scene A01_khe_hai_cot --line cbf --global ompl+cbf
+obstacles:
+- id: pole_l
+  type: cylinder
+  size: [250, 20]
+  position: [470, 340, 125]
+- id: pole_r
+  type: cylinder
+  size: [250, 20]
+  position: [470, 460, 125]
+objects:
+- id: cube
+  type: box
+  size: [30, 30, 50]
+  position: [470, 400, 25]
+  yaw: 90
+places:
+  place_a: [390, 80, 0]
+pick: {approach: 80, grasp_depth: 25, lift: 80, squeeze: 4, open: 25, speed: 0.5,
+  speed_slow: 0.2, max_tilt: 30, min_lift: 30}

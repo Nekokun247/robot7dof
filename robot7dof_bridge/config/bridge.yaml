@@ -9,7 +9,7 @@ robot_bridge:
     # Lệnh F1 gửi cho driver ZDT trước mỗi quỹ đạo (firmware chế độ 3, README mục 10.5 / 15):
     #   mỗi 20 ms driver chạy một hình thang nhỏ tới điểm kế, với vmax và gia tốc cố định dưới đây.
     driver_vel_factor: 1.3   # vmax = hệ số x đỉnh vận tốc của quỹ đạo   (1.1..1.5)
-    driver_acc_factor: 1.5   # gia tốc = hệ số x gia tốc bảng khớp      (1.0..3.0; giảm khi rung ở đoạn chậm)
+    driver_acc_factor: 1.0   # gia tốc = hệ số x gia tốc bảng khớp      (1.0..3.0; giảm khi rung ở đoạn chậm)
 
     # Luật thời gian (đường đi luôn là đường MoveIt đã kiểm tra va chạm):
     #   auto:    quintic nếu không kéo dài quá quintic_max_ratio lần, ngược lại fir   (KHUYÊN DÙNG)
@@ -19,7 +19,7 @@ robot_bridge:
     #   moveit:  giữ nguyên thời gian MoveIt (TOTG), gia tốc nhảy bậc.
     # quintic/fir/auto chạy lâu hơn MoveIt dự tính: CẦN khối trajectory_execution trong
     # robot7dof_moveit_config/config/moveit_controllers.yaml (ở lề trái), nếu không MoveIt báo TIMED_OUT.
-    timing: moveit
+    timing: auto
     quintic_max_ratio: 1.5
     fir_width_ms: 200        # bề rộng mỗi lần lọc (thêm 2 x 200 ms vào thời gian chạy)
     fir_max_dev_deg: 0.5     # lọc cắt góc đường đi không quá 0.5° (tự giảm bề rộng nếu vượt)

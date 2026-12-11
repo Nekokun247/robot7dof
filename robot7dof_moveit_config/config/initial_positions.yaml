@@ -8,4 +8,4 @@ initial_positions:
   joint5: 0
   joint6: 0
   joint7: 0
-  right_joint: 0
+  right_joint: 0.005   # giới hạn URDF [0.005, 0.030] m

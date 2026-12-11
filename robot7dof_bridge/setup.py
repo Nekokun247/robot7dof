@@ -13,6 +13,7 @@ setup(
         ("share/" + package_name, ["package.xml"]),
         ("share/" + package_name + "/launch", glob("launch/*.launch.py")),
         ("share/" + package_name + "/config", glob("config/*.yaml")),
+        ("share/" + package_name + "/config/scenes", glob("config/scenes/*.yaml")),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
@@ -26,6 +27,9 @@ setup(
             "move_pose = robot7dof_bridge.move_pose:main",
             "scene = robot7dof_bridge.scene:main",
             "pick_place = robot7dof_bridge.pick_place:main",
+            "ik_bench = robot7dof_bridge.ik_bench:main",
+            "measure_tau = robot7dof_bridge.measure_tau:main",
+            "stop_test = robot7dof_bridge.stop_test:main",
         ],
     },
 )

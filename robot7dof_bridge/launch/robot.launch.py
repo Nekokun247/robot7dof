@@ -1,5 +1,5 @@
 """
-robot.launch.py - MoveIt2 + node cầu nối, KHÔNG có ros2_control.
+robot.launch.py - MoveIt2 + node cầu nối + scene_tools (C++), KHÔNG có ros2_control.
 
     ros2 launch robot7dof_bridge robot.launch.py sim:=true                 # robot ảo trong node cầu nối
     ros2 launch robot7dof_bridge robot.launch.py port:=/dev/ttyUSB0        # robot thật
@@ -37,7 +37,14 @@ def generate_launch_description():
         }],
     )
 
-    ld = LaunchDescription(args + [bridge])
+    # robot7dof_scene_tools (C++): khoảng cách mesh thật + kiểm tra va chạm hàng loạt trên Planning Scene của MoveIt
+    scene_tools = Node(
+        package="robot7dof_scene_tools", executable="scene_tools", name="scene_tools", output="screen",
+        parameters=[mc.robot_description, mc.robot_description_semantic, mc.robot_description_kinematics,
+                    mc.joint_limits],
+    )
+
+    ld = LaunchDescription(args + [bridge, scene_tools])
     for part in (generate_static_virtual_joint_tfs_launch(mc), generate_rsp_launch(mc),
                  generate_move_group_launch(mc)):
         for e in part.entities:

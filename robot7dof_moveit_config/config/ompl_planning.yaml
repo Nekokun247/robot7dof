@@ -1,0 +1,20 @@
+planning_plugins:
+  - ompl_interface/OMPLPlanner
+# The order of the elements in the adapter corresponds to the order they are processed by the motion planning pipeline.
+request_adapters:
+  - default_planning_request_adapters/ResolveConstraintFrames
+  - default_planning_request_adapters/ValidateWorkspaceBounds
+  - default_planning_request_adapters/CheckStartStateBounds
+  - default_planning_request_adapters/CheckStartStateCollision
+response_adapters:
+  - default_planning_response_adapters/AddTimeOptimalParameterization
+  - default_planning_response_adapters/ValidateSolution
+  - default_planning_response_adapters/DisplayMotionPath
+
+# TOTG: độ lệch cho phép khỏi đường OMPL khi bo góc (rad mỗi khớp); mặc định 0.1 rad = 5.7°
+totg:
+  path_tolerance: 0.01
+  resample_dt: 0.05
+
+arm:
+  longest_valid_segment_fraction: 0.001

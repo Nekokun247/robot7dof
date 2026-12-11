@@ -1,0 +1,13 @@
+# Kiểm tra va chạm (FCL, mesh thật, gồm vật đang cầm) và giới hạn khớp cho N bộ góc nhóm arm trong một lần gọi.
+float64[] positions        # N x 7 (rad), nối liền nhau
+string[] ignore            # "id": bỏ mọi va chạm có dính tới vật id; "a:b": chỉ bỏ đúng cặp a–b
+bool stop_at_first         # dừng ở bộ góc không hợp lệ đầu tiên
+bool compute_distance      # tính thêm khoảng cách nhỏ nhất tới vật cản và giữa các khâu
+---
+bool[] valid
+string[] contact           # "A chạm B" hoặc "vượt giới hạn khớp" ("" nếu hợp lệ)
+int32 first_invalid        # -1 nếu mọi bộ góc hợp lệ
+float64[] min_distance     # (compute_distance) m, khoảng cách nhỏ nhất robot – vật cản
+string[] min_pair          # cặp đạt khoảng cách đó, "A–B"
+float64[] min_self_distance
+string[] min_self_pair

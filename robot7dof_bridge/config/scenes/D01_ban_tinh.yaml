@@ -1,0 +1,20 @@
+# D01_ban_tinh: Cảnh nền cho thử vật cản bán tĩnh: lúc đầu đường đi thông thoáng; vật cản được THÊM VÀO trong lúc
+# Đơn vị mm và độ, hệ WORLD (gốc ở góc ván; đế robot tại world (70, 250, 0)); position = tâm hình. Trụ: size = [cao, bán kính].
+# robot đang chạy bằng test/exp_semistatic.sh (giữa đường mang vật, cạnh chỗ thả lúc hạ, hoặc lúc tới điểm chờ gắp).
+# Chạy: bash test/exp_semistatic.sh carry | lower | approach
+obstacles:
+- id: low_box
+  type: box
+  size: [60, 60, 40]
+  position: [270, 100, 20]
+  yaw: 0
+objects:
+- id: cube
+  type: box
+  size: [30, 30, 50]
+  position: [470, 400, 25]
+  yaw: 0
+places:
+  place_a: [400, 90, 0]
+pick: {approach: 80, grasp_depth: 25, lift: 80, squeeze: 4, open: 25, speed: 0.5,
+  speed_slow: 0.2, max_tilt: 30, min_lift: 30, grasp: top}
