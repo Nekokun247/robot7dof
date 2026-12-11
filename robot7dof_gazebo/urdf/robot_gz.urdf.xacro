@@ -1,12 +1,19 @@
 <?xml version="1.0"?>
 <!-- Robot cho Gazebo: dùng NGUYÊN mô tả của robot7dof_description (robot + ván gỗ, xuất từ SolidWorks),
-     chỉ thêm plugin gz_ros2_control và ma sát cho hai ngón kẹp. Khung camera và camera KHÔNG nằm ở đây
-     mà là vật trong world (xem robot7dof_gazebo/world.py), nên không cần xuất lại URDF.
-     xacro robot_gz.urdf.xacro sim_mode:=gazebo controllers:=<đường dẫn controllers.yaml> -->
+     chỉ thêm plugin gz_ros2_control và ma sát cho hai ngón kẹp.
+     workcell:=true (mặc định): kèm khung camera dạng mesh (workcell.urdf.xacro) để Gazebo / RViz hiện đủ trạm.
+     workcell:=false: chỉ robot (launch dùng bản này cho MoveIt; khung camera vào Planning Scene qua scene_sync).
+     xacro robot_gz.urdf.xacro sim_mode:=gazebo controllers:=<đường dẫn controllers.yaml> workcell:=true -->
 <robot name="robot7dof" xmlns:xacro="http://www.ros.org/wiki/xacro">
   <xacro:arg name="sim_mode" default="gazebo"/>
   <xacro:arg name="controllers" default="$(find robot7dof_gazebo)/config/controllers.yaml"/>
-  <xacro:include filename="$(find robot7dof_description)/urdf/robot.urdf.xacro"/>
+  <xacro:arg name="workcell" default="true"/>
+  <xacro:if value="$(arg workcell)">
+    <xacro:include filename="$(find robot7dof_gazebo)/urdf/workcell.urdf.xacro"/>
+  </xacro:if>
+  <xacro:unless value="$(arg workcell)">
+    <xacro:include filename="$(find robot7dof_description)/urdf/robot.urdf.xacro"/>
+  </xacro:unless>
 
   <gazebo>
     <plugin filename="gz_ros2_control-system" name="gz_ros2_control::GazeboSimROS2ControlPlugin">

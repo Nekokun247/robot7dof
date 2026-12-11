@@ -1,0 +1,57 @@
+<?xml version="1.0"?>
+<!-- Mô hình ĐẦY ĐỦ của trạm: robot + ván gỗ (robot7dof_description, KHÔNG sửa) + khung camera (CAD người dùng).
+     Dùng cho: Gazebo / RViz (hiển thị), xuất URDF phẳng cho bản sao số trên Unity.
+     MoveIt vẫn dùng robot.urdf.xacro: khung camera được kiểm va chạm qua các hộp cam_* trong Planning Scene.
+
+     Khâu thêm (tên KHÔNG trùng camera_link / camera_color_optical_frame mà hiệu chuẩn hoặc Gazebo phát):
+       cam_frame        mesh khung camera; file STL đã ở toạ độ world (m) nên khớp world -> cam_frame là đơn vị
+       cam_design_link  vị trí camera THEO THIẾT KẾ: giữa mặt kính (393.13, 250, 706.6) mm, cùng hướng với camera_link
+                        (x nhìn xuống, y theo -x world). Trên robot thật, so camera_link (hiệu chuẩn) với khâu này
+                        để biết khung lắp lệch bao nhiêu so với CAD.
+     xacro workcell.urdf.xacro sim_mode:=none > workcell.urdf -->
+<robot name="robot7dof_workcell" xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:arg name="sim_mode" default="none"/>
+  <xacro:include filename="$(find robot7dof_description)/urdf/robot.urdf.xacro"/>
+
+  <xacro:property name="CAM_X" value="0.39313"/>
+  <xacro:property name="CAM_Y" value="0.25"/>
+  <xacro:property name="CAM_Z" value="0.7066"/>
+
+  <xacro:macro name="cbox" params="x y z sx sy sz">
+    <collision>
+      <origin xyz="${x} ${y} ${z}" rpy="0 0 0"/>
+      <geometry><box size="${sx} ${sy} ${sz}"/></geometry>
+    </collision>
+  </xacro:macro>
+
+  <link name="cam_frame">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><mesh filename="package://robot7dof_gazebo/meshes/cam_frame.STL"/></geometry>
+      <material name="aluminium"><color rgba="0.75 0.76 0.78 1"/></material>
+    </visual>
+    <!-- va chạm: cùng các hộp bao với world.py / Planning Scene (m, hệ world) -->
+    <xacro:cbox x="0.576" y="0.25" z="0.015" sx="0.048" sy="0.076" sz="0.030"/>
+    <xacro:cbox x="0.590" y="0.25" z="0.4005" sx="0.020" sy="0.020" sz="0.801"/>
+    <xacro:cbox x="0.5635" y="0.25" z="0.7375" sx="0.034" sy="0.016" sz="0.126"/>
+    <xacro:cbox x="0.480" y="0.25" z="0.7377" sx="0.200" sy="0.020" sz="0.020"/>
+    <xacro:cbox x="0.3931" y="0.25" z="0.7165" sx="0.027" sy="0.070" sz="0.023"/>
+    <inertial>
+      <mass value="1.0"/>
+      <origin xyz="0.55 0.25 0.45"/>
+      <inertia ixx="0.05" iyy="0.05" izz="0.005" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+  </link>
+  <joint name="cam_frame_joint" type="fixed">
+    <parent link="world"/>
+    <child link="cam_frame"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <link name="cam_design_link"/>
+  <joint name="cam_design_joint" type="fixed">
+    <parent link="cam_frame"/>
+    <child link="cam_design_link"/>
+    <origin xyz="${CAM_X} ${CAM_Y} ${CAM_Z}" rpy="0 ${pi/2} ${pi/2}"/>
+  </joint>
+</robot>
