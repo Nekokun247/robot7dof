@@ -1,13 +1,15 @@
 """Camera Orbbec Gemini Max (SV1301S_U3) với cấu hình đã chốt của giai đoạn 6.
 
-    ros2 launch robot7dof_vision camera.launch.py                 # profile:=hd align:=hw (mặc định)
-    ros2 launch robot7dof_vision camera.launch.py align:=sw       # khi driver không căn được ảnh ở HD
-    ros2 launch robot7dof_vision camera.launch.py profile:=vga    # cấu hình cũ 640x480
+    ros2 launch robot7dof_vision camera.launch.py                 # profile:=hd (căn độ sâu bằng phần mềm)
+    ros2 launch robot7dof_vision camera.launch.py profile:=vga    # cấu hình cũ 640x480 (driver tự căn)
 
 profile  hd : ảnh màu 1280x720@30 MJPG, độ sâu 1280x800@30 Y11
          vga: ảnh màu 640x480@30 MJPG,  độ sâu 640x400@30 Y11
 align    hw : driver căn ảnh độ sâu theo ảnh màu (depth_registration), không tốn CPU máy tính
-         sw : driver gửi ảnh độ sâu gốc, node depth_filter tự căn bằng phần mềm (DepthRegistrar)
+         sw : driver gửi ảnh độ sâu gốc, node depth_filter tự căn bằng phần mềm (DepthRegistrarFast)
+         mặc định theo profile: hd -> sw (driver v1 không căn được 1280x800 -> 1280x720, thử 13/12),
+         vga -> hw. Ảnh màu 1280x720 không có thông số nội từ driver: các node đọc
+         color_intrinsics_1280x720.yaml (~/.ros/robot7dof_vision/ trước, rồi config/ của gói).
 Các phần khác:
   driver         tự phơi sáng (trần 330 để giữ 30 fps) + tự cân bằng trắng, tắt IR,
                  tắt NoiseRemovalFilter của SDK (xóa mặt trên vật cao và hẹp)
@@ -70,7 +72,7 @@ def setup(context):
     here = get_package_share_directory("robot7dof_vision")
     lc = lambda k: LaunchConfiguration(k).perform(context)  # noqa: E731
     profile = lc("profile")
-    align = lc("align")
+    align = lc("align") or ("sw" if profile == "hd" else "hw")
     if profile not in PROFILES:
         raise RuntimeError(f"profile phải là {list(PROFILES)}, nhận '{profile}'")
     if align not in ("hw", "sw"):
@@ -124,7 +126,7 @@ def generate_launch_description():
     here = get_package_share_directory("robot7dof_vision")
     return LaunchDescription(
         [DeclareLaunchArgument("profile", default_value="hd", description="hd | vga"),
-         DeclareLaunchArgument("align", default_value="hw", description="hw | sw"),
+         DeclareLaunchArgument("align", default_value="", description="hw | sw; trống = theo profile"),
          DeclareLaunchArgument("orbbec_launch", default_value="gemini_e.launch.py"),
          DeclareLaunchArgument("product_id", default_value="0x0614"),
          DeclareLaunchArgument("point_cloud", default_value="false"),
