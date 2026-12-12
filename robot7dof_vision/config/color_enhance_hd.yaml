@@ -1,0 +1,13 @@
+# Tham số node color_enhance cho profile:=hd (ảnh màu 1280x720), chạy mặc định trong camera.launch.py.
+# Camera tự phơi sáng (trần 330) + tự cân bằng trắng, rồi chuẩn hóa theo mảng giấy trắng cố định.
+# Ảnh 1280x720 có tầm nhìn khác ảnh 640x480 (16:9, cắt bớt chiều dọc) nên ref_roi không quy đổi được:
+# chọn lại bằng  ros2 run robot7dof_vision pick_roi  rồi chép hai dòng nó in ra vào đây.
+# Khi ref_roi còn là [0, 0, 0, 0], node để nguyên ảnh và báo lỗi nhắc chọn vùng.
+color_enhance:
+  ros__parameters:
+    input: /camera/color/image_raw
+    output: /camera/color_enhanced/image_raw
+    mode: reference
+    ref_roi: [0, 0, 0, 0]           # u0 v0 u1 v1 (pixel) của mảng giấy trắng trên ảnh 1280x720
+    ref_roi_size: [1280, 720]
+    ref_target: 200.0

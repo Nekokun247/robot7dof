@@ -1,22 +1,28 @@
-"""Camera Orbbec Gemini Max (SV1301S_U3) với cấu hình đã chốt sau Phần A của giai đoạn 6.
+"""Camera Orbbec Gemini Max (SV1301S_U3) với cấu hình đã chốt của giai đoạn 6.
 
-    ros2 launch robot7dof_vision camera.launch.py
+    ros2 launch robot7dof_vision camera.launch.py                 # profile:=hd align:=hw (mặc định)
+    ros2 launch robot7dof_vision camera.launch.py align:=sw       # khi driver không căn được ảnh ở HD
+    ros2 launch robot7dof_vision camera.launch.py profile:=vga    # cấu hình cũ 640x480
 
-Mặc định chạy:
-  driver   ảnh màu 640x480@30 MJPG, độ sâu 640x400@30 Y11 căn theo ảnh màu (ra 640x480),
-           tự phơi sáng (trần 330 để giữ 30 fps) + tự cân bằng trắng, tắt IR,
-           tắt NoiseRemovalFilter của SDK (xóa mặt trên vật cao và hẹp)
-  depth_filter   hiệu chỉnh độ sâu (inv_offset) + lọc -> /camera/depth_filtered/image_raw
+profile  hd : ảnh màu 1280x720@30 MJPG, độ sâu 1280x800@30 Y11
+         vga: ảnh màu 640x480@30 MJPG,  độ sâu 640x400@30 Y11
+align    hw : driver căn ảnh độ sâu theo ảnh màu (depth_registration), không tốn CPU máy tính
+         sw : driver gửi ảnh độ sâu gốc, node depth_filter tự căn bằng phần mềm (DepthRegistrar)
+Các phần khác:
+  driver         tự phơi sáng (trần 330 để giữ 30 fps) + tự cân bằng trắng, tắt IR,
+                 tắt NoiseRemovalFilter của SDK (xóa mặt trên vật cao và hẹp)
+  depth_filter   [căn ảnh] + hiệu chỉnh inv_offset + lọc -> /camera/depth_filtered/image_raw (cùng cỡ ảnh màu)
   color_enhance  chuẩn hóa màu theo mảng giấy trắng -> /camera/color_enhanced/image_raw
+                 (config/color_enhance_<profile>.yaml; ref_roi chọn riêng cho từng profile bằng pick_roi)
   camera_tf      TF world -> camera_link (khi đã hiệu chuẩn ở Phần B)
-Tắt từng phần: filter:=false enhance:=false tf:=false. Mở giao diện xem: view:=true. Mọi tham số trong PASS đổi được từ dòng lệnh.
+Tắt từng phần: filter:=false enhance:=false tf:=false. Mở giao diện xem: view:=true.
+Mọi tham số trong PASS (độ phân giải, phơi sáng...) vẫn đổi được từ dòng lệnh và thắng profile.
 """
 import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, OpaqueFunction
-from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node, SetParameter
@@ -28,11 +34,15 @@ PASS = ["color_width", "color_height", "color_fps", "color_format",
         "color_ae_max_exposure", "color_ae_max_gain",
         "enable_soft_filter", "soft_filter_max_diff", "soft_filter_speckle_size", "enable_laser",
         "enable_noise_removal_filter", "noise_removal_filter_min_diff", "noise_removal_filter_max_size"]
-# Mặc định của dự án. NoiseRemovalFilter của SDK xóa mặt trên của vật cao và hẹp (hộp 3 cm x 104 mm
+PROFILES = {
+    "hd": {"color_width": "1280", "color_height": "720", "color_fps": "30", "color_format": "MJPG",
+           "depth_width": "1280", "depth_height": "800", "depth_fps": "30", "depth_format": "Y11"},
+    "vga": {"color_width": "640", "color_height": "480", "color_fps": "30", "color_format": "MJPG",
+            "depth_width": "640", "depth_height": "400", "depth_fps": "30", "depth_format": "Y11"},
+}
+# Mặc định chung. NoiseRemovalFilter của SDK xóa mặt trên của vật cao và hẹp (hộp 3 cm x 104 mm
 # lúc thấy lúc không), nên tắt; nhiễu đốm do node depth_filter xử lý (lọc điểm bay + trung vị).
-DEFAULTS = {
-    "color_width": "640", "color_height": "480", "color_fps": "30", "color_format": "MJPG",
-    "depth_width": "640", "depth_height": "400", "depth_fps": "30", "depth_format": "Y11",
+COMMON = {
     "enable_color_auto_exposure": "true", "color_ae_max_exposure": "330",
     "enable_color_auto_white_balance": "true",
     "enable_noise_removal_filter": "false",
@@ -50,55 +60,84 @@ def typed(v):
     try:
         return int(v)
     except ValueError:
-        return v
+        try:
+            return float(v)
+        except ValueError:
+            return v
 
 
-def include_orbbec(context):
-    name = LaunchConfiguration("orbbec_launch").perform(context)
-    path = os.path.join(get_package_share_directory("orbbec_camera"), "launch", name)
+def setup(context):
+    here = get_package_share_directory("robot7dof_vision")
+    lc = lambda k: LaunchConfiguration(k).perform(context)  # noqa: E731
+    profile = lc("profile")
+    align = lc("align")
+    if profile not in PROFILES:
+        raise RuntimeError(f"profile phải là {list(PROFILES)}, nhận '{profile}'")
+    if align not in ("hw", "sw"):
+        raise RuntimeError(f"align phải là hw hoặc sw, nhận '{align}'")
+
+    # ---- driver Orbbec
+    path = os.path.join(get_package_share_directory("orbbec_camera"), "launch", lc("orbbec_launch"))
     args = {
-        "depth_registration": "true",
-        "enable_point_cloud": LaunchConfiguration("point_cloud").perform(context),
+        "depth_registration": "true" if align == "hw" else "false",
+        "enable_point_cloud": lc("point_cloud"),
         "enable_colored_point_cloud": "false",
-        "enable_ir": "false",          # Gemini SV1301S_U3: IR 640x480 không có, không cần IR
+        "enable_ir": "false",          # IR 640x480 không có trên camera này, dự án không cần IR
     }
-    pid = LaunchConfiguration("product_id").perform(context)
-    if pid:
-        args["product_id"] = pid
-    for k in PASS:
-        v = LaunchConfiguration(k).perform(context)
-        if v:
-            args[k] = v
+    if lc("product_id"):
+        args["product_id"] = lc("product_id")
+    args.update(PROFILES[profile])
+    args.update(COMMON)
+    for k in PASS:                     # tham số truyền tay thắng profile
+        if lc(k):
+            args[k] = lc(k)
     sets = [SetParameter(name=k, value=typed(args[k])) for k in NODE_PARAMS if k in args]
-    return [GroupAction(sets + [IncludeLaunchDescription(PythonLaunchDescriptionSource(path),
-                                                         launch_arguments=args.items())])]
+    actions = [GroupAction(sets + [IncludeLaunchDescription(PythonLaunchDescriptionSource(path),
+                                                            launch_arguments=args.items())])]
+
+    # ---- TF world -> camera (Phần B)
+    if lc("tf") == "true":
+        actions.append(IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(here, "launch", "camera_tf.launch.py"))))
+
+    # ---- lọc độ sâu (+ căn bằng phần mềm khi align:=sw)
+    if lc("filter") == "true":
+        over = {"register": align == "sw"}
+        if lc("inv_offset"):
+            over["inv_offset"] = float(lc("inv_offset"))
+        actions.append(Node(package="robot7dof_vision", executable="depth_filter", name="depth_filter",
+                            parameters=[lc("filter_params"), over]))
+
+    # ---- chuẩn hóa màu
+    if lc("enhance") == "true":
+        ep = lc("enhance_params") or os.path.join(here, "config", f"color_enhance_{profile}.yaml")
+        actions.append(Node(package="robot7dof_vision", executable="color_enhance", name="color_enhance",
+                            parameters=[ep]))
+
+    # ---- giao diện xem
+    if lc("view") == "true":
+        actions.append(Node(package="robot7dof_vision", executable="camera_view", name="camera_view"))
+    return actions
 
 
 def generate_launch_description():
     here = get_package_share_directory("robot7dof_vision")
     return LaunchDescription(
-        [DeclareLaunchArgument("orbbec_launch", default_value="gemini_e.launch.py"),
+        [DeclareLaunchArgument("profile", default_value="hd", description="hd | vga"),
+         DeclareLaunchArgument("align", default_value="hw", description="hw | sw"),
+         DeclareLaunchArgument("orbbec_launch", default_value="gemini_e.launch.py"),
          DeclareLaunchArgument("product_id", default_value="0x0614"),
          DeclareLaunchArgument("point_cloud", default_value="false"),
          DeclareLaunchArgument("tf", default_value="true"),
          DeclareLaunchArgument("filter", default_value="true"),
          DeclareLaunchArgument("enhance", default_value="true"),
          DeclareLaunchArgument("view", default_value="false"),
-         DeclareLaunchArgument("enhance_params",
-                               default_value=os.path.join(here, "config", "color_enhance.yaml")),
+         DeclareLaunchArgument("inv_offset", default_value="",
+                               description="ghi đè inv_offset của config/depth_filter.yaml"),
+         DeclareLaunchArgument("enhance_params", default_value="",
+                               description="mặc định config/color_enhance_<profile>.yaml"),
          DeclareLaunchArgument("filter_params",
                                default_value=os.path.join(here, "config", "depth_filter.yaml"))]
-        + [DeclareLaunchArgument(k, default_value=DEFAULTS.get(k, "")) for k in PASS]
-        + [OpaqueFunction(function=include_orbbec),
-           IncludeLaunchDescription(
-               PythonLaunchDescriptionSource(os.path.join(here, "launch", "camera_tf.launch.py")),
-               condition=IfCondition(LaunchConfiguration("tf"))),
-           Node(package="robot7dof_vision", executable="depth_filter", name="depth_filter",
-                parameters=[LaunchConfiguration("filter_params")],
-                condition=IfCondition(LaunchConfiguration("filter"))),
-           Node(package="robot7dof_vision", executable="color_enhance", name="color_enhance",
-                parameters=[LaunchConfiguration("enhance_params")],
-                condition=IfCondition(LaunchConfiguration("enhance"))),
-           Node(package="robot7dof_vision", executable="camera_view", name="camera_view",
-                condition=IfCondition(LaunchConfiguration("view")))]
+        + [DeclareLaunchArgument(k, default_value="") for k in PASS]
+        + [OpaqueFunction(function=setup)]
     )

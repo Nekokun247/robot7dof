@@ -41,7 +41,7 @@ def roi_series_mm(frames, roi):
         patch = d[v0:v1, u0:u1]
         ok = patch[patch > 0]
         if patch.size and ok.size > 0.5 * patch.size:
-            out.append(float(np.median(ok)) * 1000)
+            out.append(float(np.median(ok)) * (1.0 if d.dtype == np.uint16 else 1000.0))
     return np.array(out)
 
 
@@ -54,7 +54,7 @@ def top_surface_series_mm(frames, roi, board_mm, min_rise_mm=10.0):
     u0, v0, u1, v1 = roi
     out, frac = [], []
     for d in frames:
-        patch = d[v0:v1, u0:u1] * 1000
+        patch = d[v0:v1, u0:u1].astype(np.float32) * (1.0 if d.dtype == np.uint16 else 1000.0)
         ok = patch[patch > 0]
         if not patch.size or ok.size < 0.5 * patch.size:
             continue
@@ -72,6 +72,8 @@ def top_surface_series_mm(frames, roi, board_mm, min_rise_mm=10.0):
 def overlay(color_bgr, frames):
     """Ảnh màu phủ bản đồ độ sâu (trung vị theo thời gian) để thấy rõ mặt trên của khối."""
     st = np.stack(frames[-15:]).astype(np.float32)
+    if frames[-1].dtype == np.uint16:
+        st /= 1000.0
     cnt = np.count_nonzero(st > 0, axis=0)
     st[st <= 0] = np.nan
     with warnings.catch_warnings():
@@ -180,7 +182,7 @@ class CheckDepth(Node):
         ok = patch[patch > 0]
         with self.lock:
             self.depth.add(msg)
-            self.frames.append(d.astype(np.float32))
+            self.frames.append(np.clip(np.rint(d * 1000.0), 0, 65535).astype(np.uint16))   # mm: nhẹ bộ nhớ
             if len(self.frames) > KEEP_FRAMES:
                 self.frames.pop(0)
             valid = d > 0

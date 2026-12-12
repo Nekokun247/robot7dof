@@ -59,7 +59,7 @@ def colorize_depth(d, mode="height", board_m=None, rng=(0.45, 0.80)):
 
 
 def fit(img):
-    """Đưa ảnh về đúng ô 640x480 (ảnh độ sâu chưa căn có thể 640x400)."""
+    """Đưa ảnh về đúng ô 640x480 (ảnh 1280x720, ảnh độ sâu chưa căn 640x400 ...)."""
     if img is None:
         out = np.full((H, W, 3), 40, np.uint8)
         cv2.putText(out, "chua co anh", (230, 245), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (200, 200, 200), 2)
@@ -88,26 +88,31 @@ def height_legend(img, mode, board_m):
 
 
 def compose(frames, mode="height", grid=False, ref_roi=None, help_on=True):
-    """frames: dict tên -> ảnh (màu BGR uint8 hoặc độ sâu m). Trả về (ảnh ghép, độ sâu mặt ván)."""
-    base = frames.get("filtered")
+    """frames: dict tên -> ảnh gốc (màu BGR uint8 hoặc độ sâu m, cỡ bất kỳ). Mỗi ô 640x480.
+    Trả về (ảnh ghép, độ sâu mặt ván)."""
+    small = {k: fit(v)[0] if v is not None else None for k, v in frames.items()}   # thu nhỏ trước: nhanh
+    base = small.get("filtered")
     if base is None:
-        base = frames.get("depth")
+        base = small.get("depth")
     board = board_depth_m(base) if base is not None else float("nan")
     tiles = []
     for key, title in PANELS:
-        img = frames.get(key)
+        img = small.get(key)
         if img is not None and img.ndim == 2:
             img = colorize_depth(img, mode, board)
-        tile, _, _ = fit(img)
-        tile = tile.copy()
+        tile = fit(img)[0].copy()
         if grid:
             tile[::50, :] = (tile[::50, :] * 0.5 + 60).astype(np.uint8)
             tile[:, ::50] = (tile[:, ::50] * 0.5 + 60).astype(np.uint8)
-        if ref_roi and key in ("color", "enhanced"):
+        src = frames.get(key)
+        if ref_roi and key in ("color", "enhanced") and src is not None:
+            sx, sy = src.shape[1] / W, src.shape[0] / H
             u0, v0, u1, v1 = ref_roi
-            cv2.rectangle(tile, (u0, v0), (u1, v1), (0, 255, 255), 1)
-        if key in ("depth", "filtered") and frames.get(key) is not None:
+            cv2.rectangle(tile, (int(u0 / sx), int(v0 / sy)), (int(u1 / sx), int(v1 / sy)), (0, 255, 255), 1)
+        if key in ("depth", "filtered") and src is not None:
             height_legend(tile, mode, board)
+        if src is not None:
+            title += f"  {src.shape[1]}x{src.shape[0]}"
         label(tile, title, (10, 22), 0.6)
         tiles.append(tile)
     bar = np.full((BAR, 2 * W, 3), 30, np.uint8)
@@ -123,35 +128,45 @@ def status_text(img, text):
     cv2.putText(img, text, (10, 2 * H + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 160), 1, cv2.LINE_AA)
 
 
-def probe(frames, u, v, K, D, board_m, T_world_opt=None):
-    """Các dòng thông tin tại pixel (u, v) của hệ 640x480."""
-    lines = [f"u={u} v={v}"]
+def src_px(img, ut, vt):
+    """Tọa độ ô (640x480) -> tọa độ trên ảnh gốc."""
+    h, w = img.shape[:2]
+    return min(int(ut * w / W), w - 1), min(int(vt * h / H), h - 1)
+
+
+def probe(frames, ut, vt, K, D, board_m, T_world_opt=None):
+    """Các dòng thông tin tại vị trí (ut, vt) của ô 640x480, đọc trên ảnh gốc từng luồng."""
     col = frames.get("color")
-    if col is not None and col.shape[:2] == (H, W):
-        b, g, r = (int(x) for x in col[v, u])
+    if col is not None:
+        uc, vc = src_px(col, ut, vt)
+        lines = [f"u={uc} v={vc} (anh {col.shape[1]}x{col.shape[0]})"]
+        b, g, r = (int(x) for x in col[vc, uc])
         lines.append(f"mau goc BGR {b} {g} {r}")
+    else:
+        uc, vc = ut, vt
+        lines = [f"u={ut} v={vt}"]
     enh = frames.get("enhanced")
-    if enh is not None and enh.shape[:2] == (H, W):
-        b, g, r = (int(x) for x in enh[v, u])
+    if enh is not None:
+        ue, ve = src_px(enh, ut, vt)
+        b, g, r = (int(x) for x in enh[ve, ue])
         lines.append(f"da chuan hoa BGR {b} {g} {r}")
     zf = None
     for key, name in (("depth", "sau goc"), ("filtered", "sau da loc")):
         d = frames.get(key)
-        if d is None or d.shape != (H, W):
+        if d is None:
             continue
-        z = float(d[v, u])
-        lines.append(f"{name} {z * 1000:.0f} mm" if z > 0 else f"{name}: khong co")
-        if key == "filtered" and z > 0:
+        ud, vd = src_px(d, ut, vt)
+        z = float(d[vd, ud])
+        aligned = col is None or d.shape[:2] == col.shape[:2]
+        lines.append((f"{name} {z * 1000:.0f} mm" if z > 0 else f"{name}: khong co") +
+                     ("" if aligned else " (chua can theo anh mau)"))
+        if z > 0 and aligned and (key == "filtered" or zf is None):
             zf = z
-    if zf is None:
-        d = frames.get("depth")
-        if d is not None and d.shape == (H, W) and d[v, u] > 0:
-            zf = float(d[v, u])
     if zf is not None:
         if board_m and np.isfinite(board_m):
             lines.append(f"cao hon mat van {(board_m - zf) * 1000:.0f} mm")
         if K is not None:
-            p = deproject(u, v, zf, K, D if D is not None else np.zeros(5))
+            p = deproject(uc, vc, zf, K, D if D is not None else np.zeros(5))
             lines.append(f"he quang hoc x {p[0]*1000:.0f} y {p[1]*1000:.0f} z {p[2]*1000:.0f} mm")
             if T_world_opt is not None:
                 w = T_world_opt @ np.append(p, 1.0)

@@ -85,7 +85,9 @@ class Quality(Node):
         kind, lst = self.buf[t]
         if len(lst) >= self.n:
             return
-        lst.append(image_to_numpy(m) if kind == "color" else depth_msg_to_m(m))
+        # độ sâu giữ uint16 mm nếu có thể (60 khung 1280x720 float sẽ tốn hơn 200 MB)
+        lst.append(image_to_numpy(m) if kind == "color" or m.encoding.lower() in ("16uc1", "mono16")
+                   else depth_msg_to_m(m))
 
     def done(self):
         return all(len(lst) >= self.n for _, lst in self.buf.values())
@@ -139,8 +141,9 @@ def main(args=None):
                 img[np.isnan(res)] = 0
                 cv2.imwrite(os.path.join(out_dir, f"{name}_plane_resid.png"),
                             cv2.resize(img, None, fx=2, fy=2, interpolation=cv2.INTER_NEAREST))
-            cv2.imwrite(os.path.join(out_dir, f"{name}.png"), colorize(lst[-1]))
-            np.save(os.path.join(out_dir, f"{name}.npy"), lst[-1])
+            last_m = lst[-1].astype(np.float32) / 1000.0 if lst[-1].dtype == np.uint16 else lst[-1]
+            cv2.imwrite(os.path.join(out_dir, f"{name}.png"), colorize(last_m))
+            np.save(os.path.join(out_dir, f"{name}.npy"), last_m)
             checks = CHECKS_DEPTH
         report[t] = m
         print(f"\n{t}  ({len(lst)} khung)")

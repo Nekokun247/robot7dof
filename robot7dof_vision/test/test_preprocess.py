@@ -201,3 +201,33 @@ def test_plane_fit_bowl_and_outliers():
     flat = np.full((480, 640), 0.700, np.float32)
     g = plane_fit(flat, K, (40, 80, 600, 400), D)
     assert g["rms_mm"] < 0.05 and abs(g["bowl_mm"]) < 0.05
+
+
+def test_registrar_identity_and_shift():
+    import cv2
+    from robot7dof_vision.preprocess import DepthRegistrar
+    K = np.array([[600.0, 0, 320], [0, 600.0, 200], [0, 0, 1]])
+    d = np.full((400, 640), 700, np.uint16)
+    d[150:250, 250:350] = 600
+    reg = DepthRegistrar(K, np.zeros(5), (640, 400), K, np.zeros(5), (640, 400), np.eye(3), [0, 0, 0])
+    assert np.array_equal(reg.apply(d), d)
+    # camera màu dịch 30 mm theo x: mặt ván dịch 600*30/700 ≈ 25.7 px, mặt khối 30 px; khối che ván
+    reg = DepthRegistrar(K, np.zeros(5), (640, 400), K, np.zeros(5), (640, 400), np.eye(3), [-30.0, 0, 0])
+    o = reg.apply(d)
+    assert o[200, 300 - 30] == 600 and o[200, 240 - 30] == 700
+    assert o[200, 349 - 30] == 600                       # mép khối: điểm gần thắng điểm xa
+
+
+def test_fast_filter_matches_speed_budget():
+    from robot7dof_vision.preprocess import DepthFilter, DepthFilterParams
+    rng = np.random.default_rng(3)
+    d = (665 + rng.normal(0, 1.5, (720, 1280))).astype(np.uint16)
+    d[rng.random(d.shape) < 0.03] = 0
+    f = DepthFilter(DepthFilterParams(inv_offset=0.0841))
+    out = f.apply_mm(d)
+    assert out.dtype == np.uint16 and out.shape == d.shape
+    assert abs(np.median(out[out > 0]) - 704) <= 2       # 665 mm đo -> 704 mm sau hiệu chỉnh
+    t = time.perf_counter()
+    for _ in range(5):
+        f.apply_mm(d)
+    assert (time.perf_counter() - t) / 5 * 1000 < 60

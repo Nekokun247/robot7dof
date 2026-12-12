@@ -32,6 +32,37 @@ def image_to_numpy(msg):
     raise ValueError(f"chưa hỗ trợ encoding '{msg.encoding}'")
 
 
+def color_view(msg):
+    """Ảnh màu không sao chép: (mảng HxWx3 uint8 theo đúng thứ tự kênh của msg, 'rgb8' | 'bgr8').
+    Mảng chỉ đọc (trỏ thẳng vào bộ đệm của msg)."""
+    enc = msg.encoding.lower()
+    if enc not in ("rgb8", "bgr8"):
+        return image_to_numpy(msg), "bgr8"
+    buf = np.frombuffer(msg.data, dtype=np.uint8)
+    return buf.reshape(msg.height, msg.step)[:, :msg.width * 3].reshape(msg.height, msg.width, 3), enc
+
+
+def depth16_view(msg):
+    """Ảnh độ sâu 16UC1 (mm) không sao chép, chỉ đọc."""
+    dt = np.dtype(">u2") if msg.is_bigendian else np.dtype("<u2")
+    a = np.frombuffer(msg.data, dtype=dt).reshape(msg.height, msg.step // 2)[:, :msg.width]
+    return a if dt == np.dtype("<u2") else a.astype(np.uint16)
+
+
+def array_to_msg(arr, encoding, header):
+    """numpy -> sensor_msgs/Image (bgr8, rgb8, 16UC1, mono8), giữ header."""
+    from sensor_msgs.msg import Image
+    a = np.ascontiguousarray(arr)
+    msg = Image()
+    msg.header = header
+    msg.height, msg.width = a.shape[:2]
+    msg.encoding = encoding
+    msg.is_bigendian = 0
+    msg.step = int(a.strides[0])
+    msg.data = a.tobytes()
+    return msg
+
+
 def depth_msg_to_m(msg):
     enc = "16UC1" if msg.encoding.lower() in ("16uc1", "mono16") else msg.encoding.upper()
     return depth_to_meters(image_to_numpy(msg), enc)

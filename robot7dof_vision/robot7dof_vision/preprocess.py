@@ -139,30 +139,228 @@ class TemporalFilter:
         return out.copy()
 
 
+# ----------------------------------------------------------------------------- lõi nhanh (mm, uint16)
+# Bản tối ưu cho độ phân giải cao (1280x720): làm việc thẳng trên ảnh uint16 đơn vị mm như camera gửi,
+# dùng hàm OpenCV (C++, đa luồng) và tránh chỉ mục boolean trên toàn ảnh. Kết quả tương đương các hàm
+# float (mét) ở trên, vốn được giữ lại làm bản tham chiếu cho kiểm thử.
+
+def depth_lut(inv_offset, min_m, max_m):
+    """Bảng tra 65536 phần tử: độ sâu thô (mm) -> độ sâu đã hiệu chỉnh (mm), 0 nếu ngoài [min_m, max_m]."""
+    z = np.arange(65536, dtype=np.float64) / 1000.0
+    with np.errstate(divide="ignore"):
+        den = np.where(z > 0, 1.0 / np.maximum(z, 1e-9) - inv_offset, 0.0)
+    zc = np.where(den > 1e-6, 1.0 / np.maximum(den, 1e-6), 0.0)
+    zc[(zc < min_m) | (zc > max_m)] = 0.0
+    zc[0] = 0.0
+    return np.clip(np.rint(zc * 1000.0), 0, 65535).astype(np.uint16)
+
+
+def flying_mask_mm(d, abs_mm, rel):
+    """Như flying_mask nhưng trên uint16 mm; trả về mảng bool cùng kích thước."""
+    C = d[1:-1, 1:-1]
+    t = cv2.addWeighted(C, float(rel), C, 0.0, 0.0)          # rel * C, bão hòa uint16
+    np.maximum(t, np.uint16(abs_mm), out=t)
+    out = np.zeros(d.shape, np.uint8)
+    nz = cv2.compare(C, 0, cv2.CMP_GT)
+    acc = np.zeros(C.shape, np.uint8)
+    for A, B in ((d[1:-1, :-2], d[1:-1, 2:]), (d[:-2, 1:-1], d[2:, 1:-1])):
+        m = cv2.bitwise_and(cv2.compare(cv2.absdiff(C, A), t, cv2.CMP_GT),
+                            cv2.compare(cv2.absdiff(C, B), t, cv2.CMP_GT))
+        m = cv2.bitwise_and(m, cv2.bitwise_and(cv2.compare(A, 0, cv2.CMP_GT), cv2.compare(B, 0, cv2.CMP_GT)))
+        acc = cv2.bitwise_or(acc, m)
+    out[1:-1, 1:-1] = cv2.bitwise_and(acc, nz)
+    return out.view(bool)
+
+
+def median_valid_mm(d, k):
+    med = cv2.medianBlur(d, k)
+    valid = cv2.compare(d, 0, cv2.CMP_GT)
+    med = cv2.bitwise_and(med, med, mask=valid)               # điểm không hợp lệ vẫn 0
+    lost = cv2.bitwise_and(valid, cv2.compare(med, 0, cv2.CMP_EQ))
+    if cv2.countNonZero(lost):                                 # rìa lỗ: trung vị ra 0 -> giữ gốc
+        np.copyto(med, d, where=lost.view(bool))
+    return med
+
+
+def fill_small_holes_mm(d, k, min_valid, max_range_mm):
+    valid = cv2.compare(d, 0, cv2.CMP_GT)
+    hole0 = cv2.bitwise_not(valid)
+    if not cv2.countNonZero(hole0):
+        return d, 0
+    s = cv2.boxFilter(d, cv2.CV_32F, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT)
+    n = cv2.boxFilter(valid, cv2.CV_32F, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT) / 255.0
+    kern = np.ones((k, k), np.uint8)
+    lo = cv2.erode(d - np.uint16(1), kern, borderType=cv2.BORDER_CONSTANT, borderValue=65535) + np.uint16(1)
+    hi = cv2.dilate(d, kern, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    rng_ok = cv2.compare(cv2.subtract(hi, lo), int(max_range_mm), cv2.CMP_LT)
+    many = cv2.compare(n, float(min_valid * k * k), cv2.CMP_GE)
+    hole = cv2.bitwise_and(hole0, cv2.bitwise_and(rng_ok, many)).view(bool)
+    cnt = int(np.count_nonzero(hole))
+    if cnt:
+        out = d.copy()
+        out[hole] = np.rint(s[hole] / np.maximum(n[hole], 1e-6)).astype(np.uint16)
+        return out, cnt
+    return d, 0
+
+
+class TemporalFilterMM:
+    """Lọc theo thời gian trên mm (trạng thái float32 để giữ phần lẻ của trung bình trượt)."""
+
+    def __init__(self, alpha, delta_mm, persist):
+        self.alpha, self.delta, self.persist = float(alpha), float(delta_mm), int(persist)
+        self.state = None
+        self.age = None
+
+    def reset(self):
+        self.state = None
+
+    def apply(self, d16):
+        x = d16.astype(np.float32)
+        if self.state is None or self.state.shape != x.shape:
+            self.state = x
+            self.age = np.zeros(x.shape, np.uint8)
+            return x.copy()
+        s = self.state
+        cur = cv2.compare(x, 0, cv2.CMP_GT)                     # uint8 0/255
+        prev = cv2.compare(s, 0, cv2.CMP_GT)
+        close = cv2.compare(cv2.absdiff(x, s), self.delta, cv2.CMP_LE)
+        smooth = cv2.bitwise_and(cv2.bitwise_and(cur, prev), close)
+        out = x.copy()
+        cv2.copyTo(cv2.addWeighted(x, self.alpha, s, 1.0 - self.alpha, 0.0), smooth, out)
+        young = cv2.compare(self.age, self.persist, cv2.CMP_LT)
+        keep = cv2.bitwise_and(cv2.bitwise_and(prev, cv2.bitwise_not(cur)), young)
+        cv2.copyTo(s, keep, out)
+        self.age = cv2.bitwise_and(cv2.add(self.age, 1), cv2.bitwise_not(cur))   # +1 khi mất, về 0 khi có
+        self.state = out
+        return out.copy()
+
+
 class DepthFilter:
+    """Chuỗi lọc độ sâu. apply_mm(uint16 mm) -> uint16 mm là đường chạy thật (nhanh);
+    apply(float mét) -> float mét giữ cho mã cũ và kiểm thử."""
+
     def __init__(self, p: DepthFilterParams = None):
         self.p = p or DepthFilterParams()
-        self.temporal = TemporalFilter(self.p.temporal_alpha, self.p.temporal_delta_m,
-                                       self.p.temporal_persist)
+        self.temporal = TemporalFilterMM(self.p.temporal_alpha, self.p.temporal_delta_m * 1000.0,
+                                         self.p.temporal_persist)
         self.last_stats = {}
+        self._lut = None
+        self._lut_key = None
 
-    def apply(self, d):
+    def sync_params(self):
+        t = self.temporal
+        t.alpha, t.delta, t.persist = (float(self.p.temporal_alpha), float(self.p.temporal_delta_m) * 1000.0,
+                                       int(self.p.temporal_persist))
+        t.reset()
+
+    def lut(self):
+        key = (self.p.inv_offset, self.p.min_m, self.p.max_m)
+        if key != self._lut_key:
+            self._lut, self._lut_key = depth_lut(*key), key
+        return self._lut
+
+    def _run(self, d16):
         p = self.p
         st = {}
-        x = correct_depth(d.astype(np.float32), p.inv_offset)
-        x = threshold_depth(x, p.min_m, p.max_m)
+        x = self.lut()[d16]                       # hiệu chỉnh + ngưỡng: một bảng tra
         if p.flying:
-            m = flying_mask(x, p.flying_abs_m, p.flying_rel)
-            st["flying"] = int(m.sum())
-            x[m] = 0.0
+            m = flying_mask_mm(x, p.flying_abs_m * 1000.0, p.flying_rel)
+            st["flying"] = int(np.count_nonzero(m))
+            if st["flying"]:
+                x[m] = 0
         if p.median:
-            x = median_valid(x, p.median_ksize)
+            x = median_valid_mm(x, int(p.median_ksize))
         if p.fill_holes:
-            x, st["filled"] = fill_small_holes(x, p.fill_ksize, p.fill_min_valid, p.fill_max_range_m)
-        if p.temporal:
-            x = self.temporal.apply(x)
+            x, st["filled"] = fill_small_holes_mm(x, int(p.fill_ksize), p.fill_min_valid,
+                                                  p.fill_max_range_m * 1000.0)
+        xf = self.temporal.apply(x) if p.temporal else x.astype(np.float32)
         self.last_stats = st
-        return x
+        return xf
+
+    def apply_mm(self, d16):
+        xf = self._run(np.ascontiguousarray(d16, dtype=np.uint16))
+        return np.rint(xf).astype(np.uint16)
+
+    def apply(self, d_m):
+        d16 = np.clip(np.rint(np.asarray(d_m, np.float32) * 1000.0), 0, 65535).astype(np.uint16)
+        return self._run(d16) / 1000.0
+
+
+# ----------------------------------------------------------------------------- căn độ sâu theo ảnh màu
+class DepthRegistrar:
+    """Căn ảnh độ sâu theo ảnh màu bằng phần mềm (khi driver không tự căn được ở độ phân giải đang dùng).
+
+    Mỗi điểm độ sâu (u_d, v_d, z) -> điểm 3D trong hệ camera độ sâu (tia đã khử méo, tính sẵn một lần)
+    -> đổi sang hệ camera màu bằng [R | t] -> chiếu lên ảnh màu (có méo ống kính) -> ghi độ sâu mới (theo
+    trục z của camera màu). Nhiều điểm rơi vào cùng một pixel thì giữ điểm gần nhất (hai lượt so sánh).
+    """
+
+    def __init__(self, Kd, Dd, size_d, Kc, Dc, size_c, R, t_mm):
+        wd, hd = size_d
+        self.wc, self.hc = size_c
+        vv, uu = np.mgrid[0:hd, 0:wd].astype(np.float32)
+        pts = np.stack([uu.ravel(), vv.ravel()], axis=1).reshape(-1, 1, 2)
+        n = cv2.undistortPoints(pts, np.asarray(Kd, float), np.asarray(Dd, float)).reshape(-1, 2)
+        R = np.asarray(R, np.float64)
+        rays = np.column_stack([n, np.ones(len(n))])               # (x_n, y_n, 1) của từng pixel độ sâu
+        abc = rays @ R.T                                          # R · tia: điểm màu = z · abc + t
+        self.a, self.b, self.c = (abc[:, i].astype(np.float32) for i in range(3))
+        self.t = np.asarray(t_mm, np.float32).reshape(3)
+        Kc = np.asarray(Kc, float)
+        self.fx, self.fy, self.cx, self.cy = (np.float32(Kc[0, 0]), np.float32(Kc[1, 1]),
+                                              np.float32(Kc[0, 2]), np.float32(Kc[1, 2]))
+        dc = np.zeros(8)
+        dc[:min(8, len(Dc))] = np.asarray(Dc, float)[:8]
+        self.k1, self.k2, self.p1, self.p2, self.k3 = (np.float32(v) for v in dc[:5])
+        self.size_d = (wd, hd)
+        self.out = np.zeros(self.wc * self.hc, np.uint16)
+
+    def apply(self, d16):
+        z = d16.reshape(-1).astype(np.float32)
+        t = self.t
+        Zc = self.c * z
+        Zc += t[2]
+        iz = np.reciprocal(np.maximum(Zc, 1.0))
+        xn = self.a * z
+        xn += t[0]
+        xn *= iz
+        yn = self.b * z
+        yn += t[1]
+        yn *= iz
+        r2 = xn * xn
+        r2 += yn * yn
+        rad = r2 * self.k3
+        rad += self.k2
+        rad *= r2
+        rad += self.k1
+        rad *= r2
+        rad += 1.0
+        xy2 = xn * yn
+        xy2 *= 2.0
+        u = xn * rad
+        u += self.p1 * xy2 + self.p2 * (r2 + 2.0 * xn * xn)
+        u *= self.fx
+        u += self.cx + 0.5
+        v = yn * rad
+        v += self.p1 * (r2 + 2.0 * yn * yn) + self.p2 * xy2
+        v *= self.fy
+        v += self.cy + 0.5
+        ui = u.astype(np.int32)
+        vi = v.astype(np.int32)
+        ok = (z > 0) & (u >= 0) & (ui < self.wc) & (v >= 0) & (vi < self.hc)
+        lin = (vi[ok] * self.wc + ui[ok])
+        zc = (Zc[ok] + 0.5).astype(np.uint16)
+        out = self.out
+        out.fill(0)
+        out[lin] = zc
+        for _ in range(2):                                     # giữ điểm gần nhất khi trùng pixel
+            nearer = zc < out[lin]
+            if not nearer.any():
+                break
+            out[lin[nearer]] = zc[nearer]
+        return out.reshape(self.hc, self.wc).copy()
+
+
 
 
 # ----------------------------------------------------------------------------- ảnh màu
@@ -353,14 +551,16 @@ def plane_rms(depth_m, K, roi, D=None):
 
 
 def depth_metrics(stack, K=None, roi=None, D=None):
-    """stack: list ảnh độ sâu (m) của cảnh đứng yên. Mặt phẳng khớp trên ảnh trung vị theo thời gian
-    (bớt nhiễu ngẫu nhiên để lộ sai số có hệ thống như mặt ván lõm/lồi)."""
-    d = np.stack(stack)
-    h, w = d.shape[1:]
-    c = d[:, h // 4:3 * h // 4, w // 4:3 * w // 4]
+    """stack: list ảnh độ sâu của cảnh đứng yên, float mét hoặc uint16 mm (đỡ tốn bộ nhớ ở 1280x720).
+    Mặt phẳng khớp trên ảnh trung vị theo thời gian (bớt nhiễu ngẫu nhiên để lộ sai số có hệ thống như mặt
+    ván lõm/lồi). Chỉ ghép các vùng cần đo thay vì cả ảnh, để 60 khung HD không tốn hàng trăm MB."""
+    import warnings
+    h, w = stack[0].shape
+    to_m = (lambda a: a.astype(np.float32) / 1000.0) if stack[0].dtype == np.uint16 else (lambda a: a)
+    c = np.stack([to_m(f[h // 4:3 * h // 4, w // 4:3 * w // 4]) for f in stack])
     valid_all = np.all(c > 0, axis=0)
     tstd = np.std(c, axis=0)[valid_all] * 1000 if valid_all.any() else np.array([np.nan])
-    last = d[-1]
+    last = to_m(stack[-1])
     fm = flying_mask(last, 0.008, 0.02)
     out = {
         "fill_center_pct": float(100 * np.mean(c > 0)),
@@ -368,17 +568,21 @@ def depth_metrics(stack, K=None, roi=None, D=None):
         "temporal_std_p95_mm": float(np.percentile(tstd, 95)),
         "flying_pct": float(100 * fm.sum() / max((last > 0).sum(), 1)),
     }
+    del c
     if K is not None:
         roi = roi or (w // 2 - 40, h // 2 - 40, w // 2 + 40, h // 2 + 40)
-        st = d.astype(np.float32).copy()
+        u0, v0, u1, v1 = roi
+        st = np.stack([to_m(f[v0:v1, u0:u1]) for f in stack]).astype(np.float32)
         st[st <= 0] = np.nan
-        with np.errstate(all="ignore"):
-            import warnings
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)
-                med = np.nan_to_num(np.nanmedian(st, axis=0))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            crop = np.nan_to_num(np.nanmedian(st, axis=0))
+        med = np.zeros((h, w), np.float32)
+        med[v0:v1, u0:u1] = crop
         f = plane_fit(med, K, roi, D)
         out["plane_rms_mm"], out["plane_n"] = f["rms_mm"], f["n"]
         out["plane_p99_mm"], out["plane_bowl_mm"] = f["p99_mm"], f["bowl_mm"]
         out["_plane_resid"] = f["resid"]
     return out
+
+

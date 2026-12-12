@@ -75,7 +75,10 @@ def main(args=None):
     roi = [x + dx, y + dy, x + w - dx, y + h - dy]
     print(f"vùng chọn: x={x} y={y} w={w} h={h}")
     print(f"đã thu vào {shrink:.0%} mỗi cạnh: [{roi[0]},{roi[1]},{roi[2]},{roi[3]}]")
-    print(f'dùng: -p ref_roi:="[{roi[0]},{roi[1]},{roi[2]},{roi[3]}]"')
+    ih, iw = img.shape[:2]
+    print(f'dùng: -p ref_roi:="[{roi[0]},{roi[1]},{roi[2]},{roi[3]}]"   (ảnh {iw}x{ih})')
+    print(f"ghi vào config/color_enhance.yaml:  ref_roi: [{roi[0]}, {roi[1]}, {roi[2]}, {roi[3]}]   "
+          f"ref_roi_size: [{iw}, {ih}]")
     return 0
 
 

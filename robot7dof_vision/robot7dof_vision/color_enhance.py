@@ -8,13 +8,14 @@
 Chỉ dùng nếu đo bằng image_quality thấy cần. Nếu dùng thì ảnh huấn luyện YOLO và ảnh lúc chạy
 phải đi qua đúng cùng chế độ và thông số này.
 """
+import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 
 from .preprocess import AutoGamma, ReferenceNormalizer, enhance_color
-from .ros_utils import bgr_to_msg, image_to_numpy
+from .ros_utils import array_to_msg, color_view
 
 
 class ColorEnhance(Node):
@@ -31,6 +32,7 @@ class ColorEnhance(Node):
         self.declare_parameter("measure_roi", [0, 0, 0, 0])   # auto_gamma: vùng đo sáng, 0 = cả ảnh
         self.declare_parameter("ref_roi", [0, 0, 0, 0])       # reference: vùng mảng tham chiếu (pixel)
         self.declare_parameter("ref_target", 200.0)           # reference: mức xám mong muốn của mảng
+        self.declare_parameter("ref_roi_size", [0, 0])        # ref_roi chọn trên ảnh W x H; [0,0] = không kiểm
         mroi = self._roi("measure_roi")
         self.auto = AutoGamma(float(self.get_parameter("target").value), 1.0,
                               float(self.get_parameter("gamma_max").value), roi=mroi)
@@ -39,6 +41,7 @@ class ColorEnhance(Node):
         if self.get_parameter("mode").value == "reference" and self.ref is None:
             self.get_logger().error("mode reference cần ref_roi (chạy pick_roi để lấy); tạm để nguyên ảnh")
         self.n = 0
+        self.size_ok = None
         self.pub = self.create_publisher(Image, self.get_parameter("output").value, qos_profile_sensor_data)
         self.create_subscription(Image, self.get_parameter("input").value, self.on_img, qos_profile_sensor_data)
 
@@ -46,27 +49,45 @@ class ColorEnhance(Node):
         v = [int(x) for x in self.get_parameter(name).value]
         return tuple(v) if len(v) == 4 and v[2] > v[0] and v[3] > v[1] else None
 
+    def check_size(self, w, h):
+        rs = [int(x) for x in self.get_parameter("ref_roi_size").value]
+        ok = len(rs) != 2 or rs == [0, 0] or rs == [w, h]
+        if not ok:
+            self.get_logger().error(
+                f"ref_roi chọn trên ảnh {rs[0]}x{rs[1]} nhưng ảnh đang là {w}x{h} (khác tầm nhìn, không quy đổi được): "
+                "chạy pick_roi chọn lại mảng giấy rồi sửa ref_roi, ref_roi_size trong config/color_enhance.yaml. "
+                "Tạm để nguyên ảnh.")
+        return ok
+
     def on_img(self, msg):
         g = lambda k: self.get_parameter(k).value
-        img = image_to_numpy(msg)
-        if g("mode") == "reference":
-            out = self.ref.apply(img) if self.ref else img
+        img, enc = color_view(msg)                 # không sao chép; giữ thứ tự kênh của camera (rgb8)
+        mode = g("mode")
+        if mode == "reference":
+            if self.size_ok is None:
+                self.size_ok = self.check_size(msg.width, msg.height)
+            out = self.ref.apply(img) if (self.ref and self.size_ok) else img
             self.n += 1
             if self.ref and self.n % 300 == 0:
                 k = self.ref.k
+                if k is not None and enc == "rgb8":
+                    k = k[::-1]
                 self.get_logger().info(f"reference: trạng thái {self.ref.status}, hệ số B G R = "
                                        f"{'chưa có' if k is None else ', '.join(f'{x:.2f}' for x in k)}")
-        elif g("mode") == "auto_gamma":
+        elif mode == "auto_gamma":
             self.auto.target = float(g("target"))
             self.auto.g_max = float(g("gamma_max"))
             out = self.auto.apply(img)
             self.n += 1
             if self.n % 300 == 0:
                 self.get_logger().info(f"auto_gamma: γ = {self.auto.gamma:.2f}")
+        elif mode == "clahe":
+            bgr = img[:, :, ::-1] if enc == "rgb8" else img
+            out, enc = enhance_color(np.ascontiguousarray(bgr), "clahe", clahe_clip=float(g("clahe_clip")),
+                                     clahe_tile=int(g("clahe_tile"))), "bgr8"
         else:
-            out = enhance_color(img, g("mode"), float(g("gamma")), float(g("clahe_clip")),
-                                int(g("clahe_tile")))
-        self.pub.publish(bgr_to_msg(out, msg.header))
+            out = enhance_color(img, mode, float(g("gamma")))
+        self.pub.publish(array_to_msg(out, enc, msg.header))
 
 
 def main(args=None):
