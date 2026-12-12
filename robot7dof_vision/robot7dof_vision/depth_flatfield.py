@@ -11,7 +11,8 @@ Cách làm, trên ảnh độ sâu GỐC của cảm biến (trước khi căn t
   2. khoanh vùng ván trống bằng chuột (tránh đế robot, cột gá, dây);
   3. khớp mặt phẳng (bỏ điểm lệch > 10 mm như vật lạ);
   4. phần dư tính trong miền nghịch đảo độ sâu: c(u, v) = 1/z_đo − 1/z_mặt phẳng (đúng miền sinh ra sai số của
-     camera stereo: lệch độ lệch ảnh), khớp bằng đa thức bậc `degree` theo tọa độ ảnh chuẩn hóa;
+     camera stereo: lệch độ lệch ảnh), khớp bằng đa thức theo tọa độ ảnh chuẩn hóa (bậc tự chọn 2..6
+     theo kiểm tra chéo, hoặc -p degree:=n);
   5. kiểm tra chéo: khớp trên một nửa số điểm (bàn cờ ô 40 px), đánh giá trên nửa kia;
   6. lưu ~/.ros/robot7dof_vision/depth_bias_<w>x<h>.yaml và ảnh phần dư trước/sau.
 depth_filter đọc file này khi khởi động (align:=sw) và áp: 1/z_đúng = 1/z_đo − c(u, v) − inv_offset.
@@ -103,7 +104,7 @@ class Collect(Node):
         self.declare_parameter("depth_topic", "/camera/depth/image_raw")
         self.declare_parameter("info_topic", "/camera/depth/camera_info")
         self.declare_parameter("frames", 60)
-        self.declare_parameter("degree", 3)
+        self.declare_parameter("degree", 0)                # 0 = tự chọn bậc 2..6 theo kiểm tra chéo
         self.declare_parameter("inv_offset", 0.0)          # 0 = lấy từ node /depth_filter đang chạy
         self.declare_parameter("force", False)             # lưu kể cả khi cải thiện ít (khi chắc chắn ván phẳng)
         self.declare_parameter("roi", [0, 0, 0, 0])          # u0 v0 u1 v1 trên ảnh độ sâu; 0 = khoanh bằng chuột
@@ -201,7 +202,18 @@ def main(args=None):
     for r0 in rois:
         mask[r0[1]:r0[3], r0[0]:r0[2]] = True
     roi = rois
-    r = fit_bias(z, K, D, mask, deg)
+    if deg > 0:
+        r = fit_bias(z, K, D, mask, deg)
+    else:                                                  # chọn bậc theo sai số trên nửa điểm không dùng để khớp
+        print("chọn bậc đa thức (RMS sau hiệu chỉnh, kiểm tra chéo):")
+        best = None
+        for dg in (2, 3, 4, 5, 6):
+            rr = fit_bias(z, K, D, mask, dg)
+            print(f"  bậc {dg}: {rr['rms_after_mm']:.3f} mm")
+            if best is None or rr["rms_after_mm"] < best["rms_after_mm"] - 0.02:   # bậc cao chỉ khi tốt hơn rõ
+                best = rr
+        r, deg = best, best["degree"]
+        print(f"  -> dùng bậc {deg}")
     out_dir = os.path.join(DATA_DIR, f"flatfield_{datetime.datetime.now():%Y%m%d_%H%M%S}")
     os.makedirs(out_dir, exist_ok=True)
     cv2.imwrite(os.path.join(out_dir, "resid_before.png"), resid_png(r["resid_before"]))
@@ -218,7 +230,10 @@ def main(args=None):
     smooth = float(np.sqrt(max(r["rms_before_mm"] ** 2 - r["rms_after_mm"] ** 2, 0.0)))
     print(f"phần cong trơn (bù được): RMS {smooth:.2f} mm; phần lồi lõm cục bộ còn lại: RMS {r['rms_after_mm']:.2f} mm "
           f"(giảm {100 * gain:.0f} %)")
-    good = (gain >= 0.3 and r["rms_after_mm"] < 2.0) or (force and gain > 0.05)
+    # Phần còn lại sau khi bù (khoảng 1.4–1.7 mm ở camera này) chủ yếu là nhiễu cố định theo vị trí của lưới chấm
+    # hồng ngoại: không bù được bằng hàm trơn và cũng không trung bình theo thời gian mất. Đáng lưu khi phần cong trơn
+    # đủ lớn và kiểm tra chéo giảm rõ.
+    good = (gain >= 0.15 and smooth >= 0.8 and r["rms_after_mm"] < 2.0) or (force and gain > 0.05)
     path = os.path.join(DATA_DIR, f"depth_bias_{w}x{h}.yaml")
     if good:
         with open(path, "w", encoding="utf-8") as f:
@@ -231,7 +246,7 @@ def main(args=None):
             f.write(f"rms_before_mm: {r['rms_before_mm']:.3f}\nrms_after_mm: {r['rms_after_mm']:.3f}\n")
         print(f"✓ đã lưu {path}; chạy lại camera.launch.py để depth_filter dùng")
     else:
-        print("✗ phần còn lại chủ yếu là lồi lõm cục bộ, không phải độ cong trơn của camera: không lưu.\n"
+        print("✗ phần cong trơn nhỏ hoặc bù không giảm rõ: không lưu.\n"
               "  Xem ảnh resid_before.png: sọc theo thanh gỗ / vệt đèn -> do bề mặt ván, đừng bù;\n"
               "  một lòng chảo trơn -> do camera, chạy lại với -p force:=true để lưu")
     print(f"ảnh phần dư (xanh = thấp hơn mặt phẳng, đỏ = cao hơn, thang ±6 mm): {out_dir}")
