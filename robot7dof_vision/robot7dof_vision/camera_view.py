@@ -208,7 +208,8 @@ class CameraView(Node):
         self.declare_parameter("depth_topic", "/camera/depth/image_raw")
         self.declare_parameter("filtered_topic", "/camera/depth_filtered/image_raw")
         self.declare_parameter("info_topic", "/camera/color/camera_info")
-        self.declare_parameter("ref_roi", [182, 356, 202, 377])   # vẽ khung mảng giấy; [0,0,0,0] = không vẽ
+        # khung mảng giấy: đọc thẳng tham số ref_roi, ref_roi_size của node color_enhance đang chạy
+        self.declare_parameter("enhance_node", "/color_enhance")
         self.declare_parameter("scale", 1.0)
         self.declare_parameter("world_frame", "world")
         self.lock = threading.Lock()
@@ -217,6 +218,12 @@ class CameraView(Node):
         self.K = self.D = None
         self.optical_frame = None
         self.cache = {}
+        self.ref_roi = None            # (u0, v0, u1, v1, w, h) theo color_enhance
+        from rcl_interfaces.srv import GetParameters
+        self._GetParameters = GetParameters
+        self.param_cli = self.create_client(GetParameters,
+                                            self.get_parameter("enhance_node").value.rstrip("/") + "/get_parameters")
+        self.create_timer(2.0, self.poll_ref_roi)
         for key, _ in PANELS:
             self.create_subscription(Image, self.get_parameter(f"{key}_topic").value,
                                      lambda m, k=key: self.on_img(k, m), qos_profile_sensor_data)
@@ -229,6 +236,26 @@ class CameraView(Node):
             self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         except Exception:  # noqa: BLE001 - không có tf2 thì bỏ tọa độ world
             pass
+
+    def poll_ref_roi(self):
+        if not self.param_cli.service_is_ready():
+            self.ref_roi = None
+            return
+        req = self._GetParameters.Request()
+        req.names = ["ref_roi", "ref_roi_size"]
+        fut = self.param_cli.call_async(req)
+
+        def done(f):
+            try:
+                v = f.result().values
+                roi = list(v[0].integer_array_value)
+                size = list(v[1].integer_array_value) if len(v) > 1 else []
+                ok = len(roi) == 4 and roi[2] > roi[0] and roi[3] > roi[1]
+                self.ref_roi = (tuple(roi) + (tuple(size) if len(size) == 2 else (0, 0))) if ok else None
+            except Exception:  # noqa: BLE001 - node chưa sẵn sàng
+                self.ref_roi = None
+
+        fut.add_done_callback(done)
 
     def on_img(self, key, msg):
         with self.lock:
@@ -327,8 +354,6 @@ def main(args=None):
         mouse["x"], mouse["y"] = x, y
 
     cv2.setMouseCallback(win, on_mouse)
-    rr = [int(v) for v in node.get_parameter("ref_roi").value]
-    ref_roi = rr if len(rr) == 4 and rr[2] > rr[0] and rr[3] > rr[1] else None
     mode, grid, paused, help_on = "height", False, False, True
     frames, sizes, T_w, t_tf = {}, {}, None, 0.0
     print(__doc__.split("Phím:")[0].strip().splitlines()[0])
@@ -338,7 +363,16 @@ def main(args=None):
                 frames, sizes = node.snapshot()
             if time.time() - t_tf > 1.0:
                 T_w, t_tf = node.world_T(), time.time()
+            rr = node.ref_roi
+            csz = sizes.get("color") or sizes.get("enhanced")
+            # chỉ vẽ khi ref_roi chọn đúng trên ảnh cỡ đang chạy (ref_roi_size [0,0] = không ghi cỡ)
+            ref_roi = rr[:4] if rr and (rr[4:] in ((0, 0), tuple(csz or ()))) else None
             img, board = compose(frames, mode, grid, ref_roi, help_on, sizes)
+            if rr and ref_roi is None:
+                label(img, f"ref_roi cua color_enhance chon tren anh {rr[4]}x{rr[5]}: chay pick_roi chon lai",
+                      (W + 10, 50), 0.5, (0, 200, 255))
+            elif rr is None and "enhanced" in frames:
+                label(img, "color_enhance chua co ref_roi (anh chua chuan hoa)", (W + 10, 50), 0.5, (0, 200, 255))
             status = "  ".join(f"{k} {node.fps(k):4.1f}fps" for k, _ in PANELS)
             status += f"   mat van {board * 1000:.0f} mm" if np.isfinite(board) else ""
             status += "   [DUNG HINH]" if paused else ""

@@ -77,8 +77,13 @@ def main(args=None):
     print(f"đã thu vào {shrink:.0%} mỗi cạnh: [{roi[0]},{roi[1]},{roi[2]},{roi[3]}]")
     ih, iw = img.shape[:2]
     print(f'dùng: -p ref_roi:="[{roi[0]},{roi[1]},{roi[2]},{roi[3]}]"   (ảnh {iw}x{ih})')
-    print(f"ghi vào config/color_enhance.yaml:  ref_roi: [{roi[0]}, {roi[1]}, {roi[2]}, {roi[3]}]   "
-          f"ref_roi_size: [{iw}, {ih}]")
+    print("nếu đây là MẢNG GIẤY tham chiếu:")
+    print(f'  thử ngay:  ros2 param set /color_enhance ref_roi_size "[{iw},{ih}]" && '
+          f'ros2 param set /color_enhance ref_roi "[{roi[0]},{roi[1]},{roi[2]},{roi[3]}]"')
+    prof = "hd" if (iw, ih) == (1280, 720) else "vga" if (iw, ih) == (640, 480) else "<profile>"
+    print(f"  lưu lâu dài vào config/color_enhance_{prof}.yaml:  ref_roi: [{roi[0]}, {roi[1]}, {roi[2]}, {roi[3]}]"
+          f"   ref_roi_size: [{iw}, {ih}]")
+    print("nếu đây là VÙNG VÁN TRỐNG: dùng số ở dòng 'đã thu vào' cho -p roi:=... của image_quality")
     return 0
 
 

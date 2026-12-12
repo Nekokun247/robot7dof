@@ -42,9 +42,21 @@ class ColorEnhance(Node):
             self.get_logger().error("mode reference cần ref_roi (chạy pick_roi để lấy); tạm để nguyên ảnh")
         self.n = 0
         self.size_ok = None
+        self.add_post_set_parameters_callback(self._after_set)   # đổi ref_roi... lúc chạy là có hiệu lực ngay
         self.pub = self.create_publisher(Image, self.get_parameter("output").value, qos_profile_sensor_data)
         latest = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.create_subscription(Image, self.get_parameter("input").value, self.on_img, latest)
+
+    def _after_set(self, params):
+        names = {p.name for p in params}
+        if names & {"ref_roi", "ref_target", "ref_roi_size"}:
+            rroi = self._roi("ref_roi")
+            self.ref = ReferenceNormalizer(rroi, float(self.get_parameter("ref_target").value)) if rroi else None
+            self.size_ok = None
+            self.get_logger().info(f"reference: ref_roi = {rroi}, ref_roi_size = "
+                                   f"{list(self.get_parameter('ref_roi_size').value)}")
+        if names & {"measure_roi"}:
+            self.auto.roi = self._roi("measure_roi")
 
     def _roi(self, name):
         v = [int(x) for x in self.get_parameter(name).value]
@@ -56,7 +68,7 @@ class ColorEnhance(Node):
         if not ok:
             self.get_logger().error(
                 f"ref_roi chọn trên ảnh {rs[0]}x{rs[1]} nhưng ảnh đang là {w}x{h} (khác tầm nhìn, không quy đổi được): "
-                "chạy pick_roi chọn lại mảng giấy rồi sửa ref_roi, ref_roi_size trong config/color_enhance.yaml. "
+                "chạy pick_roi chọn lại mảng giấy rồi sửa ref_roi, ref_roi_size trong config/color_enhance_<profile>.yaml. "
                 "Tạm để nguyên ảnh.")
         return ok
 
