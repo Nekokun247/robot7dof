@@ -29,11 +29,14 @@ Trình tự (top: tool chĩa thẳng xuống; side: tool nằm ngang chĩa vào 
 from __future__ import annotations
 
 import argparse
+import builtins
+import itertools
 import math
 import os
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import rclpy
@@ -48,6 +51,7 @@ from robot7dof_bridge.scene import SceneClient, default_scene_file, load_yaml, o
 
 FRAME = "world"
 FINGER = "right_joint"
+FINGER_MIMIC = "left_joint"                # mimic của right_joint (hệ số 1)
 DEF_PICK = dict(approach=80, grasp_depth=25, lift=80, squeeze=4, open=25, speed=0.3, speed_slow=0.1, max_tilt=30,
                 min_lift=30)
 FINGER_MIN_MM, FINGER_MAX_MM = 5.0, 30.0   # mỗi ngón: đóng hết 5 mm (khe 10), mở hết 30 mm (khe 60)
@@ -57,6 +61,7 @@ LINE_NAME = {"own": "IK vi phân tự viết", "cbf": "CBF-QP", "paper": "luật
 RELEASE_MM = 4.0                        # nhả vật: mỗi ngón lùi ra cách mặt vật ngần này (không mở hết)
 PLACE_ALIGN_MM = 60.0                   # vật cản có mép cách chỗ thả dưới mức này -> thử hướng tay thẳng hàng cạnh nó
 EVAL_FIRST = 5                          # chấm điểm ít nhất ngần này hướng tiếp cận đầu tiên rồi mới chọn
+RANK_TOP = 2                            # mỗi hướng: chỉ nắn (null-space) 2 nghiệm IK có điểm thô tốt nhất
 DEFER_TIME_S = 15.0                     # s: thời gian tối đa tìm hướng tiếp cận "tốt" trước khi chấp nhận hướng sát giới hạn
 PLACE_CLEARANCE_MM = 2.0                # đáy vật cách mặt bàn khi thả
 # Robot thật dừng lệch quỹ đạo tới goal_tol của bridge (1.0°, J7 2.5°: servo, telemetry nhiễu ±1°).
@@ -65,6 +70,86 @@ REUSE_TOL = np.radians([1.5] * 6 + [3.0])
 # Khi gắn vật vào tay, đặt vật trong mô hình cao hơn mặt đỡ chút ít: vật nằm sát mặt bàn/ván (khoảng cách = 0),
 # sai số làm tròn hoặc nhiễu góc khớp của robot thật đủ làm nó "lún" vào base_link/table -> va chạm ngay điểm đầu.
 ATTACH_GAP_MM = 1.0
+
+
+# Lập trước (pipeline): luồng nền ghi các dòng in ra vào bộ đệm riêng, in ra đúng lúc bước tương ứng bắt đầu
+_TL = threading.local()
+
+
+def print(*a, **k):                                                    # noqa: A001
+    buf = getattr(_TL, "buf", None)
+    if buf is not None and k.get("file") is None:
+        buf.append(k.get("sep", " ").join(str(x) for x in a))
+        return
+    builtins.print(*a, **k)
+
+
+# lệch giữa tư thế thật và tư thế giả định lúc lập trước mà vẫn dùng kết quả lập trước (chỉ ảnh hưởng điểm "đổi dáng")
+PREFETCH_TOL = np.radians([2.0] * 6 + [4.0])
+
+
+class Prefetch:
+    """Tính trước phương án tới điểm chờ của bước kế tiếp trong luồng nền, trong lúc robot đang làm bước hiện tại.
+    q, joints: trạng thái robot giả định lúc bước kế tiếp bắt đầu (điểm cuối của bước hiện tại, độ mở ngón kẹp).
+    Chỉ chạy tới phương án ĐẦU TIÊN (phần tốn thời gian: IK, chấm điểm, lập đường thẳng); phần còn lại của bộ sinh
+    tiếp tục ở luồng chính nếu phương án đầu không dùng được. Kết quả bị bỏ (tính lại từ đầu) khi cảnh đổi hoặc tư thế
+    thật lệch giả định quá PREFETCH_TOL."""
+
+    def __init__(self, pp, cands, what, after_mm, q, joints=None):
+        self.pp = pp
+        self.cnt = SimpleNamespace(tried=0, n_ik=0, plan_fail=0, last_err=None)
+        self.gen = pp.access_options(cands, what, after_mm, self.cnt)
+        self.q = np.asarray(q, float)
+        self.joints = dict(joints or {})
+        self.first, self.err, self.buf, self.version = None, None, [], None
+        self.t0, self.t_used = time.time(), 0.0
+        self.done = threading.Event()
+        self.mp = pp.mp
+        threading.Thread(target=self._run, daemon=True, name="prefetch").start()
+
+    def _run(self):
+        _TL.buf = self.buf
+        try:
+            with self.mp.assume(self.q, self.joints):
+                if self.mp.geom_mode == "inproc":
+                    self.mp.mirror.refresh()
+                    self.version = self.mp.mirror.geom.version
+                self.first = next(self.gen, None)
+                if self.first is not None:         # lập luôn đoạn đi xa tới điểm chờ của phương án đầu
+                    self.pp.prepare_global(self.first[6])
+        except BaseException as e:                                     # noqa: BLE001
+            self.err = e
+        finally:
+            _TL.buf = None
+            self.t_used = time.time() - self.t0
+            self.done.set()
+
+    def take(self, pp):
+        """(bộ sinh, phương án đầu, bộ đếm) nếu dùng được, ngược lại None (in lý do)."""
+        t_w = time.time()
+        self.done.wait()
+        waited = time.time() - t_w
+        for line in self.buf:
+            builtins.print(line)
+        why = ""
+        if self.err is not None:
+            why = f"lỗi khi lập trước ({type(self.err).__name__}: {self.err})"
+        elif self.first is None:
+            why = "lập trước không ra phương án"
+        else:
+            if self.mp.geom_mode == "inproc":
+                self.mp.mirror.refresh()
+                if self.mp.mirror.geom.version != self.version:
+                    why = "Planning Scene đã đổi trong lúc lập trước"
+            dq = np.abs(self.mp.arm_q() - self.q)
+            if not why and np.any(dq > PREFETCH_TOL):
+                why = f"tư thế thật lệch tư thế giả định {np.degrees(dq.max()):.1f}°"
+        if why:
+            builtins.print(f"  (bỏ kết quả lập trước: {why}; lập lại)")
+            return None
+        builtins.print(f"  (dùng kết quả lập trong lúc robot chạy bước trước: tính {self.t_used:.1f} s, "
+                       f"phải chờ thêm {waited:.1f} s)")
+        return self.gen, self.first, self.cnt
 
 
 class Fail(Exception):
@@ -84,6 +169,8 @@ class PickPlace:
         self.t_start = time.time()
         self.after_ok_mm = None
         self.max_plan_fail = 3
+        self.home_thread = None
+        self.use_prefetch = True              # lập trước bước kế tiếp trong lúc robot chạy (--no-prefetch để tắt)
         self.line = "own"                     # đi thẳng: own | cbf | paper (tự lập, xem move_pose.line_own) | moveit
         # bỏ qua trong kiểm tra va chạm / khoảng cách của đường tự lập (scene_tools, cú pháp "id" hoặc "a:b"):
         #   lúc tiếp cận: cả vật sắp gắp (ngón kẹp cách vật vài mm là bình thường);
@@ -130,11 +217,39 @@ class PickPlace:
     def glob_name(self):
         return {"ompl": "OMPL", "cbf": "CBF-QP một mình (không OMPL)", "ompl+cbf": "OMPL + bộ lọc CBF-QP"}[self.glob]
 
+    def global_excl(self):
+        return tuple(x for x in self.excl if ":" in x)
+
+    def prepare_global(self, q):
+        """Lập trước đoạn đi xa tới q (gọi trong luồng lập trước, dưới mp.assume): go_global_cbf dùng lại nếu khớp."""
+        if self.glob in ("cbf", "ompl+cbf"):
+            self.mp.prepare_joints_cbf(q, self.p["speed"], self.glob, exclude=self.global_excl())
+
+    def prefetch_home(self, q_end):
+        """Luồng nền: lập trước đoạn về home, xuất phát từ q_end (điểm cuối của đoạn robot đang chạy)."""
+        if not self.use_prefetch or self.line == "moveit" or self.glob not in ("cbf", "ompl+cbf"):
+            return
+
+        def run():
+            _TL.buf = []                         # không in gì từ luồng nền (go_joints_cbf in lại khi dùng)
+            try:
+                with self.mp.assume(q_end):
+                    self.prepare_global(np.zeros(len(ARM_JOINTS)))
+            except Exception:                    # noqa: BLE001 - lập trước hỏng thì lúc về home tự lập lại
+                pass
+            finally:
+                _TL.buf = None
+        th = threading.Thread(target=run, daemon=True, name="prefetch_home")
+        th.start()
+        self.home_thread = th
+
     def go_global_cbf(self, q, speed):
         """Đoạn di chuyển xa bằng CBF-QP: một mình (--global cbf) hoặc lọc đường OMPL (--global ompl+cbf).
         Vật cần gắp / vật vừa thả là vật cản bình thường; chỉ bỏ cặp vật đang cầm–base_link như các đoạn thẳng."""
-        excl = tuple(x for x in self.excl if ":" in x)
-        code, st = self.mp.go_joints_cbf(q, speed, self.glob, exclude=excl)
+        if getattr(self, "home_thread", None) is not None:      # đợi luồng lập trước về home (nếu còn chạy)
+            self.home_thread.join()
+            self.home_thread = None
+        code, st = self.mp.go_joints_cbf(q, speed, self.glob, exclude=self.global_excl())
         st["code"] = code
         self.glob_stats.append(st)
         if code == MoveItErrorCodes.SUCCESS:
@@ -202,7 +317,8 @@ class PickPlace:
             sols = solve(c, n)
             if not sols:
                 return None
-            ranked = self.mp.rank_solutions(sols[:max(n_rank, 6) if n else n_rank], exclude=self.excl, with_score=True)
+            ranked = self.mp.rank_solutions(sols[:max(n_rank, 6) if n else n_rank], exclude=self.excl, with_score=True,
+                                            top=RANK_TOP)
             _, tier, pen, info = ranked[0]
             if self.grasp_axes is not None:                     # chỉ lúc gắp: hướng kẹp so với mặt vật
                 info = dict(info, grasp_deg=kin.grasp_misalignment_deg(c[1], self.grasp_axes))
@@ -252,26 +368,21 @@ class PickPlace:
         for s in sorted(deferred, key=lambda s: s[:2]):
             yield s[2], s[3]
 
-    def access(self, cands, speed, what, after_mm=None):
-        """cands: danh sách (nhãn, R, p_chờ_mm, p_đích_mm, dữ_liệu). Tới điểm chờ bằng một tư thế mà từ đó
-        ĐI THẲNG tới điểm đích không va chạm. Robot 7 bậc có nhiều tư thế cho cùng một vị trí tool: giải IK
-        tại điểm đích (có tránh va chạm), suy ra tư thế điểm chờ cùng nhánh, kiểm tra trước cả đoạn thẳng."""
-        tried, plan_fail, last_err, n_ik = 0, 0, None, 0
-        weak = []                         # own: đường tiến vào/nhấc có khớp sát giới hạn (< 8°) -> thử sau cùng
-
-        def go(opt):
-            nonlocal plan_fail, last_err
-            n, label, Rc, p_up_mm, p_dn_mm, data, q_up, path, r_up, goal, a_ok, lift = opt
-            self.approach_path, self.approach_info, self.approach_goal, self.after_ok_mm = path, r_up, goal, a_ok
-            self.lift_path, self.lift_info = lift
-            print(f"  chọn tư thế thứ {n} ({label}): đi thẳng tới {what} hợp lệ 100 %")
-            code = self.go_retry(q_up, speed)
-            if code == MoveItErrorCodes.SUCCESS:
-                return Rc, np.asarray(p_up_mm, float), np.asarray(p_dn_mm, float), data
-            last_err = ERR.get(code, code)
-            plan_fail += 1
-            print(f"  -> {self.glob_name()} không đưa được tay tới tư thế này ({last_err}), thử tư thế kế tiếp")
+    def prefetch(self, cands, what, after_mm, q, finger_mm):
+        """Bắt đầu lập trước phương án tới điểm chờ (Prefetch) với tay ở q và mỗi ngón mở finger_mm.
+        Tắt bằng --no-prefetch; MoveIt thuần (--line moveit) không lập trước."""
+        if not self.use_prefetch or self.line == "moveit":
             return None
+        v = max(FINGER_MIN_MM, min(finger_mm, FINGER_MAX_MM)) / 1000.0
+        names = set(self.mp.joint_values())
+        joints = {n: v for n in (FINGER, FINGER_MIMIC) if n in names}
+        return Prefetch(self, cands, what, after_mm, q, joints)
+
+    def access_options(self, cands, what, after_mm, cnt):
+        """Sinh các phương án tới điểm chờ (opt) theo đúng thứ tự access() sẽ thử (Thuật toán 3). CHỈ tính: không chạy
+        robot, không đổi thuộc tính của self -> chạy được ở luồng lập trước trong lúc robot đang làm bước trước.
+        cnt: bộ đếm dùng chung với access() (tried, n_ik, plan_fail)."""
+        weak = []                         # own: đường tiến vào/nhấc có khớp sát giới hạn (< 8°) -> thử sau cùng
 
         # cbf: nghiệm mà ngay TẠI ĐIỂM ĐÍCH đã cách vật cản < d_s thì đoạn thẳng chắc chắn < d_s (hoặc bị ràng buộc an
         # toàn chặn) -> hoãn, chỉ lập đường cho chúng khi mọi nghiệm khác đã hỏng. Lập một đường CBF-QP tốn 3–5 s
@@ -288,8 +399,8 @@ class PickPlace:
 
         for c_, sols in cand_iter():
             label, Rc, p_up_mm, p_dn_mm, data = c_
-            n_ik += bool(len(sols)) and not final[0]
-            if plan_fail >= self.max_plan_fail:
+            cnt.n_ik += bool(len(sols)) and not final[0]
+            if cnt.plan_fail >= self.max_plan_fail:
                 break
             up = np.asarray(p_up_mm, float) / 1000.0
             dn = np.asarray(p_dn_mm, float) / 1000.0
@@ -315,29 +426,28 @@ class PickPlace:
                     if d_goal < self.mp.cbf_params.d_safe:
                         deferred_here.append(q_dn)
                         continue
-                self.after_ok_mm = None
-                self.approach_path, self.approach_goal = None, None
+                after_ok, approach_path, approach_info, approach_goal = None, None, None, None
                 lift = (None, None)
                 if self.line != "moveit":
                     # IK vi phân: đi NGƯỢC từ điểm đích ra điểm chờ -> điểm chờ chắc chắn cùng nhánh tư thế,
                     # đoạn tiến vào chính là đường này đảo chiều (đã kiểm tra va chạm từng điểm)
                     r_up = self.mp.line_own(FRAME, up, Rc, start_q=q_dn, exclude=self.excl)
-                    tried += 1
+                    cnt.tried += 1
                     if not r_up.ok:
-                        print(f"  tư thế thứ {tried} ({label}): đi thẳng tới {what} chỉ được "
+                        print(f"  tư thế thứ {cnt.tried} ({label}): đi thẳng tới {what} chỉ được "
                               f"{r_up.fraction * 100:.0f} % ({r_up.reason})")
                         continue
                     ok_r, why_r = self.mp.robust_valid(q_dn, ignore=self.excl)
                     q_up = r_up.qs[-1]
-                    self.approach_path = list(reversed(r_up.qs))
-                    self.approach_info = r_up
-                    self.approach_goal = (dn, Rc)
+                    approach_path = list(reversed(r_up.qs))
+                    approach_info = r_up
+                    approach_goal = (dn, Rc)
                     f_dn = 1.0
                 else:
                     q_up = self.mp.solve_ik(FRAME, up, Rc, tries=3, seed=q_dn, perturb=0.1)
                     if q_up is None:
                         continue
-                    tried += 1
+                    cnt.tried += 1
                     f_dn = self.mp.cartesian_fraction(FRAME, dn, Rc, q_up)
                 if f_dn >= 0.999 and after_mm is not None:            # kiểm tra luôn đoạn đi tiếp (nhấc vật lên)
                     a_v = np.asarray(after_mm, float)
@@ -352,25 +462,25 @@ class PickPlace:
                     a_ok = (np.linalg.norm(a_v) if f_af >= 0.999      # quãng nhấc đi thẳng được (chừa 5 mm)
                             else f_af * np.linalg.norm(a_v) - 5.0)
                     if a_ok < self.p["min_lift"]:
-                        print(f"  tư thế thứ {tried} ({label}): tới {what} được nhưng nhấc thẳng chỉ "
+                        print(f"  tư thế thứ {cnt.tried} ({label}): tới {what} được nhưng nhấc thẳng chỉ "
                               f"{max(a_ok, 0):.0f} mm (cần >= {self.p['min_lift']} mm)")
                         continue
-                    self.after_ok_mm = min(a_ok, np.linalg.norm(a_v))
+                    after_ok = min(a_ok, np.linalg.norm(a_v))
                 if f_dn >= 0.999:
-                    opt = (tried, label, Rc, p_up_mm, p_dn_mm, data, q_up, self.approach_path, self.approach_info,
-                           self.approach_goal, self.after_ok_mm, lift)
+                    opt = (cnt.tried, label, Rc, p_up_mm, p_dn_mm, data, q_up, approach_path, approach_info,
+                           approach_goal, after_ok, lift)
                     if self.line != "moveit":
                         # khoảng cách giới hạn DỌC CẢ ĐƯỜNG tiến vào (và đoạn nhấc), không chỉ tại điểm đích
                         pm = min(r_up.min_margin_deg, r_af.min_margin_deg if after_mm is not None else 180.0)
                         if not ok_r:
                             # sát mép va chạm: lệch 0.2° là chạm -> robot thật dừng lệch chút là va. Dùng sau cùng.
-                            print(f"  tư thế thứ {tried} ({label}): sát mép va chạm tại {what}, lệch 0.2° là chạm "
+                            print(f"  tư thế thứ {cnt.tried} ({label}): sát mép va chạm tại {what}, lệch 0.2° là chạm "
                                   f"({why_r}) -> để dành")
                             weak.append((pm - 1000.0, opt, why_r))
                             polish(q_dn, polished)
                             continue
                         if pm < kin.M_HARD_DEG:
-                            print(f"  tư thế thứ {tried} ({label}): đường đi thẳng đưa khớp tới sát giới hạn "
+                            print(f"  tư thế thứ {cnt.tried} ({label}): đường đi thẳng đưa khớp tới sát giới hạn "
                                   f"({pm:.0f}°) -> để dành")
                             weak.append((pm, opt, ""))
                             continue
@@ -380,7 +490,7 @@ class PickPlace:
                               if r is not None and r.min_manip > 0]          # 0 = không đo (đường rỗng)
                         mr = min(mm, default=math.inf) / kin.W_HOME
                         if mr < kin.MANIP_MIN_REL:
-                            print(f"  tư thế thứ {tried} ({label}): đường đi thẳng đi gần điểm kỳ dị "
+                            print(f"  tư thế thứ {cnt.tried} ({label}): đường đi thẳng đi gần điểm kỳ dị "
                                   f"(w = {mr * 100:.0f} % so với home) -> để dành")
                             weak.append((pm - 200.0, opt, ""))
                             continue
@@ -392,22 +502,20 @@ class PickPlace:
                                   if r is not None and r.info]
                             dm = min([d for d in dm if d is not None], default=None)
                             if dm is not None and dm < ds - 1e-4:
-                                print(f"  tư thế thứ {tried} ({label}): đoạn thẳng cách vật cản {dm * 1000:.0f} mm "
+                                print(f"  tư thế thứ {cnt.tried} ({label}): đoạn thẳng cách vật cản {dm * 1000:.0f} mm "
                                       f"< d_s {ds * 1000:.0f} mm -> để dành")
                                 weak.append((dm * 1000 - 500.0, opt, ""))
                                 polish(q_dn, polished)
                                 continue
-                    res = go(opt)
-                    if res is not None:
-                        return res
-                    if plan_fail >= self.max_plan_fail:
+                    yield opt
+                    if cnt.plan_fail >= self.max_plan_fail:
                         break
                     continue
-                print(f"  tư thế thứ {tried} ({label}): đi thẳng tới {what} chỉ được {f_dn * 100:.0f} %")
+                print(f"  tư thế thứ {cnt.tried} ({label}): đi thẳng tới {what} chỉ được {f_dn * 100:.0f} %")
             if deferred_here:
                 lazy.append((c_, deferred_here))
         for pm, opt, why in sorted(weak, key=lambda w: -w[0]):
-            if plan_fail >= self.max_plan_fail:
+            if cnt.plan_fail >= self.max_plan_fail:
                 break
             if pm < -700:
                 print(f"  CẢNH BÁO: không còn tư thế an toàn hơn; dùng tư thế sát mép va chạm ({why}). "
@@ -415,9 +523,35 @@ class PickPlace:
             elif pm < -400:
                 print(f"  CẢNH BÁO: mọi tư thế còn lại đều có đoạn thẳng cách vật cản < d_s; dùng tư thế cách xa "
                       f"nhất ({pm + 500:.0f} mm). Trên robot thật nên dời vật / vật cản xa nhau hơn")
-            res = go(opt)
-            if res is not None:
-                return res
+            yield opt
+
+    def access(self, cands, speed, what, after_mm=None, pre=None):
+        """cands: danh sách (nhãn, R, p_chờ_mm, p_đích_mm, dữ_liệu). Tới điểm chờ bằng một tư thế mà từ đó
+        ĐI THẲNG tới điểm đích không va chạm. Robot 7 bậc có nhiều tư thế cho cùng một vị trí tool: giải IK
+        tại điểm đích (có tránh va chạm), suy ra tư thế điểm chờ cùng nhánh, kiểm tra trước cả đoạn thẳng.
+        pre: Prefetch đã lập trước trong lúc robot làm bước trước (dùng nếu cảnh và tư thế đầu không đổi)."""
+        taken = pre.take(self) if pre is not None else None
+        if taken is not None:
+            gen, first, cnt = taken
+            options = itertools.chain([first] if first is not None else [], gen)
+        else:
+            cnt = SimpleNamespace(tried=0, n_ik=0, plan_fail=0, last_err=None)
+            options = self.access_options(cands, what, after_mm, cnt)
+
+        for opt in options:
+            if cnt.plan_fail >= self.max_plan_fail:
+                break
+            n, label, Rc, p_up_mm, p_dn_mm, data, q_up, path, r_up, goal, a_ok, lift = opt
+            self.approach_path, self.approach_info, self.approach_goal, self.after_ok_mm = path, r_up, goal, a_ok
+            self.lift_path, self.lift_info = lift
+            print(f"  chọn tư thế thứ {n} ({label}): đi thẳng tới {what} hợp lệ 100 %")
+            code = self.go_retry(q_up, speed)
+            if code == MoveItErrorCodes.SUCCESS:
+                return Rc, np.asarray(p_up_mm, float), np.asarray(p_dn_mm, float), data
+            cnt.last_err = ERR.get(code, code)
+            cnt.plan_fail += 1
+            print(f"  -> {self.glob_name()} không đưa được tay tới tư thế này ({cnt.last_err}), thử tư thế kế tiếp")
+        tried, plan_fail, last_err, n_ik = cnt.tried, cnt.plan_fail, cnt.last_err, cnt.n_ik
         if plan_fail:
             raise PlanFail(f"có tư thế đi thẳng tới {what} được, nhưng {self.glob_name()} không đưa được tay tới điểm chờ "
                            f"({plan_fail} tư thế, lỗi cuối: {last_err}). Xem dòng 'contact between' trong log của "
@@ -431,7 +565,7 @@ class PickPlace:
         raise Fail(f"không có tư thế nào đi thẳng tới {what} mà không va chạm (đã thử {tried}): "
                    "vật hoặc chỗ thả quá sát vật cản, hoặc ngoài tầm với")
 
-    def straight(self, v_mm, speed, min_mm=None):
+    def straight(self, v_mm, speed, min_mm=None, on_path=None):
         """Đi thẳng một đoạn v_mm = [dx, dy, dz] (mm, hệ world), giữ nguyên hướng tool.
         min_mm: chấp nhận đi một phần nếu đi thẳng được ít nhất ngần này (vd. nhấc vật: phần còn lại do OMPL).
         Trả về quãng đã đi (mm)."""
@@ -440,12 +574,12 @@ class PickPlace:
         what = f"đi thẳng {np.linalg.norm(v):.0f} mm"
         n0 = len(self.mp.rec) if self.mp.rec is not None else 0
         try:
-            return self._straight(v, p0, R0, speed, what, min_mm)
+            return self._straight(v, p0, R0, speed, what, min_mm, on_path)
         finally:
             if self.mp.rec is not None:                            # góc khớp ghi được trong đoạn đi thẳng này
                 self.line_rec.extend(self.mp.rec[n0:])
 
-    def _straight(self, v, p0, R0, speed, what, min_mm=None):
+    def _straight(self, v, p0, R0, speed, what, min_mm=None, on_path=None):
         L = float(np.linalg.norm(v))
         if self.line == "moveit":
             self.check(self.mp.go_cartesian(FRAME, p0 + v / 1000.0, R0, speed, False), what)
@@ -459,10 +593,10 @@ class PickPlace:
                       f"(J{int(np.argmax(lead)) + 1}) -> lập lại đường đi thẳng")
         if path is not None and np.all(np.abs(np.asarray(path[0]) - q_now) <= REUSE_TOL):
             # kiểm tra lại cả đường với scene hiện tại (vd. vật đã gắn vào tay sau khi đường được lập): một lần gọi
-            c = self.mp.check_states([q_now] + list(path[1:]), self.excl)
-            if c.first_invalid >= 0:
-                print(f"  đường đã lập trước va chạm ở điểm {c.first_invalid}/{len(path)} ({c.contact[c.first_invalid]})"
-                      " -> lập lại đường đi thẳng")
+            # (path_risk: lúc bắt đầu chạy, giám sát dùng lại đúng kết quả này)
+            _d, coll, why = self.mp.path_risk(np.asarray([q_now] + list(path[1:]), float), self.excl)
+            if coll:
+                print(f"  đường đã lập trước va chạm ({why}) -> lập lại đường đi thẳng")
                 path = None
         if path is not None and np.all(np.abs(np.asarray(path[0]) - q_now) <= REUSE_TOL):
             r = getattr(self, "approach_info", None)
@@ -487,6 +621,8 @@ class PickPlace:
             path = r.qs
         p_goal, R_goal = (goal if goal is not None else (p0 + v / 1000.0, R0))
         q_start = np.asarray(path[0], float)
+        if on_path is not None:                  # vd. lập trước bước sau từ điểm cuối đoạn thẳng này
+            on_path(np.asarray(path[-1], float))
         for rep in range(3):
             rinfo = getattr(r, "info", None) if path is not None else None
             code = self.mp.exec_joint_path(path, speed, monitor={"exclude": self.excl, "what": what,
@@ -523,6 +659,7 @@ class PickPlace:
         ps.position.x, ps.position.y, ps.position.z = map(float, p_rel)
         ps.orientation.x, ps.orientation.y, ps.orientation.z, ps.orientation.w = mat_to_quat(R_rel)
         self.sc.attach(obj_id, co=co, pose_in_link=ps)
+        self.mp.scene_changed()
 
     # ------------------------------------------------ cách tiếp cận vật
     def extent(self, u, size, yaw):
@@ -809,14 +946,16 @@ class PickPlace:
                   f"Với hình hộp đặt trên bàn, z tâm trong scene.yaml = mặt bàn + cao / 2 = "
                   f"{self.floor_z_mm + sz / 2:.0f} mm")
 
-        self.say(f"mở gripper ({P['open']} mm)")
-        self.gripper(P["open"])
         self.excl = (obj_id,)
         ca, sa = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
         self.grasp_axes = None if self.round else \
             [np.array([ca, sa, 0.0]), np.array([-sa, ca, 0.0]), np.array([0.0, 0.0, 1.0])]   # trụ: kẹp hướng nào cũng được
+        # lập trước tư thế gắp trong lúc gripper đang mở (giả định ngón đã mở hết P["open"])
+        pre = self.prefetch(cands, "vật", [0, 0, P["lift"]], self.mp.arm_q(), P["open"])
+        self.say(f"mở gripper ({P['open']} mm)")
+        self.gripper(P["open"])
         self.say(f"tới điểm chờ cách vật {P['approach']} mm ({self.glob_name()}, tránh vật cản)")
-        R_used, p_up, p_dn, width = self.access(cands, P["speed"], "vật", after_mm=[0, 0, P["lift"]])
+        R_used, p_up, p_dn, width = self.access(cands, P["speed"], "vật", after_mm=[0, 0, P["lift"]], pre=pre)
         self.grasp_axes = None                # chỗ thả: không có thành phần kẹp
         self.say("tiến thẳng vào vật")
         for att in range(3):
@@ -839,9 +978,15 @@ class PickPlace:
         close_mm = max(FINGER_MIN_MM, width / 2 - P["squeeze"])
         if width / 2 - P["squeeze"] < FINGER_MIN_MM:
             print(f"  cảnh báo: vật rộng {width:.0f} mm gần mức đóng hết của gripper (khe 10 mm): lực kẹp nhỏ")
+        lift = self.after_ok_mm if self.after_ok_mm is not None else P["lift"]
+        px, py, pyaw = place_xy_yaw
+        pc, pdesc = self.place_candidates(R_used, p_dn - c, c, size, yaw, (px, py, pyaw), place_rpy)
+        # lập trước tư thế thả trong lúc đóng gripper + nhấc vật: trạng thái đầu = điểm cuối đường nhấc đã lập
+        pre = None
+        if self.lift_path is not None and lift >= P["lift"] - 1:
+            pre = self.prefetch(pc, "chỗ thả", None, self.lift_path[-1], close_mm)
         self.say(f"đóng gripper ({close_mm:.1f} mm, vật rộng {width:.0f} mm theo hướng kẹp)")
         self.gripper(close_mm)
-        lift = self.after_ok_mm if self.after_ok_mm is not None else P["lift"]
         self.say(f"nhấc thẳng {lift:.0f} mm" + ("" if lift >= P["lift"] - 1 else
                                                  " (tư thế này chỉ đi thẳng được tới đó, phần còn lại do OMPL)"))
         # dùng lại đường nhấc đã lập lúc chọn tư thế (kiểm tra lại với vật đang cầm trong _straight); nếu không dùng
@@ -850,11 +995,9 @@ class PickPlace:
             self.approach_path, self.approach_info, self.approach_goal = self.lift_path, self.lift_info, None
         self.straight([0, 0, lift], P["speed_slow"], min_mm=P["min_lift"])
 
-        px, py, pyaw = place_xy_yaw
-        pc, pdesc = self.place_candidates(R_used, p_dn - c, c, size, yaw, (px, py, pyaw), place_rpy)
         self.say(f"mang vật tới phía trên chỗ thả ({px:.0f}, {py:.0f}) mm, {pdesc} ({self.glob_name()}, tránh vật cản cùng vật)")
         try:
-            R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả")
+            R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", pre=pre)
         except PlanFail as e:
             extra = P.get("lift_extra", 60)
             print(f"  {e}\n  -> nhấc thêm {extra} mm (vật xa bàn hơn khi di chuyển) rồi thử lại")
@@ -880,12 +1023,13 @@ class PickPlace:
         self.gripper(rel)
         self.say(f"tháo '{obj_id}' khỏi tay (vật ở lại chỗ thả)")
         self.sc.detach(obj_id)
+        self.mp.scene_changed()
         self.excl = (obj_id,)
         # rút ra = đi ngược đúng đường vừa hạ xuống (thẳng đứng): đường này vừa đi qua không va chạm. Rút dọc trục
         # tool khi tay nghiêng quanh trục đóng ngón sẽ đẩy ngón kẹp ngang vào vật -> chỉ dùng làm phương án dự phòng.
         self.say(f"rút thẳng lên {P['approach']} mm")
         try:
-            self.straight([0, 0, P["approach"]], P["speed_slow"], min_mm=P["min_lift"])
+            self.straight([0, 0, P["approach"]], P["speed_slow"], min_mm=P["min_lift"], on_path=self.prefetch_home)
         except Fail as e:
             if abs(R_pl[2, 2]) >= 0.9:
                 raise
@@ -932,6 +1076,8 @@ def main():
     ap.add_argument("--place-rpy", type=float, nargs="+", metavar="roll pitch [yaw]",
                     help="hướng gripper cố định khi thả (độ, hệ world); bỏ yaw = tự chọn. Mặc định: giữ độ nghiêng "
                          "như lúc gắp. Ví dụ: --place-rpy -180 0")
+    ap.add_argument("--no-prefetch", action="store_true",
+                    help="không lập trước bước kế tiếp trong lúc robot đang chạy (chạy tuần tự như trước 12/12/2026)")
     a = ap.parse_args(rclpy.utilities.remove_ros_args(sys.argv)[1:])
 
     if a.scene:
@@ -988,6 +1134,7 @@ def main():
         if place_rpy is not None and len(place_rpy) < 2:
             raise Fail("--place-rpy cần ít nhất roll và pitch")
         pp = PickPlace(mp, sc, cfg, a.step)
+        pp.use_prefetch = not a.no_prefetch and not a.step     # --step: chạy từng bước, không lập trước
         pp.line = a.line
         pp.glob = a.glob
         mp.line_method = a.line if a.line != "moveit" else "own"

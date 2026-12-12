@@ -20,6 +20,8 @@
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
+  <!-- khoảng cách / va chạm trong tiến trình (geom.py): sudo apt install ros-jazzy-coal, hoặc pip install coal -->
+  <exec_depend>coal</exec_depend>
   <exec_depend>python3-serial</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>moveit_configs_utils</exec_depend>

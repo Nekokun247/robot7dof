@@ -29,6 +29,7 @@ Cách làm (không phải --cartesian):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import math
 import os
@@ -58,7 +59,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 from trajectory_msgs.msg import JointTrajectoryPoint
 
-from robot7dof_bridge import cbf_qp, kin
+from robot7dof_bridge import cbf_qp, geom, kin
 from robot7dof_bridge.trajectory import DEFAULT_VMAX
 
 GROUP = "arm"
@@ -72,6 +73,11 @@ AMAX = np.full(7, 1.0)                   # rad/s²: giới hạn gia tốc (join
 # J1–J6 cũ tới ~200 ms). Chờ tới khi góc đọc về khớp đích (trong mức này) rồi mới làm bước tiếp theo.
 REACH_TOL = np.radians([1.5] * 6 + [3.0])
 REACH_TIMEOUT_S = 3.0
+# đứng yên bao lâu thì coi là đã tới (J7 servo còn tự chỉnh sau khi tới). 0.4 s tới 12/12/2026; telemetry 20 ms nên
+# 0.2 s = 10 mẫu liên tiếp không đổi > 0.1°. Đặt ROBOT7DOF_REACH_QUIET=0.4 nếu robot thật còn rung sau khi dừng.
+# đoạn đi xa lập trước được dùng nếu tư thế đầu thật lệch tư thế giả định không quá mức này
+PREP_TOL = np.radians([0.5] * 6 + [1.0])
+REACH_QUIET_S = float(os.environ.get("ROBOT7DOF_REACH_QUIET", "0.2"))
 
 
 # ---------------------------------------------------------------- quay
@@ -167,6 +173,7 @@ class MovePose(Node):
     def __init__(self):
         super().__init__("move_pose")
         self.rec = None
+        self._tl = threading.local()           # trạng thái giả định theo luồng (assume)
         self.tf = Buffer()
         self.tfl = TransformListener(self.tf, self)
         self.js = None
@@ -188,6 +195,15 @@ class MovePose(Node):
         # robot7dof_scene_tools (C++): FCL của MoveIt trên mesh thật của Planning Scene
         self.dist_cli = self.create_client(ComputeDistances, "/scene_tools/compute_distances")
         self.chk_cli = self.create_client(CheckStates, "/scene_tools/check_states")
+        # khoảng cách / va chạm: "inproc" = tính ngay trong tiến trình (geom.py, coal) — mặc định;
+        # "service" = gọi dịch vụ scene_tools như trước (đặt biến môi trường ROBOT7DOF_GEOM=service)
+        self.geom_mode = os.environ.get("ROBOT7DOF_GEOM", "inproc")
+        if self.geom_mode == "inproc" and not geom.HAVE_COAL:
+            print("  (chưa cài thư viện coal: pip install coal -> dùng dịch vụ scene_tools, chậm hơn)")
+            self.geom_mode = "service"
+        self._mirror = None
+        self._risk_cache = {}
+        self._prepared = None                  # đoạn đi xa lập trước (prepare_joints_cbf)                  # path_risk: (đường, exclude, phiên bản cảnh) -> kết quả
         self.null_w = kin.NullWeights(manip=kin.MANIP_GAIN)   # trọng số null-space của IK vi phân (gồm tránh kỳ dị)
         # luật lập đoạn đi thẳng: own = IK vi phân + null-space (giai đoạn 4); cbf = CBF-QP (giai đoạn 5, đề xuất);
         # paper = tầng cao bài báo ICMT2025 mở rộng 7 bậc (đối chứng)
@@ -242,7 +258,36 @@ class MovePose(Node):
         st = RobotState()
         st.joint_state = copy.deepcopy(self.js)
         st.is_diff = True                      # giữ vật đang cầm (attached object) của scene hiện tại
+        over = self._assumed()
+        if over:                               # luồng lập trước: dùng trạng thái giả định thay cho trạng thái đọc về
+            st.joint_state.position = [float(over.get(n, v)) for n, v in zip(st.joint_state.name,
+                                                                              st.joint_state.position)]
         return st
+
+    # ------------------------------------------------ lập trước (pipeline): trạng thái giả định theo từng luồng
+    def _assumed(self):
+        return getattr(self._tl, "joints", None)
+
+    @contextlib.contextmanager
+    def assume(self, q=None, joints=None):
+        """Trong khối này (CHỈ luồng hiện tại), arm_q() / current_state() / khoảng cách trả về trạng thái giả định:
+        q = 7 góc tay, joints = {tên khớp khác: giá trị} (vd. ngón kẹp). Dùng để lập kế hoạch bước sau trong lúc robot
+        đang chạy bước trước (lấy điểm cuối của bước trước làm trạng thái đầu)."""
+        old = self._assumed()
+        d = dict(old or {})
+        if q is not None:
+            d.update({n: float(v) for n, v in zip(ARM_JOINTS, q)})
+        d.update({n: float(v) for n, v in (joints or {}).items()})
+        self._tl.joints = d
+        try:
+            yield
+        finally:
+            self._tl.joints = old
+
+    def joint_values(self):
+        """{tên khớp: giá trị} hiện tại (hoặc giả định của luồng này)."""
+        js = self.current_state().joint_state
+        return dict(zip(js.name, js.position))
 
     def with_arm(self, q):
         """RobotState hiện tại (gồm vật đang cầm) với 7 khớp tay thay bằng q."""
@@ -288,12 +333,20 @@ class MovePose(Node):
             return [qk for _, qk in sols]
         return sols[0][1] if sols else None
 
-    def rank_solutions(self, sols, exclude=(), steps=60, with_score=False):
+    def rank_solutions(self, sols, exclude=(), steps=60, with_score=False, top=None):
         """Nắn từng nghiệm bằng chuyển động tự thân (giữ dáng gần tư thế hiện tại) rồi xếp hạng theo
-        kin.solution_score: (bậc, điểm phạt = thiếu khoảng cách giới hạn + đổi dáng + thiếu khoảng cách tự va chạm)."""
+        kin.solution_score: (bậc, điểm phạt = thiếu khoảng cách giới hạn + đổi dáng + thiếu khoảng cách tự va chạm).
+        top: chấm điểm thô mọi nghiệm trước (một truy vấn khoảng cách mỗi nghiệm), chỉ nắn `top` nghiệm tốt nhất
+        (nắn tốn ~60 truy vấn mỗi nghiệm và chỉ làm điểm tốt lên, hiếm khi đảo thứ hạng giữa các nhánh khác nhau)."""
         q0 = self.arm_q()
         fn = self.dist_fn(exclude)
         cand = []
+        if top is not None and len(sols) > top:
+            raw = sorted(((*kin.solution_score(q, q0, fn(q))[:2], i) for i, q in enumerate(sols)))
+            keep = {i for _, _, i in raw[:top]}
+            for t_, p_, i in raw[top:]:
+                cand.append((t_, p_, np.asarray(sols[i], float), kin.solution_score(sols[i], q0, fn(sols[i]))[2]))
+            sols = [sols[i] for i in sorted(keep)]
         for q in sols:
             q1 = self.refine_q(q, exclude, steps=steps, dist_fn=fn, q_ref=q0)
             tier, pen, info = kin.solution_score(q1, q0, fn(q1))
@@ -343,11 +396,23 @@ class MovePose(Node):
         return T
 
     # ------------------------------------------------ khoảng cách & va chạm: dịch vụ C++ robot7dof_scene_tools
+    @property
+    def mirror(self):
+        """Bản sao Planning Scene trong tiến trình (geom.SceneMirror), tạo lần đầu khi cần."""
+        if self._mirror is None:
+            self._mirror = geom.SceneMirror(self, ARM_JOINTS)
+        return self._mirror
+
+    def scene_changed(self):
+        """Báo cảnh vừa đổi do chính tiến trình này (thêm / gắn / tháo vật): lần tính sau đọc lại cảnh."""
+        if self._mirror is not None:
+            self._mirror.invalidate()
+
     def dist_fn(self, exclude=(), max_distance=None):
-        """Hàm q -> [kin.Proximity] (hệ base_link) cho IK vi phân. Mỗi lần gọi là một truy vấn FCL trên mesh thật:
-        cặp khâu–vật cản (kể cả gripper, vật đang cầm) và cặp khâu–khâu (self_pairs của scene_tools) gần hơn
-        max_distance (mặc định: vùng ảnh hưởng của null-space). exclude: id vật bỏ qua (vd. vật sắp gắp)."""
-        self.need(self.dist_cli, "/scene_tools/compute_distances (chạy robot.launch.py có scene_tools)")
+        """Hàm q -> [kin.Proximity] (hệ base_link) cho IK vi phân. Mỗi lần gọi là một truy vấn khoảng cách trên mesh
+        thật: cặp khâu–vật cản (kể cả gripper, vật đang cầm) và cặp khâu–khâu (self_pairs) gần hơn max_distance
+        (mặc định: vùng ảnh hưởng của null-space). exclude: id vật bỏ qua (vd. vật sắp gắp).
+        Tính trong tiến trình (geom.py) hoặc qua dịch vụ scene_tools (ROBOT7DOF_GEOM=service)."""
         dmax = kin.influence(self.null_w) if max_distance is None else max_distance
         cache = {}
 
@@ -355,6 +420,18 @@ class MovePose(Node):
             if frame not in cache:
                 cache[frame] = self.T_base(frame)
             return cache[frame]
+
+        if self.geom_mode == "inproc":
+            mir, excl = self.mirror, tuple(exclude)
+
+            def fn_in(q):
+                T = T_of(mir.geom.robot.root)
+                Rb, tb = T[:3, :3], T[:3, 3]
+                return [kin.Proximity(d, int(k), Rb @ p + tb, Rb @ n, int(ko), Rb @ po + tb, body, other)
+                        for d, body, _link, k, other, ko, p, po, n in mir.distances(q, dmax, True, excl)]
+            return fn_in
+
+        self.need(self.dist_cli, "/scene_tools/compute_distances (chạy robot.launch.py có scene_tools)")
 
         def fn(q):
             rq = ComputeDistances.Request()
@@ -378,6 +455,8 @@ class MovePose(Node):
     def check_states(self, qs, ignore=(), stop_at_first=True, compute_distance=False):
         """Kiểm tra N bộ góc trong MỘT lần gọi (FCL, mesh thật + vật đang cầm + giới hạn khớp + self_pairs).
         Trả về response CheckStates (valid[], contact[], first_invalid, min_distance[], ...)."""
+        if self.geom_mode == "inproc":
+            return self.mirror.check(qs, ignore, stop_at_first, compute_distance)
         self.need(self.chk_cli, "/scene_tools/check_states (chạy robot.launch.py có scene_tools)")
         rq = CheckStates.Request()
         rq.positions = [float(v) for q in qs for v in q]
@@ -556,6 +635,8 @@ class MovePose(Node):
 
     # ------------------------------------------------ giám sát vật cản bán tĩnh trong lúc chạy
     def _on_scene(self, msg):
+        if self._mirror is not None:
+            self._mirror.on_scene_msg(msg)
         # chỉ quan tâm thay đổi vật cản (world); tin chỉ cập nhật trạng thái khớp có world rỗng
         if msg.world.collision_objects or not msg.is_diff:
             self.scene_evt_t = time.time()
@@ -584,6 +665,14 @@ class MovePose(Node):
         qs = np.asarray(qs, float)
         if len(qs) == 0:
             return None, False, ""
+        key = None
+        if not quick and self.geom_mode == "inproc":
+            # cùng đường, cùng cảnh -> dùng lại kết quả (đường vừa kiểm khi lập được kiểm lại lúc bắt đầu chạy)
+            self.mirror.refresh()
+            key = (hash(qs.tobytes()), qs.shape, tuple(exclude), self.mirror.geom.version)
+            hit = self._risk_cache.get(key)
+            if hit is not None:
+                return hit
         if quick:                                   # giám sát: kiểm va chạm trước (nhanh, dừng ở điểm đầu tiên)
             c = self.check_states(list(qs), exclude, stop_at_first=True, compute_distance=False)
             if c.first_invalid >= 0:
@@ -596,6 +685,10 @@ class MovePose(Node):
         k = int(np.argmin(d))
         d_min = None if not np.isfinite(d[k]) else float(max(d[k], 0.0))
         pair = r.contact[r.first_invalid] if coll and r.first_invalid >= 0 else (r.min_pair[k] if len(r.min_pair) else "")
+        if key is not None:
+            if len(self._risk_cache) > 16:
+                self._risk_cache.clear()
+            self._risk_cache[key] = (d_min, coll, pair)
         return d_min, coll, pair
 
     def execute(self, goal, duration, monitor=None):
@@ -697,10 +790,11 @@ class MovePose(Node):
                 self.wait_reached([end[j] for j in ARM_JOINTS])
         return code
 
-    def wait_reached(self, q_goal, tol=REACH_TOL, timeout=REACH_TIMEOUT_S, quiet=0.4, still_deg=0.1):
+    def wait_reached(self, q_goal, tol=REACH_TOL, timeout=REACH_TIMEOUT_S, quiet=None, still_deg=0.1):
         """Chờ /joint_states báo robot đã ở q_goal (sai lệch <= tol từng khớp) VÀ đứng yên `quiet` giây
         (J7 còn tự hiệu chỉnh vài lần sau khi tới nơi; MoveIt chỉ cho điểm đầu lệch 0.01 rad).
         Trả về sai lệch lớn nhất (rad)."""
+        quiet = REACH_QUIET_S if quiet is None else quiet
         q_goal = None if q_goal is None else np.asarray(q_goal, float)     # None: chỉ chờ đứng yên
         t_end = time.time() + timeout
         q_prev, t_still = self.arm_q(), time.time()
@@ -831,32 +925,26 @@ class MovePose(Node):
         while k + 1 < n_try:
             k += 1
             q0 = self.arm_q()
-            if mode == "cbf":
-                ref = np.array([q0, q])
+            prep = self._take_prepared(q, mode, exclude, q0) if k == 0 else None
+            if prep is not None:
+                # đoạn này đã được lập trước trong lúc robot chạy bước trước (từ tư thế giả định rất gần q0)
+                r, ref = prep["r"], prep["ref"]
+                for line in prep["logs"]:
+                    log(line)
+                stat.update(prep["stat"])
+                last_raw = ref if mode == "ompl+cbf" else last_raw
             else:
-                code, path = self.plan_joints(q, speed)
-                if code != MoveItErrorCodes.SUCCESS:
-                    log(f"  OMPL lần {k + 1} không lập được ({code})")
+                one = self._plan_cbf_once(q, speed, mode, prm, fn, stat, log, k)
+                if one is None:
                     continue
-                ref = np.vstack([q0, path[1:]])
-                last_raw = ref
-                dr = cbf_qp.path_clearance(ref, fn)
-                stat["raw_clear_mm"] = None if dr[2] is None else dr[2] * 1000
-                stat["raw_clear_pair"] = dr[3]
-            t0 = time.perf_counter()
-            r = cbf_qp.follow_path(ref, fn, prm)
-            stat.update({"t_filter_s": time.perf_counter() - t0, "ok": r.ok, "reason": r.reason,
-                         "progress": r.fraction, "clear_mm": None if r.min_clear is None else r.min_clear * 1000,
-                         "clear_pair": r.min_clear_pair, "dev_max_deg": r.info["dev_max_deg"],
-                         "len_ref_rad": r.info["path_len_rad"],
-                         "len_out_rad": float(np.sum(np.linalg.norm(np.diff(np.asarray(r.qs), axis=0), axis=1)))})
+                r, ref = one
+                last_raw = ref if mode == "ompl+cbf" else last_raw
             if not r.ok:
-                log(f"  CBF-QP ({mode}) dừng ở {100 * r.fraction:.0f} % đường: {r.reason}; "
-                    f"cặp sát biên: {r.info['near_at_end'] or 'không'}, còn lệch đích {r.info['err_end_deg']:.2f}°")
                 continue
-            chk = self.check_states(r.qs, exclude)
-            if not all(chk.valid):
-                log(f"  đường đã lọc va chạm tại điểm {chk.first_invalid} -> bỏ")
+            # kiểm va chạm + khoảng cách cả đường một lần; lúc bắt đầu chạy, giám sát dùng lại kết quả này
+            _d, coll, pair = self.path_risk(np.asarray(r.qs, float), exclude)
+            if coll:
+                log(f"  đường đã lọc va chạm ({pair}) -> bỏ")
                 stat["ok"] = False
                 continue
             code = self.exec_joint_path(r.qs, speed, monitor={"exclude": exclude, "what": f"đi xa ({mode})",
@@ -874,6 +962,77 @@ class MovePose(Node):
             stat["fallback"] = True
             return self.go_joints(q, speed, False), stat
         return MoveItErrorCodes.PLANNING_FAILED, stat
+
+    # ------------------------------------------------ đoạn đi xa: lập một lần / lập trước
+    def _plan_cbf_once(self, q, speed, mode, prm, fn, stat, log, k=0):
+        """Một lần lập đoạn đi xa từ arm_q() tới q: (OMPL nếu ompl+cbf) + bộ lọc CBF-QP. Trả về (r, ref) hoặc None
+        (OMPL không lập được). r.ok = False khi CBF-QP không đi hết đường (đã in lý do)."""
+        q0 = self.arm_q()
+        if mode == "cbf":
+            ref = np.array([q0, q])
+        else:
+            code, path = self.plan_joints(q, speed)
+            if code != MoveItErrorCodes.SUCCESS:
+                log(f"  OMPL lần {k + 1} không lập được ({code})")
+                return None
+            ref = np.vstack([q0, path[1:]])
+            dr = cbf_qp.path_clearance(ref, fn)
+            stat["raw_clear_mm"] = None if dr[2] is None else dr[2] * 1000
+            stat["raw_clear_pair"] = dr[3]
+        t0 = time.perf_counter()
+        r = cbf_qp.follow_path(ref, fn, prm)
+        stat.update({"t_filter_s": time.perf_counter() - t0, "ok": r.ok, "reason": r.reason,
+                     "progress": r.fraction, "clear_mm": None if r.min_clear is None else r.min_clear * 1000,
+                     "clear_pair": r.min_clear_pair, "dev_max_deg": r.info["dev_max_deg"],
+                     "len_ref_rad": r.info["path_len_rad"],
+                     "len_out_rad": float(np.sum(np.linalg.norm(np.diff(np.asarray(r.qs), axis=0), axis=1)))})
+        if not r.ok:
+            log(f"  CBF-QP ({mode}) dừng ở {100 * r.fraction:.0f} % đường: {r.reason}; "
+                f"cặp sát biên: {r.info['near_at_end'] or 'không'}, còn lệch đích {r.info['err_end_deg']:.2f}°")
+        return r, ref
+
+    def prepare_joints_cbf(self, q, speed, mode, exclude=(), params=None):
+        """Lập trước (KHÔNG chạy) đoạn đi xa tới q, xuất phát từ arm_q() của luồng gọi — thường là tư thế giả định
+        (assume) = điểm cuối của bước robot đang chạy. go_joints_cbf dùng lại ở lần lập đầu tiên nếu đích, exclude,
+        cảnh và tư thế đầu thật (lệch ≤ PREP_TOL) khớp; không thì tự lập lại như thường."""
+        if mode not in ("cbf", "ompl+cbf"):
+            return
+        prm = copy.copy(params or self.cbf_params)
+        q = np.asarray(q, float)
+        fn = self.dist_fn(exclude, max_distance=prm.d_act)
+        dg = [x.d for x in fn(q)]
+        if dg and min(dg) < prm.d_safe:            # giống go_joints_cbf: đích đã trong biên -> hạ biên đoạn này
+            prm.d0, prm.e_track = max(min(dg) - 0.002, 0.002), 0.0
+        logs, stat = [], {}
+        one = self._plan_cbf_once(q, speed, mode, prm, fn, stat, logs.append)
+        if one is None or not one[0].ok:
+            return
+        self._prepared = dict(q0=self.arm_q(), q=q, mode=mode, excl=tuple(exclude), r=one[0], ref=one[1],
+                              stat=stat, logs=logs, version=self._scene_version(), d_safe=prm.d_safe)
+
+    def _scene_version(self):
+        if self.geom_mode != "inproc":
+            return None
+        self.mirror.refresh()
+        return self.mirror.geom.version
+
+    def _take_prepared(self, q, mode, exclude, q0):
+        p, self._prepared = self._prepared, None
+        if p is None or p["mode"] != mode or p["excl"] != tuple(exclude) or not np.allclose(p["q"], q, atol=1e-9):
+            return None
+        if self.geom_mode != "inproc" or p["version"] != self._scene_version():
+            print("  (bỏ đoạn đi xa đã lập trước: Planning Scene đã đổi)")
+            return None
+        dq = np.abs(np.asarray(q0) - p["q0"])
+        if np.any(dq > PREP_TOL):
+            print(f"  (bỏ đoạn đi xa đã lập trước: tư thế đầu thật lệch {np.degrees(dq.max()):.2f}°)")
+            return None
+        r = p["r"]
+        qs = np.asarray(r.qs, float).copy()
+        qs[0] = q0                                  # nối từ vị trí thật (lệch ≤ PREP_TOL); kiểm lại cả đường sau đó
+        r.qs = qs
+        p["logs"].insert(0, "  (đoạn đi xa đã lập trong lúc robot chạy bước trước)")
+        return p
 
     def go_cartesian(self, frame, p, R, speed, plan_only):
         self.need(self.cart, "compute_cartesian_path")
