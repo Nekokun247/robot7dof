@@ -7,6 +7,9 @@ In ra: fps ảnh màu và ảnh độ sâu, độ trễ (giờ hệ thống − 
 độ sâu trung vị và dao động tại vùng giữa ảnh (hoặc tại pixel u, v).
 Chế độ step đo mặt ván, rồi đo lại khi đặt một khối cao h đã biết dưới vùng đo: hiệu hai lần đo
 phải bằng h. Cách này không phụ thuộc vị trí điểm gốc đo sâu bên trong camera.
+Ở chế độ step, sau khi đặt khối, một cửa sổ hiện ảnh màu phủ độ sâu để bạn kéo chuột chọn vùng
+mặt trên của khối (select:=true, mặc định). Cả hai lần đo đều lấy đúng vùng đã chọn. Muốn dùng lại
+vùng cũ mà không mở cửa sổ: -p roi:="[u0,v0,u1,v1]". Tắt chọn bằng chuột: -p select:=false (dùng u, v).
 """
 import math
 import sys
@@ -14,13 +17,55 @@ import threading
 import time
 
 import numpy as np
+import cv2
 
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 
-from .ros_utils import depth_msg_to_m, spin_in_thread, stamp_s, stop_spin
+from .ros_utils import depth_msg_to_m, image_to_numpy, spin_in_thread, stamp_s, stop_spin
+
+KEEP_FRAMES = 60   # số khung độ sâu giữ lại mỗi lần đo để tính theo vùng chọn sau
+TOL_MM = 3.0
+
+
+def roi_series_mm(frames, roi):
+    """Trung vị độ sâu (mm) trong vùng roi = (u0, v0, u1, v1) của từng khung; bỏ khung thủng > 50 %."""
+    u0, v0, u1, v1 = roi
+    out = []
+    for d in frames:
+        patch = d[v0:v1, u0:u1]
+        ok = patch[patch > 0]
+        if patch.size and ok.size > 0.5 * patch.size:
+            out.append(float(np.median(ok)) * 1000)
+    return np.array(out)
+
+
+def overlay(color_bgr, frames):
+    """Ảnh màu phủ bản đồ độ sâu (trung vị theo thời gian) để thấy rõ mặt trên của khối."""
+    d = np.median(np.stack(frames[-15:]), axis=0)
+    valid = d > 0
+    if not valid.any():
+        return color_bgr
+    lo, hi = np.percentile(d[valid], [2, 98])
+    g = np.clip((d - lo) / max(hi - lo, 1e-3) * 255, 0, 255).astype(np.uint8)
+    cm = cv2.applyColorMap(255 - g, cv2.COLORMAP_JET)
+    cm[~valid] = 0
+    if color_bgr is None or color_bgr.shape[:2] != d.shape:
+        return cm
+    return cv2.addWeighted(color_bgr, 0.5, cm, 0.5, 0)
+
+
+def select_roi(img):
+    win = "Keo chuot chon mat tren khoi, Enter xac nhan, c huy"
+    x, y, w, h = cv2.selectROI(win, img, showCrosshair=True)
+    cv2.destroyWindow(win)
+    cv2.waitKey(1)
+    if w < 4 or h < 4:
+        return None
+    m = max(1, int(0.15 * min(w, h)))   # bỏ viền 15 %: mép khối có điểm bay và bóng đổ
+    return (x + m, y + m, x + w - m, y + h - m)
 
 
 class Rate:
@@ -66,6 +111,10 @@ class CheckDepth(Node):
         self.declare_parameter("u", -1)
         self.declare_parameter("v", -1)
         self.declare_parameter("mode", "once")
+        self.declare_parameter("select", True)                 # step: chọn vùng bằng chuột
+        self.declare_parameter("roi", [0, 0, 0, 0])            # u0 v0 u1 v1 cố định (bỏ qua cửa sổ)
+        self.frames = []
+        self.last_color = None
         self.color = Rate()
         self.depth = Rate()
         self.roi_vals = []
@@ -83,6 +132,7 @@ class CheckDepth(Node):
         if self.active.is_set():
             with self.lock:
                 self.color.add(msg)
+                self.last_color = msg
 
     def on_depth(self, msg):
         if not self.active.is_set():
@@ -98,6 +148,9 @@ class CheckDepth(Node):
         ok = patch[patch > 0]
         with self.lock:
             self.depth.add(msg)
+            self.frames.append(d.astype(np.float32))
+            if len(self.frames) > KEEP_FRAMES:
+                self.frames.pop(0)
             valid = d > 0
             self.fill.append(float(np.count_nonzero(valid)) / d.size)
             c = valid[h // 4:3 * h // 4, w // 4:3 * w // 4]
@@ -112,7 +165,7 @@ class CheckDepth(Node):
     def run(self):
         with self.lock:
             self.color, self.depth, self.roi_vals, self.fill = Rate(), Rate(), [], []
-            self.fill_c, self.band = [], None
+            self.fill_c, self.band, self.frames = [], None, []
         self.active.set()
         time.sleep(float(self.get_parameter("seconds").value))
         self.active.clear()
@@ -135,21 +188,63 @@ class CheckDepth(Node):
             return float("nan")
 
 
+def color_image(msg):
+    try:
+        return image_to_numpy(msg) if msg is not None else None
+    except Exception:  # noqa: BLE001 - định dạng lạ thì chỉ hiện bản đồ độ sâu
+        return None
+
+
+def step(node):
+    roi = [int(v) for v in node.get_parameter("roi").value]
+    fixed = len(roi) == 4 and roi[2] > roi[0] and roi[3] > roi[1]
+    use_gui = bool(node.get_parameter("select").value) and not fixed
+    where = "vùng sẽ đặt khối" if (use_gui or fixed) else "vùng quanh điểm (u, v)"
+    input(f"Bước 1: để trống {where} (thấy mặt ván), Enter để đo ...")
+    a_run = node.run()
+    with node.lock:
+        fa = list(node.frames)
+    input("\nBước 2: đặt khối cao h đã biết, mặt trên phẳng, vào vùng đo, Enter để đo ...")
+    b_run = node.run()
+    with node.lock:
+        fb, cmsg = list(node.frames), node.last_color
+    if use_gui and fb:
+        try:
+            r = select_roi(overlay(color_image(cmsg), fb))
+        except cv2.error as e:
+            print(f"không mở được cửa sổ chọn vùng ({e.__class__.__name__}); dùng u, v")
+            r = None
+        if r is None:
+            print("chưa chọn vùng: dùng vùng quanh (u, v)")
+        else:
+            roi, fixed = list(r), True
+            print(f"vùng đo đã chọn (đã bỏ viền 15 %): u0 v0 u1 v1 = {roi}  "
+                  f"(dùng lại: -p roi:=\"[{roi[0]},{roi[1]},{roi[2]},{roi[3]}]\")")
+    if fixed:
+        sa, sb = roi_series_mm(fa, roi), roi_series_mm(fb, roi)
+        if sa.size == 0 or sb.size == 0:
+            print("vùng chọn không có độ sâu hợp lệ ở một trong hai lần đo (thủng ảnh độ sâu?)")
+            a = b = float("nan")
+        else:
+            a, b = float(np.median(sa)), float(np.median(sb))
+            print(f"mặt ván: {a:.1f} mm (dao động {sa.std():.2f}), mặt khối: {b:.1f} mm "
+                  f"(dao động {sb.std():.2f}), {sa.size}/{sb.size} khung")
+    else:
+        a, b = a_run, b_run
+    h = float(input("\nNhập chiều cao thật h (mm, đo bằng thước kẹp): ").replace(",", "."))
+    if math.isfinite(a) and math.isfinite(b):
+        m = a - b
+        print(f"\nchênh lệch đo được {m:.1f} mm, thật {h:.1f} mm -> sai số {m - h:+.1f} mm "
+              f"({'✓ đạt' if abs(m - h) <= TOL_MM else '✗ vượt'} ±{TOL_MM:.0f} mm)")
+
+
 def main(args=None):
     rclpy.init(args=args)
     node = CheckDepth()
     ex, th = spin_in_thread(node)
     try:
         if node.get_parameter("mode").value == "step":
-            input("Bước 1: để trống vùng giữa ảnh (thấy mặt ván), Enter để đo ...")
-            a = node.run()
-            input("\nBước 2: đặt khối cao h đã biết, mặt trên phẳng, vào giữa ảnh, Enter để đo ...")
-            b = node.run()
-            h = float(input("\nNhập chiều cao thật h (mm, đo bằng thước kẹp): ").replace(",", "."))
-            if math.isfinite(a) and math.isfinite(b):
-                m = a - b
-                print(f"\nchênh lệch đo được {m:.1f} mm, thật {h:.1f} mm -> sai số {m - h:+.1f} mm "
-                      f"({'✓ đạt' if abs(m - h) <= 5 else '✗ vượt'} ±5 mm)")
+            step(node)
         else:
             node.run()
     finally:
