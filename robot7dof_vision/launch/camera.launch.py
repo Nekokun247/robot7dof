@@ -9,7 +9,7 @@ Mặc định chạy:
   depth_filter   hiệu chỉnh độ sâu (inv_offset) + lọc -> /camera/depth_filtered/image_raw
   color_enhance  chuẩn hóa màu theo mảng giấy trắng -> /camera/color_enhanced/image_raw
   camera_tf      TF world -> camera_link (khi đã hiệu chuẩn ở Phần B)
-Tắt từng phần: filter:=false enhance:=false tf:=false. Mọi tham số trong PASS đổi được từ dòng lệnh.
+Tắt từng phần: filter:=false enhance:=false tf:=false. Mở giao diện xem: view:=true. Mọi tham số trong PASS đổi được từ dòng lệnh.
 """
 import os
 
@@ -83,6 +83,7 @@ def generate_launch_description():
          DeclareLaunchArgument("tf", default_value="true"),
          DeclareLaunchArgument("filter", default_value="true"),
          DeclareLaunchArgument("enhance", default_value="true"),
+         DeclareLaunchArgument("view", default_value="false"),
          DeclareLaunchArgument("enhance_params",
                                default_value=os.path.join(here, "config", "color_enhance.yaml")),
          DeclareLaunchArgument("filter_params",
@@ -97,5 +98,7 @@ def generate_launch_description():
                 condition=IfCondition(LaunchConfiguration("filter"))),
            Node(package="robot7dof_vision", executable="color_enhance", name="color_enhance",
                 parameters=[LaunchConfiguration("enhance_params")],
-                condition=IfCondition(LaunchConfiguration("enhance")))]
+                condition=IfCondition(LaunchConfiguration("enhance"))),
+           Node(package="robot7dof_vision", executable="camera_view", name="camera_view",
+                condition=IfCondition(LaunchConfiguration("view")))]
     )

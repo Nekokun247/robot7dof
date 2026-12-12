@@ -30,6 +30,7 @@ setup(
             "color_enhance = robot7dof_vision.color_enhance:main",
             "image_quality = robot7dof_vision.image_quality:main",
             "pick_roi = robot7dof_vision.pick_roi:main",
+            "camera_view = robot7dof_vision.camera_view:main",
         ],
     },
 )
