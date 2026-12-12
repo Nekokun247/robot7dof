@@ -103,7 +103,8 @@ class Collect(Node):
         self.declare_parameter("info_topic", "/camera/depth/camera_info")
         self.declare_parameter("frames", 60)
         self.declare_parameter("degree", 3)
-        self.declare_parameter("inv_offset", 0.0841)
+        self.declare_parameter("inv_offset", 0.0)          # 0 = lấy từ node /depth_filter đang chạy
+        self.declare_parameter("force", False)             # lưu kể cả khi cải thiện ít (khi chắc chắn ván phẳng)
         self.declare_parameter("roi", [0, 0, 0, 0])          # u0 v0 u1 v1 trên ảnh độ sâu; 0 = khoanh bằng chuột
         self.frames, self.info = [], None
         self.n = int(self.get_parameter("frames").value)
@@ -113,6 +114,23 @@ class Collect(Node):
 
     def on_info(self, m):
         self.info = m
+
+    def inv_offset_from_filter(self, timeout=3.0):
+        """Đọc inv_offset của node depth_filter đang chạy (để đo cùng hệ số mà ảnh đang dùng)."""
+        from rcl_interfaces.srv import GetParameters
+        cli = self.create_client(GetParameters, "/depth_filter/get_parameters")
+        if not cli.wait_for_service(timeout_sec=timeout):
+            return None
+        req = GetParameters.Request()
+        req.names = ["inv_offset"]
+        fut = cli.call_async(req)
+        t_end = time.time() + timeout
+        while not fut.done() and time.time() < t_end:
+            time.sleep(0.05)
+        try:
+            return float(fut.result().values[0].double_value)
+        except Exception:  # noqa: BLE001
+            return None
 
     def on_depth(self, m):
         if len(self.frames) < self.n:
@@ -129,7 +147,16 @@ def main(args=None):
         time.sleep(0.1)
     frames, info = node.frames, node.info
     g = lambda k: node.get_parameter(k).value  # noqa: E731
-    deg, inv, roi = int(g("degree")), float(g("inv_offset")), [int(v) for v in g("roi")]
+    deg, inv, roi, force = int(g("degree")), float(g("inv_offset")), [int(v) for v in g("roi")], bool(g("force"))
+    if inv == 0.0:
+        inv = node.inv_offset_from_filter()
+        if inv is None:
+            print("không đọc được inv_offset từ /depth_filter: truyền -p inv_offset:=<số>")
+            stop_spin(ex, th)
+            node.destroy_node()
+            rclpy.try_shutdown()
+            return 1
+    print(f"inv_offset đang dùng: {inv}")
     stop_spin(ex, th)
     node.destroy_node()
     rclpy.try_shutdown()
@@ -177,7 +204,11 @@ def main(args=None):
     print("sai lệch so với mặt phẳng, trên nửa điểm KHÔNG dùng để khớp (kiểm tra chéo):")
     print(f"  trước hiệu chỉnh: RMS {r['rms_before_mm']:.2f} mm, p99 {r['p99_before_mm']:.2f} mm")
     print(f"  sau hiệu chỉnh  : RMS {r['rms_after_mm']:.2f} mm, p99 {r['p99_after_mm']:.2f} mm")
-    good = r["rms_after_mm"] < 0.7 * r["rms_before_mm"] and r["rms_after_mm"] < 2.0
+    gain = 1.0 - r["rms_after_mm"] / max(r["rms_before_mm"], 1e-9)
+    smooth = float(np.sqrt(max(r["rms_before_mm"] ** 2 - r["rms_after_mm"] ** 2, 0.0)))
+    print(f"phần cong trơn (bù được): RMS {smooth:.2f} mm; phần lồi lõm cục bộ còn lại: RMS {r['rms_after_mm']:.2f} mm "
+          f"(giảm {100 * gain:.0f} %)")
+    good = (gain >= 0.3 and r["rms_after_mm"] < 2.0) or (force and gain > 0.05)
     path = os.path.join(DATA_DIR, f"depth_bias_{w}x{h}.yaml")
     if good:
         with open(path, "w", encoding="utf-8") as f:
@@ -189,7 +220,9 @@ def main(args=None):
             f.write(f"rms_before_mm: {r['rms_before_mm']:.3f}\nrms_after_mm: {r['rms_after_mm']:.3f}\n")
         print(f"✓ đã lưu {path}; chạy lại camera.launch.py để depth_filter dùng")
     else:
-        print("✗ hiệu chỉnh không cải thiện rõ (hoặc vẫn > 2 mm): không lưu. Kiểm tra vùng chọn có vật lạ/mép ván không")
+        print("✗ phần còn lại chủ yếu là lồi lõm cục bộ, không phải độ cong trơn của camera: không lưu.\n"
+              "  Xem ảnh resid_before.png: sọc theo thanh gỗ / vệt đèn -> do bề mặt ván, đừng bù;\n"
+              "  một lòng chảo trơn -> do camera, chạy lại với -p force:=true để lưu")
     print(f"ảnh phần dư (xanh = thấp hơn mặt phẳng, đỏ = cao hơn, thang ±6 mm): {out_dir}")
     return 0 if good else 2
 

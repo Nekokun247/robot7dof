@@ -42,6 +42,9 @@ PROFILES = {
     "vga": {"color_width": "640", "color_height": "480", "color_fps": "30", "color_format": "MJPG",
             "depth_width": "640", "depth_height": "400", "depth_fps": "30", "depth_format": "Y11"},
 }
+# inv_offset (hiệu chỉnh độ sâu, A7) đo riêng cho từng chế độ độ sâu: 640x400 ngày 13/12 = 0.0841,
+# 1280x800 ngày 13/12 = 0.08907. Truyền inv_offset:=<số> để ghi đè.
+INV_OFFSET = {"hd": 0.08907, "vga": 0.0841}
 # Mặc định chung. NoiseRemovalFilter của SDK xóa mặt trên của vật cao và hẹp (hộp 3 cm x 104 mm
 # lúc thấy lúc không), nên tắt; nhiễu đốm do node depth_filter xử lý (lọc điểm bay + trung vị).
 COMMON = {
@@ -104,9 +107,8 @@ def setup(context):
 
     # ---- lọc độ sâu (+ căn bằng phần mềm khi align:=sw)
     if lc("filter") == "true":
-        over = {"register": align == "sw"}
-        if lc("inv_offset"):
-            over["inv_offset"] = float(lc("inv_offset"))
+        over = {"register": align == "sw",
+                "inv_offset": float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile]}
         actions.append(Node(package="robot7dof_vision", executable="depth_filter", name="depth_filter",
                             parameters=[lc("filter_params"), over]))
 
@@ -135,7 +137,7 @@ def generate_launch_description():
          DeclareLaunchArgument("enhance", default_value="true"),
          DeclareLaunchArgument("view", default_value="false"),
          DeclareLaunchArgument("inv_offset", default_value="",
-                               description="ghi đè inv_offset của config/depth_filter.yaml"),
+                               description="ghi đè inv_offset theo profile (INV_OFFSET)"),
          DeclareLaunchArgument("enhance_params", default_value="",
                                description="mặc định config/color_enhance_<profile>.yaml"),
          DeclareLaunchArgument("filter_params",
