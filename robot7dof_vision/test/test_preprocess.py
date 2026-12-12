@@ -6,6 +6,7 @@ import sys
 import time
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -204,7 +205,6 @@ def test_plane_fit_bowl_and_outliers():
 
 
 def test_registrar_identity_and_shift():
-    import cv2
     from robot7dof_vision.preprocess import DepthRegistrar
     K = np.array([[600.0, 0, 320], [0, 600.0, 200], [0, 0, 1]])
     d = np.full((400, 640), 700, np.uint16)
@@ -231,3 +231,24 @@ def test_fast_filter_matches_speed_budget():
     for _ in range(5):
         f.apply_mm(d)
     assert (time.perf_counter() - t) / 5 * 1000 < 60
+
+
+def test_fast_registrar_matches_exact():
+    import cv2
+    from robot7dof_vision.preprocess import DepthRegistrar, DepthRegistrarFast
+    Kd = np.array([[900.0, 0, 640], [0, 900.0, 400], [0, 0, 1]])
+    Kc = np.array([[907.6, 0, 645.8], [0, 907.6, 363.0], [0, 0, 1]])
+    Dd, Dc = np.array([0.01, -0.02, 0, 0, 0]), np.array([0.0497, -0.0662, 0.0003, 0.0007, 0])
+    R = cv2.Rodrigues(np.array([0.002, -0.003, 0.001]))[0]
+    t = np.array([-15.0, 0.2, 0.5])
+    rng = np.random.default_rng(4)
+    d = (704 + rng.normal(0, 1.5, (800, 1280))).astype(np.uint16)
+    d[300:420, 560:720] = 600
+    d[rng.random(d.shape) < 0.03] = 0
+    a = DepthRegistrar(Kd, Dd, (1280, 800), Kc, Dc, (1280, 720), R, t).apply(d)
+    b = DepthRegistrarFast(Kd, Dd, (1280, 800), Kc, Dc, (1280, 720), R, t).apply(d)
+    both = (a > 0) & (b > 0)
+    assert (a[both] == b[both]).mean() > 0.995
+    assert abs((a > 0).mean() - (b > 0).mean()) < 0.002
+    with pytest.raises(ValueError):
+        DepthRegistrarFast(np.zeros((3, 3)), Dd, (1280, 800), Kc, Dc, (1280, 720), R, t)
