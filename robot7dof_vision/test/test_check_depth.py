@@ -39,3 +39,16 @@ def test_overlay_shape():
     img = np.zeros((480, 640, 3), np.uint8)
     assert overlay(img, fr).shape == (480, 640, 3)
     assert overlay(None, fr).shape == (480, 640, 3)
+
+
+def test_top_surface_with_board_in_roi():
+    from robot7dof_vision.check_depth import top_surface_series_mm
+    fr = _frames()
+    for d in fr:                     # mặt bên khối: dải độ sâu trải đều giữa ván và mặt trên
+        d[260:270, 300:380] = np.linspace(0.622, 0.662, 80)[None, :]
+    roi = (250, 150, 450, 330)       # khoanh rộng: phần lớn là mặt ván
+    s, frac = top_surface_series_mm(fr, roi, 662.0)
+    assert s.size == 10 and 0.1 < frac < 0.3
+    assert abs(np.median(s) - 622.0) < 0.5
+    s2, _ = top_surface_series_mm(fr, (100, 300, 160, 360), 662.0)
+    assert s2.size == 0

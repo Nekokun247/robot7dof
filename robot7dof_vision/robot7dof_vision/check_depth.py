@@ -7,8 +7,9 @@ In ra: fps ảnh màu và ảnh độ sâu, độ trễ (giờ hệ thống − 
 độ sâu trung vị và dao động tại vùng giữa ảnh (hoặc tại pixel u, v).
 Chế độ step đo mặt ván, rồi đo lại khi đặt một khối cao h đã biết dưới vùng đo: hiệu hai lần đo
 phải bằng h. Cách này không phụ thuộc vị trí điểm gốc đo sâu bên trong camera.
-Ở chế độ step, sau khi đặt khối, một cửa sổ hiện ảnh màu phủ độ sâu để bạn kéo chuột chọn vùng
-mặt trên của khối (select:=true, mặc định). Cả hai lần đo đều lấy đúng vùng đã chọn. Muốn dùng lại
+Ở chế độ step, sau khi đặt khối, một cửa sổ hiện ảnh màu phủ độ sâu để bạn kéo chuột khoanh quanh
+khối (select:=true, mặc định); vùng khoanh có lẫn mặt ván cũng được. Mặt ván lấy ở lần đo 1, mặt
+trên khối lấy từ các điểm cao hơn mặt ván ở lần đo 2 (đỉnh biểu đồ tần suất). Muốn dùng lại
 vùng cũ mà không mở cửa sổ: -p roi:="[u0,v0,u1,v1]". Tắt chọn bằng chuột: -p select:=false (dùng u, v).
 """
 import math
@@ -42,6 +43,30 @@ def roi_series_mm(frames, roi):
     return np.array(out)
 
 
+def top_surface_series_mm(frames, roi, board_mm, min_rise_mm=10.0):
+    """Độ sâu mặt trên vật (mm) trong roi của từng khung, khi roi có cả mặt ván lẫn vật.
+
+    Chỉ giữ điểm cao hơn mặt ván trên min_rise_mm; trong số đó lấy đỉnh của biểu đồ tần suất
+    (mặt trên phẳng cho một đỉnh nhọn, còn mặt bên và mép vật trải rộng), rồi lấy trung vị các điểm
+    cách đỉnh không quá 5 mm. Trả về (dãy độ sâu, tỉ lệ điểm cao hơn mặt ván trung bình)."""
+    u0, v0, u1, v1 = roi
+    out, frac = [], []
+    for d in frames:
+        patch = d[v0:v1, u0:u1] * 1000
+        ok = patch[patch > 0]
+        if not patch.size or ok.size < 0.5 * patch.size:
+            continue
+        up = ok[ok < board_mm - min_rise_mm]
+        frac.append(up.size / ok.size)
+        if up.size < 0.05 * ok.size:
+            continue
+        lo, hi = np.floor(up.min()), np.ceil(up.max()) + 1
+        hist, edges = np.histogram(up, bins=np.arange(lo, hi + 1, 1.0))
+        peak = edges[np.argmax(hist)] + 0.5
+        out.append(float(np.median(up[np.abs(up - peak) <= 5.0])))
+    return np.array(out), (float(np.mean(frac)) if frac else 0.0)
+
+
 def overlay(color_bgr, frames):
     """Ảnh màu phủ bản đồ độ sâu (trung vị theo thời gian) để thấy rõ mặt trên của khối."""
     d = np.median(np.stack(frames[-15:]), axis=0)
@@ -58,14 +83,13 @@ def overlay(color_bgr, frames):
 
 
 def select_roi(img):
-    win = "Keo chuot chon mat tren khoi, Enter xac nhan, c huy"
+    win = "Khoanh quanh khoi (co lan mat van cung duoc), Enter xac nhan, c huy"
     x, y, w, h = cv2.selectROI(win, img, showCrosshair=True)
     cv2.destroyWindow(win)
     cv2.waitKey(1)
     if w < 4 or h < 4:
         return None
-    m = max(1, int(0.15 * min(w, h)))   # bỏ viền 15 %: mép khối có điểm bay và bóng đổ
-    return (x + m, y + m, x + w - m, y + h - m)
+    return (x, y, x + w, y + h)
 
 
 class Rate:
@@ -218,17 +242,24 @@ def step(node):
             print("chưa chọn vùng: dùng vùng quanh (u, v)")
         else:
             roi, fixed = list(r), True
-            print(f"vùng đo đã chọn (đã bỏ viền 15 %): u0 v0 u1 v1 = {roi}  "
+            print(f"vùng đo đã chọn: u0 v0 u1 v1 = {roi}  "
                   f"(dùng lại: -p roi:=\"[{roi[0]},{roi[1]},{roi[2]},{roi[3]}]\")")
     if fixed:
-        sa, sb = roi_series_mm(fa, roi), roi_series_mm(fb, roi)
-        if sa.size == 0 or sb.size == 0:
-            print("vùng chọn không có độ sâu hợp lệ ở một trong hai lần đo (thủng ảnh độ sâu?)")
+        sa = roi_series_mm(fa, roi)
+        if sa.size == 0:
+            print("vùng chọn không có độ sâu hợp lệ ở lần đo mặt ván (thủng ảnh độ sâu?)")
             a = b = float("nan")
         else:
-            a, b = float(np.median(sa)), float(np.median(sb))
-            print(f"mặt ván: {a:.1f} mm (dao động {sa.std():.2f}), mặt khối: {b:.1f} mm "
-                  f"(dao động {sb.std():.2f}), {sa.size}/{sb.size} khung")
+            a = float(np.median(sa))
+            sb, frac = top_surface_series_mm(fb, roi, a)
+            print(f"mặt ván: {a:.1f} mm (dao động {sa.std():.2f}), {sa.size} khung")
+            print(f"phần vùng chọn cao hơn mặt ván > 10 mm: {100 * frac:.0f} %")
+            if sb.size == 0:
+                print("✗ không thấy vật cao hơn mặt ván trong vùng chọn: khối có nằm trong vùng không?")
+                b = float("nan")
+            else:
+                b = float(np.median(sb))
+                print(f"mặt trên khối: {b:.1f} mm (dao động {sb.std():.2f}), {sb.size} khung")
     else:
         a, b = a_run, b_run
     h = float(input("\nNhập chiều cao thật h (mm, đo bằng thước kẹp): ").replace(",", "."))
