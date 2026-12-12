@@ -156,19 +156,22 @@ def depth_lut(inv_offset, min_m, max_m):
 
 
 def flying_mask_mm(d, abs_mm, rel):
-    """Như flying_mask nhưng trên uint16 mm; trả về mảng bool cùng kích thước."""
+    """Như flying_mask nhưng trên uint16 mm; trả về mảng bool cùng kích thước.
+
+    Điểm bay theo một hướng khi lệch quá ngưỡng t với CẢ HAI hàng xóm đối diện (và hai hàng xóm đều có độ
+    sâu): min(|C−A|, A, |C−B|, B) > t (A = 0 thì min = 0, tự loại hàng xóm không có độ sâu)."""
     C = d[1:-1, 1:-1]
     t = cv2.addWeighted(C, float(rel), C, 0.0, 0.0)          # rel * C, bão hòa uint16
     np.maximum(t, np.uint16(abs_mm), out=t)
-    out = np.zeros(d.shape, np.uint8)
-    nz = cv2.compare(C, 0, cv2.CMP_GT)
-    acc = np.zeros(C.shape, np.uint8)
+    m = None
     for A, B in ((d[1:-1, :-2], d[1:-1, 2:]), (d[:-2, 1:-1], d[2:, 1:-1])):
-        m = cv2.bitwise_and(cv2.compare(cv2.absdiff(C, A), t, cv2.CMP_GT),
-                            cv2.compare(cv2.absdiff(C, B), t, cv2.CMP_GT))
-        m = cv2.bitwise_and(m, cv2.bitwise_and(cv2.compare(A, 0, cv2.CMP_GT), cv2.compare(B, 0, cv2.CMP_GT)))
-        acc = cv2.bitwise_or(acc, m)
-    out[1:-1, 1:-1] = cv2.bitwise_and(acc, nz)
+        a = cv2.min(cv2.absdiff(C, A), A)
+        b = cv2.min(cv2.absdiff(C, B), B)
+        mm = cv2.min(a, b)
+        m = mm if m is None else cv2.max(m, mm)
+    out = np.zeros(d.shape, np.uint8)
+    out[1:-1, 1:-1] = cv2.compare(m, t, cv2.CMP_GT)
+    out[d == 0] = 0
     return out.view(bool)
 
 
@@ -288,7 +291,8 @@ class DepthFilter:
 
 # ----------------------------------------------------------------------------- căn độ sâu theo ảnh màu
 class DepthRegistrar:
-    """Căn ảnh độ sâu theo ảnh màu bằng phần mềm (khi driver không tự căn được ở độ phân giải đang dùng).
+    """Căn ảnh độ sâu theo ảnh màu bằng phần mềm, bản tính đầy đủ (chậm hơn, dùng làm chuẩn để kiểm thử
+    DepthRegistrarFast; node depth_filter dùng bản Fast).
 
     Mỗi điểm độ sâu (u_d, v_d, z) -> điểm 3D trong hệ camera độ sâu (tia đã khử méo, tính sẵn một lần)
     -> đổi sang hệ camera màu bằng [R | t] -> chiếu lên ảnh màu (có méo ống kính) -> ghi độ sâu mới (theo
@@ -361,6 +365,79 @@ class DepthRegistrar:
         return out.reshape(self.hc, self.wc).copy()
 
 
+
+
+class DepthRegistrarFast:
+    """Căn độ sâu theo ảnh màu kiểu chiếu thuận như DepthRegistrar, nhưng tuyến tính hóa theo w = 1/z.
+
+    Với một pixel độ sâu cố định, vị trí chiếu lên ảnh màu chỉ phụ thuộc w = 1/z và gần như tuyến tính theo w
+    (đúng tuyệt đối khi hai camera chỉ lệch nhau tịnh tiến, sai số dưới 0.1 px khi có thêm xoay nhỏ và méo
+    ống kính). Vì vậy tính sẵn cho từng pixel độ sâu: u = u0 + ku·w, v = v0 + kv·w (khớp đúng tại hai độ sâu
+    z_near, z_far) và Z_màu = z·cz + tz. Mỗi khung chỉ còn một bảng tra 1/z và vài phép nhân cộng, rồi
+    ghi vào ảnh màu, giữ điểm gần nhất khi trùng pixel.
+    """
+
+    def __init__(self, Kd, Dd, size_d, Kc, Dc, size_c, R, t_mm, z_near=0.45, z_far=1.20):
+        Kd, Kc = np.asarray(Kd, float), np.asarray(Kc, float)
+        if not (np.all(np.isfinite(Kd)) and Kd[0, 0] > 0 and Kd[1, 1] > 0 and Kc[0, 0] > 0):
+            raise ValueError(f"thông số nội không hợp lệ: Kd={Kd.ravel().tolist()} Kc={Kc.ravel().tolist()}")
+        wd, hd = size_d
+        self.wc, self.hc = size_c
+        R = np.asarray(R, float)
+        t = np.asarray(t_mm, float).reshape(3)
+        vv, uu = np.mgrid[0:hd, 0:wd].astype(np.float32)
+        n = cv2.undistortPoints(np.stack([uu.ravel(), vv.ravel()], 1).reshape(-1, 1, 2), Kd,
+                                np.asarray(Dd, float)).reshape(-1, 2)
+        rays = np.column_stack([n, np.ones(len(n))])
+        Rr = rays @ R.T                                                   # R · tia
+        zero = np.zeros(3)
+
+        def proj(z_mm):
+            P = z_mm * Rr + t
+            uv, _ = cv2.projectPoints(P.reshape(-1, 1, 3), zero, zero, Kc, np.asarray(Dc, float))
+            return uv.reshape(-1, 2)
+
+        a, b = z_near * 1000.0, z_far * 1000.0
+        uva, uvb = proj(a), proj(b)
+        wa, wb = 1.0 / a, 1.0 / b
+        k = (uva - uvb) / (wa - wb)
+        uv0 = uva - k * wa
+        self.u0, self.v0 = (uv0[:, 0] + 0.5).astype(np.float32), (uv0[:, 1] + 0.5).astype(np.float32)
+        self.ku, self.kv = k[:, 0].astype(np.float32), k[:, 1].astype(np.float32)
+        self.cz = Rr[:, 2].astype(np.float32)
+        self.tz = np.float32(t[2])
+        w = np.zeros(65536, np.float32)
+        w[1:] = 1.0 / np.arange(1, 65536, dtype=np.float32)
+        self.wlut = w
+        self.size_d = (wd, hd)
+        self.out = np.zeros(self.wc * self.hc + 1, np.uint16)
+
+    def apply(self, d16):
+        z = np.ascontiguousarray(d16, dtype=np.uint16).reshape(-1)
+        w = self.wlut[z]
+        u = self.ku * w
+        u += self.u0
+        v = self.kv * w
+        v += self.v0
+        ok = (z > 0) & (u >= 0) & (u < self.wc) & (v >= 0) & (v < self.hc)
+        lin = v.astype(np.int32)
+        lin *= self.wc
+        lin += u.astype(np.int32)
+        dump = self.wc * self.hc                                          # điểm không hợp lệ ghi vào ô thừa
+        lin[~ok] = dump
+        zc = z * self.cz
+        zc += self.tz + 0.5
+        zc = zc.astype(np.uint16)
+        zc[~ok] = 65535
+        out = self.out
+        out.fill(0)
+        out[lin] = zc
+        nearer = zc < out[lin]                                            # giữ điểm gần nhất khi trùng pixel
+        if nearer.any():
+            out[lin[nearer]] = zc[nearer]
+        res = out[:dump].reshape(self.hc, self.wc).copy()
+        res[res == 65535] = 0
+        return res
 
 
 # ----------------------------------------------------------------------------- ảnh màu

@@ -11,7 +11,7 @@ phải đi qua đúng cùng chế độ và thông số này.
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Image
 
 from .preprocess import AutoGamma, ReferenceNormalizer, enhance_color
@@ -43,7 +43,8 @@ class ColorEnhance(Node):
         self.n = 0
         self.size_ok = None
         self.pub = self.create_publisher(Image, self.get_parameter("output").value, qos_profile_sensor_data)
-        self.create_subscription(Image, self.get_parameter("input").value, self.on_img, qos_profile_sensor_data)
+        latest = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.create_subscription(Image, self.get_parameter("input").value, self.on_img, latest)
 
     def _roi(self, name):
         v = [int(x) for x in self.get_parameter(name).value]

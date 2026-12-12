@@ -26,7 +26,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
 
-from .ros_utils import DATA_DIR, camera_info_KD, depth_msg_to_m, image_to_numpy, spin_in_thread, stop_spin
+from .ros_utils import DATA_DIR, camera_info_KD, color_view, depth16_view, spin_in_thread, stop_spin
 from .vision_core import deproject
 
 W, H = 640, 480
@@ -87,7 +87,7 @@ def height_legend(img, mode, board_m):
     label(img, bot, (x0 - 58, y0 + h), 0.4)
 
 
-def compose(frames, mode="height", grid=False, ref_roi=None, help_on=True):
+def compose(frames, mode="height", grid=False, ref_roi=None, help_on=True, sizes=None):
     """frames: dict tên -> ảnh gốc (màu BGR uint8 hoặc độ sâu m, cỡ bất kỳ). Mỗi ô 640x480.
     Trả về (ảnh ghép, độ sâu mặt ván)."""
     small = {k: fit(v)[0] if v is not None else None for k, v in frames.items()}   # thu nhỏ trước: nhanh
@@ -105,14 +105,15 @@ def compose(frames, mode="height", grid=False, ref_roi=None, help_on=True):
             tile[::50, :] = (tile[::50, :] * 0.5 + 60).astype(np.uint8)
             tile[:, ::50] = (tile[:, ::50] * 0.5 + 60).astype(np.uint8)
         src = frames.get(key)
-        if ref_roi and key in ("color", "enhanced") and src is not None:
-            sx, sy = src.shape[1] / W, src.shape[0] / H
+        sz = (sizes or {}).get(key) or (None if src is None else (src.shape[1], src.shape[0]))
+        if ref_roi and key in ("color", "enhanced") and sz is not None:
+            sx, sy = sz[0] / W, sz[1] / H
             u0, v0, u1, v1 = ref_roi
             cv2.rectangle(tile, (int(u0 / sx), int(v0 / sy)), (int(u1 / sx), int(v1 / sy)), (0, 255, 255), 1)
         if key in ("depth", "filtered") and src is not None:
             height_legend(tile, mode, board)
-        if src is not None:
-            title += f"  {src.shape[1]}x{src.shape[0]}"
+        if sz is not None:
+            title += f"  {sz[0]}x{sz[1]}"
         label(tile, title, (10, 22), 0.6)
         tiles.append(tile)
     bar = np.full((BAR, 2 * W, 3), 30, np.uint8)
@@ -128,36 +129,49 @@ def status_text(img, text):
     cv2.putText(img, text, (10, 2 * H + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 160), 1, cv2.LINE_AA)
 
 
-def src_px(img, ut, vt):
-    """Tọa độ ô (640x480) -> tọa độ trên ảnh gốc."""
-    h, w = img.shape[:2]
+def src_px(size, ut, vt):
+    """Tọa độ ô (640x480) -> tọa độ trên ảnh gốc cỡ size = (w, h)."""
+    w, h = size
     return min(int(ut * w / W), w - 1), min(int(vt * h / H), h - 1)
 
 
-def probe(frames, ut, vt, K, D, board_m, T_world_opt=None):
-    """Các dòng thông tin tại vị trí (ut, vt) của ô 640x480, đọc trên ảnh gốc từng luồng."""
-    col = frames.get("color")
-    if col is not None:
-        uc, vc = src_px(col, ut, vt)
-        lines = [f"u={uc} v={vc} (anh {col.shape[1]}x{col.shape[0]})"]
-        b, g, r = (int(x) for x in col[vc, uc])
+def probe(frames, ut, vt, K, D, board_m, T_world_opt=None, sizes=None, getter=None):
+    """Các dòng thông tin tại vị trí (ut, vt) của ô 640x480, đọc trên ảnh gốc từng luồng.
+    frames: ảnh (gốc hoặc đã thu nhỏ); sizes: cỡ ảnh gốc; getter(key, u, v): giá trị trên ảnh gốc."""
+    sizes = sizes or {k: (v.shape[1], v.shape[0]) for k, v in frames.items()}
+
+    def val(key, u, v):
+        if getter is not None:
+            x = getter(key, u, v)
+            if x is not None:
+                return x
+        img = frames[key]
+        if (img.shape[1], img.shape[0]) == sizes[key]:
+            return img[v, u]
+        return img[src_px((img.shape[1], img.shape[0]), u * W / sizes[key][0], v * H / sizes[key][1])[::-1]]
+
+    has = lambda k: k in frames and frames[k] is not None  # noqa: E731
+    if has("color"):
+        uc, vc = src_px(sizes["color"], ut, vt)
+        lines = [f"u={uc} v={vc} (anh {sizes['color'][0]}x{sizes['color'][1]})"]
+        b, g, r = (int(x) for x in val("color", uc, vc))
         lines.append(f"mau goc BGR {b} {g} {r}")
     else:
         uc, vc = ut, vt
         lines = [f"u={ut} v={vt}"]
-    enh = frames.get("enhanced")
-    if enh is not None:
-        ue, ve = src_px(enh, ut, vt)
-        b, g, r = (int(x) for x in enh[ve, ue])
+    if has("enhanced"):
+        ue, ve = src_px(sizes["enhanced"], ut, vt)
+        x = val("enhanced", ue, ve)
+        b, g, r = (int(x[0]), int(x[1]), int(x[2]))
         lines.append(f"da chuan hoa BGR {b} {g} {r}")
     zf = None
     for key, name in (("depth", "sau goc"), ("filtered", "sau da loc")):
-        d = frames.get(key)
-        if d is None:
+        if not has(key):
             continue
-        ud, vd = src_px(d, ut, vt)
-        z = float(d[vd, ud])
-        aligned = col is None or d.shape[:2] == col.shape[:2]
+        ud, vd = src_px(sizes[key], ut, vt)
+        x = val(key, ud, vd)
+        z = float(x) / 1000.0 if np.asarray(x).dtype == np.uint16 else float(x)
+        aligned = not has("color") or sizes[key] == sizes["color"]
         lines.append((f"{name} {z * 1000:.0f} mm" if z > 0 else f"{name}: khong co") +
                      ("" if aligned else " (chua can theo anh mau)"))
         if z > 0 and aligned and (key == "filtered" or zf is None):
@@ -202,6 +216,7 @@ class CameraView(Node):
         self.stamps = {k: [] for k, _ in PANELS}
         self.K = self.D = None
         self.optical_frame = None
+        self.cache = {}
         for key, _ in PANELS:
             self.create_subscription(Image, self.get_parameter(f"{key}_topic").value,
                                      lambda m, k=key: self.on_img(k, m), qos_profile_sensor_data)
@@ -229,15 +244,39 @@ class CameraView(Node):
             self.optical_frame = msg.header.frame_id or "camera_color_optical_frame"
 
     def snapshot(self):
+        """Ảnh mới nhất của từng luồng. Chỉ giải mã khung mới, và thu về cỡ ô 640x480 ngay khi đọc
+        (ảnh 1280x720 giải mã đầy đủ ở 30 Hz cho 4 ô sẽ chiếm cả một nhân CPU)."""
         with self.lock:
             msgs = dict(self.msgs)
-        frames = {}
         for key, m in msgs.items():
+            if self.cache.get(key, (None,))[0] is m:
+                continue
             try:
-                frames[key] = depth_msg_to_m(m) if key in ("depth", "filtered") else image_to_numpy(m)
+                if key in ("depth", "filtered"):
+                    full = depth16_view(m)
+                else:
+                    full, enc = color_view(m)
+                    if enc == "rgb8":
+                        full = full[:, :, ::-1]
+                h, w = full.shape[:2]
+                small = full if (w, h) == (W, H) else cv2.resize(np.ascontiguousarray(full), (W, H),
+                                                                  interpolation=cv2.INTER_NEAREST)
+                if small.ndim == 2:
+                    small = small.astype(np.float32) / 1000.0
+                self.cache[key] = (m, small, (w, h), full)
             except Exception:  # noqa: BLE001 - định dạng lạ: bỏ ô đó
                 pass
-        return frames
+        return {k: v[1] for k, v in self.cache.items()}, {k: v[2] for k, v in self.cache.items()}
+
+    def full_value(self, key, u, v):
+        """Giá trị trên ảnh gốc tại (u, v) (đọc thẳng bộ đệm msg, không giải mã cả ảnh)."""
+        c = self.cache.get(key)
+        if c is None:
+            return None
+        full = c[3]
+        if 0 <= v < full.shape[0] and 0 <= u < full.shape[1]:
+            return full[v, u]
+        return None
 
     def fps(self, key):
         with self.lock:
@@ -263,10 +302,12 @@ def save_snapshot(frames, composed):
     out = os.path.join(DATA_DIR, f"snap_{datetime.datetime.now():%Y%m%d_%H%M%S}")
     os.makedirs(out, exist_ok=True)
     cv2.imwrite(os.path.join(out, "view.png"), composed)
-    for key, img in frames.items():
+    for key, img in frames.items():                      # ảnh gốc đủ độ phân giải
+        img = np.ascontiguousarray(img)
         if img.ndim == 2:
-            np.save(os.path.join(out, f"{key}.npy"), img)
-            cv2.imwrite(os.path.join(out, f"{key}.png"), np.clip(img * 1000, 0, 65535).astype(np.uint16))
+            mm = img if img.dtype == np.uint16 else np.clip(img * 1000, 0, 65535).astype(np.uint16)
+            np.save(os.path.join(out, f"{key}.npy"), mm.astype(np.float32) / 1000.0)
+            cv2.imwrite(os.path.join(out, f"{key}.png"), mm)
         else:
             cv2.imwrite(os.path.join(out, f"{key}.png"), img)
     return out
@@ -289,15 +330,15 @@ def main(args=None):
     rr = [int(v) for v in node.get_parameter("ref_roi").value]
     ref_roi = rr if len(rr) == 4 and rr[2] > rr[0] and rr[3] > rr[1] else None
     mode, grid, paused, help_on = "height", False, False, True
-    frames, T_w, t_tf = {}, None, 0.0
+    frames, sizes, T_w, t_tf = {}, {}, None, 0.0
     print(__doc__.split("Phím:")[0].strip().splitlines()[0])
     try:
         while rclpy.ok():
             if not paused:
-                frames = node.snapshot()
+                frames, sizes = node.snapshot()
             if time.time() - t_tf > 1.0:
                 T_w, t_tf = node.world_T(), time.time()
-            img, board = compose(frames, mode, grid, ref_roi, help_on)
+            img, board = compose(frames, mode, grid, ref_roi, help_on, sizes)
             status = "  ".join(f"{k} {node.fps(k):4.1f}fps" for k, _ in PANELS)
             status += f"   mat van {board * 1000:.0f} mm" if np.isfinite(board) else ""
             status += "   [DUNG HINH]" if paused else ""
@@ -308,13 +349,15 @@ def main(args=None):
                 for dx in (0, W):
                     for dy in (0, H):
                         cv2.drawMarker(img, (u + dx, v + dy), (255, 255, 255), cv2.MARKER_CROSS, 14, 1)
-                draw_probe(img, probe(frames, u, v, node.K, node.D, board, T_w), x, y)
+                draw_probe(img, probe(frames, u, v, node.K, node.D, board, T_w, sizes,
+                                      lambda k, uu, vv: node.full_value(k, uu, vv)), x, y)
             cv2.imshow(win, img)
             k = cv2.waitKey(30) & 0xFF
             if k in (ord("q"), 27) or cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
                 break
             if k == ord("s") and frames:
-                print(f"đã lưu: {save_snapshot(frames, img)}")
+                full = {k: c[3] for k, c in node.cache.items()}
+                print(f"đã lưu: {save_snapshot(full, img)}")
             elif k == ord("d"):
                 mode = "range" if mode == "height" else "height"
             elif k == ord("p"):

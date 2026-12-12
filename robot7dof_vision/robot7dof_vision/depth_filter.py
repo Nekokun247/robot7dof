@@ -14,16 +14,20 @@ register:=true dùng khi driver không tự căn ảnh độ sâu theo ảnh mà
 Thông số trong config/depth_filter.yaml (đổi được lúc chạy bằng ros2 param set). Cứ 10 s node in thời gian
 xử lý trung bình của từng bước.
 """
+import threading
 import time
 
 import numpy as np
 import rclpy
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
 
-from .preprocess import DepthFilter, DepthFilterParams, DepthRegistrar
+from .preprocess import DepthFilter, DepthFilterParams, DepthRegistrarFast
+
+# Chỉ giữ khung mới nhất: nếu xử lý chậm hơn camera thì bỏ khung cũ thay vì xếp hàng (tránh trễ dồn tới 300 ms)
+LATEST_ONLY = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
 from .ros_utils import array_to_msg, camera_info_KD, depth16_view
 
 
@@ -48,7 +52,7 @@ class DepthFilterNode(Node):
         self.depth_info = self.color_info = None
         self.reg = None
         self.warned = False
-        self.create_subscription(Image, self.get_parameter("input").value, self.on_depth, qos_profile_sensor_data)
+        self.create_subscription(Image, self.get_parameter("input").value, self.on_depth, LATEST_ONLY)
         self.create_subscription(CameraInfo, self.get_parameter("input_info").value, self.on_depth_info,
                                  qos_profile_sensor_data)
         self.create_subscription(CameraInfo, self.get_parameter("color_info").value, self.on_color_info,
@@ -60,6 +64,13 @@ class DepthFilterNode(Node):
             self.pub_aligned = self.create_publisher(Image, self.get_parameter("aligned_output").value,
                                                      qos_profile_sensor_data)
         self.times = {"căn ảnh": [], "lọc": [], "tổng": []}
+        self.n_in = 0
+        # hai bước chạy song song: luồng nhận khung căn ảnh, luồng phụ lọc + phát (numpy/OpenCV nhả GIL)
+        self.slot = None
+        self.cv = threading.Condition()
+        self.running = True
+        self.worker = threading.Thread(target=self.filter_loop, daemon=True)
+        self.worker.start()
         self.create_timer(10.0, self.report)
         self.get_logger().info(f"lọc độ sâu ({'căn bằng phần mềm' if self.register else 'ảnh đã căn sẵn'}): "
                                f"{self.filt.p}")
@@ -106,12 +117,20 @@ class DepthFilterNode(Node):
         T = tf_msg_to_T(tf.transform)
         Kd, Dd = camera_info_KD(self.depth_info)
         Kc, Dc = camera_info_KD(self.color_info)
-        reg = DepthRegistrar(Kd, Dd, (self.depth_info.width, self.depth_info.height),
-                             Kc, Dc, (self.color_info.width, self.color_info.height), T[:3, :3], T[:3, 3] * 1000.0)
-        self.get_logger().info(f"căn độ sâu {self.depth_info.width}x{self.depth_info.height} [{src}] -> "
-                               f"{self.color_info.width}x{self.color_info.height} [{dst}], "
-                               f"t = {np.round(T[:3, 3] * 1000, 1)} mm")
-        return reg
+        size_d = (self.depth_info.width, self.depth_info.height)
+        size_c = (self.color_info.width, self.color_info.height)
+        self.get_logger().info(
+            f"căn độ sâu {size_d[0]}x{size_d[1]} [{src}] -> {size_c[0]}x{size_c[1]} [{dst}]; "
+            f"t = {np.round(T[:3, 3] * 1000, 1).tolist()} mm; "
+            f"độ sâu fx fy cx cy = {np.round([Kd[0, 0], Kd[1, 1], Kd[0, 2], Kd[1, 2]], 1).tolist()}, "
+            f"D = {np.round(Dd, 4).tolist()}; màu fx fy cx cy = "
+            f"{np.round([Kc[0, 0], Kc[1, 1], Kc[0, 2], Kc[1, 2]], 1).tolist()}")
+        try:
+            return DepthRegistrarFast(Kd, Dd, size_d, Kc, Dc, size_c, T[:3, :3], T[:3, 3] * 1000.0)
+        except ValueError as e:
+            self.get_logger().error(f"không căn được ảnh độ sâu: {e}. Kiểm tra /camera/depth/camera_info")
+            self.register_failed = True
+            return None
 
     # ------------------------------------------------------------------ xử lý
     def on_depth(self, msg):
@@ -119,13 +138,26 @@ class DepthFilterNode(Node):
         d = depth16_view(msg)
         header = msg.header
         if self.register:
+            if getattr(self, "register_failed", False):
+                return
             if self.reg is None:
                 self.reg = self.build_registrar()
                 if self.reg is None:
                     return
+            if (d.shape[1], d.shape[0]) != self.reg.size_d:
+                self.get_logger().error(f"ảnh độ sâu {d.shape[1]}x{d.shape[0]} khác camera_info "
+                                        f"{self.reg.size_d}: tạo lại phép căn")
+                self.reg = None
+                return
             d = self.reg.apply(d)
             header.frame_id = self.color_info.header.frame_id
             self.times["căn ảnh"].append((time.perf_counter() - t0) * 1000)
+            self.n_in += 1
+            if self.n_in in (5, 300):
+                fill = 100.0 * np.count_nonzero(d) / d.size
+                (self.get_logger().info if fill > 30 else self.get_logger().error)(
+                    f"ảnh độ sâu sau khi căn: {fill:.1f} % điểm có độ sâu"
+                    + ("" if fill > 30 else " (quá ít: thông số nội hoặc TF giữa hai camera sai?)"))
             if self.pub_aligned.get_subscription_count():
                 self.pub_aligned.publish(array_to_msg(d, "16UC1", header))
         elif (not self.warned and self.color_info is not None
@@ -134,19 +166,32 @@ class DepthFilterNode(Node):
                 f"ảnh độ sâu {msg.width}x{msg.height} khác ảnh màu {self.color_info.width}x"
                 f"{self.color_info.height}: driver chưa căn ảnh. Chạy camera.launch.py align:=sw để căn bằng phần mềm")
             self.warned = True
-        t1 = time.perf_counter()
-        out = self.filt.apply_mm(d)
-        t2 = time.perf_counter()
-        self.pub.publish(array_to_msg(out, "16UC1", header))
-        self.times["lọc"].append((t2 - t1) * 1000)
-        self.times["tổng"].append((time.perf_counter() - t0) * 1000)
+        with self.cv:                                   # giao cho luồng lọc; khung cũ chưa xử lý thì bỏ
+            self.slot = (d, header, t0)
+            self.cv.notify()
+
+    def filter_loop(self):
+        while self.running:
+            with self.cv:
+                while self.slot is None and self.running:
+                    self.cv.wait(0.5)
+                if not self.running:
+                    return
+                d, header, t0 = self.slot
+                self.slot = None
+            t1 = time.perf_counter()
+            out = self.filt.apply_mm(d)
+            t2 = time.perf_counter()
+            self.pub.publish(array_to_msg(out, "16UC1", header))
+            self.times["lọc"].append((t2 - t1) * 1000)
+            self.times["tổng"].append((time.perf_counter() - t0) * 1000)
 
     def report(self):
-        tot = self.times["tổng"]
+        tot = list(self.times["tổng"])
         if tot:
             st = self.filt.last_stats
             parts = ", ".join(f"{k} {np.mean(v):.1f}" for k, v in self.times.items() if v)
-            self.get_logger().info(f"{len(tot)} khung / 10 s; ms TB: {parts}; lớn nhất {max(tot):.1f} ms; "
+            self.get_logger().info(f"{len(tot)} khung ra / 10 s; ms TB: {parts}; lớn nhất {max(tot):.1f} ms; "
                                    f"khung cuối: bỏ {st.get('flying', 0)} điểm bay, lấp {st.get('filled', 0)} điểm")
         for v in self.times.values():
             v.clear()
@@ -159,6 +204,7 @@ def main(args=None):
         rclpy.spin(n)
     except KeyboardInterrupt:
         pass
+    n.running = False
     n.destroy_node()
     rclpy.try_shutdown()
 
