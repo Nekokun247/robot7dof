@@ -100,3 +100,19 @@ def test_color_tools():
     for mode in ("gamma", "clahe"):
         e = enhance_color(dark, mode, gamma=2.0)
         assert e.shape == dark.shape and e.mean() > dark.mean()
+
+
+def test_auto_gamma_normalises_brightness():
+    """Cảnh tối và cảnh sáng vừa đều được đưa về gần độ sáng mục tiêu, không làm sáng cảnh đã đủ sáng."""
+    from robot7dof_vision.preprocess import AutoGamma
+    rng = np.random.default_rng(4)
+    base = rng.integers(20, 235, (H, W, 3)).astype(np.float32)
+    for scale, expect_change in ((0.35, True), (0.6, True), (1.2, False)):
+        img = np.clip(base * scale, 0, 255).astype(np.uint8)
+        ag = AutoGamma(target=110.0, alpha=1.0)
+        out = ag.apply(img)
+        m_in = img.mean()
+        if expect_change:
+            assert abs(out.mean() - 110) < 20, (scale, m_in, out.mean())
+        else:
+            assert ag.gamma == 1.0 and np.array_equal(out, img)

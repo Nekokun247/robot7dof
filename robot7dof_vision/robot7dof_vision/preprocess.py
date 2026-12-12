@@ -142,14 +142,39 @@ class DepthFilter:
 def enhance_color(bgr, mode="none", gamma=1.0, clahe_clip=2.0, clahe_tile=8):
     """none | gamma | clahe (chỉ trên kênh sáng L của Lab, giữ nguyên màu)."""
     if mode == "gamma" and abs(gamma - 1.0) > 1e-3:
-        lut = np.clip(((np.arange(256) / 255.0) ** (1.0 / gamma)) * 255.0, 0, 255).astype(np.uint8)
-        return cv2.LUT(bgr, lut)
+        return cv2.LUT(bgr, gamma_lut(gamma))
     if mode == "clahe":
         lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
         cl = cv2.createCLAHE(clipLimit=clahe_clip, tileGridSize=(clahe_tile, clahe_tile))
         lab[:, :, 0] = cl.apply(lab[:, :, 0])
         return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
     return bgr
+
+
+def gamma_lut(gamma):
+    return np.clip(((np.arange(256) / 255.0) ** (1.0 / gamma)) * 255.0, 0, 255).astype(np.uint8)
+
+
+class AutoGamma:
+    """Gamma thích nghi: chọn γ để độ sáng trung bình về `target`, làm mượt theo thời gian.
+
+    γ = ln(mean/255) / ln(target/255), kẹp trong [g_min, g_max], trung bình trượt hệ số `alpha`
+    để ảnh không nhấp nháy. Độ sáng đo trên ảnh xám thu nhỏ 1/4 cho nhanh.
+    Ảnh huấn luyện YOLO và ảnh lúc chạy phải qua cùng bộ chuẩn hóa này.
+    """
+
+    def __init__(self, target=110.0, g_min=1.0, g_max=2.2, alpha=0.1):
+        self.target, self.g_min, self.g_max, self.alpha = target, g_min, g_max, alpha
+        self.gamma = None
+
+    def apply(self, bgr):
+        small = cv2.resize(bgr, (bgr.shape[1] // 4, bgr.shape[0] // 4), interpolation=cv2.INTER_AREA)
+        m = float(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).mean())
+        m = min(max(m, 1.0), 254.0)
+        g = np.log(m / 255.0) / np.log(self.target / 255.0)
+        g = float(np.clip(g, self.g_min, self.g_max))
+        self.gamma = g if self.gamma is None else (1 - self.alpha) * self.gamma + self.alpha * g
+        return cv2.LUT(bgr, gamma_lut(self.gamma))
 
 
 # ----------------------------------------------------------------------------- chỉ số chất lượng

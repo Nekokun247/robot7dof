@@ -20,7 +20,8 @@ from launch_ros.actions import Node
 PASS = ["color_width", "color_height", "color_fps", "color_format",
         "depth_width", "depth_height", "depth_fps", "depth_format",
         "enable_color_auto_exposure", "color_exposure", "color_gain",
-        "enable_color_auto_white_balance", "color_white_balance"]
+        "enable_color_auto_white_balance", "color_white_balance",
+        "color_ae_max_exposure", "color_ae_max_gain"]
 
 
 def include_orbbec(context):
