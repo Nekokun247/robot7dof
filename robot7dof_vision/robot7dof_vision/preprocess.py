@@ -289,6 +289,98 @@ class DepthFilter:
         return self._run(d16) / 1000.0
 
 
+class BandedDepthFilter:
+    """Chạy DepthFilter song song trên các dải ngang của ảnh (mỗi dải một luồng, numpy/OpenCV nhả GIL).
+
+    Các bước lọc chỉ dùng lân cận nhỏ (điểm bay 1 px, trung vị 2 px, lấp lỗ 2 px: tổng bán kính 5 px), nên mỗi
+    dải lấy thêm PAD hàng ở hai đầu rồi chỉ giữ phần lõi: kết quả trùng khớp với lọc cả ảnh một lần.
+    Mỗi dải có trạng thái lọc thời gian riêng."""
+
+    PAD = 6
+
+    def __init__(self, p: DepthFilterParams = None, bands=3):
+        self.p = p or DepthFilterParams()
+        self.bands = max(1, int(bands))
+        self.subs = []
+        self.shape = None
+        self.pool = None
+        self.last_stats = {}
+
+    def _setup(self, shape):
+        from concurrent.futures import ThreadPoolExecutor
+        h = shape[0]
+        edges = np.linspace(0, h, self.bands + 1).astype(int)
+        self.cuts = [(int(edges[i]), int(edges[i + 1])) for i in range(self.bands)]
+        self.subs = [DepthFilter(self.p) for _ in self.cuts]       # chung đối tượng tham số p
+        self.shape = shape
+        if self.pool is None and self.bands > 1:
+            self.pool = ThreadPoolExecutor(max_workers=self.bands)
+
+    def sync_params(self):
+        for f in self.subs:
+            f.sync_params()
+
+    def _one(self, i, d16):
+        r0, r1 = self.cuts[i]
+        a, b = max(0, r0 - self.PAD), min(d16.shape[0], r1 + self.PAD)
+        out = self.subs[i]._run(d16[a:b])
+        return i, out[r0 - a:r0 - a + (r1 - r0)], self.subs[i].last_stats
+
+    def apply_f32(self, d16):
+        d16 = np.ascontiguousarray(d16, dtype=np.uint16)
+        if self.shape != d16.shape:
+            self._setup(d16.shape)
+        out = np.empty(d16.shape, np.float32)
+        st = {}
+        res = (self.pool.map(lambda i: self._one(i, d16), range(len(self.cuts))) if self.pool
+               else [self._one(i, d16) for i in range(len(self.cuts))])
+        for i, band, s in res:
+            r0, r1 = self.cuts[i]
+            out[r0:r1] = band
+            for k, v in s.items():
+                st[k] = st.get(k, 0) + v
+        self.last_stats = st
+        return out
+
+    def apply_mm(self, d16):
+        return np.rint(self.apply_f32(d16)).astype(np.uint16)
+
+    def apply(self, d_m):
+        d16 = np.clip(np.rint(np.asarray(d_m, np.float32) * 1000.0), 0, 65535).astype(np.uint16)
+        return self.apply_f32(d16) / 1000.0
+
+
+# ----------------------------------------------------------------------------- hiệu chỉnh độ sâu theo vị trí
+def poly_terms(x, y, deg):
+    """Các số hạng đa thức 2 biến bậc <= deg: 1, x, y, x², xy, y², ..."""
+    return np.stack([x ** (i - j) * y ** j for i in range(deg + 1) for j in range(i + 1)], axis=-1)
+
+
+def bias_map(coef, deg, size, K):
+    """Bản đồ c(u, v) (1/m) trên lưới ảnh cỡ size = (w, h) từ hệ số đa thức theo tọa độ chuẩn hóa."""
+    w, h = size
+    vv, uu = np.mgrid[0:h, 0:w].astype(np.float64)
+    x, y = (uu - K[0, 2]) / K[0, 0], (vv - K[1, 2]) / K[1, 1]
+    return (poly_terms(x, y, deg) @ np.asarray(coef, float)).astype(np.float32)
+
+
+def load_depth_bias(size, K, path=""):
+    """Đọc bản đồ hiệu chỉnh độ sâu (depth_flatfield). Trả về (c(u,v) theo 1/m, mô tả) hoặc None."""
+    import os
+    import yaml
+    w, h = size
+    path = path or os.path.expanduser(f"~/.ros/robot7dof_vision/depth_bias_{w}x{h}.yaml")
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        y = yaml.safe_load(f)
+    if [int(y["image_width"]), int(y["image_height"])] != [w, h]:
+        return None
+    Kf = np.array(y["K"], float).reshape(3, 3)
+    c = bias_map(y["coef"], int(y["degree"]), size, Kf)
+    return c, f"{path} (bậc {y['degree']}, độ lõm trước {y.get('bowl_before_mm', '?')} mm)"
+
+
 # ----------------------------------------------------------------------------- căn độ sâu theo ảnh màu
 class DepthRegistrar:
     """Căn ảnh độ sâu theo ảnh màu bằng phần mềm, bản tính đầy đủ (chậm hơn, dùng làm chuẩn để kiểm thử
@@ -377,7 +469,7 @@ class DepthRegistrarFast:
     ghi vào ảnh màu, giữ điểm gần nhất khi trùng pixel.
     """
 
-    def __init__(self, Kd, Dd, size_d, Kc, Dc, size_c, R, t_mm, z_near=0.45, z_far=1.20):
+    def __init__(self, Kd, Dd, size_d, Kc, Dc, size_c, R, t_mm, z_near=0.45, z_far=1.20, bands=3):
         Kd, Kc = np.asarray(Kd, float), np.asarray(Kc, float)
         if not (np.all(np.isfinite(Kd)) and Kd[0, 0] > 0 and Kd[1, 1] > 0 and Kc[0, 0] > 0):
             raise ValueError(f"thông số nội không hợp lệ: Kd={Kd.ravel().tolist()} Kc={Kc.ravel().tolist()}")
@@ -410,32 +502,62 @@ class DepthRegistrarFast:
         w[1:] = 1.0 / np.arange(1, 65536, dtype=np.float32)
         self.wlut = w
         self.size_d = (wd, hd)
-        self.out = np.zeros(self.wc * self.hc + 1, np.uint16)
+        self.bands = max(1, int(bands))
+        self.outs = [np.zeros(self.wc * self.hc + 1, np.uint16) for _ in range(self.bands)]
+        self.pool = None
+        self.cmap = None
 
-    def apply(self, d16):
-        z = np.ascontiguousarray(d16, dtype=np.uint16).reshape(-1)
-        w = self.wlut[z]
-        u = self.ku * w
-        u += self.u0
-        v = self.kv * w
-        v += self.v0
-        ok = (z > 0) & (u >= 0) & (u < self.wc) & (v >= 0) & (v < self.hc)
+    def set_bias(self, cmap_per_mm):
+        """Bản đồ hiệu chỉnh độ sâu theo vị trí (1/mm, cỡ ảnh độ sâu): 1/z_đúng = 1/z_đo − c(u, v)."""
+        self.cmap = None if cmap_per_mm is None else np.ascontiguousarray(cmap_per_mm, np.float32).reshape(-1)
+
+    def _band(self, z, sl, out):
+        w = self.wlut[z[sl]]
+        if self.cmap is not None:
+            w -= self.cmap[sl]
+            np.maximum(w, 1e-6, out=w)
+            zz = np.reciprocal(w)
+        else:
+            zz = z[sl].astype(np.float32)
+        u = self.ku[sl] * w
+        u += self.u0[sl]
+        v = self.kv[sl] * w
+        v += self.v0[sl]
+        ok = (z[sl] > 0) & (u >= 0) & (u < self.wc) & (v >= 0) & (v < self.hc)
         lin = v.astype(np.int32)
         lin *= self.wc
         lin += u.astype(np.int32)
         dump = self.wc * self.hc                                          # điểm không hợp lệ ghi vào ô thừa
         lin[~ok] = dump
-        zc = z * self.cz
+        zc = zz * self.cz[sl]
         zc += self.tz + 0.5
         zc = zc.astype(np.uint16)
         zc[~ok] = 65535
-        out = self.out
         out.fill(0)
         out[lin] = zc
         nearer = zc < out[lin]                                            # giữ điểm gần nhất khi trùng pixel
         if nearer.any():
             out[lin[nearer]] = zc[nearer]
-        res = out[:dump].reshape(self.hc, self.wc).copy()
+        return out
+
+    def apply(self, d16):
+        z = np.ascontiguousarray(d16, dtype=np.uint16).reshape(-1)
+        n, nb = z.size, self.bands
+        dump = self.wc * self.hc
+        if nb <= 1:
+            res = self._band(z, slice(0, n), self.outs[0])[:dump]
+        else:
+            if self.pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+                self.pool = ThreadPoolExecutor(max_workers=nb)
+            e = np.linspace(0, n, nb + 1).astype(int)
+            parts = list(self.pool.map(lambda i: self._band(z, slice(e[i], e[i + 1]), self.outs[i]), range(nb)))
+            # gộp các dải: lấy điểm gần nhất, coi 0 là "không có" (0 - 1 = 65535 khi trừ không dấu)
+            res = parts[0][:dump] - np.uint16(1)
+            for p in parts[1:]:
+                res = cv2.min(res, p[:dump] - np.uint16(1))
+            res += np.uint16(1)
+        res = res.reshape(self.hc, self.wc).copy()
         res[res == 65535] = 0
         return res
 

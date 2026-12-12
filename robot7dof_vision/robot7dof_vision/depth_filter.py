@@ -24,7 +24,7 @@ from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
 
-from .preprocess import DepthFilter, DepthFilterParams, DepthRegistrarFast
+from .preprocess import BandedDepthFilter, DepthFilterParams, DepthRegistrarFast, load_depth_bias
 
 # Chỉ giữ khung mới nhất: nếu xử lý chậm hơn camera thì bỏ khung cũ thay vì xếp hàng (tránh trễ dồn tới 300 ms)
 LATEST_ONLY = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -41,9 +41,12 @@ class DepthFilterNode(Node):
         self.declare_parameter("register", False)
         self.declare_parameter("color_info", "/camera/color/camera_info")
         self.declare_parameter("aligned_output", "/camera/depth_aligned/image_raw")
+        self.declare_parameter("threads", 4)              # số dải xử lý song song (lọc và căn ảnh)
+        self.declare_parameter("depth_bias", True)        # dùng bản đồ hiệu chỉnh độ sâu theo vị trí nếu có file
+        self.declare_parameter("depth_bias_file", "")     # trống = ~/.ros/robot7dof_vision/depth_bias_<w>x<h>.yaml
         for k, v in DepthFilterParams().__dict__.items():
             self.declare_parameter(k, v)
-        self.filt = DepthFilter(self._params())
+        self.filt = BandedDepthFilter(self._params(), int(self.get_parameter("threads").value))
         self.add_on_set_parameters_callback(self._on_set)
         self.register = bool(self.get_parameter("register").value)
         self.pub = self.create_publisher(Image, self.get_parameter("output").value, qos_profile_sensor_data)
@@ -130,7 +133,16 @@ class DepthFilterNode(Node):
             f"D = {np.round(Dd, 4).tolist()}; màu fx fy cx cy = "
             f"{np.round([Kc[0, 0], Kc[1, 1], Kc[0, 2], Kc[1, 2]], 1).tolist()}")
         try:
-            return DepthRegistrarFast(Kd, Dd, size_d, Kc, Dc, size_c, T[:3, :3], T[:3, 3] * 1000.0)
+            reg = DepthRegistrarFast(Kd, Dd, size_d, Kc, Dc, size_c, T[:3, :3], T[:3, 3] * 1000.0,
+                                     bands=int(self.get_parameter("threads").value))
+            if self.get_parameter("depth_bias").value:
+                b = load_depth_bias(size_d, Kd, self.get_parameter("depth_bias_file").value)
+                if b is not None:
+                    reg.set_bias(b[0] / 1000.0)               # 1/m -> 1/mm
+                    self.get_logger().info(f"hiệu chỉnh độ sâu theo vị trí: {b[1]}")
+                else:
+                    self.get_logger().info("chưa có bản đồ hiệu chỉnh độ sâu theo vị trí (depth_flatfield)")
+            return reg
         except ValueError as e:
             self.get_logger().error(f"không căn được ảnh độ sâu: {e}. Kiểm tra /camera/depth/camera_info")
             self.register_failed = True

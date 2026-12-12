@@ -32,6 +32,7 @@ setup(
             "pick_roi = robot7dof_vision.pick_roi:main",
             "camera_view = robot7dof_vision.camera_view:main",
             "derive_intrinsics = robot7dof_vision.derive_intrinsics:main",
+            "depth_flatfield = robot7dof_vision.depth_flatfield:main",
         ],
     },
 )
