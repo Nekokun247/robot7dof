@@ -5,8 +5,8 @@ depth_filter:
     input_info: /camera/depth/camera_info
     output: /camera/depth_filtered/image_raw
     output_info: /camera/depth_filtered/camera_info
-    inv_offset: 0.0        # 1/m, hiệu chỉnh độ sâu: 1/Z_đúng = 1/Z_đo − inv_offset (P4)
-    min_m: 0.30            # gần hơn: bỏ (camera cao ~0.75 m, robot vươn tới ~0.05 m dưới camera)
+    inv_offset: 0.0841     # 1/m, hiệu chỉnh độ sâu: 1/Z_đúng = 1/Z_đo − inv_offset (đo 13/12, A6)
+    min_m: 0.30            # gần hơn: bỏ (camera cao ~0.70 m, robot vươn tới ~0.05 m dưới camera)
     max_m: 1.20            # xa hơn mặt ván: bỏ (sàn nhà, tường)
     flying: true
     flying_abs_m: 0.008
