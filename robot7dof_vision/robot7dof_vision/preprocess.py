@@ -239,8 +239,11 @@ class ReferenceNormalizer:
         self.status = st
         if m is not None:
             t = lin[int(round(self.target))]
-            k = np.clip(t / np.maximum(lin[np.clip(np.round(m).astype(int), 0, 255)], 1e-6),
-                        self.k_min, self.k_max)
+            k_raw = t / np.maximum(lin[np.clip(np.round(m).astype(int), 0, 255)], 1e-6)
+            k = np.clip(k_raw, self.k_min, self.k_max)
+            if np.any(k_raw > self.k_max):
+                # kênh quá tối, không bù hết được: ảnh gốc cần sáng hơn / cân bằng trắng camera hợp hơn
+                self.status = "clamped"
             self.k = k if self.k is None else (1 - self.alpha) * self.k + self.alpha * k
         if self.k is None:
             return bgr

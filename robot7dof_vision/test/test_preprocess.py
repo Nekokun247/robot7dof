@@ -162,3 +162,14 @@ def test_reference_normalizer_guards():
     assert rn.status == "occluded" and np.allclose(rn.k, k0)
     rn.apply(_render(refl, (1.0, 1.0, 1.0), 3.0))          # cháy sáng
     assert rn.status == "saturated" and np.allclose(rn.k, k0)
+
+
+def test_reference_normalizer_reports_clamp():
+    """Kênh đỏ quá tối (cân bằng trắng camera lệch nặng): báo 'clamped' thay vì im lặng."""
+    from robot7dof_vision.preprocess import ReferenceNormalizer
+    rng = np.random.default_rng(7)
+    refl = rng.uniform(0.05, 0.6, (H, W, 3))
+    refl[400:460, 560:630] = 0.80
+    rn = ReferenceNormalizer((570, 410, 620, 450), alpha=1.0)
+    rn.apply(_render(refl, (1.0, 1.0, 0.02), 0.6))         # gần như không có đỏ
+    assert rn.status == "clamped"
