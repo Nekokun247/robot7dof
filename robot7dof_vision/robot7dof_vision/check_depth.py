@@ -69,7 +69,12 @@ def top_surface_series_mm(frames, roi, board_mm, min_rise_mm=10.0):
 
 def overlay(color_bgr, frames):
     """Ảnh màu phủ bản đồ độ sâu (trung vị theo thời gian) để thấy rõ mặt trên của khối."""
-    d = np.median(np.stack(frames[-15:]), axis=0)
+    st = np.stack(frames[-15:]).astype(np.float32)
+    cnt = np.count_nonzero(st > 0, axis=0)
+    st[st <= 0] = np.nan
+    with np.errstate(all="ignore"):
+        d = np.nan_to_num(np.nanmedian(st, axis=0))   # trung vị các khung có độ sâu
+    d[cnt < 0.2 * st.shape[0]] = 0                     # chỉ tô đen chỗ gần như luôn thủng
     valid = d > 0
     if not valid.any():
         return color_bgr
@@ -251,6 +256,10 @@ def step(node):
             a = b = float("nan")
         else:
             a = float(np.median(sa))
+            u0, v0, u1, v1 = roi
+            vf = [np.count_nonzero(d[v0:v1, u0:u1] > 0) / max(d[v0:v1, u0:u1].size, 1) for d in fb]
+            print(f"tỉ lệ điểm có độ sâu trong vùng chọn khi có khối: TB {100 * np.mean(vf):.0f} %, "
+                  f"thấp nhất {100 * np.min(vf):.0f} %")
             sb, frac = top_surface_series_mm(fb, roi, a)
             print(f"mặt ván: {a:.1f} mm (dao động {sa.std():.2f}), {sa.size} khung")
             print(f"phần vùng chọn cao hơn mặt ván > 10 mm: {100 * frac:.0f} %")
