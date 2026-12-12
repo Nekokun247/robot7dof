@@ -356,11 +356,17 @@ def poly_terms(x, y, deg):
     return np.stack([x ** (i - j) * y ** j for i in range(deg + 1) for j in range(i + 1)], axis=-1)
 
 
-def bias_map(coef, deg, size, K):
-    """Bản đồ c(u, v) (1/m) trên lưới ảnh cỡ size = (w, h) từ hệ số đa thức theo tọa độ chuẩn hóa."""
+def bias_map(coef, deg, size, K, bounds=None):
+    """Bản đồ c(u, v) (1/m) trên lưới ảnh cỡ size = (w, h) từ hệ số đa thức theo tọa độ chuẩn hóa.
+
+    bounds = (x_min, x_max, y_min, y_max): miền tọa độ đã dùng để khớp. Ngoài miền này không ngoại suy
+    đa thức (bậc 3 ngoại suy rất sai) mà giữ giá trị ở biên gần nhất."""
     w, h = size
     vv, uu = np.mgrid[0:h, 0:w].astype(np.float64)
     x, y = (uu - K[0, 2]) / K[0, 0], (vv - K[1, 2]) / K[1, 1]
+    if bounds is not None:
+        x = np.clip(x, bounds[0], bounds[1])
+        y = np.clip(y, bounds[2], bounds[3])
     return (poly_terms(x, y, deg) @ np.asarray(coef, float)).astype(np.float32)
 
 
@@ -377,7 +383,7 @@ def load_depth_bias(size, K, path=""):
     if [int(y["image_width"]), int(y["image_height"])] != [w, h]:
         return None
     Kf = np.array(y["K"], float).reshape(3, 3)
-    c = bias_map(y["coef"], int(y["degree"]), size, Kf)
+    c = bias_map(y["coef"], int(y["degree"]), size, Kf, y.get("bounds"))
     return c, f"{path} (bậc {y['degree']}, độ lõm trước {y.get('bowl_before_mm', '?')} mm)"
 
 

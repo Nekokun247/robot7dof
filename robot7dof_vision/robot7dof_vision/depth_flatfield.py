@@ -82,7 +82,8 @@ def fit_bias(z_m, K, D, mask, degree=3, outlier_mm=10.0):
     ea[~keep] = np.nan
     res_img_b.ravel()[idx] = eb
     res_img_a.ravel()[idx] = ea
-    return {"coef": pc_all, "degree": degree, "n": int(keep.sum()), "bowl_mm": bowl,
+    bounds = [float(xn[keep].min()), float(xn[keep].max()), float(yn[keep].min()), float(yn[keep].max())]
+    return {"coef": pc_all, "degree": degree, "n": int(keep.sum()), "bowl_mm": bowl, "bounds": bounds,
             "rms_before_mm": float(np.sqrt(np.mean(before ** 2))), "rms_after_mm": float(np.sqrt(np.mean(after ** 2))),
             "p99_before_mm": float(np.percentile(np.abs(before), 99)),
             "p99_after_mm": float(np.percentile(np.abs(after), 99)),
@@ -106,6 +107,7 @@ class Collect(Node):
         self.declare_parameter("inv_offset", 0.0)          # 0 = lấy từ node /depth_filter đang chạy
         self.declare_parameter("force", False)             # lưu kể cả khi cải thiện ít (khi chắc chắn ván phẳng)
         self.declare_parameter("roi", [0, 0, 0, 0])          # u0 v0 u1 v1 trên ảnh độ sâu; 0 = khoanh bằng chuột
+        # (khoanh được nhiều vùng: Enter sau mỗi vùng, Esc khi xong; vật nhỏ trong vùng tự bị loại)
         self.frames, self.info = [], None
         self.n = int(self.get_parameter("frames").value)
         self.create_subscription(Image, self.get_parameter("depth_topic").value, self.on_depth, qos_profile_sensor_data)
@@ -176,30 +178,38 @@ def main(args=None):
             med = np.nan_to_num(np.nanmedian(st, axis=0))
     z = np.where(med > 0, 1.0 / (1.0 / np.maximum(med / 1000.0, 1e-6) - inv), 0.0)
     h, w = z.shape
-    if not (len(roi) == 4 and roi[2] > roi[0] and roi[3] > roi[1]):
+    rois = []
+    if len(roi) == 4 and roi[2] > roi[0] and roi[3] > roi[1]:
+        rois = [roi]
+    else:
         v = z > 0
         lo, hi = np.percentile(z[v], [2, 98])
         vis = cv2.applyColorMap(np.clip((hi - z) / max(hi - lo, 1e-3) * 255, 0, 255).astype(np.uint8),
                                 cv2.COLORMAP_TURBO)
         vis[~v] = 0
         try:
-            win = "Khoanh vung van trong (tranh de robot, cot ga, day), Enter"
-            x, y, ww, hh = cv2.selectROI(win, vis, showCrosshair=True)
+            win = "Khoanh cac vung van trong: Enter sau moi vung, Esc khi xong"
+            boxes = cv2.selectROIs(win, vis, showCrosshair=True)
             cv2.destroyAllWindows()
         except cv2.error:
-            x = y = ww = hh = 0
-        if ww < 50 or hh < 50:
-            print("vùng chọn quá nhỏ hoặc không mở được cửa sổ; truyền -p roi:=\"[u0,v0,u1,v1]\"")
+            boxes = []
+        rois = [[int(x), int(y), int(x + ww), int(y + hh)] for x, y, ww, hh in boxes if ww >= 50 and hh >= 50]
+        if not rois:
+            print("chưa khoanh vùng nào đủ lớn (>= 50 px) hoặc không mở được cửa sổ; truyền -p roi:=\"[u0,v0,u1,v1]\"")
             return 1
-        roi = [x, y, x + ww, y + hh]
     mask = np.zeros((h, w), bool)
-    mask[roi[1]:roi[3], roi[0]:roi[2]] = True
+    for r0 in rois:
+        mask[r0[1]:r0[3], r0[0]:r0[2]] = True
+    roi = rois
     r = fit_bias(z, K, D, mask, deg)
     out_dir = os.path.join(DATA_DIR, f"flatfield_{datetime.datetime.now():%Y%m%d_%H%M%S}")
     os.makedirs(out_dir, exist_ok=True)
     cv2.imwrite(os.path.join(out_dir, "resid_before.png"), resid_png(r["resid_before"]))
     cv2.imwrite(os.path.join(out_dir, "resid_after.png"), resid_png(r["resid_after"]))
-    print(f"\nvùng (ảnh độ sâu {w}x{h}) = {roi}, {r['n']} điểm, mặt phẳng cách camera {r['plane_dist_mm']:.0f} mm")
+    cover = 100.0 * mask.sum() / mask.size
+    print(f"\nvùng (ảnh độ sâu {w}x{h}) = {roi}, phủ {cover:.0f} % ảnh, {r['n']} điểm, "
+          f"mặt phẳng cách camera {r['plane_dist_mm']:.0f} mm")
+    print("  lưu ý: lần chạy sau GHI ĐÈ lần trước; ngoài vùng khoanh, bản đồ giữ giá trị ở biên (không ngoại suy)")
     print(f"độ lõm (+) / lồi (−) tâm → mép vùng: {r['bowl_mm']:+.1f} mm")
     print("sai lệch so với mặt phẳng, trên nửa điểm KHÔNG dùng để khớp (kiểm tra chéo):")
     print(f"  trước hiệu chỉnh: RMS {r['rms_before_mm']:.2f} mm, p99 {r['p99_before_mm']:.2f} mm")
@@ -216,7 +226,8 @@ def main(args=None):
             f.write(f"image_width: {w}\nimage_height: {h}\ndegree: {deg}\n")
             f.write(f"K: [{', '.join(f'{v:.6f}' for v in K.ravel())}]\n")
             f.write(f"coef: [{', '.join(repr(float(v)) for v in r['coef'])}]\n")
-            f.write(f"roi: {roi}\nbowl_before_mm: {r['bowl_mm']:.2f}\n")
+            f.write(f"roi: {roi}\nbounds: [{', '.join(f'{b:.5f}' for b in r['bounds'])}]\n")
+            f.write(f"bowl_before_mm: {r['bowl_mm']:.2f}\n")
             f.write(f"rms_before_mm: {r['rms_before_mm']:.3f}\nrms_after_mm: {r['rms_after_mm']:.3f}\n")
         print(f"✓ đã lưu {path}; chạy lại camera.launch.py để depth_filter dùng")
     else:

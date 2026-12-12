@@ -3,7 +3,8 @@
     ros2 launch robot7dof_vision camera.launch.py                 # profile:=hd (căn độ sâu bằng phần mềm)
     ros2 launch robot7dof_vision camera.launch.py profile:=vga    # cấu hình cũ 640x480 (driver tự căn)
 
-profile  hd : ảnh màu 1280x720@30 MJPG, độ sâu 1280x800@30 Y11
+profile  hd : ảnh màu 1280x720@30 MJPG, độ sâu 1280x800@30 Y12
+              (Y11 chỉ cho các mức độ sâu cách nhau 3 mm ở 0.7 m; Y12 mịn hơn, đo 13/12)
          vga: ảnh màu 640x480@30 MJPG,  độ sâu 640x400@30 Y11
 align    hw : driver căn ảnh độ sâu theo ảnh màu (depth_registration), không tốn CPU máy tính
          sw : driver gửi ảnh độ sâu gốc, node depth_filter tự căn bằng phần mềm (DepthRegistrarFast)
@@ -38,7 +39,7 @@ PASS = ["color_width", "color_height", "color_fps", "color_format",
         "enable_noise_removal_filter", "noise_removal_filter_min_diff", "noise_removal_filter_max_size"]
 PROFILES = {
     "hd": {"color_width": "1280", "color_height": "720", "color_fps": "30", "color_format": "MJPG",
-           "depth_width": "1280", "depth_height": "800", "depth_fps": "30", "depth_format": "Y11"},
+           "depth_width": "1280", "depth_height": "800", "depth_fps": "30", "depth_format": "Y12"},
     "vga": {"color_width": "640", "color_height": "480", "color_fps": "30", "color_format": "MJPG",
             "depth_width": "640", "depth_height": "400", "depth_fps": "30", "depth_format": "Y11"},
 }
