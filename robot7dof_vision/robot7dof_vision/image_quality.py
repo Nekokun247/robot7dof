@@ -56,12 +56,20 @@ class Quality(Node):
         self.buf = {}
         self.create_subscription(CameraInfo, self.get_parameter("info_topic").value, self.on_info,
                                  qos_profile_sensor_data)
-        for t in self.get_parameter("color_topics").value:
+        for t in self._list_param("color_topics"):
             self.buf[t] = ("color", [])
             self.create_subscription(Image, t, lambda m, t=t: self.on_img(t, m), qos_profile_sensor_data)
-        for t in self.get_parameter("depth_topics").value:
+        for t in self._list_param("depth_topics"):
             self.buf[t] = ("depth", [])
             self.create_subscription(Image, t, lambda m, t=t: self.on_img(t, m), qos_profile_sensor_data)
+
+    def _list_param(self, name):
+        """Danh sách chuỗi; `-p name:="[]"` (rỗng, ROS 2 không đoán được kiểu) được hiểu là bỏ qua."""
+        try:
+            v = self.get_parameter(name).value
+        except Exception:
+            return []
+        return [t for t in (v or []) if t]
 
     def on_info(self, m):
         if self.K is None:
