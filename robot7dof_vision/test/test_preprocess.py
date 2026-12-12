@@ -186,3 +186,18 @@ def test_inv_offset_roundtrip():
     out = correct_depth(d, c)
     assert abs(out[0, 0] - zb) < 1e-4 and out[0, 1] == 0 and abs(out[0, 2] - zt) < 1e-4
     assert correct_depth(d, 0.0) is d
+
+
+def test_plane_fit_bowl_and_outliers():
+    from robot7dof_vision.preprocess import plane_fit
+    K = np.array([[453.8, 0, 322.9], [0, 453.8, 243.2], [0, 0, 1]])
+    D = np.array([0.0497, -0.0662, 0.0003, 0.0007, 0, 0, 0, 0])
+    vv, uu = np.mgrid[0:480, 0:640]
+    r2 = ((uu - 322.9) ** 2 + (vv - 243.2) ** 2) / 300.0 ** 2
+    d = (0.700 + 0.004 * (1 - r2)).astype(np.float32)      # tâm xa hơn mép 4 mm: lõm
+    d[200:230, 300:330] = 0.600                              # một vật lạ: phải bị loại
+    f = plane_fit(d, K, (40, 80, 600, 400), D)
+    assert f["bowl_mm"] > 2.0 and f["rms_mm"] < 3.0
+    flat = np.full((480, 640), 0.700, np.float32)
+    g = plane_fit(flat, K, (40, 80, 600, 400), D)
+    assert g["rms_mm"] < 0.05 and abs(g["bowl_mm"]) < 0.05

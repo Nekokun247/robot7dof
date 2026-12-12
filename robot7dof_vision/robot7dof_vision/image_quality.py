@@ -40,7 +40,9 @@ CHECKS_DEPTH = [
     ("fill_center_pct", "% có độ sâu vùng giữa", lambda v: v >= 90, "≥ 90 %"),
     ("temporal_std_mm", "dao động theo thời gian (trung vị)", lambda v: v <= 2.0, "≤ 2 mm"),
     ("temporal_std_p95_mm", "dao động theo thời gian (p95)", lambda v: v <= 4.0, "≤ 4 mm"),
-    ("plane_rms_mm", "độ gồ ghề mặt phẳng vùng đo (RMS)", lambda v: v <= 2.0, "≤ 2 mm"),
+    ("plane_rms_mm", "độ lệch mặt phẳng vùng đo (RMS)", lambda v: v <= 2.0, "≤ 2 mm"),
+    ("plane_p99_mm", "độ lệch mặt phẳng, p99", lambda v: v <= 5.0, "≤ 5 mm"),
+    ("plane_bowl_mm", "độ lõm (+) / lồi (−) tâm → mép vùng đo", lambda v: abs(v) <= 3.0, "|.| ≤ 3 mm"),
     ("flying_pct", "% điểm bay", lambda v: v <= 0.5, "≤ 0.5 %"),
 ]
 
@@ -56,6 +58,7 @@ class Quality(Node):
         self.declare_parameter("ref_roi", [0, 0, 0, 0])          # mảng giấy tham chiếu (pick_roi); 0 = bỏ qua
         self.n = int(self.get_parameter("frames").value)
         self.K = None
+        self.D = None
         self.buf = {}
         self.create_subscription(CameraInfo, self.get_parameter("info_topic").value, self.on_info,
                                  qos_profile_sensor_data)
@@ -76,7 +79,7 @@ class Quality(Node):
 
     def on_info(self, m):
         if self.K is None:
-            self.K, _ = camera_info_KD(m)
+            self.K, self.D = camera_info_KD(m)
 
     def on_img(self, t, m):
         kind, lst = self.buf[t]
@@ -127,7 +130,15 @@ def main(args=None):
             cv2.imwrite(os.path.join(out_dir, f"{name}.png"), lst[-1])
             checks = CHECKS_COLOR
         else:
-            m = depth_metrics(lst, node.K, roi)
+            m = depth_metrics(lst, node.K, roi, node.D)
+            res = m.pop("_plane_resid", None)
+            if res is not None:
+                # ảnh phần dư mặt phẳng: xanh = thấp hơn mặt phẳng, đỏ = cao hơn, thang ±5 mm
+                g = np.clip((np.nan_to_num(-res) + 5.0) / 10.0 * 255, 0, 255).astype(np.uint8)
+                img = cv2.applyColorMap(g, cv2.COLORMAP_JET)
+                img[np.isnan(res)] = 0
+                cv2.imwrite(os.path.join(out_dir, f"{name}_plane_resid.png"),
+                            cv2.resize(img, None, fx=2, fy=2, interpolation=cv2.INTER_NEAREST))
             cv2.imwrite(os.path.join(out_dir, f"{name}.png"), colorize(lst[-1]))
             np.save(os.path.join(out_dir, f"{name}.npy"), lst[-1])
             checks = CHECKS_DEPTH

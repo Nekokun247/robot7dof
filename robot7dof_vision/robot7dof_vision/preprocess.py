@@ -299,25 +299,62 @@ def color_metrics(frames):
     }
 
 
-def plane_rms(depth_m, K, roi):
-    """Khớp mặt phẳng trong roi (u0, v0, u1, v1) bằng bình phương tối thiểu -> RMS (mm), n điểm."""
+def plane_fit(depth_m, K, roi, D=None, outlier_mm=10.0):
+    """Khớp mặt phẳng trong roi (u0, v0, u1, v1), bỏ điểm ngoại lai (vật lạ) qua 3 vòng.
+
+    Tọa độ x, y tính từ pixel đã khử méo (nếu có D). Trả về dict:
+      rms_mm    độ lệch RMS so với mặt phẳng (gồ ghề + méo dạng)
+      p99_mm    99 % điểm lệch không quá số này
+      bowl_mm   độ lõm (+) / lồi (−) của mặt so với phẳng, từ tâm tới mép roi (khớp thêm x² + y²)
+      n         số điểm dùng; resid: ảnh phần dư (mm, NaN ngoài vùng dùng)"""
     u0, v0, u1, v1 = roi
-    z = depth_m[v0:v1, u0:u1]
-    vv, uu = np.mgrid[v0:v1, u0:u1]
+    z = depth_m[v0:v1, u0:u1].astype(np.float64)
+    vv, uu = np.mgrid[v0:v1, u0:u1].astype(np.float64)
     m = z > 0
     if m.sum() < 100:
-        return float("nan"), int(m.sum())
+        return {"rms_mm": float("nan"), "p99_mm": float("nan"), "bowl_mm": float("nan"), "n": int(m.sum()),
+                "resid": None}
+    if D is not None and np.any(np.abs(np.asarray(D, float)) > 0):
+        pts = np.column_stack([uu[m], vv[m]]).reshape(-1, 1, 2)
+        xn, yn = cv2.undistortPoints(pts, K, np.asarray(D, float)).reshape(-1, 2).T
+    else:
+        xn, yn = (uu[m] - K[0, 2]) / K[0, 0], (vv[m] - K[1, 2]) / K[1, 1]
     zz = z[m]
-    x = (uu[m] - K[0, 2]) / K[0, 0] * zz
-    y = (vv[m] - K[1, 2]) / K[1, 1] * zz
-    A = np.column_stack([x, y, np.ones_like(x)])
-    coef, *_ = np.linalg.lstsq(A, zz, rcond=None)
-    r = zz - A @ coef
-    return float(np.sqrt(np.mean(r ** 2)) * 1000), int(m.sum())
+    x, y = xn * zz, yn * zz
+    keep = np.ones_like(zz, bool)
+    for _ in range(3):
+        A = np.column_stack([x, y, np.ones_like(x)])
+        coef, *_ = np.linalg.lstsq(A[keep], zz[keep], rcond=None)
+        r = zz - A @ coef
+        keep = np.abs(r) < outlier_mm / 1000.0
+        if keep.sum() < 100:
+            keep = np.ones_like(zz, bool)
+            break
+    rk = r[keep] * 1000
+    # độ lõm: thêm số hạng bậc hai quanh tâm roi
+    xc, yc = x[keep] - x[keep].mean(), y[keep] - y[keep].mean()
+    rho2 = xc ** 2 + yc ** 2
+    A2 = np.column_stack([xc, yc, np.ones_like(xc), rho2])
+    c2, *_ = np.linalg.lstsq(A2, zz[keep], rcond=None)
+    bowl = float(-c2[3] * rho2.max() * 1000)   # + : tâm xa camera hơn mép (lõm)
+    resid = np.full(z.shape, np.nan)
+    idx = np.flatnonzero(m.ravel())
+    rr = np.full(zz.shape, np.nan)
+    rr[keep] = rk
+    resid.ravel()[idx] = rr
+    return {"rms_mm": float(np.sqrt(np.mean(rk ** 2))), "p99_mm": float(np.percentile(np.abs(rk), 99)),
+            "bowl_mm": bowl, "n": int(keep.sum()), "resid": resid}
 
 
-def depth_metrics(stack, K=None, roi=None):
-    """stack: list ảnh độ sâu (m) của cảnh đứng yên."""
+def plane_rms(depth_m, K, roi, D=None):
+    """RMS (mm) và số điểm của mặt phẳng khớp trong roi (giữ cho mã cũ)."""
+    f = plane_fit(depth_m, K, roi, D)
+    return f["rms_mm"], f["n"]
+
+
+def depth_metrics(stack, K=None, roi=None, D=None):
+    """stack: list ảnh độ sâu (m) của cảnh đứng yên. Mặt phẳng khớp trên ảnh trung vị theo thời gian
+    (bớt nhiễu ngẫu nhiên để lộ sai số có hệ thống như mặt ván lõm/lồi)."""
     d = np.stack(stack)
     h, w = d.shape[1:]
     c = d[:, h // 4:3 * h // 4, w // 4:3 * w // 4]
@@ -333,5 +370,15 @@ def depth_metrics(stack, K=None, roi=None):
     }
     if K is not None:
         roi = roi or (w // 2 - 40, h // 2 - 40, w // 2 + 40, h // 2 + 40)
-        out["plane_rms_mm"], out["plane_n"] = plane_rms(last, K, roi)
+        st = d.astype(np.float32).copy()
+        st[st <= 0] = np.nan
+        with np.errstate(all="ignore"):
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                med = np.nan_to_num(np.nanmedian(st, axis=0))
+        f = plane_fit(med, K, roi, D)
+        out["plane_rms_mm"], out["plane_n"] = f["rms_mm"], f["n"]
+        out["plane_p99_mm"], out["plane_bowl_mm"] = f["p99_mm"], f["bowl_mm"]
+        out["_plane_resid"] = f["resid"]
     return out
