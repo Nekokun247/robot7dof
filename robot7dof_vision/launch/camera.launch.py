@@ -21,7 +21,8 @@ PASS = ["color_width", "color_height", "color_fps", "color_format",
         "depth_width", "depth_height", "depth_fps", "depth_format",
         "enable_color_auto_exposure", "color_exposure", "color_gain",
         "enable_color_auto_white_balance", "color_white_balance",
-        "color_ae_max_exposure", "color_ae_max_gain"]
+        "color_ae_max_exposure", "color_ae_max_gain",
+        "enable_soft_filter", "soft_filter_max_diff", "soft_filter_speckle_size", "enable_laser"]
 
 
 def include_orbbec(context):
