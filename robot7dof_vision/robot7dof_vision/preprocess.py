@@ -159,22 +159,93 @@ class AutoGamma:
     """Gamma thích nghi: chọn γ để độ sáng trung bình về `target`, làm mượt theo thời gian.
 
     γ = ln(mean/255) / ln(target/255), kẹp trong [g_min, g_max], trung bình trượt hệ số `alpha`
-    để ảnh không nhấp nháy. Độ sáng đo trên ảnh xám thu nhỏ 1/4 cho nhanh.
+    để ảnh không nhấp nháy. Độ sáng đo trong vùng `roi` (mặc định cả ảnh).
     Ảnh huấn luyện YOLO và ảnh lúc chạy phải qua cùng bộ chuẩn hóa này.
     """
 
-    def __init__(self, target=110.0, g_min=1.0, g_max=2.2, alpha=0.1):
+    def __init__(self, target=110.0, g_min=1.0, g_max=2.2, alpha=0.1, roi=None):
         self.target, self.g_min, self.g_max, self.alpha = target, g_min, g_max, alpha
+        self.roi = roi            # (u0, v0, u1, v1): chỉ đo sáng trong vùng làm việc; None = cả ảnh
         self.gamma = None
 
     def apply(self, bgr):
-        small = cv2.resize(bgr, (bgr.shape[1] // 4, bgr.shape[0] // 4), interpolation=cv2.INTER_AREA)
-        m = float(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).mean())
+        m = roi_mean_brightness(bgr, self.roi)
         m = min(max(m, 1.0), 254.0)
         g = np.log(m / 255.0) / np.log(self.target / 255.0)
         g = float(np.clip(g, self.g_min, self.g_max))
         self.gamma = g if self.gamma is None else (1 - self.alpha) * self.gamma + self.alpha * g
         return cv2.LUT(bgr, gamma_lut(self.gamma))
+
+
+_SRGB_LIN = None
+
+
+def _srgb_tables():
+    """Bảng đổi giá trị 8 bit sRGB <-> tuyến tính (ánh sáng tỉ lệ thuận)."""
+    global _SRGB_LIN
+    if _SRGB_LIN is None:
+        x = np.arange(256) / 255.0
+        _SRGB_LIN = np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
+    return _SRGB_LIN
+
+
+def _lin_to_srgb(y):
+    y = np.clip(y, 0.0, 1.0)
+    return np.where(y <= 0.0031308, 12.92 * y, 1.055 * np.power(y, 1 / 2.4) - 0.055)
+
+
+def roi_mean_brightness(bgr, roi=None):
+    small = bgr if roi is None else bgr[roi[1]:roi[3], roi[0]:roi[2]]
+    return float(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).mean())
+
+
+class ReferenceNormalizer:
+    """Chuẩn hóa màu và độ sáng theo một mảng tham chiếu trung tính (giấy trắng/xám mờ) cố định trong ảnh.
+
+    Mỗi khung: đo màu mảng (trung bình đã cắt 10 % hai đầu, từng kênh), đổi sang không gian tuyến tính,
+    tính hệ số k_c = L(target) / L(m_c) để mảng luôn ra màu xám trung tính mức `target`, làm mượt theo
+    thời gian rồi áp bằng 3 bảng tra (LUT) cho 3 kênh. Không cập nhật hệ số khi mảng bị cháy sáng,
+    quá tối hoặc bị che (độ lệch chuẩn trong mảng lớn): giữ hệ số của khung trước.
+    """
+
+    def __init__(self, roi, target=200.0, alpha=0.2, k_min=0.4, k_max=8.0,
+                 sat_level=250, sat_frac=0.02, dark_level=12.0, max_std=18.0):
+        self.roi = tuple(int(v) for v in roi)
+        self.target, self.alpha = float(target), float(alpha)
+        self.k_min, self.k_max = k_min, k_max
+        self.sat_level, self.sat_frac = sat_level, sat_frac
+        self.dark_level, self.max_std = dark_level, max_std
+        self.k = None
+        self.status = "init"
+
+    def measure(self, bgr):
+        u0, v0, u1, v1 = self.roi
+        p = bgr[v0:v1, u0:u1].reshape(-1, 3).astype(np.float32)
+        if p.shape[0] < 20:
+            return None, "roi_small"
+        if np.mean(np.any(p >= self.sat_level, axis=1)) > self.sat_frac:
+            return None, "saturated"
+        lo, hi = np.percentile(p, 10, axis=0), np.percentile(p, 90, axis=0)
+        m = np.array([p[(p[:, c] >= lo[c]) & (p[:, c] <= hi[c]), c].mean() for c in range(3)])
+        if m.mean() < self.dark_level:
+            return None, "dark"
+        if float(np.mean(p.std(axis=0))) > self.max_std:
+            return None, "occluded"
+        return m, "ok"
+
+    def apply(self, bgr):
+        lin = _srgb_tables()
+        m, st = self.measure(bgr)
+        self.status = st
+        if m is not None:
+            t = lin[int(round(self.target))]
+            k = np.clip(t / np.maximum(lin[np.clip(np.round(m).astype(int), 0, 255)], 1e-6),
+                        self.k_min, self.k_max)
+            self.k = k if self.k is None else (1 - self.alpha) * self.k + self.alpha * k
+        if self.k is None:
+            return bgr
+        lut = np.stack([np.round(_lin_to_srgb(lin * kc) * 255.0) for kc in self.k], axis=1)
+        return cv2.LUT(bgr, lut.astype(np.uint8).reshape(1, 256, 3))
 
 
 # ----------------------------------------------------------------------------- chỉ số chất lượng

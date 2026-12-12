@@ -29,6 +29,7 @@ setup(
             "depth_filter = robot7dof_vision.depth_filter:main",
             "color_enhance = robot7dof_vision.color_enhance:main",
             "image_quality = robot7dof_vision.image_quality:main",
+            "pick_roi = robot7dof_vision.pick_roi:main",
         ],
     },
 )

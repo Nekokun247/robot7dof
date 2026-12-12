@@ -1,7 +1,9 @@
 """Node tăng cường ảnh màu (tùy chọn): /camera/color/image_raw -> /camera/color_enhanced/image_raw.
 
     ros2 run robot7dof_vision color_enhance --ros-args -p mode:=auto_gamma -p target:=110.0
-    # mode: none | gamma | clahe | auto_gamma
+    ros2 run robot7dof_vision color_enhance --ros-args -p mode:=reference -p ref_roi:="[u0,v0,u1,v1]"
+    # mode: none | gamma | clahe | auto_gamma | reference
+    # reference: chuẩn hóa theo mảng giấy trắng/xám mờ cố định trong ảnh (lấy ref_roi bằng pick_roi)
 
 Chỉ dùng nếu đo bằng image_quality thấy cần. Nếu dùng thì ảnh huấn luyện YOLO và ảnh lúc chạy
 phải đi qua đúng cùng chế độ và thông số này.
@@ -11,7 +13,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 
-from .preprocess import AutoGamma, enhance_color
+from .preprocess import AutoGamma, ReferenceNormalizer, enhance_color
 from .ros_utils import bgr_to_msg, image_to_numpy
 
 
@@ -26,16 +28,35 @@ class ColorEnhance(Node):
         self.declare_parameter("clahe_tile", 8)
         self.declare_parameter("target", 110.0)        # auto_gamma: độ sáng trung bình mong muốn
         self.declare_parameter("gamma_max", 2.2)
+        self.declare_parameter("measure_roi", [0, 0, 0, 0])   # auto_gamma: vùng đo sáng, 0 = cả ảnh
+        self.declare_parameter("ref_roi", [0, 0, 0, 0])       # reference: vùng mảng tham chiếu (pixel)
+        self.declare_parameter("ref_target", 200.0)           # reference: mức xám mong muốn của mảng
+        mroi = self._roi("measure_roi")
         self.auto = AutoGamma(float(self.get_parameter("target").value), 1.0,
-                              float(self.get_parameter("gamma_max").value))
+                              float(self.get_parameter("gamma_max").value), roi=mroi)
+        rroi = self._roi("ref_roi")
+        self.ref = ReferenceNormalizer(rroi, float(self.get_parameter("ref_target").value)) if rroi else None
+        if self.get_parameter("mode").value == "reference" and self.ref is None:
+            self.get_logger().error("mode reference cần ref_roi (chạy pick_roi để lấy); tạm để nguyên ảnh")
         self.n = 0
         self.pub = self.create_publisher(Image, self.get_parameter("output").value, qos_profile_sensor_data)
         self.create_subscription(Image, self.get_parameter("input").value, self.on_img, qos_profile_sensor_data)
 
+    def _roi(self, name):
+        v = [int(x) for x in self.get_parameter(name).value]
+        return tuple(v) if len(v) == 4 and v[2] > v[0] and v[3] > v[1] else None
+
     def on_img(self, msg):
         g = lambda k: self.get_parameter(k).value
         img = image_to_numpy(msg)
-        if g("mode") == "auto_gamma":
+        if g("mode") == "reference":
+            out = self.ref.apply(img) if self.ref else img
+            self.n += 1
+            if self.ref and self.n % 300 == 0:
+                k = self.ref.k
+                self.get_logger().info(f"reference: trạng thái {self.ref.status}, hệ số B G R = "
+                                       f"{'chưa có' if k is None else ', '.join(f'{x:.2f}' for x in k)}")
+        elif g("mode") == "auto_gamma":
             self.auto.target = float(g("target"))
             self.auto.g_max = float(g("gamma_max"))
             out = self.auto.apply(img)

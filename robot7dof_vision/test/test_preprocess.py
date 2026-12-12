@@ -116,3 +116,49 @@ def test_auto_gamma_normalises_brightness():
             assert abs(out.mean() - 110) < 20, (scale, m_in, out.mean())
         else:
             assert ag.gamma == 1.0 and np.array_equal(out, img)
+
+
+def _render(refl, illum, gain):
+    """Ảnh 8 bit sRGB của cảnh có hệ số phản xạ `refl` (tuyến tính) dưới đèn màu `illum`, cường độ `gain`."""
+    from robot7dof_vision.preprocess import _lin_to_srgb
+    lin = refl * np.asarray(illum, np.float64)[None, None, :] * gain
+    return np.round(_lin_to_srgb(lin) * 255).astype(np.uint8)
+
+
+def test_reference_normalizer_cancels_light_changes():
+    """Cùng một cảnh dưới đèn vàng tối và đèn trắng xanh sáng: sau chuẩn hóa hai ảnh gần như trùng nhau."""
+    from robot7dof_vision.preprocess import ReferenceNormalizer
+    rng = np.random.default_rng(5)
+    refl = rng.uniform(0.05, 0.6, (H, W, 3))              # BGR, tuyến tính
+    refl[400:460, 560:630] = 0.80                          # giấy trắng mờ (trung tính)
+    roi = (570, 410, 620, 450)
+    warm_dim = _render(refl, (0.55, 0.8, 1.0), 0.45)       # B thấp, R cao: đèn vàng, tối
+    cool_bright = _render(refl, (1.0, 0.95, 0.8), 1.1)     # đèn trắng xanh, sáng
+    outs = []
+    for img in (warm_dim, cool_bright):
+        rn = ReferenceNormalizer(roi, target=200.0, alpha=1.0)
+        outs.append(rn.apply(img).astype(np.float64))
+        assert rn.status == "ok"
+        patch = outs[-1][roi[1]:roi[3], roi[0]:roi[2]].reshape(-1, 3).mean(axis=0)
+        assert np.all(np.abs(patch - 200) < 3), patch       # mảng ra xám trung tính đúng mức
+    raw_diff = np.abs(warm_dim.astype(float) - cool_bright.astype(float)).mean()
+    norm_diff = np.abs(outs[0] - outs[1]).mean()
+    assert raw_diff > 40 and norm_diff < 3, (raw_diff, norm_diff)
+
+
+def test_reference_normalizer_guards():
+    """Mảng bị che hoặc cháy sáng: giữ hệ số cũ, không cập nhật."""
+    from robot7dof_vision.preprocess import ReferenceNormalizer
+    rng = np.random.default_rng(6)
+    refl = rng.uniform(0.05, 0.6, (H, W, 3))
+    refl[400:460, 560:630] = 0.80
+    roi = (570, 410, 620, 450)
+    rn = ReferenceNormalizer(roi, alpha=1.0)
+    rn.apply(_render(refl, (0.6, 0.8, 1.0), 0.5))
+    k0 = rn.k.copy()
+    occl = refl.copy()
+    occl[415:445, 560:600] = 0.05                          # tay robot che nửa mảng
+    rn.apply(_render(occl, (1.0, 1.0, 1.0), 1.0))
+    assert rn.status == "occluded" and np.allclose(rn.k, k0)
+    rn.apply(_render(refl, (1.0, 1.0, 1.0), 3.0))          # cháy sáng
+    assert rn.status == "saturated" and np.allclose(rn.k, k0)
