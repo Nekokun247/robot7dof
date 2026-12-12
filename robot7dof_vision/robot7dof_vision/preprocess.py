@@ -2,6 +2,7 @@
 
 Ảnh độ sâu: mảng float32 đơn vị mét, 0 = không có độ sâu.
 Thứ tự lọc trong DepthFilter.apply:
+  0. hiệu chỉnh độ sâu      1/Z_đúng = 1/Z_đo − inv_offset (bù lệch độ lệch ảnh stereo)
   1. ngưỡng khoảng cách   bỏ điểm gần/xa hơn vùng làm việc
   2. điểm bay              bỏ điểm lơ lửng giữa hai mức sâu ở mép vật (giữ nguyên cạnh thật)
   3. trung vị không gian   giảm nhiễu hạt, chỉ trên điểm hợp lệ
@@ -16,6 +17,7 @@ import numpy as np
 
 @dataclass
 class DepthFilterParams:
+    inv_offset: float = 0.0           # 1/m; 0 = không hiệu chỉnh (đo bằng check_depth mode:=step)
     min_m: float = 0.30
     max_m: float = 1.20
     flying: bool = True
@@ -31,6 +33,30 @@ class DepthFilterParams:
     temporal_alpha: float = 0.3       # trọng số khung mới
     temporal_delta_m: float = 0.015   # chênh hơn 15 mm = cảnh đổi -> lấy ngay giá trị mới
     temporal_persist: int = 3         # giữ giá trị cũ tối đa N khung khi điểm tạm mất
+
+
+def correct_depth(d, inv_offset):
+    """Bù lệch cố định của độ lệch ảnh (disparity) stereo: Z = f·B/d nên lệch d một lượng hằng
+    tương đương 1/Z lệch một hằng số. 1/Z_đúng = 1/Z_đo − inv_offset (đơn vị 1/m)."""
+    if inv_offset == 0.0:
+        return d
+    out = np.zeros_like(d)
+    v = d > 0
+    den = 1.0 / d[v] - inv_offset
+    z = np.where(den > 1e-6, 1.0 / np.maximum(den, 1e-6), 0.0)
+    out[v] = z.astype(d.dtype)
+    return out
+
+
+def inv_offset_from_step(board_m, top_m, h_m):
+    """inv_offset (1/m) để hiệu hai độ sâu đo được (mặt ván, mặt vật) sau hiệu chỉnh đúng bằng h.
+
+    1/(A−c) − 1/(B−c) = h với A = 1/board, B = 1/top -> h·c² − h(A+B)·c + h·A·B − (B−A) = 0."""
+    A, B = 1.0 / board_m, 1.0 / top_m
+    disc = (A + B) ** 2 - 4 * (A * B - (B - A) / h_m)
+    if disc < 0:
+        return float("nan")
+    return float(((A + B) - np.sqrt(disc)) / 2)
 
 
 def threshold_depth(d, zmin, zmax):
@@ -123,7 +149,8 @@ class DepthFilter:
     def apply(self, d):
         p = self.p
         st = {}
-        x = threshold_depth(d.astype(np.float32), p.min_m, p.max_m)
+        x = correct_depth(d.astype(np.float32), p.inv_offset)
+        x = threshold_depth(x, p.min_m, p.max_m)
         if p.flying:
             m = flying_mask(x, p.flying_abs_m, p.flying_rel)
             st["flying"] = int(m.sum())

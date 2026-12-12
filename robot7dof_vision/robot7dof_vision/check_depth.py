@@ -26,6 +26,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 
+from .preprocess import correct_depth, inv_offset_from_step
 from .ros_utils import depth_msg_to_m, image_to_numpy, spin_in_thread, stamp_s, stop_spin
 
 KEEP_FRAMES = 60   # số khung độ sâu giữ lại mỗi lần đo để tính theo vùng chọn sau
@@ -278,6 +279,12 @@ def step(node):
         m = a - b
         print(f"\nchênh lệch đo được {m:.1f} mm, thật {h:.1f} mm -> sai số {m - h:+.1f} mm "
               f"({'✓ đạt' if abs(m - h) <= TOL_MM else '✗ vượt'} ±{TOL_MM:.0f} mm)")
+        c = inv_offset_from_step(a / 1000, b / 1000, h / 1000)
+        if math.isfinite(c):
+            zb = float(correct_depth(np.array([a / 1000], np.float32), c)[0]) * 1000
+            print(f"hệ số hiệu chỉnh để chênh lệch đúng bằng h: inv_offset = {c:.4f} 1/m "
+                  f"(mặt ván sau hiệu chỉnh {zb:.0f} mm; so với thước từ camera xuống ván)")
+            print("  đo trên topic đã hiệu chỉnh thì số này là phần còn thiếu: cộng vào inv_offset đang dùng")
 
 
 def main(args=None):

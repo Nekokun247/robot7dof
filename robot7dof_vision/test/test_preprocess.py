@@ -173,3 +173,16 @@ def test_reference_normalizer_reports_clamp():
     rn = ReferenceNormalizer((570, 410, 620, 450), alpha=1.0)
     rn.apply(_render(refl, (1.0, 1.0, 0.02), 0.6))         # gần như không có đỏ
     assert rn.status == "clamped"
+
+
+def test_inv_offset_roundtrip():
+    from robot7dof_vision.preprocess import correct_depth, inv_offset_from_step
+    c_true = 0.088
+    zb, zt = 0.705, 0.601                       # khoảng cách thật: ván và mặt vật cao 104 mm
+    meas = lambda z: 1.0 / (1.0 / z + c_true)   # camera đo thiếu theo mô hình lệch disparity
+    c = inv_offset_from_step(meas(zb), meas(zt), 0.104)
+    assert abs(c - c_true) < 1e-4
+    d = np.array([[meas(zb), 0.0, meas(zt)]], np.float32)
+    out = correct_depth(d, c)
+    assert abs(out[0, 0] - zb) < 1e-4 and out[0, 1] == 0 and abs(out[0, 2] - zt) < 1e-4
+    assert correct_depth(d, 0.0) is d
