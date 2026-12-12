@@ -1,0 +1,21 @@
+# Thông số nội ẢNH MÀU 1280x720 của Orbbec Gemini Max (SV1301S_U3).
+# Driver v1 gửi K toàn 0 ở chế độ này, nên các node của gói đọc file này thay thế.
+#
+# ĐÂY LÀ GIÁ TRỊ ƯỚC LƯỢNG, suy ra từ thông số nội của ảnh 640x480 (do driver cung cấp) với giả thiết
+# ảnh 1280x720 = ảnh 640x480 phóng x2 rồi cắt bớt 120 px trên và dưới (cùng tầm nhìn ngang 71.5°):
+#   fx = fy = 2 x 453.8,  cx = 2 x 322.9,  cy = 2 x 243.2 - 120;  hệ số méo giữ nguyên.
+# Kiểm tra / thay bằng:  ros2 run robot7dof_vision derive_intrinsics <ảnh 640x480> <ảnh 1280x720>
+# hoặc hiệu chuẩn thật; file kết quả đặt ở ~/.ros/robot7dof_vision/color_intrinsics_1280x720.yaml
+# sẽ được ưu tiên hơn file này.
+image_width: 1280
+image_height: 720
+camera_name: gemini_max_color
+camera_matrix:
+  rows: 3
+  cols: 3
+  data: [907.6, 0.0, 645.8, 0.0, 907.6, 366.4, 0.0, 0.0, 1.0]
+distortion_model: plumb_bob
+distortion_coefficients:
+  rows: 1
+  cols: 5
+  data: [0.04968640208244324, -0.06624918431043625, 0.0002756044559646398, 0.0007387892692349851, 0.0]

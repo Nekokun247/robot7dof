@@ -28,7 +28,7 @@ from .preprocess import DepthFilter, DepthFilterParams, DepthRegistrarFast
 
 # Chỉ giữ khung mới nhất: nếu xử lý chậm hơn camera thì bỏ khung cũ thay vì xếp hàng (tránh trễ dồn tới 300 ms)
 LATEST_ONLY = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
-from .ros_utils import array_to_msg, camera_info_KD, depth16_view
+from .ros_utils import array_to_msg, camera_info_KD, depth16_view, fixed_camera_info
 
 
 class DepthFilterNode(Node):
@@ -99,9 +99,13 @@ class DepthFilterNode(Node):
             self.pub_info.publish(msg)
 
     def on_color_info(self, msg):
+        if self.color_info is None or (msg.width, msg.height) != (self.color_info.width, self.color_info.height):
+            self.color_info_fixed = fixed_camera_info(msg)      # K toàn 0 ở 1280x720 -> lấy từ file
         self.color_info = msg
         if self.register:
-            self.pub_info.publish(msg)
+            info = self.color_info_fixed
+            info.header = msg.header
+            self.pub_info.publish(info)
 
     def build_registrar(self):
         if self.depth_info is None or self.color_info is None:

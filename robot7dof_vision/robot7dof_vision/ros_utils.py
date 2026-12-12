@@ -68,10 +68,64 @@ def depth_msg_to_m(msg):
     return depth_to_meters(image_to_numpy(msg), enc)
 
 
+_INTR_CACHE = {}
+
+
+def load_intrinsics(width, height):
+    """Thông số nội từ file YAML (định dạng camera_calibration của ROS) cho ảnh width x height, hoặc None.
+
+    Tìm theo thứ tự: ~/.ros/robot7dof_vision/color_intrinsics_<w>x<h>.yaml (kết quả hiệu chuẩn của bạn),
+    rồi config/color_intrinsics_<w>x<h>.yaml trong gói (giá trị ước lượng đi kèm)."""
+    key = (int(width), int(height))
+    if key in _INTR_CACHE:
+        return _INTR_CACHE[key]
+    import yaml
+    name = f"color_intrinsics_{key[0]}x{key[1]}.yaml"
+    paths = [os.path.join(DATA_DIR, name)]
+    try:
+        from ament_index_python.packages import get_package_share_directory
+        paths.append(os.path.join(get_package_share_directory("robot7dof_vision"), "config", name))
+    except Exception:  # noqa: BLE001 - chạy ngoài ROS (kiểm thử)
+        paths.append(os.path.join(os.path.dirname(__file__), "..", "config", name))
+    res = None
+    for p in paths:
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8") as f:
+                y = yaml.safe_load(f)
+            K = np.array(y["camera_matrix"]["data"], float).reshape(3, 3)
+            D = np.array(y["distortion_coefficients"]["data"], float)
+            res = (K, D, p)
+            break
+    _INTR_CACHE[key] = res
+    return res
+
+
 def camera_info_KD(info):
+    """(K, D) từ CameraInfo. Driver Orbbec v1 gửi K toàn 0 cho ảnh màu 1280x720 (không có thông số nội
+    cho chế độ này): khi đó lấy từ file color_intrinsics_<w>x<h>.yaml (xem load_intrinsics)."""
     K = np.array(info.k, dtype=float).reshape(3, 3)
     D = np.array(info.d, dtype=float) if len(info.d) else np.zeros(5)
+    if K[0, 0] <= 0 or not np.all(np.isfinite(K)):
+        f = load_intrinsics(info.width, info.height)
+        if f is not None:
+            if not getattr(camera_info_KD, "_said", set()).__contains__(f[2]):
+                print(f"[robot7dof_vision] camera_info {info.width}x{info.height} không có thông số nội, "
+                      f"dùng {f[2]}", flush=True)
+                camera_info_KD._said = getattr(camera_info_KD, "_said", set()) | {f[2]}
+            return f[0].copy(), f[1].copy()
     return K, D
+
+
+def fixed_camera_info(info):
+    """Bản sao CameraInfo với K, D, P đã điền (khi driver gửi K toàn 0)."""
+    import copy
+    K, D = camera_info_KD(info)
+    out = copy.deepcopy(info)
+    out.k = [float(x) for x in K.ravel()]
+    out.d = [float(x) for x in D.ravel()]
+    out.distortion_model = info.distortion_model or "plumb_bob"
+    out.p = [float(K[0, 0]), 0.0, float(K[0, 2]), 0.0, 0.0, float(K[1, 1]), float(K[1, 2]), 0.0, 0.0, 0.0, 1.0, 0.0]
+    return out
 
 
 def stamp_s(msg):
