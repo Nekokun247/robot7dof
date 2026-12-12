@@ -11,11 +11,11 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
-from launch_ros.actions import Node
+from launch_ros.actions import Node, SetParameter
 
 PASS = ["color_width", "color_height", "color_fps", "color_format",
         "depth_width", "depth_height", "depth_fps", "depth_format",
@@ -27,6 +27,20 @@ PASS = ["color_width", "color_height", "color_fps", "color_format",
 # Mặc định của dự án. NoiseRemovalFilter của SDK xóa mặt trên của vật cao và hẹp (hộp 3 cm x 104 mm
 # lúc thấy lúc không), nên tắt; nhiễu đốm do node depth_filter xử lý (lọc điểm bay + trung vị).
 DEFAULTS = {"enable_noise_removal_filter": "false"}
+# Tham số mà file launch Orbbec (gemini_e) không khai báo: đặt thẳng vào node camera lúc khởi động
+# bằng SetParameter (áp cho mọi node trong nhóm include), không qua launch argument.
+NODE_PARAMS = ["enable_noise_removal_filter", "noise_removal_filter_min_diff",
+               "noise_removal_filter_max_size", "enable_soft_filter", "soft_filter_max_diff",
+               "soft_filter_speckle_size"]
+
+
+def typed(v):
+    if v.lower() in ("true", "false"):
+        return v.lower() == "true"
+    try:
+        return int(v)
+    except ValueError:
+        return v
 
 
 def include_orbbec(context):
@@ -45,8 +59,9 @@ def include_orbbec(context):
         v = LaunchConfiguration(k).perform(context)
         if v:
             args[k] = v
-    return [IncludeLaunchDescription(PythonLaunchDescriptionSource(path),
-                                     launch_arguments=args.items())]
+    sets = [SetParameter(name=k, value=typed(args[k])) for k in NODE_PARAMS if k in args]
+    return [GroupAction(sets + [IncludeLaunchDescription(PythonLaunchDescriptionSource(path),
+                                                         launch_arguments=args.items())])]
 
 
 def generate_launch_description():
