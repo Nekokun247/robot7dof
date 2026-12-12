@@ -16,6 +16,7 @@ import math
 import sys
 import threading
 import time
+import warnings
 
 import numpy as np
 import cv2
@@ -72,7 +73,8 @@ def overlay(color_bgr, frames):
     st = np.stack(frames[-15:]).astype(np.float32)
     cnt = np.count_nonzero(st > 0, axis=0)
     st[st <= 0] = np.nan
-    with np.errstate(all="ignore"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
         d = np.nan_to_num(np.nanmedian(st, axis=0))   # trung vị các khung có độ sâu
     d[cnt < 0.2 * st.shape[0]] = 0                     # chỉ tô đen chỗ gần như luôn thủng
     valid = d > 0
