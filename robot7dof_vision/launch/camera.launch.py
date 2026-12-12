@@ -22,7 +22,11 @@ PASS = ["color_width", "color_height", "color_fps", "color_format",
         "enable_color_auto_exposure", "color_exposure", "color_gain",
         "enable_color_auto_white_balance", "color_white_balance",
         "color_ae_max_exposure", "color_ae_max_gain",
-        "enable_soft_filter", "soft_filter_max_diff", "soft_filter_speckle_size", "enable_laser"]
+        "enable_soft_filter", "soft_filter_max_diff", "soft_filter_speckle_size", "enable_laser",
+        "enable_noise_removal_filter", "noise_removal_filter_min_diff", "noise_removal_filter_max_size"]
+# Mặc định của dự án. NoiseRemovalFilter của SDK xóa mặt trên của vật cao và hẹp (hộp 3 cm x 104 mm
+# lúc thấy lúc không), nên tắt; nhiễu đốm do node depth_filter xử lý (lọc điểm bay + trung vị).
+DEFAULTS = {"enable_noise_removal_filter": "false"}
 
 
 def include_orbbec(context):
@@ -55,7 +59,7 @@ def generate_launch_description():
          DeclareLaunchArgument("filter", default_value="true"),
          DeclareLaunchArgument("filter_params",
                                default_value=os.path.join(here, "config", "depth_filter.yaml"))]
-        + [DeclareLaunchArgument(k, default_value="") for k in PASS]
+        + [DeclareLaunchArgument(k, default_value=DEFAULTS.get(k, "")) for k in PASS]
         + [OpaqueFunction(function=include_orbbec),
            IncludeLaunchDescription(
                PythonLaunchDescriptionSource(os.path.join(here, "launch", "camera_tf.launch.py")),
