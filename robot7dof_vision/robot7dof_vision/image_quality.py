@@ -31,7 +31,9 @@ CHECKS_COLOR = [  # (khóa, nhãn, đạt nếu, mô tả ngưỡng)
     ("contrast", "độ tương phản (std)", lambda v: v > 30, "> 30"),
     ("noise", "nhiễu giữa 2 khung (mức xám)", lambda v: v < 3.0, "< 3"),
     ("flicker_pct", "nhấp nháy độ sáng", lambda v: v < 1.0, "< 1 % (đèn 50 Hz)"),
-    ("cast_pct", "ám màu (cảnh xám/trắng)", lambda v: v < 10.0, "< 10 %"),
+    ("cast_pct", "ám màu cả ảnh (chỉ đúng khi cảnh xám)", lambda v: v < 10.0, "< 10 %"),
+    ("ref_cast_pct", "ám màu mảng tham chiếu", lambda v: v < 5.0, "< 5 %"),
+    ("ref_level", "mức sáng mảng tham chiếu", lambda v: 150 <= v <= 240, "150–240"),
     ("sharpness", "độ nét (phương sai Laplacian)", lambda v: True, "so sánh tương đối"),
 ]
 CHECKS_DEPTH = [
@@ -51,6 +53,7 @@ class Quality(Node):
         self.declare_parameter("info_topic", "/camera/color/camera_info")
         self.declare_parameter("frames", 30)
         self.declare_parameter("roi", [280, 200, 360, 280])      # u0 v0 u1 v1: vùng mặt ván phẳng
+        self.declare_parameter("ref_roi", [0, 0, 0, 0])          # mảng giấy tham chiếu (pick_roi); 0 = bỏ qua
         self.n = int(self.get_parameter("frames").value)
         self.K = None
         self.buf = {}
@@ -115,6 +118,12 @@ def main(args=None):
             continue
         if kind == "color":
             m = color_metrics(lst)
+            rr = [int(v) for v in node.get_parameter("ref_roi").value]
+            if len(rr) == 4 and rr[2] > rr[0] and rr[3] > rr[1]:
+                patch = lst[-1][rr[1]:rr[3], rr[0]:rr[2]].reshape(-1, 3).astype(float).mean(axis=0)
+                m["ref_bgr"] = [round(float(v), 1) for v in patch]
+                m["ref_level"] = float(patch.mean())
+                m["ref_cast_pct"] = float(100 * (patch.max() - patch.min()) / max(patch.mean(), 1e-6))
             cv2.imwrite(os.path.join(out_dir, f"{name}.png"), lst[-1])
             checks = CHECKS_COLOR
         else:
@@ -129,6 +138,9 @@ def main(args=None):
                 print(f"  {'✓' if ok(m[k]) else '✗'} {label:38s} {m[k]:9.2f}   ({rule})")
         if kind == "color":
             print(f"    trung bình B, G, R = {m['bgr_mean']}")
+            if "ref_bgr" in m:
+                print(f"    mảng tham chiếu B, G, R = {m['ref_bgr']}  (ván gỗ màu cam thì ám màu cả ảnh "
+                      "cao là đúng; xem dòng mảng tham chiếu)")
     with open(os.path.join(out_dir, "report.json"), "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=1)
     print(f"\nvùng đo mặt phẳng (u0 v0 u1 v1) = {roi}; ảnh mẫu và report.json: {out_dir}")
