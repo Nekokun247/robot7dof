@@ -68,7 +68,7 @@ class RobotBridgeNode(Node):
         dp("dt_ms", 20)
         dp("driver_vel_factor", 1.3)       # F1: vmax driver = hệ số x đỉnh vận tốc quỹ đạo (traj_runner)
         dp("driver_acc_factor", 3.0)       # F1: gia tốc driver = hệ số x gia tốc bảng khớp (traj_runner)
-        dp("timing", "moveit")             # moveit | quintic | fir | auto
+        dp("timing", "moveit")             # moveit | quintic | scurve | fir | auto
         dp("quintic_max_ratio", 1.5)
         dp("fir_width_ms", 200)
         dp("fir_max_dev_deg", 0.5)

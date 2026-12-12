@@ -59,7 +59,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 from trajectory_msgs.msg import JointTrajectoryPoint
 
-from robot7dof_bridge import cbf_qp, geom, kin
+from robot7dof_bridge import cbf_qp, geom, kin, smooth
 from robot7dof_bridge.trajectory import DEFAULT_VMAX
 
 GROUP = "arm"
@@ -75,6 +75,8 @@ REACH_TOL = np.radians([1.5] * 6 + [3.0])
 REACH_TIMEOUT_S = 3.0
 # đứng yên bao lâu thì coi là đã tới (J7 servo còn tự chỉnh sau khi tới). 0.4 s tới 12/12/2026; telemetry 20 ms nên
 # 0.2 s = 10 mẫu liên tiếp không đổi > 0.1°. Đặt ROBOT7DOF_REACH_QUIET=0.4 nếu robot thật còn rung sau khi dừng.
+# làm mượt đường đi xa: đỉnh sau khi cắt tắt phải cách vật cản thêm ngần này để còn chỗ bo góc
+SMOOTH_SLACK = 0.003
 # đoạn đi xa lập trước được dùng nếu tư thế đầu thật lệch tư thế giả định không quá mức này
 PREP_TOL = np.radians([0.5] * 6 + [1.0])
 REACH_QUIET_S = float(os.environ.get("ROBOT7DOF_REACH_QUIET", "0.2"))
@@ -155,6 +157,43 @@ def remaining_path(qs, ts, q_now, t_elapsed, back=5):
     return k, rem
 
 
+def time_law(qs, speed):
+    """Luật thời gian hình thang theo tham số đường của exec_joint_path: (ts, v, a) cho các điểm qs (N×7, rad).
+    Tách riêng để công cụ đo (planner_bench) ước lượng thời gian chạy mà không gửi quỹ đạo."""
+    qs = np.asarray(qs, float)
+    vmax, amax = VMAX, AMAX
+    sp = min(max(speed, 0.02), 1.0)
+    seg = np.max(np.abs(np.diff(qs, axis=0)) / vmax, axis=1)       # độ dài đoạn tính bằng "giây ở 100 % tốc độ"
+    p = np.concatenate([[0.0], np.cumsum(seg)])
+    D = max(p[-1], 1e-9)
+    v_s, a_s = sp, sp * float(np.min(amax / vmax))                  # vận tốc, gia tốc theo tham số p
+    t_acc = v_s / a_s
+    if D < v_s * t_acc:                                             # không kịp đạt vận tốc đỉnh: tam giác
+        t_acc = math.sqrt(D / a_s)
+        v_s = a_s * t_acc
+        T = 2 * t_acc
+    else:
+        T = 2 * t_acc + (D - v_s * t_acc) / v_s
+
+    def p_of_t(t):
+        if t < t_acc:
+            return 0.5 * a_s * t * t
+        if t > T - t_acc:
+            return D - 0.5 * a_s * (T - t) ** 2
+        return 0.5 * a_s * t_acc ** 2 + v_s * (t - t_acc)
+    tt = np.linspace(0.0, T, 4001)
+    pp = np.array([p_of_t(t) for t in tt])
+    ts = np.interp(p, pp, tt)
+    ts[0], ts[-1] = 0.0, max(T, 0.2)
+    for i in range(1, len(ts)):                                      # chống trùng thời điểm
+        ts[i] = max(ts[i], ts[i - 1] + 1e-3)
+    v = np.gradient(qs, ts, axis=0)
+    v[0] = v[-1] = 0.0
+    a = np.gradient(v, ts, axis=0)
+    a[0] = a[-1] = 0.0
+    return ts, v, a
+
+
 def monitor_base(d_safe, d_plan, d_now):
     """Ngưỡng khoảng cách của tầng giám sát: min(d_s, khoảng cách của đường lúc lập, lúc bắt đầu chạy). Đường được
     phép sát hơn d_s (vd. đoạn hạ vật có d_s nới) thì không bị dừng oan vì chính khoảng cách đó."""
@@ -203,7 +242,17 @@ class MovePose(Node):
             self.geom_mode = "service"
         self._mirror = None
         self._risk_cache = {}
-        self._prepared = None                  # đoạn đi xa lập trước (prepare_joints_cbf)                  # path_risk: (đường, exclude, phiên bản cảnh) -> kết quả
+        self._prepared = None                  # đoạn đi xa lập trước (prepare_joints_cbf)
+        # làm mượt đường đi xa sau CBF-QP (smooth.py); ROBOT7DOF_SMOOTH=0 hoặc pick_place --no-smooth để tắt
+        self.smooth_far = os.environ.get("ROBOT7DOF_SMOOTH", "1") != "0"
+        # bộ lập kế hoạch OMPL cho đoạn đi xa (pick_place --planner); thời gian cho bộ tối ưu tiệm cận
+        self.planner = os.environ.get("ROBOT7DOF_PLANNER", "RRTConnect")
+        self.planner_time = float(os.environ.get("ROBOT7DOF_PLANNER_TIME", "1.0"))
+        self._inproc_ignore = ()               # exclude cho bộ lập kế hoạch trong tiến trình (đặt theo đoạn đi xa)
+        self.last_plan_info = None
+        # mục tiêu phụ cho đoạn đi xa (follow_path): giới hạn khớp, điểm kỳ dị, các khâu sát nhau; None để tắt
+        self.far_secondary = kin.NullWeights(**{**kin.NULL_OFF, "joint_limit": 10.0, "manip": kin.MANIP_GAIN,
+                                                "self_coll": 6.0})                  # path_risk: (đường, exclude, phiên bản cảnh) -> kết quả
         self.null_w = kin.NullWeights(manip=kin.MANIP_GAIN)   # trọng số null-space của IK vi phân (gồm tránh kỳ dị)
         # luật lập đoạn đi thẳng: own = IK vi phân + null-space (giai đoạn 4); cbf = CBF-QP (giai đoạn 5, đề xuất);
         # paper = tầng cao bài báo ICMT2025 mở rộng 7 bậc (đối chứng)
@@ -285,9 +334,13 @@ class MovePose(Node):
             self._tl.joints = old
 
     def joint_values(self):
-        """{tên khớp: giá trị} hiện tại (hoặc giả định của luồng này)."""
-        js = self.current_state().joint_state
-        return dict(zip(js.name, js.position))
+        """{tên khớp: giá trị} hiện tại (hoặc giả định của luồng này). Không sao chép tin nhắn (gọi mỗi truy vấn)."""
+        js = self.js
+        d = dict(zip(js.name, js.position)) if js is not None else {}
+        over = self._assumed()
+        if over:
+            d.update(over)
+        return d
 
     def with_arm(self, q):
         """RobotState hiện tại (gồm vật đang cầm) với 7 khớp tay thay bằng q."""
@@ -557,36 +610,7 @@ class MovePose(Node):
         qs = np.asarray(qs, float)
         if len(qs) < 2:
             return MoveItErrorCodes.SUCCESS
-        vmax, amax = VMAX, AMAX
-        sp = min(max(speed, 0.02), 1.0)
-        seg = np.max(np.abs(np.diff(qs, axis=0)) / vmax, axis=1)       # độ dài đoạn tính bằng "giây ở 100 % tốc độ"
-        p = np.concatenate([[0.0], np.cumsum(seg)])
-        D = max(p[-1], 1e-9)
-        v_s, a_s = sp, sp * float(np.min(amax / vmax))                  # vận tốc, gia tốc theo tham số p
-        t_acc = v_s / a_s
-        if D < v_s * t_acc:                                             # không kịp đạt vận tốc đỉnh: tam giác
-            t_acc = math.sqrt(D / a_s)
-            v_s = a_s * t_acc
-            T = 2 * t_acc
-        else:
-            T = 2 * t_acc + (D - v_s * t_acc) / v_s
-
-        def p_of_t(t):
-            if t < t_acc:
-                return 0.5 * a_s * t * t
-            if t > T - t_acc:
-                return D - 0.5 * a_s * (T - t) ** 2
-            return 0.5 * a_s * t_acc ** 2 + v_s * (t - t_acc)
-        tt = np.linspace(0.0, T, 4001)
-        pp = np.array([p_of_t(t) for t in tt])
-        ts = np.interp(p, pp, tt)
-        ts[0], ts[-1] = 0.0, max(T, 0.2)
-        for i in range(1, len(ts)):                                      # chống trùng thời điểm
-            ts[i] = max(ts[i], ts[i - 1] + 1e-3)
-        v = np.gradient(qs, ts, axis=0)
-        v[0] = v[-1] = 0.0
-        a = np.gradient(v, ts, axis=0)
-        a[0] = a[-1] = 0.0
+        ts, v, a = time_law(qs, speed)
         g = ExecuteTrajectory.Goal()
         jt = g.trajectory.joint_trajectory
         jt.joint_names = list(ARM_JOINTS)
@@ -859,14 +883,22 @@ class MovePose(Node):
             self.wait_reached(q)
         return code
 
-    def plan_joints(self, q, speed, tol=1e-3):
-        """Chỉ LẬP kế hoạch OMPL tới bộ góc q (không chạy). Trả về (mã lỗi, mảng N×7 các điểm khớp của đường)."""
+    def plan_joints(self, q, speed, tol=1e-3, planner=None, time_s=None, attempts=None):
+        """Chỉ LẬP kế hoạch OMPL tới bộ góc q (không chạy). Trả về (mã lỗi, mảng N×7 các điểm khớp của đường).
+        planner: "RRTConnect" (mặc định, self.planner) | "RRTstar" | "BITstar" (ompl_planning.yaml); time_s: thời gian
+        cho phép (bộ tối ưu tiệm cận chạy hết thời gian này); attempts: số lần lập song song (lấy đường ngắn nhất)."""
+        planner = planner or self.planner
+        if planner == "BITstar" or planner.startswith("ompl:"):
+            return self._plan_inproc(q, planner.split(":")[-1], time_s)
         if not self.move.wait_for_server(timeout_sec=10.0):
             raise RuntimeError("không thấy action move_action của move_group")
+        optimal = planner in ("RRTstar",)
         g = MoveGroup.Goal()
         r = g.request
         r.group_name = GROUP
-        r.num_planning_attempts, r.allowed_planning_time = 5, 5.0
+        r.planner_id = planner
+        r.num_planning_attempts = attempts if attempts is not None else (1 if optimal else 5)
+        r.allowed_planning_time = time_s if time_s is not None else (self.planner_time if optimal else 5.0)
         r.max_velocity_scaling_factor = r.max_acceleration_scaling_factor = speed
         c = Constraints()
         for n, v in zip(ARM_JOINTS, q):
@@ -876,6 +908,9 @@ class MovePose(Node):
             jc.weight = 1.0
             c.joint_constraints.append(jc)
         r.goal_constraints = [c]
+        # trạng thái đầu ghi rõ (diff trên cảnh hiện tại): trong luồng lập trước đây là trạng thái GIẢ ĐỊNH (assume),
+        # không phải vị trí robot đang chạy mà move_group tự lấy khi để trống
+        r.start_state = self.current_state()
         g.planning_options.plan_only = True
         gh = self.wait(self.move.send_goal_async(g))
         if not gh.accepted:
@@ -883,6 +918,11 @@ class MovePose(Node):
         res = self.wait(gh.get_result_async(), timeout=180.0).result
         code = res.error_code.val
         jt = res.planned_trajectory.joint_trajectory
+        if code == MoveItErrorCodes.SUCCESS and jt.points:
+            idx0 = [list(jt.joint_names).index(n) for n in ARM_JOINTS]
+            p0 = np.array([jt.points[0].positions[i] for i in idx0])
+            if np.abs(p0 - self.arm_q()).max() > 1e-3:          # move_group bỏ qua start_state: không dùng
+                code, jt = MoveItErrorCodes.FAILURE, jt.__class__()
         if (code != MoveItErrorCodes.SUCCESS or not jt.points) and self.plan_cli.wait_for_service(timeout_sec=2.0):
             # một số bản MoveIt trả FAILURE (99999) cho move_action khi plan_only: thử dịch vụ plan_kinematic_path,
             # trạng thái đầu = trạng thái hiện tại (gồm vật đang cầm)
@@ -897,6 +937,20 @@ class MovePose(Node):
             return code, None
         idx = [list(jt.joint_names).index(n) for n in ARM_JOINTS]
         return code, np.array([[pt.positions[i] for i in idx] for pt in jt.points])
+
+    def _plan_inproc(self, q, planner, time_s=None):
+        """OMPL trong tiến trình (ompl_plan.py) + kiểm va chạm geom.py, từ arm_q() (trạng thái giả định nếu có).
+        BIT* chỉ chạy được theo đường này (move_group Jazzy không có BIT*). Trả về như plan_joints."""
+        from robot7dof_bridge import ompl_plan
+        if self.geom_mode != "inproc":
+            raise RuntimeError("lập kế hoạch trong tiến trình cần geom (coal)")
+        t = time_s if time_s is not None else (self.planner_time if planner != "RRTConnect" else 5.0)
+        valid = self.mirror.valid_fn(self._inproc_ignore)
+        path, info = ompl_plan.plan(self.arm_q(), np.asarray(q, float), valid, kin.Q_MIN, kin.Q_MAX, planner, t)
+        self.last_plan_info = info
+        if path is None:
+            return MoveItErrorCodes.PLANNING_FAILED, None
+        return MoveItErrorCodes.SUCCESS, path
 
     def go_joints_cbf(self, q, speed, mode, exclude=(), params=None, tries=3, log=print):
         """Tới bộ góc q bằng đường đã qua CBF-QP (cbf_qp.follow_path), chạy bằng exec_joint_path.
@@ -920,6 +974,8 @@ class MovePose(Node):
             log(f"  đích va chạm với cảnh hiện tại ({cg.contact[0]}): không lập đường")
             stat["goal_in_collision"] = cg.contact[0]
             return MoveItErrorCodes.GOAL_IN_COLLISION, stat
+        if os.environ.get("ROBOT7DOF_DUMP_FAR") and self._assumed() is None:
+            self._dump_far(q, mode, exclude)
         last_raw = None
         n_try, k = (tries if mode == "ompl+cbf" else 1), -1
         while k + 1 < n_try:
@@ -934,7 +990,7 @@ class MovePose(Node):
                 stat.update(prep["stat"])
                 last_raw = ref if mode == "ompl+cbf" else last_raw
             else:
-                one = self._plan_cbf_once(q, speed, mode, prm, fn, stat, log, k)
+                one = self._plan_cbf_once(q, speed, mode, prm, fn, stat, log, k, exclude=exclude)
                 if one is None:
                     continue
                 r, ref = one
@@ -963,14 +1019,38 @@ class MovePose(Node):
             return self.go_joints(q, speed, False), stat
         return MoveItErrorCodes.PLANNING_FAILED, stat
 
+    def _dump_far(self, q, mode, exclude):
+        """Ghi bài toán đi xa (đầu, đích, exclude, vật đang cầm) thành một dòng JSON vào $ROBOT7DOF_DUMP_FAR, để
+        test/planner_bench.py chạy lại cùng bài toán với nhiều bộ lập kế hoạch."""
+        import json
+        from moveit_msgs.msg import PlanningSceneComponents as C
+        from moveit_msgs.srv import GetPlanningScene
+        rq = GetPlanningScene.Request()
+        rq.components.components = C.ROBOT_STATE_ATTACHED_OBJECTS
+        sc = self.wait(self.ps_cli.call_async(rq), timeout=5.0).scene
+        att = []
+        for a in sc.robot_state.attached_collision_objects:
+            co = a.object
+            if not co.primitives:
+                continue
+            T = geom.pose_T(co.pose) @ (geom.pose_T(co.primitive_poses[0]) if co.primitive_poses else np.eye(4))
+            att.append({"id": co.id, "link": a.link_name, "type": int(co.primitives[0].type),
+                        "dims": [float(x) for x in co.primitives[0].dimensions], "T": T.tolist(),
+                        "touch": list(a.touch_links)})
+        rec = {"start": [float(x) for x in self.arm_q()], "goal": [float(x) for x in q], "mode": mode,
+               "exclude": list(exclude), "attached": att}
+        with open(os.environ["ROBOT7DOF_DUMP_FAR"], "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+
     # ------------------------------------------------ đoạn đi xa: lập một lần / lập trước
-    def _plan_cbf_once(self, q, speed, mode, prm, fn, stat, log, k=0):
+    def _plan_cbf_once(self, q, speed, mode, prm, fn, stat, log, k=0, exclude=()):
         """Một lần lập đoạn đi xa từ arm_q() tới q: (OMPL nếu ompl+cbf) + bộ lọc CBF-QP. Trả về (r, ref) hoặc None
         (OMPL không lập được). r.ok = False khi CBF-QP không đi hết đường (đã in lý do)."""
         q0 = self.arm_q()
         if mode == "cbf":
             ref = np.array([q0, q])
         else:
+            self._inproc_ignore = tuple(exclude)
             code, path = self.plan_joints(q, speed)
             if code != MoveItErrorCodes.SUCCESS:
                 log(f"  OMPL lần {k + 1} không lập được ({code})")
@@ -980,7 +1060,7 @@ class MovePose(Node):
             stat["raw_clear_mm"] = None if dr[2] is None else dr[2] * 1000
             stat["raw_clear_pair"] = dr[3]
         t0 = time.perf_counter()
-        r = cbf_qp.follow_path(ref, fn, prm)
+        r = cbf_qp.follow_path(ref, fn, prm, secondary=self.far_secondary)
         stat.update({"t_filter_s": time.perf_counter() - t0, "ok": r.ok, "reason": r.reason,
                      "progress": r.fraction, "clear_mm": None if r.min_clear is None else r.min_clear * 1000,
                      "clear_pair": r.min_clear_pair, "dev_max_deg": r.info["dev_max_deg"],
@@ -989,7 +1069,59 @@ class MovePose(Node):
         if not r.ok:
             log(f"  CBF-QP ({mode}) dừng ở {100 * r.fraction:.0f} % đường: {r.reason}; "
                 f"cặp sát biên: {r.info['near_at_end'] or 'không'}, còn lệch đích {r.info['err_end_deg']:.2f}°")
+        elif self.smooth_far:
+            self._smooth_result(r, prm, stat, log, exclude=exclude)
         return r, ref
+
+    def _smooth_result(self, r, prm, stat, log, exclude=()):
+        """Làm mượt đường đi xa đã lọc CBF (smooth.py): cắt tắt + bo góc, giữ khoảng cách ≥ min(d_s, d nhỏ nhất của
+        đường cũ) với vật cản và giữa các khâu. Đường mới ngắn hơn, ít gấp khúc -> bridge không phải kéo chậm."""
+        if self.geom_mode != "inproc":
+            return
+        t0 = time.perf_counter()
+        qs = np.asarray(r.qs, float)
+        c = self.mirror.check(qs, exclude, stop_at_first=False, compute_distance=True)
+        if not all(c.valid):
+            return
+        dw = min([d for d in c.min_distance if np.isfinite(d)], default=prm.d_safe)
+        ds_ = min([d for d in c.min_self_distance if np.isfinite(d)], default=prm.d_safe)
+        d_w, d_s = min(prm.d_safe, dw) - 1e-4, min(prm.d_safe, ds_) - 1e-4
+        # khả năng thao tác: đường mới không được sát điểm kỳ dị hơn đường cũ (và không cần hơn manip_on = 0.5)
+        # (gần hai đầu đường — 10 % chiều dài — chỉ cần ≥ min cả đường: tư thế đầu / đích có thể vốn thấp)
+        mr = np.array([kin.manip_rel(x) for x in qs])
+        L = smooth.path_len(qs)
+        dq0 = np.linalg.norm(qs - qs[0], axis=1)
+        dq1 = np.linalg.norm(qs - qs[-1], axis=1)
+        inner = (dq0 > 0.1 * L) & (dq1 > 0.1 * L)
+        m_all = min(0.5, float(mr.min())) - 1e-3
+        m_in = min(0.5, float(mr[inner].min())) - 1e-3 if inner.any() else m_all
+        c_ok = self.mirror.clear_fn(d_w, d_s, exclude)
+        c_strict = self.mirror.clear_fn(d_w + SMOOTH_SLACK, d_s + SMOOTH_SLACK, exclude)
+
+        def m_ok(x):
+            near_end = min(np.linalg.norm(x - qs[0]), np.linalg.norm(x - qs[-1])) <= 0.1 * L
+            return kin.manip_rel(x) >= (m_all if near_end else m_in)
+
+        def ok(x):
+            return m_ok(x) and c_ok(x)
+
+        def ok_strict(x):
+            return m_ok(x) and c_strict(x)
+        new, info = smooth.smooth_path(qs, ok, ok_strict=ok_strict)
+        if not info["used"]:
+            return
+        d_new, coll, _ = self.path_risk(new, exclude)
+        if coll:
+            return
+        r.qs = new
+        r.info["d_min"] = d_new
+        info["t_s"] = time.perf_counter() - t0
+        stat["smooth"] = info
+        log(f"  làm mượt đường đi xa: dài {np.degrees(info['len_in']):.0f}° -> {np.degrees(info['len_out']):.0f}°, "
+            f"tổng góc đổi hướng {info['turn_in']:.0f}° -> {info['turn_out']:.0f}°, góc gấp lớn nhất "
+            f"{info['kink_in']:.0f}° -> {info['kink_out']:.0f}°, {info['n_vertex']} đỉnh, bo góc "
+            f"{'Chaikin %d lần' % info['chaikin'] if info['chaikin'] else '%d góc (Bézier)' % info['blend']}, cách vật cản ≥ {1000 * (d_new if d_new is not None else 0):.0f} mm "
+            f"({1000 * info['t_s']:.0f} ms)")
 
     def prepare_joints_cbf(self, q, speed, mode, exclude=(), params=None):
         """Lập trước (KHÔNG chạy) đoạn đi xa tới q, xuất phát từ arm_q() của luồng gọi — thường là tư thế giả định
@@ -1004,7 +1136,7 @@ class MovePose(Node):
         if dg and min(dg) < prm.d_safe:            # giống go_joints_cbf: đích đã trong biên -> hạ biên đoạn này
             prm.d0, prm.e_track = max(min(dg) - 0.002, 0.002), 0.0
         logs, stat = [], {}
-        one = self._plan_cbf_once(q, speed, mode, prm, fn, stat, logs.append)
+        one = self._plan_cbf_once(q, speed, mode, prm, fn, stat, logs.append, exclude=exclude)
         if one is None or not one[0].ok:
             return
         self._prepared = dict(q0=self.arm_q(), q=q, mode=mode, excl=tuple(exclude), r=one[0], ref=one[1],

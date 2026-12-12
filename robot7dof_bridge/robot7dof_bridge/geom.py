@@ -201,6 +201,7 @@ class RobotModel:
             self.joints.append(jinfo[jn])
             stack.extend(reversed(children.get(jinfo[jn]["child"], [])))
         self.jinfo = jinfo
+        self._dh = None
         self.lo = np.array([jinfo[j]["lo"] for j in self.arm])
         self.hi = np.array([jinfo[j]["hi"] for j in self.arm])
         # chain(link): 1 + chỉ số lớn nhất của khớp arm trên đường từ gốc tới khâu (0 = khâu đứng yên)
@@ -235,7 +236,63 @@ class RobotModel:
                 if s is not None:
                     self.bodies.append(Body(s, T, name, name, "link", hull=hull))
 
+    def use_dh(self, fk_frames, base):
+        """Tăng tốc FK: khâu do khớp arm thứ i dẫn được gắn cứng với hệ DH {i} của fk_frames(q) (kin.fk_frames, hệ
+        {0} = base). Hằng số Cᵢ = (⁰Tᵢ)⁻¹ · (base→link_i) đo một lần và kiểm ở 3 bộ góc ngẫu nhiên; lệch thì không dùng."""
+        rng = np.random.default_rng(0)
+        Cs = None
+        for _ in range(3):
+            q = rng.uniform(np.maximum(self.lo, -3), np.minimum(self.hi, 3))
+            X = self._urdf_poses(q, None)
+            F = fk_frames(q)
+            Xb_inv = np.linalg.inv(X[base])
+            C = {}
+            for i, jn in enumerate(self.arm):
+                ch = self.jinfo[jn]["child"]
+                C[ch] = (i + 1, np.linalg.inv(F[i + 1]) @ Xb_inv @ X[ch])
+            if Cs is not None and any(np.abs(C[k][1] - Cs[k][1]).max() > 1e-9 for k in C):
+                return False
+            Cs = C
+        self._dh = (fk_frames, base, Cs)
+        return True
+
     def link_poses(self, q_arm, other=None):
+        if self._dh is None:
+            return self._urdf_poses(q_arm, other)
+        fkf, base, C = self._dh
+        F = fkf(q_arm)
+        val = dict(other) if other else {}
+        for n, v in zip(self.arm, q_arm):
+            val[n] = float(v)
+        X = {self.root: np.eye(4)}
+        for J in self.joints:
+            ch = J["child"]
+            if ch in C:
+                k, Ck = C[ch]
+                X[ch] = X[base] @ F[k] @ Ck
+                continue
+            X[ch] = self._joint_step(X[J["parent"]], J, val)
+        return X
+
+    def _joint_step(self, Tp, J, val):
+        T = Tp @ J["T0"]
+        typ = J["type"]
+        if typ in ("revolute", "continuous", "prismatic"):
+            m = J["mimic"]
+            q = m[1] * val.get(m[0], 0.0) + m[2] if m is not None else val.get(J["name"], 0.0)
+            ax = J["axis"]
+            if typ == "prismatic":
+                T[:3, 3] += T[:3, :3] @ (ax / (np.linalg.norm(ax) or 1.0) * q)
+            elif ax[0] == 0.0 and ax[1] == 0.0:
+                c, s_ = math.cos(q), math.sin(q) * (1.0 if ax[2] > 0 else -1.0)
+                c0, c1 = T[:3, 0].copy(), T[:3, 1].copy()
+                T[:3, 0] = c * c0 + s_ * c1
+                T[:3, 1] = -s_ * c0 + c * c1
+            else:
+                T[:3, :3] = T[:3, :3] @ axis_rot(ax, q)
+        return T
+
+    def _urdf_poses(self, q_arm, other=None):
         """Tư thế mọi khâu trong hệ gốc URDF (world). other: {tên khớp: giá trị} cho khớp ngoài arm."""
         val = dict(other) if other else {}
         for n, v in zip(self.arm, q_arm):
@@ -502,6 +559,38 @@ class SceneGeom:
                         st.k[j] if b.kind != "world" else -1, p, po, n))
         return out
 
+    # ---------------- kiểm nhanh một tư thế có giữ đủ khoảng cách không (dùng khi làm mượt đường)
+    def clear_of(self, q, d_world, d_self, ignore=()):
+        """True nếu ở q: không cặp khâu–vật cản nào gần hơn d_world và không cặp khâu–khâu nào gần hơn d_self
+        (va chạm = khoảng cách ≤ 0 cũng bị loại). Chỉ xét các khâu do nhóm arm làm chuyển động (như distances)."""
+        st = self.place(q)
+        ia, ib = self._pairs(st, ignore, True, True, True)
+        if len(ia) == 0:
+            return True
+        thr = np.where(np.array(st.k)[ib] < 0, d_world, d_self)
+        lb = self._lb(st, ia, ib)
+        for i, j, l, t in zip(ia, ib, lb, thr):
+            if l >= t:
+                continue
+            if not self._exact_is_hull(st, i, j) and self._dist(st, i, j, hull=True)[0] >= t:
+                continue
+            if self._dist(st, i, j)[0] < t:
+                return False
+        return True
+
+    def valid(self, q, ignore=()):
+        """Hợp lệ như check_states (một tư thế): trong giới hạn khớp và không va chạm (mọi khâu, vật cản + tự va chạm)."""
+        q = np.asarray(q, float)
+        if np.any(q < self.robot.lo) or np.any(q > self.robot.hi):
+            return False
+        st = self.place(q)
+        ia, ib = self._pairs(st, ignore, False, True, True)
+        lb = self._lb(st, ia, ib)
+        for i, j, l in zip(ia, ib, lb):
+            if l <= 0 and self._collide(st, i, j):
+                return False
+        return True
+
     # ---------------- như ~/check_states
     def _collide(self, st, i, j):
         if not self._exact_is_hull(st, i, j):
@@ -586,7 +675,13 @@ class SceneMirror:
         self.t_load = 0.0
         self.n_load = 0
         urdf = self._param("robot_description")
-        self.geom = SceneGeom(RobotModel(urdf, arm_joints))
+        robot = RobotModel(urdf, arm_joints)
+        try:                                       # FK nhanh qua bảng DH (kin) nếu khớp với URDF
+            from robot7dof_bridge import kin
+            robot.use_dh(kin.fk_frames, "base_link")
+        except Exception:                          # noqa: BLE001 - không khớp: dùng FK theo URDF
+            pass
+        self.geom = SceneGeom(robot)
 
     def _param(self, name):
         from rcl_interfaces.srv import GetParameters
@@ -638,6 +733,30 @@ class SceneMirror:
         with self.lock:
             self._sync_fingers()
             return self.geom.distances(q, max_distance, include_self, ignore)
+
+    def clear_fn(self, d_world, d_self, ignore=()):
+        """Hàm q -> bool (geom.SceneGeom.clear_of) với cảnh và ngón kẹp đã đồng bộ, dùng cho smooth.py."""
+        self.refresh()
+        with self.lock:
+            self._sync_fingers()
+        g = self.geom
+
+        def ok(q):
+            with self.lock:
+                return g.clear_of(q, d_world, d_self, ignore)
+        return ok
+
+    def valid_fn(self, ignore=()):
+        """Hàm q -> bool (SceneGeom.valid) cho bộ lập kế hoạch trong tiến trình (ompl_plan.py)."""
+        self.refresh()
+        with self.lock:
+            self._sync_fingers()
+        g = self.geom
+
+        def ok(q):
+            with self.lock:
+                return g.valid(q, ignore)
+        return ok
 
     def check(self, qs, ignore=(), stop_at_first=True, compute_distance=False):
         self.refresh()

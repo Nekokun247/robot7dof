@@ -48,7 +48,13 @@ def solve_qp(H, f, A, b, x0=None, max_iter=100, tol=1e-10):
         # KKT của bài toán con đẳng thức: H p − A_Wᵀ μ = −g,  A_W p = 0
         K = np.zeros((n + k, n + k))
         K[:n, :n], K[:n, n:], K[n:, :n] = H, -Aw.T, Aw
-        sol = np.linalg.lstsq(K, np.concatenate([-g, np.zeros(k)]), rcond=None)[0]
+        rhs = np.concatenate([-g, np.zeros(k)])
+        try:                                                    # KKT thường khả nghịch: giải trực tiếp (nhanh)
+            sol = np.linalg.solve(K, rhs)
+            if not np.all(np.isfinite(sol)):
+                raise np.linalg.LinAlgError
+        except np.linalg.LinAlgError:                          # ràng buộc hoạt động phụ thuộc tuyến tính
+            sol = np.linalg.lstsq(K, rhs, rcond=None)[0]
         p, mu = sol[:n], sol[n:]
         if np.linalg.norm(p) <= 1e-12 * max(1.0, np.linalg.norm(x)) + 1e-14:
             lam[:] = 0.0
@@ -62,14 +68,16 @@ def solve_qp(H, f, A, b, x0=None, max_iter=100, tol=1e-10):
             continue
         # bước dài nhất giữ khả thi
         step, block = 1.0, -1
-        for i in range(m):
-            if i in W:
-                continue
-            ap = A[i] @ p
-            if ap < -1e-14:
-                s = (b[i] - A[i] @ x) / ap
-                if s < step:
-                    step, block = max(s, 0.0), i
+        ap_all = A @ p
+        cand = ap_all < -1e-14
+        if W:
+            cand[W] = False
+        if np.any(cand):
+            idx = np.flatnonzero(cand)
+            s_all = (b[idx] - A[idx] @ x) / ap_all[idx]
+            j = int(np.argmin(s_all))                          # chỉ số nhỏ nhất khi bằng nhau, như vòng lặp cũ
+            if s_all[j] < step:
+                step, block = max(float(s_all[j]), 0.0), int(idx[j])
         x = x + step * p
         if block >= 0:
             W.append(block)
@@ -328,7 +336,7 @@ def _thin(Q, max_gap=math.radians(1.0)):
 
 def follow_path(path, dist_fn, params: CBFParams | None = None, *, dt=0.02, v_path=0.4, k_q=4.0,
                 e_lag=math.radians(3.0), e_max=math.radians(20.0), sigma_min=0.25, tol=1e-3, settle_s=2.0,
-                stuck_s=1.5):
+                stuck_s=1.5, secondary: kin.NullWeights | None = None, sec_gain=0.05, sec_cap=0.2):
     """Bám một ĐƯỜNG trong không gian khớp (danh sách điểm q, vd. đường OMPL, hoặc chỉ [q_đầu, q_đích] = đường thẳng
     khớp) bằng CBF-QP, mô phỏng vòng kín trên mô hình với chu kỳ dt.
 
@@ -339,7 +347,10 @@ def follow_path(path, dist_fn, params: CBFParams | None = None, *, dt=0.02, v_pa
     chiếu v_ref = t(s)·ṡ + k_q·e, có tăng/giảm tốc êm ở hai đầu. Bị chặn thật (vd. tường chắn ngang): (L − s) + ‖e‖
     không giảm trong stuck_s giây -> dừng và báo lý do.
     Trả về kin.LineResult: ok khi tới đúng điểm cuối (sai lệch mọi khớp < tol rad); info gồm khoảng cách nhỏ nhất,
-    độ lệch lớn nhất khỏi đường gốc, tỉ lệ đường đã đi."""
+    độ lệch lớn nhất khỏi đường gốc, tỉ lệ đường đã đi.
+    secondary (12/12/2026): mục tiêu phụ kin.null_gradient (tránh giới hạn khớp, điểm kỳ dị, các khâu sát nhau) cộng
+    vào vận tốc tham chiếu: v_ref += sat(sec_gain·∇H, sec_cap rad/s). Bằng 0 trong vùng làm việc bình thường (các thế
+    chỉ bật trong vùng đệm), nên đường chỉ lệch khỏi đường gốc khi tới gần giới hạn / điểm kỳ dị; k_q·e kéo về lại."""
     params = params or CBFParams()
     P = np.asarray(path, float)
     q = np.clip(np.asarray(P[0], float), kin.Q_MIN, kin.Q_MAX)
@@ -362,6 +373,7 @@ def follow_path(path, dist_fn, params: CBFParams | None = None, *, dt=0.02, v_pa
     sv, qs, cache = 0.0, [q.copy()], []
     d_min, d_pair, arm_min, arm_pair, h_min, dev_max = math.inf, "", math.inf, "", math.inf, 0.0
     best, best_k, last_active, ok, reason = math.inf, 0, 0, False, ""
+    sec_max = 0.0
     n_max = int((Ltot / max(v_path, 1e-6) + 2 * ramp) / dt * 3) + int(settle_s / dt) + 50
     for k in range(n_max):
         F = kin.fk_frames(q)
@@ -399,7 +411,15 @@ def follow_path(path, dist_fn, params: CBFParams | None = None, *, dt=0.02, v_pa
         sv = min(Ltot, sv + sd * dt)
         cache = update_planes(cache, prox, F, k, dt, params)
         planes = [(c[1], c[2], c[3], c[4]) for c in cache]
-        qd, info = joint_step(q, F, t * sd + k_q * e, prox, dt, params, planes)
+        v_ref = t * sd + k_q * e
+        if secondary is not None and sv < Ltot:
+            g = sec_gain * kin.null_gradient(q, F, secondary, [x for x in prox if x.is_self])
+            gn = float(np.linalg.norm(g))
+            if gn > sec_cap:
+                g *= sec_cap / gn
+            v_ref = v_ref + g
+            sec_max = max(sec_max, min(gn, sec_cap))
+        qd, info = joint_step(q, F, v_ref, prox, dt, params, planes)
         last_active = info["n_cbf_active"]
         q = np.clip(q + dt * qd, kin.Q_MIN, kin.Q_MAX)
         qs.append(q.copy())
@@ -422,7 +442,8 @@ def follow_path(path, dist_fn, params: CBFParams | None = None, *, dt=0.02, v_pa
                    "h_min": None if h_min == math.inf else h_min, "dev_max_deg": math.degrees(dev_max),
                    "path_len_rad": Ltot, "progress": sv / Ltot if Ltot > 0 else 1.0,
                    "near_at_end": [(x.name, round(x.d * 1000, 1)) for x in near[:3]],
-                   "err_end_deg": math.degrees(float(np.max(np.abs(q_end - q))))})
+                   "err_end_deg": math.degrees(float(np.max(np.abs(q_end - q)))),
+                   "sec_max": sec_max})
     return r
 
 

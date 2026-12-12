@@ -16,5 +16,24 @@ totg:
   path_tolerance: 0.01
   resample_dt: 0.05
 
+# Bộ lập kế hoạch OMPL dùng được qua move_group (12/12/2026; so sánh: robot7dof_bridge/test/planner_bench.py).
+# RRTConnect: dừng ở lời giải đầu tiên (nhanh). RRTstar: tối ưu tiệm cận, chạy hết thời gian cho phép và rút ngắn dần
+# đường (cost = độ dài đường trong không gian khớp).
+# KHÔNG thêm geometric::BITstar: move_group của MoveIt 2 Jazzy không đăng ký BIT*, báo "Unknown planner" rồi SẬP.
+# BIT* chạy trong tiến trình: pick_place --planner BITstar (robot7dof_bridge/ompl_plan.py, pip install ompl).
+planner_configs:
+  RRTConnect:
+    type: geometric::RRTConnect
+    range: 0.0
+  RRTstar:
+    type: geometric::RRTstar
+    range: 0.0
+    goal_bias: 0.05
+    delay_collision_checking: 1
+
 arm:
+  default_planner_config: RRTConnect
+  planner_configs:
+    - RRTConnect
+    - RRTstar
   longest_valid_segment_fraction: 0.001

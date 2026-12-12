@@ -12,14 +12,17 @@ robot_bridge:
     driver_acc_factor: 1.0   # gia tốc = hệ số x gia tốc bảng khớp      (1.0..3.0; giảm khi rung ở đoạn chậm)
 
     # Luật thời gian (đường đi luôn là đường MoveIt đã kiểm tra va chạm):
-    #   auto:    quintic nếu không kéo dài quá quintic_max_ratio lần, ngược lại fir   (KHUYÊN DÙNG)
+    #   scurve:  (12/12/2026, MẶC ĐỊNH) chọn luật NHANH NHẤT trong ba: chữ S (tăng/giảm tốc dạng sin², chạy đều ở
+    #            giữa), bậc 5, và thời gian MoveIt + lọc FIR. Chữ S / bậc 5 giữ đỉnh vận tốc, gia tốc của quỹ đạo gửi
+    #            tới; FIR lệch đường ≤ fir_max_dev_deg. Robot thật rung hoặc trượt bước -> đặt lại auto.
+    #   auto:    quintic nếu không kéo dài quá quintic_max_ratio lần, ngược lại fir   (cách cũ, trước 12/12/2026)
     #   quintic: lập lại thời gian bằng MỘT đa thức bậc 5 cho cả đường (v = a = 0 ở hai đầu). Rất mượt với
     #            đường đơn giản; đường vòng qua vật cản có góc gấp thì bị kéo rất chậm.
     #   fir:     giữ thời gian của MoveIt, làm mượt bằng lọc trung bình trượt 2 lần (gia tốc thành dốc).
     #   moveit:  giữ nguyên thời gian MoveIt (TOTG), gia tốc nhảy bậc.
     # quintic/fir/auto chạy lâu hơn MoveIt dự tính: CẦN khối trajectory_execution trong
     # robot7dof_moveit_config/config/moveit_controllers.yaml (ở lề trái), nếu không MoveIt báo TIMED_OUT.
-    timing: auto
+    timing: scurve
     quintic_max_ratio: 1.5
     fir_width_ms: 200        # bề rộng mỗi lần lọc (thêm 2 x 200 ms vào thời gian chạy)
     fir_max_dev_deg: 0.5     # lọc cắt góc đường đi không quá 0.5° (tự giảm bề rộng nếu vượt)

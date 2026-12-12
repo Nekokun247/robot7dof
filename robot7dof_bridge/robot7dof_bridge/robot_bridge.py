@@ -21,6 +21,7 @@ Cách thực thi một quỹ đạo (vd FollowJointTrajectory của MoveIt):
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -170,6 +171,82 @@ def retime_quintic(times: Sequence[float], pos: np.ndarray, vel: np.ndarray, acc
     return ts, qs, T
 
 
+def retime_scurve(times: Sequence[float], pos: np.ndarray, vel: np.ndarray, acc: Optional[np.ndarray], dt: float):
+    """(robot7dof_bridge, 12/12/2026) Giữ nguyên ĐƯỜNG ĐI, lập lại LUẬT THỜI GIAN dạng chữ S theo tham số đường s:
+        tăng tốc: ṡ = V·sin²(π t / 2t_a)  (gia tốc 0 -> đỉnh -> 0, liên tục),  chạy đều V,  giảm tốc đối xứng.
+    Cùng giới hạn với retime_quintic (|v_j|, |a_j| không vượt đỉnh vận tốc / gia tốc của chính quỹ đạo gửi tới),
+    nhưng đỉnh / trung bình vận tốc chỉ ~1/(1 − t_a/T) thay cho 1.875 của bậc 5 -> đoạn dài ngắn hơn rõ.
+    Chọn t_a/T trong vài mức để T nhỏ nhất. Trả về (ts, qs, T)."""
+    t = np.asarray(times, float)
+    P = np.asarray(pos, float)
+    V0 = np.asarray(vel, float)
+    fine = 0.005
+    if acc is not None:
+        _, Q = quintic_resample(t, P, V0, np.asarray(acc, float), fine)
+    else:
+        _, Q = hermite_resample(t, P, V0, fine)
+    ds = np.linalg.norm(np.diff(Q, axis=0), axis=1)
+    S = np.r_[0.0, np.cumsum(ds)]
+    L = S[-1]
+    if L < 1e-6:
+        return np.array([0.0, dt]), np.vstack([Q[0], Q[-1]]), dt
+    keep = np.r_[True, ds > 1e-9]
+    S, Q = S[keep], Q[keep]
+    vlim = np.maximum(np.abs(V0).max(axis=0), 1e-3)
+    alim = np.maximum(np.abs(acc).max(axis=0), 1e-3) if acc is not None else vlim * 2.0
+    dQ = np.gradient(Q, S, axis=0)
+    ddQ = np.gradient(dQ, S, axis=0)
+
+    def law(tt, T, f):
+        ta = f * T
+        Vc = L / (T - ta)
+        s_ = np.empty_like(tt)
+        sd = np.empty_like(tt)
+        sdd = np.empty_like(tt)
+        r1 = tt < ta
+        r3 = tt > T - ta
+        r2 = ~(r1 | r3)
+        u = tt[r1]
+        s_[r1] = Vc / 2 * (u - ta / math.pi * np.sin(math.pi * u / ta))
+        sd[r1] = Vc / 2 * (1 - np.cos(math.pi * u / ta))
+        sdd[r1] = Vc * math.pi / (2 * ta) * np.sin(math.pi * u / ta)
+        s_[r2] = Vc * ta / 2 + Vc * (tt[r2] - ta)
+        sd[r2] = Vc
+        sdd[r2] = 0.0
+        u = T - tt[r3]
+        s_[r3] = L - Vc / 2 * (u - ta / math.pi * np.sin(math.pi * u / ta))
+        sd[r3] = Vc / 2 * (1 - np.cos(math.pi * u / ta))
+        sdd[r3] = -Vc * math.pi / (2 * ta) * np.sin(math.pi * u / ta)
+        return np.clip(s_, 0.0, L), sd, sdd
+
+    def ratio(T, f, n=400):
+        tt = np.linspace(0.0, T, n)
+        sg, sd, sdd = law(tt, T, f)
+        d1 = np.stack([np.interp(sg, S, dQ[:, j]) for j in range(Q.shape[1])], axis=1)
+        d2 = np.stack([np.interp(sg, S, ddQ[:, j]) for j in range(Q.shape[1])], axis=1)
+        qd = d1 * sd[:, None]
+        qdd = d2 * (sd**2)[:, None] + d1 * sdd[:, None]
+        return max((np.abs(qd) / vlim).max(), np.sqrt((np.abs(qdd) / alim).max()))
+
+    best = None
+    for f in (0.05, 0.08, 0.12, 0.17, 0.25, 0.35, 0.5):
+        T = 0.3
+        for _ in range(40):
+            r = ratio(T, f)
+            if r <= 1.0:
+                break
+            T *= max(r, 1.01)
+        if best is None or T < best[0]:
+            best = (T, f)
+    T, f = best
+    ts = np.arange(0.0, T + 1e-9, dt)
+    if ts[-1] < T - 1e-9:
+        ts = np.r_[ts, T]
+    sg, _, _ = law(ts, T, f)
+    qs = np.stack([np.interp(sg, S, Q[:, j]) for j in range(Q.shape[1])], axis=1)
+    return ts, qs, T
+
+
 def fir_smooth(qs: np.ndarray, dt: float, width_s: float = 0.2, passes: int = 2, max_dev_deg: float = 0.5):
     """(robot7dof_bridge) Làm mượt quỹ đạo đã lấy mẫu đều bằng lọc trung bình trượt (FIR) lặp `passes` lần.
     Bậc nhảy gia tốc của TOTG thành dốc tuyến tính (2 lần lọc: gia tốc và độ giật đều liên tục).
@@ -277,7 +354,28 @@ class RobotBridge:
         t = t - t[0]
 
         done = False
-        if self.timing in ("quintic", "auto") and v is not None:   # (robot7dof_bridge) đường MoveIt + luật bậc 5
+        if self.timing == "scurve" and v is not None:
+            # (robot7dof_bridge) nhanh nhất trong ba luật, cùng giữ đường đi: chữ S, bậc 5 (cùng giới hạn đỉnh v/a của
+            # quỹ đạo gửi tới) và thời gian MoveIt + lọc FIR (lệch đường ≤ fir_max_dev_deg). Đường gấp khúc làm chữ S /
+            # bậc 5 phải chạy chậm cả đoạn (tốc độ đỉnh ở giữa đường đi qua chỗ cong), FIR chỉ thêm 2 x bề rộng lọc.
+            cands = []
+            ts_s, qs_s, T = retime_scurve(t, p, v, a, self.dt)
+            cands.append((T, ts_s, qs_s, f"luật thời gian chữ S ({t[-1]:.2f} s -> {T:.2f} s)"))
+            ts_q, qs_q, Tq = retime_quintic(t, p, v, a, self.dt)
+            cands.append((Tq, ts_q, qs_q, f"luật thời gian bậc 5 ({t[-1]:.2f} s -> {Tq:.2f} s)"))
+            if a is not None:
+                _, qf = quintic_resample(t, p, v, a, self.dt)
+            else:
+                _, qf = hermite_resample(t, p, v, self.dt)
+            qf, w, dev = fir_smooth(qf, self.dt, self.fir_width_s, 2, self.fir_max_dev_deg)
+            tf = np.arange(len(qf)) * self.dt
+            cands.append((tf[-1], tf, qf, f"thời gian MoveIt + lọc FIR 2x{w * 1000:.0f} ms ({t[-1]:.2f} s -> "
+                                          f"{tf[-1]:.2f} s, lệch đường {dev:.2f}°)"))
+            _, ts, qs, self.interp = min(cands, key=lambda c: c[0])
+            done = True
+        if done:
+            pass
+        elif self.timing in ("quintic", "auto") and v is not None:   # (robot7dof_bridge) đường MoveIt + luật bậc 5
             ts_q, qs_q, T = retime_quintic(t, p, v, a, self.dt)
             if self.timing == "quintic" or T <= self.quintic_max_ratio * t[-1]:
                 ts, qs = ts_q, qs_q
@@ -285,7 +383,7 @@ class RobotBridge:
                 done = True
         if done:
             pass
-        elif self.timing in ("fir", "auto") and v is not None:     # đường có góc gấp: thời gian MoveIt + lọc FIR
+        elif self.timing in ("fir", "auto", "scurve") and v is not None:   # đường có góc gấp: thời gian MoveIt + FIR
             if a is not None:
                 ts, qs = quintic_resample(t, p, v, a, self.dt)
             else:

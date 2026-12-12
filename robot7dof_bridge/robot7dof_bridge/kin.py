@@ -51,19 +51,45 @@ def _link(i, th):
                      [0, 0, 0, 1.0]])
 
 
+_TT = np.eye(4)
+_TT[2, 3] = D_TOOL
+_I4 = np.eye(4)
+
+
+def _links(q):
+    """7 ma trận ⁱ⁻¹Tᵢ (7×4×4) dựng một lần bằng numpy (nhanh hơn dựng từng ma trận bằng danh sách)."""
+    th = np.asarray(q, float)[:N] + _OFF
+    ct, st = np.cos(th), np.sin(th)
+    L = np.zeros((N, 4, 4))
+    L[:, 0, 0], L[:, 0, 1], L[:, 0, 3] = ct, -st, _A
+    L[:, 1, 0], L[:, 1, 1], L[:, 1, 2], L[:, 1, 3] = st * _CA, ct * _CA, -_SA, -_SA * _D
+    L[:, 2, 0], L[:, 2, 1], L[:, 2, 2], L[:, 2, 3] = st * _SA, ct * _SA, _CA, _CA * _D
+    L[:, 3, 3] = 1.0
+    return L
+
+
 def fk_frames(q):
     """[⁰T₀, ⁰T₁, …, ⁰T₇, ⁰T_tool] (9 ma trận 4×4, mét)."""
-    F = [np.eye(4)]
-    for i in range(N):
-        F.append(F[-1] @ _link(i, q[i] + _OFF[i]))
-    Tt = np.eye(4)
-    Tt[2, 3] = D_TOOL
-    F.append(F[-1] @ Tt)
+    L = _links(q)
+    F = [_I4]
+    T = L[0]
+    F.append(T)
+    for i in range(1, N):
+        T = T @ L[i]
+        F.append(T)
+    F.append(T @ _TT)
     return F
 
 
 def fk(q):
     return fk_frames(q)[-1]
+
+
+def _cross_rows(a, b):
+    """a × b theo từng hàng (k×3) — np.cross chậm vì đổi trục."""
+    return np.stack([a[:, 1] * b[:, 2] - a[:, 2] * b[:, 1],
+                     a[:, 2] * b[:, 0] - a[:, 0] * b[:, 2],
+                     a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]], axis=1)
 
 
 def jacobian(F, upto=N, point=None):
@@ -74,9 +100,31 @@ def jacobian(F, upto=N, point=None):
     if upto > 0:
         A = np.asarray(F[1:upto + 1])                     # (upto, 4, 4): hệ {1}..{upto}
         z, o = A[:, :3, 2], A[:, :3, 3]
-        J[:3, :upto] = np.cross(z, p - o).T
+        J[:3, :upto] = _cross_rows(z, p - o).T
         J[3:, :upto] = z.T
     return J
+
+
+def grad_log_manip(F, J=None):
+    """∇_q log w(q), w = √det(J Jᵀ), GIẢI TÍCH (trước 12/12/2026: sai phân 7 lần FK + Jacobian).
+    ∂log w/∂qᵢ = tr(J⁺ ∂J/∂qᵢ), J⁺ = Jᵀ(JJᵀ)⁻¹. Với khớp quay, cột k = [J_vk; z_k]:
+      i ≤ k: ∂z_k/∂qᵢ = zᵢ × z_k,  ∂J_vk/∂qᵢ = zᵢ × J_vk   (khớp i xoay cứng cả z_k, o_k và điểm tool)
+      i > k: ∂z_k/∂qᵢ = 0,          ∂J_vk/∂qᵢ = z_k × J_vi   (chỉ điểm tool di chuyển)."""
+    if J is None:
+        J = jacobian(F)
+    M = J @ J.T
+    try:
+        P = np.linalg.solve(M, J)                          # (JJᵀ)⁻¹ J  (6×7);  tr(J⁺ dJ) = Σ P ∘ dJ
+    except np.linalg.LinAlgError:
+        return np.zeros(N)
+    z = np.asarray(F[1:N + 1])[:, :3, 2]                   # (7, 3)
+    Jv = J[:3].T                                           # (7, 3)
+    zi, zk = z[:, None, :], z[None, :, :]                  # chỉ số [i, k]
+    up = (np.arange(N)[None, :] >= np.arange(N)[:, None])[:, :, None]       # k ≥ i
+    dv = np.where(up, np.cross(zi, Jv[None, :, :]), np.cross(zk, Jv[:, None, :]))   # ∂J_vk/∂qᵢ  (7, 7, 3)
+    dw = np.where(up, np.cross(zi, zk), 0.0)                                       # ∂z_k/∂qᵢ   (7, 7, 3)
+    g = np.einsum("kx,ikx->i", P[:3].T, dv) + np.einsum("kx,ikx->i", P[3:].T, dw)
+    return g
 
 
 def rot_log(R):
@@ -211,13 +259,7 @@ def null_gradient(q, F, w: NullWeights, prox=()):
     if w.manip and w_rel < w.manip_on:
         # tránh điểm kỳ dị: H_m = −β_m/(2c²)·max(0, c − w_rel)², ∇H_m = β_m/c²·(c − w_rel)·w_rel·∇log w.
         # Bằng 0 khi w_rel ≥ c, nên trong vùng làm việc bình thường hành vi không đổi
-        J0 = jacobian(F)
-        m0 = math.log(max(manipulability(J0), 1e-12))
-        gm = np.zeros(N)
-        for i in range(N):
-            dq = np.zeros(N)
-            dq[i] = 1e-5
-            gm[i] = (math.log(max(manipulability(jacobian(fk_frames(q + dq))), 1e-12)) - m0) / 1e-5
+        gm = grad_log_manip(F)
         g += w.manip / w.manip_on ** 2 * (w.manip_on - w_rel) * w_rel * gm
     for x in prox:
         if x.is_self:

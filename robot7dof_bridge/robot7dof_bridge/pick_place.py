@@ -1076,6 +1076,13 @@ def main():
     ap.add_argument("--place-rpy", type=float, nargs="+", metavar="roll pitch [yaw]",
                     help="hướng gripper cố định khi thả (độ, hệ world); bỏ yaw = tự chọn. Mặc định: giữ độ nghiêng "
                          "như lúc gắp. Ví dụ: --place-rpy -180 0")
+    ap.add_argument("--planner", default=None, choices=["RRTConnect", "RRTstar", "BITstar", "ompl:RRTConnect", "ompl:RRTstar"],
+                    help="bộ lập kế hoạch cho đoạn đi xa: RRTConnect (mặc định), RRTstar qua move_group; BITstar và "
+                         "ompl:* chạy OMPL trong tiến trình (pip install ompl)")
+    ap.add_argument("--planner-time", type=float, default=None,
+                    help="thời gian cho RRTstar / BITstar (s, mặc định 1.0)")
+    ap.add_argument("--no-smooth", action="store_true",
+                    help="không làm mượt đường đi xa sau bộ lọc CBF-QP (như trước 12/12/2026)")
     ap.add_argument("--no-prefetch", action="store_true",
                     help="không lập trước bước kế tiếp trong lúc robot đang chạy (chạy tuần tự như trước 12/12/2026)")
     a = ap.parse_args(rclpy.utilities.remove_ros_args(sys.argv)[1:])
@@ -1134,7 +1141,13 @@ def main():
         if place_rpy is not None and len(place_rpy) < 2:
             raise Fail("--place-rpy cần ít nhất roll và pitch")
         pp = PickPlace(mp, sc, cfg, a.step)
-        pp.use_prefetch = not a.no_prefetch and not a.step     # --step: chạy từng bước, không lập trước
+        pp.use_prefetch = not a.no_prefetch and not a.step
+        if a.no_smooth:
+            mp.smooth_far = False
+        if a.planner:
+            mp.planner = a.planner
+        if a.planner_time:
+            mp.planner_time = a.planner_time     # --step: chạy từng bước, không lập trước
         pp.line = a.line
         pp.glob = a.glob
         mp.line_method = a.line if a.line != "moveit" else "own"
