@@ -1,0 +1,28 @@
+# Tham số huấn luyện YOLO-seg cho vật gắp (tài liệu YOLO, bước 7).
+# Dùng: yolo segment train cfg=<file này> model=yolo26s-seg.pt data=data.yaml name=v1
+# Đặt cfg= ĐẦU TIÊN: ultralytics nạp file cfg thay cho các tham số viết trước nó trên dòng lệnh.
+task: segment
+mode: train
+imgsz: 1280          # giữ độ phân giải ảnh camera 1280x720: vật chỉ rộng 25–60 px
+batch: -1            # tự chọn cỡ lô vừa ~60 % bộ nhớ GPU (RTX 3050: thường 2–6)
+epochs: 150
+patience: 40         # dừng sớm khi 40 vòng liền không tiến bộ trên val
+workers: 4
+cache: ram           # bỏ (cache: false) nếu WSL2 thiếu RAM
+cos_lr: true
+# tăng cường dữ liệu: camera nhìn thẳng xuống, khoảng cách cố định
+degrees: 180.0       # vật nằm mọi hướng
+flipud: 0.5
+fliplr: 0.5
+translate: 0.1
+scale: 0.2           # kích thước vật gần như không đổi: thu phóng ít
+shear: 0.0
+perspective: 0.0
+hsv_h: 0.01          # giữ sắc màu (tăng lên 0.1 nếu chỉ phân lớp theo hình dạng)
+hsv_s: 0.4
+hsv_v: 0.3
+mosaic: 1.0
+close_mosaic: 15     # 15 vòng cuối học trên ảnh thật, không ghép
+mixup: 0.0
+copy_paste: 0.0
+plots: true

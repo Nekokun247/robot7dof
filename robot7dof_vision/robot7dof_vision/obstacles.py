@@ -168,12 +168,14 @@ class ObstacleDetector:
         self.edge_zone = cv2.dilate(inv, np.ones((2 * self.p.edge_px + 1,) * 2, np.uint8)).astype(bool)
         self.last_mask = None
 
-    def candidates(self, depth16):
+    def candidates(self, depth16, exclude=None):
         bg = self.bg.depth.astype(np.int32)
         d = depth16.astype(np.int32)
         h = (bg - d).astype(np.float32)                          # mm, dương = cao hơn nền
         thr = np.maximum(self.p.min_height_mm, self.p.k_sigma * self.bg.sigma)
         cand = (d > 0) & self.base_valid & (h > thr)
+        if exclude is not None:                                  # vùng vật gắp (YOLO): không phải vật cản
+            cand &= ~exclude
         m = cand.astype(np.uint8) * 255
         if self.p.open_px > 1:
             m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((self.p.open_px,) * 2, np.uint8))
@@ -181,9 +183,10 @@ class ObstacleDetector:
             m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((self.p.close_px,) * 2, np.uint8))
         return m, h
 
-    def detect(self, depth16):
+    def detect(self, depth16, exclude=None):
+        """exclude: mặt nạ bool (cùng cỡ) các vùng bỏ qua, ví dụ vật gắp do YOLO tìm (targets.exclusion_mask)."""
         depth16 = np.asarray(depth16, np.uint16)
-        mask, hmap = self.candidates(depth16)
+        mask, hmap = self.candidates(depth16, exclude)
         self.last_mask = mask
         n_lab, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
         out = []

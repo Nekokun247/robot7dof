@@ -35,6 +35,11 @@ setup(
             "depth_flatfield = robot7dof_vision.depth_flatfield:main",
             "capture_background = robot7dof_vision.capture_background:main",
             "obstacle_detector = robot7dof_vision.obstacle_detector:main",
+            "capture_dataset = robot7dof_vision.capture_dataset:main",
+            "prelabel = robot7dof_vision.dataset_tools:main_prelabel",
+            "check_labels = robot7dof_vision.dataset_tools:main_check",
+            "split_dataset = robot7dof_vision.dataset_tools:main_split",
+            "yolo_detector = robot7dof_vision.yolo_detector:main",
         ],
     },
 )

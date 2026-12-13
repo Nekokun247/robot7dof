@@ -9,7 +9,8 @@ màu B G R, điểm 3D trong hệ quang học (đã khử méo ống kính) và 
 khoảng cách tới camera.
 
 Phím: q/Esc thoát · s chụp (4 ảnh PNG + độ sâu .npy vào ~/.ros/robot7dof_vision/snap_<giờ>/)
-      d đổi kiểu tô độ sâu · p dừng/chạy hình · g bật/tắt lưới 50 px · o bật/tắt vật cản · h ẩn/hiện hướng dẫn
+      d đổi kiểu tô độ sâu · p dừng/chạy hình · g bật/tắt lưới 50 px · o bật/tắt vật cản và vật gắp (YOLO)
+      h ẩn/hiện hướng dẫn
 Chữ trên ảnh không dấu vì OpenCV không vẽ được tiếng Việt có dấu.
 """
 import datetime
@@ -120,7 +121,7 @@ def compose(frames, mode="height", grid=False, ref_roi=None, help_on=True, sizes
         tiles.append(tile)
     bar = np.full((BAR, 2 * W, 3), 30, np.uint8)
     if help_on:
-        cv2.putText(bar, "q thoat | s chup | d kieu do sau | p dung | g luoi | o vat can | h huong dan", (2 * W - 640, 20),
+        cv2.putText(bar, "q thoat | s chup | d kieu do sau | p dung | g luoi | o vat can+vat gap | h huong dan", (2 * W - 640, 20),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (180, 255, 180), 1, cv2.LINE_AA)
     out = np.vstack([np.hstack(tiles[:2]), np.hstack(tiles[2:]), bar])
     return out, board
@@ -150,6 +151,16 @@ def draw_obstacles(img, data, sizes):
                 txt += " (mep)"
             x0, y0 = pts[:, 0].min(), max(pts[:, 1].min() - 6, oy + 14)
             label(img, txt, (int(x0), int(y0)), 0.45, c)
+
+
+def draw_targets_view(img, data, sizes):
+    """Vẽ vật gắp (/targets/json của yolo_detector) lên ô ảnh màu đã chuẩn hóa và ô độ sâu đã lọc."""
+    from .yolo_detector import draw_targets
+    tg = data.get("targets", []) if data else []
+    for key, off in (("enhanced", (W, 0)), ("filtered", (W, H))):
+        sz = sizes.get(key)
+        if sz and tg:
+            draw_targets(img, tg, (W / sz[0], H / sz[1]), off)
 
 
 def status_text(img, text):
@@ -254,6 +265,8 @@ class CameraView(Node):
         self.create_timer(2.0, self.poll_ref_roi)
         self.obstacles = None          # (thời điểm nhận, dict) từ /obstacles/json
         self.create_subscription(String, "/obstacles/json", self.on_obstacles, 10)
+        self.targets = None            # (thời điểm nhận, dict) từ /targets/json
+        self.create_subscription(String, "/targets/json", self.on_targets, 10)
         for key, _ in PANELS:
             self.create_subscription(Image, self.get_parameter(f"{key}_topic").value,
                                      lambda m, k=key: self.on_img(k, m), qos_profile_sensor_data)
@@ -265,6 +278,12 @@ class CameraView(Node):
             self.tf_buffer = tf2_ros.Buffer()
             self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         except Exception:  # noqa: BLE001 - không có tf2 thì bỏ tọa độ world
+            pass
+
+    def on_targets(self, msg):
+        try:
+            self.targets = (time.monotonic(), json.loads(msg.data))
+        except ValueError:
             pass
 
     def on_obstacles(self, msg):
@@ -406,6 +425,8 @@ def main(args=None):
             img, board = compose(frames, mode, grid, ref_roi, help_on, sizes)
             if show_obs and node.obstacles and time.monotonic() - node.obstacles[0] < 2.0:
                 draw_obstacles(img, node.obstacles[1], sizes)
+            if show_obs and node.targets and time.monotonic() - node.targets[0] < 1.0:
+                draw_targets_view(img, node.targets[1], sizes)
             if rr and ref_roi is None:
                 label(img, f"ref_roi cua color_enhance chon tren anh {rr[4]}x{rr[5]}: chay pick_roi chon lai",
                       (W + 10, 50), 0.5, (0, 200, 255))

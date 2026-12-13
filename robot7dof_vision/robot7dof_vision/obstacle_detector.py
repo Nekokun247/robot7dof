@@ -11,6 +11,8 @@ Cần ảnh nền chụp trước bằng capture_background (cùng độ phân g
 Tất cả trong hệ quang học ảnh màu (frame_id của ảnh độ sâu). Sang hệ world: sau Phần B, dùng TF.
 Chỉ công bố vật thấy liên tục >= confirm khung; giữ thêm hold khung khi tạm mất.
 Robot phải ở tư thế đỗ như lúc chụp nền: tay robot đổi chỗ sẽ bị coi là vật cản (loại thân robot cần Phần B).
+Vật gắp: khi yolo_detector chạy, vùng các vật nó tìm thấy (/targets/json, mới hơn targets_max_age_s) được bỏ
+qua, nên vật gắp không bị coi là vật cản (exclude_targets:=false để tắt).
 """
 import json
 import os
@@ -27,6 +29,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 from .geometry import R_to_quat
 from .obstacles import Background, DetectParams, ObstacleDetector, Tracker
 from .ros_utils import DATA_DIR, array_to_msg, depth16_view
+from .targets import exclusion_mask
 
 LATEST_ONLY = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
 KIND_COLOR = {"hop": (0.95, 0.55, 0.1), "tru": (0.2, 0.6, 1.0), "khac": (0.9, 0.2, 0.2)}
@@ -41,6 +44,9 @@ class ObstacleDetectorNode(Node):
         self.declare_parameter("workspace_roi", [0, 0, 0, 0])   # u0 v0 u1 v1 trên ảnh; 0 = cả vùng có độ sâu
         self.declare_parameter("confirm", 3)
         self.declare_parameter("hold", 5)
+        self.declare_parameter("exclude_targets", True)
+        self.declare_parameter("targets_max_age_s", 0.5)
+        self.declare_parameter("exclude_dilate_px", 6)
         for k, v in DetectParams().__dict__.items():
             self.declare_parameter(k, v)
         self.pub_json = self.create_publisher(String, "/obstacles/json", 10)
@@ -54,6 +60,9 @@ class ObstacleDetectorNode(Node):
         self.n_pub = 0
         self.failed = False
         self.create_subscription(Image, self.get_parameter("depth_topic").value, self.on_depth, LATEST_ONLY)
+        self.target_polys, self.t_targets = [], 0.0
+        if bool(self.get_parameter("exclude_targets").value):
+            self.create_subscription(String, "/targets/json", self.on_targets, 10)
         self.create_timer(10.0, self.report)
 
     def params(self):
@@ -83,6 +92,20 @@ class ObstacleDetectorNode(Node):
         self.get_logger().info(f"ảnh nền {path} ({bg.meta.get('time', '?')}); ngưỡng cao {self.det.p.min_height_mm} mm, "
                                f"diện tích {self.det.p.min_area_mm2} mm²")
 
+    def on_targets(self, msg):
+        try:
+            d = json.loads(msg.data)
+        except ValueError:
+            return
+        self.target_polys = [t["poly_px"] for t in d.get("targets", []) if len(t.get("poly_px", [])) >= 3]
+        self.t_targets = time.monotonic()
+
+    def exclude(self, shape):
+        if not self.target_polys or time.monotonic() - self.t_targets > float(
+                self.get_parameter("targets_max_age_s").value):
+            return None
+        return exclusion_mask(self.target_polys, shape, int(self.get_parameter("exclude_dilate_px").value))
+
     def on_depth(self, msg):
         now = time.monotonic()
         if self.failed or now - self.t_last < 1.0 / float(self.get_parameter("rate_hz").value):
@@ -93,7 +116,7 @@ class ObstacleDetectorNode(Node):
             if self.det is None:
                 return
         t0 = time.perf_counter()
-        obs = self.det.detect(depth16_view(msg))
+        obs = self.det.detect(depth16_view(msg), self.exclude((msg.height, msg.width)))
         tracked = self.tracker.update(obs)
         self.times.append((time.perf_counter() - t0) * 1000)
         self.publish(msg.header, tracked)

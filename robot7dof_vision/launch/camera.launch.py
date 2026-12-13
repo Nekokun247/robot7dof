@@ -20,6 +20,8 @@ Các phần khác:
   camera_tf      TF world -> camera_link (khi đã hiệu chuẩn ở Phần B)
 Tắt từng phần: filter:=false enhance:=false tf:=false. Mở giao diện xem: view:=true.
 Phát hiện vật cản (cần ảnh nền từ capture_background): obstacles:=true.
+Nhận dạng vật gắp bằng YOLO-seg: yolo:=true (yolo_model:=<đường dẫn>; trống = ~/.ros/robot7dof_vision/yolo/
+best.engine hoặc best.pt). Chạy cùng obstacles:=true thì vật gắp không bị coi là vật cản.
 Mọi tham số trong PASS (độ phân giải, phơi sáng...) vẫn đổi được từ dòng lệnh và thắng profile.
 """
 import os
@@ -124,6 +126,12 @@ def setup(context):
     if lc("obstacles") == "true":
         actions.append(Node(package="robot7dof_vision", executable="obstacle_detector", name="obstacle_detector"))
 
+    # ---- nhận dạng vật gắp (YOLO-seg + độ sâu)
+    if lc("yolo") == "true":
+        yp = {"model": lc("yolo_model")} if lc("yolo_model") else {}
+        actions.append(Node(package="robot7dof_vision", executable="yolo_detector", name="yolo_detector",
+                            parameters=[yp]))
+
     # ---- giao diện xem
     if lc("view") == "true":
         actions.append(Node(package="robot7dof_vision", executable="camera_view", name="camera_view"))
@@ -143,6 +151,8 @@ def generate_launch_description():
          DeclareLaunchArgument("enhance", default_value="true"),
          DeclareLaunchArgument("view", default_value="false"),
          DeclareLaunchArgument("obstacles", default_value="false"),
+         DeclareLaunchArgument("yolo", default_value="false"),
+         DeclareLaunchArgument("yolo_model", default_value="", description="trống = yolo/best.engine|best.pt"),
          DeclareLaunchArgument("inv_offset", default_value="",
                                description="ghi đè inv_offset theo profile (INV_OFFSET)"),
          DeclareLaunchArgument("enhance_params", default_value="",
