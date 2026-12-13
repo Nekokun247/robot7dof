@@ -170,6 +170,29 @@ def plane_basis(plane):
     return e1, e2, n
 
 
+def local_height(P, z_m, bg_mm, n, d0):
+    """Chiều cao (mm) từng điểm so với mặt ván NGAY DƯỚI nó, lấy từ ảnh nền: điểm ván cùng tia nhìn ở độ sâu zb
+    nên cao = (zb − z)·(−n·r), r = P/z. Ván cong vài mm hay mặt phẳng toàn cục lệch vài mm không ảnh hưởng.
+    Điểm mà ảnh nền không có độ sâu: dùng mặt phẳng toàn cục."""
+    zb = np.asarray(bg_mm, np.float64) / 1000.0
+    r = P / np.asarray(z_m, np.float64)[:, None]
+    h = (zb - z_m) * (-(r @ n)) * 1000.0
+    glob = (P @ n + d0) * 1000.0
+    return np.where(zb > 0, h, glob)
+
+
+def trim_edge(grid_mask, sel, px=1):
+    """Co cụm mặt trên px điểm ảnh trên lưới ảnh (bỏ lớp viền: điểm lẫn ở mép có độ sâu trùng mặt trên thì
+    không ngưỡng chiều cao nào loại được). Người gọi bù lại px điểm ảnh vào kích thước. Cụm quá nhỏ: giữ nguyên."""
+    if px <= 0:
+        return sel
+    img = np.zeros(grid_mask.shape, np.uint8)
+    img[grid_mask] = sel.astype(np.uint8)
+    er = cv2.erode(img, np.ones((2 * px + 1,) * 2, np.uint8))
+    out = er[grid_mask].astype(bool) & sel
+    return out if out.sum() >= 0.5 * sel.sum() else sel
+
+
 def largest_blob(grid_mask, sel):
     """sel: chọn trên các điểm True của grid_mask (theo thứ tự quét). Giữ lại cụm liền lớn nhất của các điểm được
     chọn, tính trên lưới ảnh: điểm lẻ ở thành bên tối/xiên (độ sâu nhiễu, trông như cao bằng mặt trên) bị bỏ,
@@ -191,12 +214,15 @@ class DetectParams:
     min_area_mm2: float = 150.0      # diện tích mặt trên nhỏ nhất (≈ 12 x 12 mm)
     open_px: int = 3
     close_px: int = 7
-    top_tol_mm: float = 6.0          # mặt trên: điểm cao hơn (đỉnh − top_tol)
-    top_tol_rel: float = 0.15        # ... hoặc (1 − 15 %) chiều cao, lấy cái lớn hơn
-    top_tol_max_mm: float = 10.0     # ... nhưng không quá 10 mm (vật cao: tránh lấy cả mép thành bên)
+    top_tol_mm: float = 4.0          # mặt trên: điểm cao hơn (đỉnh − top_tol)
+    top_tol_rel: float = 0.05        # ... hoặc (1 − 5 %) chiều cao, lấy cái lớn hơn
+    top_tol_max_mm: float = 6.0      # ... nhưng không quá 6 mm: điểm lẫn ở mép (độ sâu nằm giữa mặt trên và
+                                     # mặt ván) lệch ngang Δh·tan(góc nhìn) ~ 0.37Δh ở mép ảnh, làm vật phình ra
     circ_min: float = 0.80           # độ tròn tối thiểu để là trụ
     rect_min: float = 0.82           # độ chữ nhật tối thiểu để là hộp
     edge_px: int = 4                 # cụm cách vùng không có độ sâu ít hơn số này: "chạm mép"
+    trim_px: int = 1                 # co mặt trên 1 điểm ảnh rồi bù lại (bỏ điểm lẫn ở mép)
+    edge_min_hole_px: int = 1500     # lỗ không có độ sâu nhỏ hơn số điểm này (chấm trên ván) không tính là "mép"
 
 
 @dataclass
@@ -236,6 +262,11 @@ class ObstacleDetector:
         self.base_valid = bgv if workspace_mask is None else (bgv & workspace_mask)
         # vùng "mép": cạnh vùng có độ sâu của nền
         inv = (~self.base_valid).astype(np.uint8)
+        n_h, lab_h, st_h, _ = cv2.connectedComponentsWithStats(inv, connectivity=8)
+        small = np.nonzero(st_h[:, cv2.CC_STAT_AREA] < self.p.edge_min_hole_px)[0]
+        small = small[small > 0]
+        if len(small):
+            inv[np.isin(lab_h, small)] = 0                       # chấm nhỏ trên ván: không phải mép vùng nhìn thấy
         self.edge_zone = cv2.dilate(inv, np.ones((2 * self.p.edge_px + 1,) * 2, np.uint8)).astype(bool)
         self.last_mask = None
 
@@ -273,16 +304,20 @@ class ObstacleDetector:
             if ok.sum() < 30:
                 continue
             P = np.stack([self.rx[sl][ok] * z[ok], self.ry[sl][ok] * z[ok], z[ok]], 1).astype(np.float64)
-            hgt = (P @ self.n + self.d0) * 1000.0                # mm trên mặt ván
+            hgt = local_height(P, z[ok], self.bg.depth[sl][ok], self.n, self.d0)
             top = float(np.percentile(hgt, 90))
             if top < self.p.min_height_mm:
                 continue
             tol = max(self.p.top_tol_mm, min(self.p.top_tol_rel * top, self.p.top_tol_max_mm))
             sel = largest_blob(ok, hgt > top - tol)
-            Pt = P[sel]
-            if len(Pt) < 20:
+            if sel.sum() < 20:
                 continue
-            uv = np.column_stack([Pt @ self.e1, Pt @ self.e2]) * 1000.0     # mm trên mặt ván
+            Pt = P[sel]
+            sel_t = trim_edge(ok, sel, self.p.trim_px)
+            trimmed = sel_t.sum() < sel.sum()
+            # bù đúng phần đã co: px điểm ảnh mỗi bên, đổi ra mm ở độ sâu mặt trên
+            pad = 2.0 * self.p.trim_px * float(np.median(Pt[:, 2])) / self.bg.K[0, 0] * 1000.0 if trimmed else 0.0
+            uv = np.column_stack([P[sel_t] @ self.e1, P[sel_t] @ self.e2]) * 1000.0     # mm trên mặt ván
             hull = cv2.convexHull(uv.astype(np.float32))
             hull_area = float(cv2.contourArea(hull))
             if hull_area < self.p.min_area_mm2:
@@ -294,6 +329,8 @@ class ObstacleDetector:
             yaw = (yaw + np.pi / 2) % np.pi - np.pi / 2          # cạnh dài: góc trong [-90°, 90°)
             circ = hull_area / max(np.pi * r * r, 1e-6)
             rect = hull_area / max(L * W, 1e-6)
+            L, W = L + pad, W + pad
+            hull_area = hull_area * (L * W) / max((L - pad) * (W - pad), 1e-6)
             if circ >= self.p.circ_min and (L - W) / max(L, 1e-6) < 0.15:
                 kind, dia = "tru", 2.0 * np.sqrt(hull_area / np.pi)
                 L = W = dia
@@ -304,11 +341,10 @@ class ObstacleDetector:
                 kind = "khac"
             dl = np.cos(yaw) * self.e1 + np.sin(yaw) * self.e2
             ds = np.cross(self.n, dl)
-            # tâm trên mặt ván (điểm có n·P + d0 = 0) rồi nâng lên nửa chiều cao / đỉnh
-            q = cx / 1000.0 * self.e1 + cy / 1000.0 * self.e2
-            base = q - (q @ self.n + self.d0) * self.n
-            center = base + self.n * (top / 2000.0)
-            top_c = base + self.n * (top / 1000.0)
+            # tâm mặt trên: (cx, cy) trên mặt ván + mức thật của mặt trên theo pháp tuyến; đáy = mặt trên − chiều cao
+            # (chiều cao đo so với ván ngay dưới vật, nên không phụ thuộc mặt phẳng toàn cục lệch vài mm)
+            top_c = cx / 1000.0 * self.e1 + cy / 1000.0 * self.e2 + float(np.median(Pt @ self.n)) * self.n
+            center = top_c - self.n * (top / 2000.0)
             # đa giác mặt trên chiếu lên ảnh
             if kind == "tru":
                 t = np.linspace(0, 2 * np.pi, 16, endpoint=False)

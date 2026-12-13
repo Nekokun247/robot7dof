@@ -138,3 +138,37 @@ def test_tall_narrow_box_with_noisy_side():
     L, Wd, h = o.size_mm
     assert o.kind == "hop", (o.kind, o.size_mm, o.rectangularity)
     assert abs(L - 103) < 4 and abs(Wd - 30) < 3 and abs(h - 103) < 2.5, o.size_mm
+
+
+def test_height_local_on_warped_board_and_small_hole():
+    """Ván cong (giữa lõm 5 mm) làm mặt phẳng toàn cục lệch vài mm dưới hộp: chiều cao vẫn đúng nhờ đo so với
+    ván ngay dưới vật. Một chấm mất độ sâu cạnh hộp không làm hộp bị đánh dấu "chạm mép"."""
+    rng = np.random.default_rng(7)
+    z0, x, y = board_depth()
+    z0 = z0 + 5.0 * np.clip(1 - (x ** 2 + y ** 2) / 0.25, 0, 1)        # lõm giữa 5 mm
+    bgf = frames(z0, 12, rng)
+    for f in bgf:
+        f[330:345, 700:715] = 0                                        # chấm nhỏ không có độ sâu
+    bg = background_from_frames(bgf, K, D)
+    scene = add_box(z0, x, y, 10, 0, 103, 30, 103, 20)
+    f = frames(scene, 1, rng)[0]
+    f[330:345, 700:715] = 0
+    o, = ObstacleDetector(bg).detect(f)
+    assert abs(o.size_mm[2] - 103) < 1.5, o.size_mm
+    assert not o.touches_edge
+
+
+def test_mixed_edge_pixels_near_image_edge():
+    """Hộp gần mép ảnh; viền 3 px quanh mặt trên có độ sâu lẫn giữa mặt trên và ván (như camera thật)."""
+    rng = np.random.default_rng(8)
+    z0, x, y = board_depth()
+    bg = background_from_frames(frames(z0, 12, rng), K, D)
+    scene = add_box(z0, x, y, 230, -120, 103, 30, 103, -60)
+    top = ((z0 - scene) > 50).astype(np.uint8)
+    ring = (cv2.dilate(top, np.ones((7, 7), np.uint8)) > 0) & (top == 0)
+    f = frames(scene, 1, rng)[0].astype(np.float32)
+    mix = rng.uniform(0.0, 1.0, ring.sum())
+    f[ring] = scene[ring] - 103 * mix                                  # độ sâu nằm giữa ván và mặt trên
+    o, = ObstacleDetector(bg).detect(np.rint(f).astype(np.uint16))
+    L, Wd, h = o.size_mm
+    assert o.kind == "hop" and abs(L - 103) < 3 and abs(Wd - 30) < 2.5 and abs(h - 103) < 1.5, o.size_mm

@@ -19,16 +19,17 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
-from .obstacles import largest_blob, plane_basis
+from .obstacles import largest_blob, local_height, plane_basis, trim_edge
 
 
 @dataclass
 class TargetParams:
     erode_px: int = 3                # co mặt nạ trước khi lấy độ sâu (bỏ mép lẫn)
     min_points: int = 40             # ít điểm có độ sâu hơn thì không đo
-    top_tol_mm: float = 5.0          # mặt trên: điểm cao hơn (đỉnh − top_tol) ...
-    top_tol_rel: float = 0.15        # ... hoặc (1 − 15 %) chiều cao, lấy cái lớn hơn
-    top_tol_max_mm: float = 10.0     # ... nhưng không quá 10 mm
+    top_tol_mm: float = 4.0          # mặt trên: điểm cao hơn (đỉnh − top_tol) ...
+    top_tol_rel: float = 0.05        # ... hoặc (1 − 5 %) chiều cao, lấy cái lớn hơn
+    top_tol_max_mm: float = 6.0      # ... nhưng không quá 6 mm (điểm lẫn ở mép làm vật phình ra)
+    trim_px: int = 1                 # co mặt trên 1 điểm ảnh rồi bù lại (bỏ điểm lẫn ở mép)
     round_circ: float = 0.80         # độ tròn từ đây trở lên + hai cạnh gần bằng: coi là tròn
     ring_in_px: int = 8              # vành khớp mặt ván tại chỗ (khi không có ảnh nền)
     ring_out_px: int = 30
@@ -100,7 +101,9 @@ def _robust_plane(P, iters=3, thr_m=0.004):
 class TargetMeasurer:
     """Đo vật gắp từ mặt nạ. rx, ry: tia đã khử méo của mọi điểm ảnh (obstacles.pixel_rays)."""
 
-    def __init__(self, K, D, rays, plane=None, params: TargetParams = None):
+    def __init__(self, K, D, rays, plane=None, params: TargetParams = None, bg_depth=None):
+        """bg_depth: độ sâu ảnh nền (uint16 mm) để đo chiều cao so với ván ngay dưới vật; None = dùng mặt phẳng."""
+        self.bg_depth = bg_depth
         self.K = np.asarray(K, float)
         self.D = np.asarray(D, float)
         self.rx, self.ry = rays
@@ -110,6 +113,11 @@ class TargetMeasurer:
     def _points(self, mask, z):
         ok = mask & (z > 0)
         return np.stack([self.rx[ok] * z[ok], self.ry[ok] * z[ok], z[ok]], 1).astype(np.float64), ok
+
+    def _height(self, P, ok, z, bgz, n, d0):
+        if bgz is None:
+            return (P @ n + d0) * 1000.0
+        return local_height(P, z[ok], bgz[ok], n, d0)
 
     def local_plane(self, mask, z):
         """Mặt ván khớp trên vành quanh vật (khi không có ảnh nền)."""
@@ -144,6 +152,7 @@ class TargetMeasurer:
         m = mask[sl]
         z = z_all[sl].astype(np.float32) / 1000.0
         rx, ry = self.rx[sl], self.ry[sl]
+        bgz = None if (self.bg_depth is None or self.plane is None) else self.bg_depth[sl]
         saved = self.rx, self.ry
         self.rx, self.ry = rx, ry
         try:
@@ -168,7 +177,7 @@ class TargetMeasurer:
                 return t
             e1, e2, n = plane_basis(plane)
             d0 = float(plane[3])
-            hgt = (P @ n + d0) * 1000.0
+            hgt = self._height(P, ok, z, bgz, n, d0)
             top = float(np.percentile(hgt, 90))
             if top < 3.0:
                 t.reason = f"không cao hơn mặt ván ({top:.1f} mm)"
@@ -177,11 +186,18 @@ class TargetMeasurer:
             # thấp hơn nên tự bị loại bởi ngưỡng chiều cao
             tol = max(p.top_tol_mm, min(p.top_tol_rel * top, p.top_tol_max_mm))
             Pf, okf = self._points(m, z)
-            hf = (Pf @ n + d0) * 1000.0
-            Pt = Pf[largest_blob(okf, (hf > top - tol) & (hf < top + tol))]
-            if len(Pt) < 15:
-                Pt = P[hgt > top - tol]
-            uv = (np.column_stack([Pt @ e1, Pt @ e2]) * 1000.0).astype(np.float32)
+            hf = self._height(Pf, okf, z, bgz, n, d0)
+            sel = largest_blob(okf, (hf > top - tol) & (hf < top + tol))
+            pad = 0.0
+            if sel.sum() >= 15:
+                Pt = Pf[sel]
+                sel_t = trim_edge(okf, sel, p.trim_px)
+                if sel_t.sum() < sel.sum():
+                    pad = 2.0 * p.trim_px * float(np.median(Pt[:, 2])) / self.K[0, 0] * 1000.0
+                Pm = Pf[sel_t]
+            else:
+                Pt = Pm = P[hgt > top - tol]
+            uv = (np.column_stack([Pm @ e1, Pm @ e2]) * 1000.0).astype(np.float32)
             (cx, cy), (a, b), ang = cv2.minAreaRect(uv)
             hull = cv2.convexHull(uv)
             hull_area = float(cv2.contourArea(hull))
@@ -192,14 +208,14 @@ class TargetMeasurer:
             circ = hull_area / max(np.pi * r * r, 1e-6)
             t.round = bool(circ >= p.round_circ and (L - W) / max(L, 1e-6) < 0.15)
             if t.round:
-                L = W = 2.0 * np.sqrt(hull_area / np.pi)
+                L = W = 2.0 * np.sqrt(hull_area / np.pi) + pad
                 yaw = 0.0
+            else:
+                L, W = L + pad, W + pad
             dl = np.cos(yaw) * e1 + np.sin(yaw) * e2
             ds = np.cross(n, dl)
-            q = cx / 1000.0 * e1 + cy / 1000.0 * e2
-            base = q - (q @ n + d0) * n
-            t.top_center_cam = base + n * (top / 1000.0)
-            t.center_cam = base + n * (top / 2000.0)
+            t.top_center_cam = cx / 1000.0 * e1 + cy / 1000.0 * e2 + float(np.median(Pt @ n)) * n
+            t.center_cam = t.top_center_cam - n * (top / 2000.0)
             t.size_mm = (float(L), float(W), top)
             t.yaw_rad = float(yaw)
             t.R_cam = np.column_stack([dl, ds, n])

@@ -163,20 +163,20 @@ class YoloDetector(Node):
         if K[0, 0] <= 0:
             self.get_logger().error("camera_info không có thông số nội", throttle_duration_sec=10.0)
             return False
-        plane = None
+        plane, bgd = None, None
         if bool(self.get_parameter("use_background").value):
             path = self.get_parameter("background_file").value or os.path.join(DATA_DIR, f"background_{w}x{h}.npz")
             if os.path.isfile(path):
                 bg = Background.load(path)
                 if bg.depth.shape == (h, w) and bg.plane is not None:
-                    plane = bg.plane
+                    plane, bgd = bg.plane, bg.depth
                     self.get_logger().info(f"mặt ván lấy từ ảnh nền {path}")
             if plane is None:
                 self.get_logger().info("không có ảnh nền hợp lệ: khớp mặt ván tại chỗ quanh từng vật")
         p = TargetParams()
         for k in p.__dict__:
             setattr(p, k, type(getattr(p, k))(self.get_parameter(k).value))
-        self.measurer = TargetMeasurer(K, D, pixel_rays((h, w), K, D), plane, p)
+        self.measurer = TargetMeasurer(K, D, pixel_rays((h, w), K, D), plane, p, bgd)
         return True
 
     # ------------------------------------------------------------------ vòng xử lý
