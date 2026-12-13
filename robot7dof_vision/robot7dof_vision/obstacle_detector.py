@@ -18,6 +18,7 @@ import json
 import os
 import time
 
+import cv2
 import numpy as np
 import rclpy
 from rclpy.node import Node
@@ -38,6 +39,7 @@ KIND_COLOR = {"hop": (0.95, 0.55, 0.1), "tru": (0.2, 0.6, 1.0), "khac": (0.9, 0.
 class ObstacleDetectorNode(Node):
     def __init__(self):
         super().__init__("obstacle_detector")
+        cv2.setNumThreads(2)       # không giành hết 12 nhân với depth_filter (node đó mới cần nhiều luồng)
         self.declare_parameter("depth_topic", "/camera/depth_filtered/image_raw")
         self.declare_parameter("background_file", "")      # trống = ~/.ros/robot7dof_vision/background_<w>x<h>.npz
         self.declare_parameter("rate_hz", 10.0)
@@ -89,7 +91,9 @@ class ObstacleDetectorNode(Node):
             ws = np.zeros((h, w), bool)
             ws[roi[1]:roi[3], roi[0]:roi[2]] = True
         self.det = ObstacleDetector(bg, self.params(), ws)
-        self.get_logger().info(f"ảnh nền {path} ({bg.meta.get('time', '?')}); ngưỡng cao {self.det.p.min_height_mm} mm, "
+        refit = " (khớp lại theo cách mới)" if bg.meta.get("plane_refit") else ""
+        self.get_logger().info(f"ảnh nền {path} ({bg.meta.get('time', '?')}); mặt ván cách camera "
+                               f"{abs(bg.plane[3]) * 1000:.1f} mm{refit}; ngưỡng cao {self.det.p.min_height_mm} mm, "
                                f"diện tích {self.det.p.min_area_mm2} mm²")
 
     def on_targets(self, msg):

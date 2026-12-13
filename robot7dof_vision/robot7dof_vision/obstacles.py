@@ -43,8 +43,12 @@ class Background:
         import ast
         meta = ast.literal_eval(str(z["meta"][0])) if "meta" in z else {}
         pl = z["plane"]
-        return Background(z["depth"], z["sigma"].astype(np.float32), z["K"], z["D"],
-                          pl if np.any(pl) else None, meta)
+        bg = Background(z["depth"], z["sigma"].astype(np.float32), z["K"], z["D"], pl if np.any(pl) else None, meta)
+        if meta.get("plane_version", 1) < PLANE_VERSION:      # ảnh nền cũ: khớp lại mặt ván theo cách mới
+            bg.plane = fit_plane(bg.depth, bg.K, bg.D)
+            bg.meta["plane_version"] = PLANE_VERSION
+            bg.meta["plane_refit"] = True
+        return bg
 
 
 def background_from_frames(frames, K, D, max_sigma_mm=6.0):
@@ -62,7 +66,7 @@ def background_from_frames(frames, K, D, max_sigma_mm=6.0):
     sigma = np.where(ok, np.maximum(1.4826 * np.nan_to_num(mad), 0.5), max_sigma_mm).astype(np.float32)
     bg = Background(depth, sigma, np.asarray(K, float), np.asarray(D, float))
     bg.plane = fit_plane(depth, bg.K, bg.D)
-    bg.meta = {"frames": len(frames), "valid_pct": float(100 * ok.mean()),
+    bg.meta = {"plane_version": PLANE_VERSION, "frames": len(frames), "valid_pct": float(100 * ok.mean()),
                "sigma_median_mm": float(np.median(sigma[ok])) if ok.any() else None}
     return bg
 
@@ -76,32 +80,85 @@ def pixel_rays(shape, K, D):
     return n[..., 0], n[..., 1]
 
 
-def fit_plane(depth16, K, D, step=4, outlier_mm=15.0):
-    """Mặt phẳng ván từ ảnh nền (bỏ cột gá, đế robot... như điểm ngoại lai). Trả về [nx, ny, nz, d] (m)."""
+PLANE_VERSION = 2      # 2: chọn mặt phẳng lớn GẦN camera nhất (ván), không lấy mặt chiếm nhiều điểm nhất (có thể là sàn)
+
+
+def _svd_plane(P):
+    c = P.mean(0)
+    _, _, vt = np.linalg.svd(P - c, full_matrices=False)
+    n = vt[2]
+    if n @ (-c) < 0:                       # hướng về camera (gốc tọa độ)
+        n = -n
+    return n, c
+
+
+def _ransac_plane(P, thr, iters, rng):
+    best, best_n = None, -1
+    N = len(P)
+    for _ in range(iters):
+        q = P[rng.choice(N, 3, replace=False)]
+        nrm = np.cross(q[1] - q[0], q[2] - q[0])
+        ln = np.linalg.norm(nrm)
+        if ln < 1e-9:
+            continue
+        nrm /= ln
+        if abs(nrm[2]) < 0.8:              # mặt ván/sàn gần vuông góc trục camera
+            continue
+        inl = np.abs((P - q[0]) @ nrm) < thr
+        k = int(inl.sum())
+        if k > best_n:
+            best, best_n = inl, k
+    return best
+
+
+def plane_layers(depth16, K, D, step=4, band_mm=2.0, min_frac=0.12, max_layers=3, seed=0):
+    """Các mặt phẳng lớn trong ảnh nền (ván, sàn quanh ván ...), tìm lần lượt bằng RANSAC, sắp từ gần camera ra xa.
+    Trả về (n của lớp đầu, [(khoảng cách tới camera theo pháp tuyến m, tỉ lệ điểm, mặt nạ điểm)], P)."""
     d = depth16[::step, ::step].astype(np.float64) / 1000.0
     h, w = depth16.shape
     vv, uu = np.mgrid[0:h:step, 0:w:step]
     m = d > 0
     if m.sum() < 100:
-        return None
+        return None, [], None
     pts = cv2.undistortPoints(np.stack([uu[m], vv[m]], 1).astype(np.float32).reshape(-1, 1, 2), K, D).reshape(-1, 2)
     z = d[m]
     P = np.column_stack([pts[:, 0] * z, pts[:, 1] * z, z])
-    keep = np.ones(len(P), bool)
-    for thr in (0.05, 0.03, outlier_mm / 1000.0, outlier_mm / 1000.0):
-        c = P[keep].mean(0)
-        _, _, vt = np.linalg.svd(P[keep] - c, full_matrices=False)
-        n = vt[2]
-        dist = (P - c) @ n
-        # nền chủ yếu là mặt ván: giữ dải quanh mặt phẳng chiếm đa số
-        med = np.median(dist[keep])
-        keep = np.abs(dist - med) < thr
-    c = P[keep].mean(0)
-    _, _, vt = np.linalg.svd(P[keep] - c, full_matrices=False)
-    n = vt[2]
-    if n @ (-c) < 0:                       # hướng về camera (gốc tọa độ)
-        n = -n
-    return np.array([n[0], n[1], n[2], -n @ c])
+    rng = np.random.default_rng(seed)
+    left = np.ones(len(P), bool)
+    layers = []
+    thr = band_mm / 1000.0
+    for _ in range(max_layers):
+        idx = np.nonzero(left)[0]
+        if len(idx) < min_frac * len(P):
+            break
+        inl = _ransac_plane(P[idx], thr, 300, rng)
+        if inl is None or inl.sum() < min_frac * len(P):
+            break
+        sel = np.zeros(len(P), bool)
+        sel[idx[inl]] = True
+        for _ in range(2):                 # tinh chỉnh bằng SVD trên các điểm thuộc mặt
+            n, c = _svd_plane(P[sel])
+            sel = left & (np.abs((P - c) @ n) < thr)
+        n, c = _svd_plane(P[sel])
+        layers.append((float(abs(n @ c)), float(sel.mean()), sel, n))
+        left &= ~sel
+    layers.sort(key=lambda t: t[0])
+    if not layers:
+        return None, [], P
+    return layers[0][3], [t[:3] for t in layers], P
+
+
+def fit_plane(depth16, K, D, step=4, outlier_mm=15.0):
+    """Mặt phẳng ván từ ảnh nền. Trả về [nx, ny, nz, d] (m), n hướng về camera.
+
+    Ván thường đặt trên sàn hoặc bàn rộng hơn nó, nên trong ảnh có hai mặt phẳng song song cách nhau đúng
+    bề dày ván. Tìm lần lượt các mặt lớn bằng RANSAC (ngưỡng ±2 mm: rộng hơn thì một mặt nghiêng có thể ăn nửa ván nửa sàn), lấy mặt GẦN camera nhất mà còn chiếm
+    >= 12 % số điểm (cột gá, đế robot nhỏ hơn thế)."""
+    n, layers, P = plane_layers(depth16, K, D, step)
+    if not layers:
+        return None
+    nn, c = _svd_plane(P[layers[0][2]])
+    return np.array([nn[0], nn[1], nn[2], -nn @ c])
 
 
 def plane_basis(plane):
@@ -111,6 +168,19 @@ def plane_basis(plane):
     e1 /= np.linalg.norm(e1)
     e2 = np.cross(n, e1)
     return e1, e2, n
+
+
+def largest_blob(grid_mask, sel):
+    """sel: chọn trên các điểm True của grid_mask (theo thứ tự quét). Giữ lại cụm liền lớn nhất của các điểm được
+    chọn, tính trên lưới ảnh: điểm lẻ ở thành bên tối/xiên (độ sâu nhiễu, trông như cao bằng mặt trên) bị bỏ,
+    không kéo khung chữ nhật phình ra."""
+    img = np.zeros(grid_mask.shape, np.uint8)
+    img[grid_mask] = sel.astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(img, connectivity=8)
+    if n <= 2:
+        return sel
+    big = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return (lab[grid_mask] == big) & sel
 
 
 # ----------------------------------------------------------------------------- phát hiện
@@ -123,6 +193,7 @@ class DetectParams:
     close_px: int = 7
     top_tol_mm: float = 6.0          # mặt trên: điểm cao hơn (đỉnh − top_tol)
     top_tol_rel: float = 0.15        # ... hoặc (1 − 15 %) chiều cao, lấy cái lớn hơn
+    top_tol_max_mm: float = 10.0     # ... nhưng không quá 10 mm (vật cao: tránh lấy cả mép thành bên)
     circ_min: float = 0.80           # độ tròn tối thiểu để là trụ
     rect_min: float = 0.82           # độ chữ nhật tối thiểu để là hộp
     edge_px: int = 4                 # cụm cách vùng không có độ sâu ít hơn số này: "chạm mép"
@@ -206,8 +277,8 @@ class ObstacleDetector:
             top = float(np.percentile(hgt, 90))
             if top < self.p.min_height_mm:
                 continue
-            tol = max(self.p.top_tol_mm, self.p.top_tol_rel * top)
-            sel = hgt > top - tol
+            tol = max(self.p.top_tol_mm, min(self.p.top_tol_rel * top, self.p.top_tol_max_mm))
+            sel = largest_blob(ok, hgt > top - tol)
             Pt = P[sel]
             if len(Pt) < 20:
                 continue

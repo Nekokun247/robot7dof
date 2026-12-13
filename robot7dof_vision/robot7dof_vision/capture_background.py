@@ -22,7 +22,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
 
-from .obstacles import background_from_frames
+from .obstacles import background_from_frames, plane_layers
 from .ros_utils import DATA_DIR, camera_info_KD, depth16_view, spin_in_thread, stop_spin
 
 
@@ -84,7 +84,13 @@ def main(args=None):
     cv2.imwrite(os.path.join(DATA_DIR, f"background_{w}x{h}.png"), vis)
     print(f"✓ đã lưu {path}")
     print(f"  có độ sâu {bg.meta['valid_pct']:.1f} % ảnh; độ nhiễu trung vị {bg.meta['sigma_median_mm']:.2f} mm")
-    print(f"  mặt ván cách camera {-bg.plane[3] * 1000:.0f} mm (theo pháp tuyến), nghiêng {tilt:.1f}° so với trục camera")
+    print(f"  mặt ván cách camera {abs(bg.plane[3]) * 1000:.0f} mm (theo pháp tuyến), nghiêng {tilt:.1f}° so với trục camera")
+    _, layers, _ = plane_layers(bg.depth, K, D)
+    if len(layers) > 1:
+        print("  các lớp mặt phẳng thấy trong ảnh (lấy lớp gần camera nhất làm mặt ván):")
+        for i, (dist, frac, _) in enumerate(layers):
+            note = "  <- mặt ván" if i == 0 else f"  (thấp hơn ván {1000 * (dist - layers[0][0]):.0f} mm: sàn/bàn?)"
+            print(f"    {dist * 1000:6.0f} mm, {100 * frac:4.0f} % điểm{note}")
     return 0
 
 

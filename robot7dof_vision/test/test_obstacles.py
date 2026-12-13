@@ -97,3 +97,44 @@ def test_tracker_confirms_and_holds():
     assert pub == [0, 0, 1, 1]
     pub = [len(tr.update([])) for _ in range(4)]            # mất vật: giữ 2 khung rồi bỏ
     assert pub == [1, 1, 0, 0]
+
+
+def board_on_floor(thick_mm=8.0, board_u=(350, 1000)):
+    """Ván (cột giữa ảnh, u trong board_u) dày thick_mm đặt trên sàn; sàn chiếm nhiều điểm hơn ván."""
+    z, x, y = board_depth()
+    floor = z + thick_mm
+    uu = np.arange(W)[None, :].repeat(H, 0)
+    on_board = (uu >= board_u[0]) & (uu < board_u[1])
+    return np.where(on_board, z, floor), x, y, on_board
+
+
+def test_plane_is_board_not_floor():
+    from robot7dof_vision.obstacles import fit_plane, plane_layers
+    z, x, y, on_board = board_on_floor()
+    assert on_board.mean() < 0.55                      # sàn nhiều điểm hơn ván
+    pl = fit_plane(np.rint(z).astype(np.uint16), K, D)
+    # khoảng cách tới camera theo pháp tuyến ≈ 0.710 m (ván), không phải 0.718 (sàn)
+    assert abs(abs(pl[3]) - 0.710) < 0.0015, pl
+    _, layers, _ = plane_layers(np.rint(z).astype(np.uint16), K, D)
+    assert len(layers) == 2 and abs((layers[1][0] - layers[0][0]) * 1000 - 8) < 1.5
+
+
+def test_tall_narrow_box_with_noisy_side():
+    """Hộp 103x30 đứng cao 103 mm, gần mép phải ảnh; thành bên tối cho vài điểm nhiễu cao bằng mặt trên."""
+    rng = np.random.default_rng(5)
+    z0, x, y, _ = board_on_floor()
+    bg = background_from_frames(frames(z0, 12, rng), K, D)
+    scene = add_box(z0, x, y, 150, 40, 103, 30, 103, 20)
+    f = frames(scene, 1, rng)[0].astype(np.int32)
+    # điểm nhiễu: vài chục điểm lẻ cạnh hộp (trong vùng thành bên), độ sâu bằng mặt trên
+    top_z = int(np.median(f[(z0 - scene) > 50]))
+    vv, uu = np.nonzero((z0 - scene) > 50)
+    for _ in range(40):
+        i = rng.integers(len(vv))
+        f[vv[i] + rng.integers(-30, 30), uu[i] - rng.integers(15, 45)] = top_z + rng.integers(-3, 3)
+    obs = ObstacleDetector(bg).detect(f.astype(np.uint16))
+    assert len(obs) == 1, [(o.kind, o.size_mm) for o in obs]
+    o = obs[0]
+    L, Wd, h = o.size_mm
+    assert o.kind == "hop", (o.kind, o.size_mm, o.rectangularity)
+    assert abs(L - 103) < 4 and abs(Wd - 30) < 3 and abs(h - 103) < 2.5, o.size_mm

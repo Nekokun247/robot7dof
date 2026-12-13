@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
-from .obstacles import plane_basis
+from .obstacles import largest_blob, plane_basis
 
 
 @dataclass
@@ -28,6 +28,7 @@ class TargetParams:
     min_points: int = 40             # ít điểm có độ sâu hơn thì không đo
     top_tol_mm: float = 5.0          # mặt trên: điểm cao hơn (đỉnh − top_tol) ...
     top_tol_rel: float = 0.15        # ... hoặc (1 − 15 %) chiều cao, lấy cái lớn hơn
+    top_tol_max_mm: float = 10.0     # ... nhưng không quá 10 mm
     round_circ: float = 0.80         # độ tròn từ đây trở lên + hai cạnh gần bằng: coi là tròn
     ring_in_px: int = 8              # vành khớp mặt ván tại chỗ (khi không có ảnh nền)
     ring_out_px: int = 30
@@ -174,10 +175,10 @@ class TargetMeasurer:
                 return t
             # mặt trên: lấy trên mặt nạ ĐẦY ĐỦ (không co) để không hụt kích thước; điểm mép lẫn và mặt ván
             # thấp hơn nên tự bị loại bởi ngưỡng chiều cao
-            tol = max(p.top_tol_mm, p.top_tol_rel * top)
-            Pf, _ = self._points(m, z)
+            tol = max(p.top_tol_mm, min(p.top_tol_rel * top, p.top_tol_max_mm))
+            Pf, okf = self._points(m, z)
             hf = (Pf @ n + d0) * 1000.0
-            Pt = Pf[(hf > top - tol) & (hf < top + tol)]
+            Pt = Pf[largest_blob(okf, (hf > top - tol) & (hf < top + tol))]
             if len(Pt) < 15:
                 Pt = P[hgt > top - tol]
             uv = (np.column_stack([Pt @ e1, Pt @ e2]) * 1000.0).astype(np.float32)
