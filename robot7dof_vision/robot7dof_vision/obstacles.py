@@ -229,7 +229,8 @@ class DetectParams:
     top_tol_rel: float = 0.05        # ... hoặc (1 − 5 %) chiều cao, lấy cái lớn hơn
     top_tol_max_mm: float = 6.0      # ... nhưng không quá 6 mm: điểm lẫn ở mép (độ sâu nằm giữa mặt trên và
                                      # mặt ván) lệch ngang Δh·tan(góc nhìn) ~ 0.37Δh ở mép ảnh, làm vật phình ra
-    height_pct: float = 99.5         # chiều cao vật cản = phân vị này của độ cao các điểm trên bề mặt liền
+    top_support: float = 0.005       # chiều cao = mức mà ít nhất 0.5 % số điểm (và >= top_min_px điểm) cao hơn hoặc bằng:
+    top_min_px: int = 40             # một mảng nhỏ điểm cao bất thường (độ sâu cũ còn sót, nhiễu) không kéo được lên
     smooth_mm: float = 15.0          # điểm "liền": độ cao chênh với lân cận 5x5 không quá số này (bỏ điểm lẫn ở mép)
     edge_px: int = 4                 # cụm cách vùng không có độ sâu ít hơn số này: "chạm mép"
     trim_px: int = 1                 # co mặt trên 1 điểm ảnh rồi bù lại (bỏ điểm lẫn ở mép)
@@ -247,6 +248,7 @@ class Obstacle:
     area_px: int
     touches_edge: bool                # chạm mép vùng có độ sâu: có thể chỉ thấy một phần vật
     poly_px: list                     # 4 góc mặt trên của khối, chiếu lên ảnh màu
+    foot_px: list = None              # 4 góc mặt đáy (trên mặt ván), chiếu lên ảnh màu
     kind: str = "vat_can"
 
     def to_dict(self):
@@ -255,7 +257,8 @@ class Obstacle:
                 "size_mm": [round(float(v), 1) for v in self.size_mm], "yaw_deg": round(float(np.degrees(self.yaw_rad)), 1),
                 "R_cam": [[round(float(v), 5) for v in r] for r in self.R_cam],
                 "area_px": self.area_px, "touches_edge": self.touches_edge,
-                "poly_px": [[int(round(u)), int(round(v))] for u, v in self.poly_px]}
+                "poly_px": [[int(round(u)), int(round(v))] for u, v in self.poly_px],
+                "foot_px": [[int(round(u)), int(round(v))] for u, v in (self.foot_px or [])]}
 
 
 class ObstacleDetector:
@@ -323,9 +326,10 @@ class ObstacleDetector:
             keep = (hgt > max(self.p.min_height_mm * 0.5, 3.0)) & smooth_points(ok, hgt, self.p.smooth_mm)
             if keep.sum() < 20:
                 continue
-            # cao = gần điểm cao nhất của bề mặt liền (gai nhiễu lẻ không liền nên không kéo lên). Vật nghiêng như
-            # cánh tay có ít điểm ở phần cao nhất, nên dùng phân vị rất cao chứ không phải trung vị/phân vị 90.
-            Hmax = float(np.percentile(hgt[keep], self.p.height_pct))
+            # cao = gần điểm cao nhất của bề mặt liền. Vật nghiêng như cánh tay có ít điểm ở phần cao nhất, nên lấy
+            # mức mà 0.5 % số điểm (>= 40 điểm) cao hơn, rồi trung vị dải trên cùng (mặt trên phẳng: không cộng nhiễu).
+            hk = np.sort(hgt[keep])[::-1]
+            Hmax = float(hk[min(len(hk) - 1, max(self.p.top_min_px, int(self.p.top_support * len(hk))))])
             band = keep & (hgt > Hmax - max(self.p.top_tol_mm, min(self.p.top_tol_rel * Hmax, self.p.top_tol_max_mm)))
             H = float(np.median(hgt[band])) if band.sum() >= 10 else Hmax   # mặt trên phẳng: không cộng nhiễu
             sel = trim_edge(ok, keep, self.p.trim_px)
@@ -347,12 +351,13 @@ class ObstacleDetector:
             base = cx / 1000.0 * self.e1 + cy / 1000.0 * self.e2 + s0 * self.n
             center = base + self.n * (H / 2000.0)
             top_c = base + self.n * (H / 1000.0)
-            pts3 = [top_c + sx * (L / 2000.0) * dl + sy * (W / 2000.0) * ds
-                    for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1))]
-            pix, _ = cv2.projectPoints(np.array(pts3).reshape(-1, 1, 3), np.zeros(3), np.zeros(3), self.bg.K, self.bg.D)
+            corners = [sx * (L / 2000.0) * dl + sy * (W / 2000.0) * ds for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1))]
+            pts3 = np.array([top_c + c for c in corners] + [base + c for c in corners])
+            pix, _ = cv2.projectPoints(pts3.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), self.bg.K, self.bg.D)
+            pix = pix.reshape(-1, 2).tolist()
             touches = bool(self.edge_zone[sl][comp].any())
             out.append(Obstacle(center, top_c, (float(L), float(W), H), float(yaw), np.column_stack([dl, ds, self.n]),
-                                int(area), touches, pix.reshape(-1, 2).tolist()))
+                                int(area), touches, pix[:4], pix[4:]))
         out.sort(key=lambda o: -o.area_px)
         return out
 

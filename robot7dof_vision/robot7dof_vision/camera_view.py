@@ -141,7 +141,17 @@ def draw_obstacles(img, data, sizes):
         for o in data.get("obstacles", []):
             pts = np.array([[ox + u * sx, oy + v * sy] for u, v in o["poly_px"]], np.int32)
             c = (60, 60, 255) if o.get("touches_edge") else (0, 160, 255)
-            cv2.polylines(img, [pts], True, c, 2, cv2.LINE_AA)
+            foot = o.get("foot_px") or []
+            if len(foot) == 4:
+                # đáy (trên mặt ván) nét đậm, mặt trên nét mảnh + 4 cạnh đứng: vật cao trông "lệch" so với vết
+                # trên ván là do phối cảnh của mặt trên, khối 3D vẫn đúng chỗ
+                fp = np.array([[ox + u * sx, oy + v * sy] for u, v in foot], np.int32)
+                cv2.polylines(img, [fp], True, c, 2, cv2.LINE_AA)
+                cv2.polylines(img, [pts], True, c, 1, cv2.LINE_AA)
+                for a_, b_ in zip(fp, pts):
+                    cv2.line(img, tuple(int(t) for t in a_), tuple(int(t) for t in b_), c, 1, cv2.LINE_AA)
+            else:
+                cv2.polylines(img, [pts], True, c, 2, cv2.LINE_AA)
             s = o["size_mm"]
             txt = f"{o['id']} {s[0]:.0f}x{s[1]:.0f}x{s[2]:.0f} {o['yaw_deg']:+.0f}d"
             if o.get("touches_edge"):

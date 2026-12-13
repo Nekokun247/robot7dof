@@ -85,12 +85,15 @@ class ObstacleDetectorNode(Node):
             self.failed = True
             return
         roi = [int(v) for v in self.get_parameter("workspace_roi").value]
+        if not (len(roi) == 4 and roi[2] > roi[0] and roi[3] > roi[1]) and bg.meta.get("workspace_roi"):
+            roi = [int(v) for v in bg.meta["workspace_roi"]]          # vùng khoanh bằng pick_workspace
         ws = None
         if len(roi) == 4 and roi[2] > roi[0] and roi[3] > roi[1]:
             ws = np.zeros((h, w), bool)
             ws[roi[1]:roi[3], roi[0]:roi[2]] = True
         self.det = ObstacleDetector(bg, self.params(), ws)
         refit = " (khớp lại theo cách mới)" if bg.meta.get("plane_refit") else ""
+        refit += f"; vùng làm việc {roi}" if ws is not None else "; chưa khoanh vùng làm việc (pick_workspace)"
         self.get_logger().info(f"ảnh nền {path} ({bg.meta.get('time', '?')}); mặt ván cách camera "
                                f"{abs(bg.plane[3]) * 1000:.1f} mm{refit}; ngưỡng cao {self.det.p.min_height_mm} mm, "
                                f"diện tích {self.det.p.min_area_mm2} mm²")

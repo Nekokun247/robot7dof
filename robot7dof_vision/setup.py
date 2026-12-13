@@ -34,6 +34,7 @@ setup(
             "derive_intrinsics = robot7dof_vision.derive_intrinsics:main",
             "depth_flatfield = robot7dof_vision.depth_flatfield:main",
             "capture_background = robot7dof_vision.capture_background:main",
+            "pick_workspace = robot7dof_vision.capture_background:main_pick_workspace",
             "obstacle_detector = robot7dof_vision.obstacle_detector:main",
             "capture_dataset = robot7dof_vision.capture_dataset:main",
             "prelabel = robot7dof_vision.dataset_tools:main_prelabel",
