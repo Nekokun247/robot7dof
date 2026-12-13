@@ -198,6 +198,8 @@ class TargetMeasurer:
             else:
                 Pt = Pm = P[hgt > top - tol]
             uv = (np.column_stack([Pm @ e1, Pm @ e2]) * 1000.0).astype(np.float32)
+            if sel.sum() >= 15:                  # chiều cao = trung vị phần lõi mặt trên (không phải phân vị 90)
+                top = float(np.median(hf[sel_t]))
             (cx, cy), (a, b), ang = cv2.minAreaRect(uv)
             hull = cv2.convexHull(uv)
             hull_area = float(cv2.contourArea(hull))

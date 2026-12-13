@@ -318,6 +318,9 @@ class ObstacleDetector:
             # bù đúng phần đã co: px điểm ảnh mỗi bên, đổi ra mm ở độ sâu mặt trên
             pad = 2.0 * self.p.trim_px * float(np.median(Pt[:, 2])) / self.bg.K[0, 0] * 1000.0 if trimmed else 0.0
             uv = np.column_stack([P[sel_t] @ self.e1, P[sel_t] @ self.e2]) * 1000.0     # mm trên mặt ván
+            # chiều cao = trung vị mặt trên (phần lõi đã co): phân vị 90 dùng để tìm dải mặt trên thì lệch lên
+            # khoảng 1.3 lần độ nhiễu, và còn ăn cả gờ/phồng trên mặt hộp giấy
+            top = float(np.median(hgt[sel_t]))
             hull = cv2.convexHull(uv.astype(np.float32))
             hull_area = float(cv2.contourArea(hull))
             if hull_area < self.p.min_area_mm2:
