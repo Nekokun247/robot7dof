@@ -1,0 +1,953 @@
+/**
+ * @file    zl_servo.c
+ *
+ * v0.19:
+ *  - Mỗi lệnh di chuyển / dừng / lực được kiểm tra bằng echo của bus 1 dây; echo sai hoặc mất
+ *    (nhiễu, va chạm) -> gửi lại ngay. Servo không có checksum nên lệnh hỏng trước đây có thể làm
+ *    servo chạy tới vị trí sai.
+ *  - Hiệu chỉnh vòng ngoài cho cả gripper (bỏ qua khi kẹp vật), học phần bù theo chiều chạy,
+ *    hoãn khi đang chạy quỹ đạo (không đọc PRAD chen giữa lệnh J7).
+ *  - Cấu hình chỉnh được khi đang chạy (Servo_SetCfg).
+ *  KHÔNG dùng lệnh PSCK để "bám" vị trí: PSCK ghi lại gốc 0 vào bộ nhớ servo (xem README).
+ */
+#include "zl_servo.h"
+#include "uart_dma.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
+#include "app_main.h"
+#include <string.h>
+
+extern UART_HandleTypeDef huart2;
+
+#define TASK_PRIO_SERVO     (tskIDLE_PRIORITY + 3)
+#define SERVO_REQ_QLEN      8
+#define SERVO_LINE_MAX      32
+
+typedef enum { SREQ_MOVE, SREQ_TORQUE, SREQ_STOP, SREQ_RAW } SReqType;
+
+typedef struct {
+    uint8_t  type;
+    uint8_t  id;
+    uint8_t  on;
+    uint8_t  raw_len;
+    uint16_t pwm;
+    uint16_t time;
+    char     raw[SERVO_RAW_MAX];
+} ServoReq;
+
+static UartDma         s_uart;
+static uint8_t         s_rx_dma[128];
+static uint8_t         s_tx_buf[64];
+static QueueHandle_t   s_reqq;
+static ServoReplyHook  s_hook;
+
+static volatile uint16_t   s_pwm[NUM_SERVOS];            /* lần đọc gần nhất */
+static volatile TickType_t s_last_rx[NUM_SERVOS];
+static uint16_t            s_hist[NUM_SERVOS][SERVO_FB_MEDIAN];   /* các lần đọc gần nhất */
+static uint8_t             s_hist_n[NUM_SERVOS], s_hist_i[NUM_SERVOS];
+static volatile uint16_t   s_pwm_med[NUM_SERVOS];        /* trung vị -> báo góc (telemetry) */
+
+/* Khi đang nhận điểm quỹ đạo, bus chỉ dành cho lệnh di chuyển (không PRAD): góc báo về là góc ƯỚC LƯỢNG
+ * theo lệnh (servo tự nội suy tuyến tính trong T), và trạng thái online giữ như lúc bắt đầu. */
+typedef struct { uint16_t from, to; TickType_t t0; uint16_t T; bool valid; } MoveEst;
+static MoveEst             s_est[NUM_SERVOS];
+static bool                s_online_snap[NUM_SERVOS];
+
+/* Lệnh move gần nhất của từng servo (để nhận biết trạng thái gripper) */
+static volatile TickType_t s_mv_t0[NUM_SERVOS];         /* lúc gửi lệnh (0 = chưa có lệnh) */
+static volatile uint16_t   s_mv_T[NUM_SERVOS];          /* thời gian chạy của lệnh */
+static volatile uint8_t    s_rx_after[NUM_SERVOS];      /* số lần đọc được SAU khi lệnh chạy xong */
+
+/* Khe trống trên bus khi chạy quỹ đạo (robot.c báo sau mỗi lệnh J7) */
+static volatile TickType_t s_slot_t;
+static volatile uint16_t   s_slot_quiet_ms;             /* còn bao lâu mới tới lệnh J7 kế tiếp */
+static TickType_t          s_grip_last_read;
+static bool                s_grip_stream_read;          /* đã đọc gripper trong quỹ đạo này */
+static volatile uint32_t   s_slot_reads;
+
+/* ---- cấu hình chạy (v0.19) ---- */
+static ServoCfg s_cfg = {
+    SERVO_STREAM_PERIOD_MS, SERVO_STREAM_LEAD_MS, SERVO_STREAM_T_MS,
+    SERVO_TRIM_MASK, SERVO_TRIM_TOL_US, SERVO_TRIM_MAX_US,
+    (SERVO_ECHO_VERIFY ? SERVO_CFG_ECHO : 0) | (SERVO_TRIM_LEARN ? SERVO_CFG_LEARN : 0)
+};
+
+/* ---- kiểm tra echo ---- */
+static struct {
+    char             line[SERVO_LINE_MAX];
+    uint8_t          len;
+    volatile uint8_t st;            /* 0 không chờ, 1 đang chờ, 2 echo đúng, 3 echo sai */
+} s_vfy;
+static uint8_t           s_echo_on = 1;               /* 0: mạch không có echo (tự phát hiện) */
+static volatile uint32_t s_echo_ok, s_echo_bad, s_resend, s_trim_block;
+
+/* ---- v0.20: nhật ký sự kiện + theo dõi mất liên lạc / không bám lệnh ---- */
+static ServoEvt          s_log[SERVO_LOG_LEN];
+static uint8_t           s_log_head, s_log_n, s_log_total;
+static uint8_t           s_miss[NUM_SERVOS];           /* số lần đọc liền không trả lời */
+static TickType_t        s_miss_t0[NUM_SERVOS];
+static volatile uint8_t  s_restore[NUM_SERVOS];        /* cần gửi lại lệnh cuối */
+static uint8_t           s_follow_bad[NUM_SERVOS];
+static TickType_t        s_follow_logged[NUM_SERVOS];
+
+static void log_ev(uint8_t id, uint8_t type, int32_t a, int32_t b)
+{
+    if (a > 32767) a = 32767;
+    if (a < -32768) a = -32768;
+    if (b > 32767) b = 32767;
+    if (b < -32768) b = -32768;
+    taskENTER_CRITICAL();
+    ServoEvt *e = &s_log[s_log_head];
+    e->t_ms = (uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
+    e->id = id; e->type = type; e->a = (int16_t)a; e->b = (int16_t)b;
+    s_log_head = (uint8_t)((s_log_head + 1u) % SERVO_LOG_LEN);
+    if (s_log_n < SERVO_LOG_LEN) s_log_n++;
+    if (s_log_total < 255) s_log_total++;
+    taskEXIT_CRITICAL();
+}
+
+static void note_move(uint8_t id, uint16_t t_ms)
+{
+    if (id >= NUM_SERVOS) return;
+    TickType_t now = xTaskGetTickCount();
+    s_mv_t0[id] = now ? now : 1;
+    s_mv_T[id]  = t_ms;
+    s_rx_after[id] = 0;
+}
+
+static uint16_t median_u16(const uint16_t *v, uint8_t n)
+{
+    uint16_t a[16];
+    if (n == 0) return 0;
+    if (n > 16) n = 16;
+    for (uint8_t i = 0; i < n; i++) {                       /* sắp xếp chèn (n nhỏ) */
+        uint16_t x = v[i];
+        int8_t k = (int8_t)i - 1;
+        while (k >= 0 && a[k] > x) { a[k + 1] = a[k]; k--; }
+        a[k + 1] = x;
+    }
+    return a[n / 2];
+}
+
+/* Bộ ghép dòng "#....!" */
+static char    s_line[SERVO_LINE_MAX];
+static uint8_t s_line_len;
+static bool    s_in_line;
+
+/* ------------------------------ định dạng ------------------------------- */
+static char *put_dec(char *p, uint32_t v, uint8_t width)
+{
+    for (int i = width - 1; i >= 0; i--) { p[i] = (char)('0' + v % 10u); v /= 10u; }
+    return p + width;
+}
+
+/* "#iii" + suffix  */
+static uint8_t build_cmd(char *out, uint8_t id, const char *suffix)
+{
+    char *p = out;
+    *p++ = '#';
+    p = put_dec(p, id, 3);
+    size_t n = strlen(suffix);
+    memcpy(p, suffix, n);
+    p += n;
+    return (uint8_t)(p - out);
+}
+
+static uint8_t build_move(char *out, uint8_t id, uint16_t pwm, uint16_t t)
+{
+    char *p = out;
+    if (pwm < SERVO_US_MIN) pwm = SERVO_US_MIN;
+    if (pwm > SERVO_US_MAX) pwm = SERVO_US_MAX;
+    if (t > 9999) t = 9999;
+    *p++ = '#';
+    p = put_dec(p, id, 3);
+    *p++ = 'P';
+    p = put_dec(p, pwm, 4);
+    *p++ = 'T';
+    p = put_dec(p, t, 4);
+    *p++ = '!';
+    return (uint8_t)(p - out);
+}
+
+/* ------------------------------ phân tích phản hồi ---------------------- */
+static bool is_digit(char c) { return c >= '0' && c <= '9'; }
+
+/* Trả về true nếu là phản hồi vị trí hợp lệ "#iiiPdddd!" (dòng không gồm '#','!') */
+static bool parse_position(const char *s, uint8_t n, uint8_t *id, uint16_t *pwm)
+{
+    /* dạng: iiiPdddd  (8 ký tự). Echo của lệnh gửi đi ("000PRAD", "000P1500T1000")
+     * sẽ không khớp nên tự động bị loại. */
+    if (n != 8 || s[3] != 'P') return false;
+    for (int i = 0; i < 3; i++) if (!is_digit(s[i])) return false;
+    for (int i = 4; i < 8; i++) if (!is_digit(s[i])) return false;
+    *id  = (uint8_t)((s[0] - '0') * 100 + (s[1] - '0') * 10 + (s[2] - '0'));
+    *pwm = (uint16_t)((s[4] - '0') * 1000 + (s[5] - '0') * 100 + (s[6] - '0') * 10 + (s[7] - '0'));
+    return true;
+}
+
+static bool s_box_active(uint8_t id);
+/* Xử lý 1 dòng hoàn chỉnh; trả về id nếu là phản hồi vị trí, -1 nếu không */
+static int handle_line(const char *s, uint8_t n)
+{
+    uint8_t  id;
+    uint16_t pwm;
+    int ret = -1;
+    if (parse_position(s, n, &id, &pwm) && id < NUM_SERVOS) {
+        s_pwm[id]     = pwm;
+        s_last_rx[id] = xTaskGetTickCount();
+        s_hist[id][s_hist_i[id]] = pwm;
+        s_hist_i[id] = (uint8_t)((s_hist_i[id] + 1u) % SERVO_FB_MEDIAN);
+        if (s_hist_n[id] < SERVO_FB_MEDIAN) s_hist_n[id]++;
+        s_pwm_med[id] = median_u16(s_hist[id], s_hist_n[id]);
+        if (!s_box_active(id)) s_est[id].valid = false;   /* đã có số đọc thật mới (trong quỹ đạo giữ ước lượng) */
+        if (s_mv_t0[id] && (int32_t)(s_last_rx[id] - (s_mv_t0[id] + pdMS_TO_TICKS(s_mv_T[id]))) >= 0 &&
+            s_rx_after[id] < 255) s_rx_after[id]++;
+        ret = id;
+    }
+    if (s_vfy.st == 1 && n == s_vfy.len)                 /* dòng cùng độ dài với lệnh vừa gửi = echo */
+        s_vfy.st = (memcmp(s, s_vfy.line, n) == 0) ? 2 : 3;   /* 2 đúng, 3 SAI (nhiễu / va chạm) */
+    if (s_hook) s_hook(s, n);
+    return ret;
+}
+
+/* Đọc dữ liệu đến, trả về id của phản hồi vị trí đầu tiên nhận được (hoặc -1) */
+static int pump_rx(TickType_t timeout)
+{
+    uint8_t buf[32];
+    int got = -1;
+    size_t n = UartDma_Read(&s_uart, buf, sizeof buf, timeout);
+    for (size_t i = 0; i < n; i++) {
+        char c = (char)buf[i];
+        if (c == '#') { s_in_line = true; s_line_len = 0; continue; }
+        if (!s_in_line) continue;
+        if (c == '!') {
+            s_in_line = false;
+            int r = handle_line(s_line, s_line_len);
+            if (r >= 0 && got < 0) got = r;
+            continue;
+        }
+        if (s_line_len < SERVO_LINE_MAX) s_line[s_line_len++] = c;
+        else s_in_line = false;                 /* dòng quá dài -> bỏ */
+    }
+    return got;
+}
+
+static void send_str(const char *s, uint8_t n)
+{
+    /* Không chặn: chép vào bộ đệm DMA rồi trả về ngay (chỉ chờ nếu lần trước chưa xong) */
+    UartDma_Write(&s_uart, (const uint8_t *)s, n, UartDma_TxTimeout(&s_uart, sizeof s_tx_buf));
+}
+
+/* ------------------------------ hiệu chỉnh ------------------------------ */
+/* Manual servo không có lệnh "bám setpoint". Firmware tự làm vòng ngoài:
+ * hết thời gian chạy + SETTLE -> đọc vị trí -> nếu lệch > TOL, gửi lại lệnh
+ * cmd += (target - thực tế), giới hạn |cmd - target| <= MAX_US, tối đa MAX_ITER lần.
+ * Lệnh mới / STOP / nhả lực sẽ huỷ lần hiệu chỉnh đang chờ.                   */
+typedef struct {
+    bool       pending;
+    uint8_t    iter;
+    int8_t     dir;         /* chiều chạy tới đích: +1 xung tăng, -1 xung giảm, 0 không rõ */
+    uint16_t   target;      /* setpoint người dùng yêu cầu */
+    uint16_t   cmd;         /* xung đã gửi thực tế (target + phần bù) */
+    TickType_t due;         /* thời điểm kiểm tra tiếp theo */
+} Trim;
+
+static Trim     s_trim[NUM_SERVOS];
+static uint16_t s_lim_min[NUM_SERVOS] = { SERVO_US_MIN, SERVO_US_MIN };
+static uint16_t s_lim_max[NUM_SERVOS] = { SERVO_US_MAX, SERVO_US_MAX };
+static volatile uint32_t s_trim_count[NUM_SERVOS];   /* số lần đã bù (xem trong Live Watch) */
+static int8_t            s_bias[NUM_SERVOS][2];       /* phần bù đã học: [0] chiều giảm, [1] chiều tăng */
+static uint16_t          s_last_target[NUM_SERVOS];   /* đích gần nhất (để biết chiều chạy) */
+static int8_t            s_stream_dir[NUM_SERVOS];    /* chiều của điểm quỹ đạo gần nhất */
+static uint8_t           s_stream_requeue[NUM_SERVOS];
+
+/* "Hộp thư" điểm quỹ đạo: chỉ giữ điểm mới nhất (ghi đè), task gửi ngay khi thức dậy */
+typedef struct {
+    volatile uint16_t   pwm, time;
+    volatile uint8_t    pending;    /* có điểm mới chưa gửi */
+    volatile uint8_t    active;     /* đang nhận điểm quỹ đạo (không hiệu chỉnh, đọc vị trí thưa) */
+    volatile TickType_t last;       /* lúc nhận điểm gần nhất */
+} StreamBox;
+
+static StreamBox         s_box[NUM_SERVOS];
+static bool s_box_active(uint8_t id) { return id < NUM_SERVOS && s_box[id].active; }
+static volatile uint16_t s_cmd[NUM_SERVOS];          /* xung đã ra lệnh gần nhất (setpoint) */
+static volatile uint32_t s_timeouts;
+static TaskHandle_t      s_task;
+
+static bool box_pending(void)
+{
+    for (int i = 0; i < NUM_SERVOS; i++) if (s_box[i].pending) return true;
+    return false;
+}
+
+static bool box_streaming(void)
+{
+    for (int i = 0; i < NUM_SERVOS; i++) if (s_box[i].active) return true;
+    return false;
+}
+
+static uint16_t clamp_us(uint8_t id, int32_t v)
+{
+    if (v < s_lim_min[id]) v = s_lim_min[id];
+    if (v > s_lim_max[id]) v = s_lim_max[id];
+    return (uint16_t)v;
+}
+
+/* Chuẩn bị hiệu chỉnh cho lệnh tới target; trả về xung nên gửi (target + phần bù đã học theo chiều).
+ * dir_hint != 0: dùng chiều này (cuối quỹ đạo) thay vì so với đích trước. */
+static uint16_t trim_arm(uint8_t id, uint16_t target, uint16_t time_ms, bool use_bias, int8_t dir_hint)
+{
+    if (id >= NUM_SERVOS) return target;
+    Trim *t = &s_trim[id];
+    int8_t dir = dir_hint;
+    if (dir == 0 && s_last_target[id]) {
+        int32_t d = (int32_t)target - (int32_t)s_last_target[id];
+        dir = (d >= SERVO_TRIM_LEARN_STEP) ? 1 : (d <= -SERVO_TRIM_LEARN_STEP) ? -1 : 0;
+    }
+    s_last_target[id] = target;
+    bool on = (s_cfg.trim_mask & (1u << id)) != 0;
+    uint16_t cmd = target;
+    if (on && use_bias && dir && (s_cfg.flags & SERVO_CFG_LEARN))
+        cmd = clamp_us(id, (int32_t)target + s_bias[id][dir > 0]);
+    t->pending = on;
+    t->iter    = 0;
+    t->dir     = dir;
+    t->target  = target;
+    t->cmd     = cmd;
+    t->due     = xTaskGetTickCount() + pdMS_TO_TICKS((uint32_t)time_ms + SERVO_TRIM_SETTLE_MS);
+    return cmd;
+}
+
+/* trung bình trượt 1/2 phần bù đã dùng khi tới đích thành công */
+static void trim_learn(uint8_t id, const Trim *t)
+{
+    if (!t->dir || !(s_cfg.flags & SERVO_CFG_LEARN)) return;
+    int8_t *b = &s_bias[id][t->dir > 0];
+    int32_t off = (int32_t)t->cmd - (int32_t)t->target;
+    int32_t v = (int32_t)*b + off;                       /* trung bình trượt 1/2: hội tụ sau 2-3 lần */
+    v = (v >= 0) ? (v + 1) / 2 : -((-v + 1) / 2);
+    if (v >  (int32_t)s_cfg.trim_max_us) v =  s_cfg.trim_max_us;
+    if (v < -(int32_t)s_cfg.trim_max_us) v = -(int32_t)s_cfg.trim_max_us;
+    *b = (int8_t)v;
+}
+
+static void trim_cancel(uint8_t id)
+{
+    if (id < NUM_SERVOS) s_trim[id].pending = false;
+    else if (id == SERVO_BROADCAST_ID) for (int i = 0; i < NUM_SERVOS; i++) s_trim[i].pending = false;
+}
+
+/* servo có lần hiệu chỉnh đến hạn sớm nhất; -1 nếu không có */
+static int trim_next(TickType_t now, TickType_t *due)
+{
+    int best = -1;
+    for (int i = 0; i < NUM_SERVOS; i++) {
+        if (!s_trim[i].pending) continue;
+        if (best < 0 || (int32_t)(s_trim[i].due - s_trim[best].due) < 0) best = i;
+    }
+    if (best >= 0) *due = s_trim[best].due;
+    (void)now;
+    return best;
+}
+
+static bool online_raw(uint8_t id)
+{
+    if (id >= NUM_SERVOS || s_last_rx[id] == 0) return false;
+    return (xTaskGetTickCount() - s_last_rx[id]) < pdMS_TO_TICKS(SERVO_ONLINE_TIMEOUT_MS);
+}
+
+static uint16_t est_now(uint8_t id)
+{
+    const MoveEst *e = &s_est[id];
+    uint32_t el = (uint32_t)(xTaskGetTickCount() - e->t0) * portTICK_PERIOD_MS;
+    if (e->T == 0 || el >= e->T) return e->to;
+    return (uint16_t)((int32_t)e->from + ((int32_t)e->to - (int32_t)e->from) * (int32_t)el / (int32_t)e->T);
+}
+
+/* ------------------------------ task ------------------------------------ */
+static char s_out[SERVO_RAW_MAX + 8];
+
+/* id và xung trong khung "#iiiPxxxx..." (để ghi nhật ký) */
+static int atoi_id(const char *f)
+{
+    if (f[0] != '#' || f[1] < '0' || f[1] > '9') return 0xFF;
+    return (f[1] - '0') * 100 + (f[2] - '0') * 10 + (f[3] - '0');
+}
+static int32_t frame_pwm(const char *f, uint8_t n)
+{
+    if (n < 9 || f[4] != 'P' || f[5] < '0' || f[5] > '9') return 0;
+    return (f[5] - '0') * 1000 + (f[6] - '0') * 100 + (f[7] - '0') * 10 + (f[8] - '0');
+}
+
+/* Phát một khung và (nếu bật) chờ echo của chính nó. Echo sai / không có -> gửi lại tối đa
+ * SERVO_TX_RETRY lần (retry = true). stream_id < NUM_SERVOS: thôi gửi lại khi đã có điểm quỹ đạo
+ * mới hơn cho servo đó (điểm mới thay thế điểm hỏng). Trả về false nếu cuối cùng vẫn hỏng. */
+static bool tx_frame(const char *f, uint8_t n, bool retry, uint8_t stream_id)
+{
+    bool verify = (s_cfg.flags & SERVO_CFG_ECHO) && s_echo_on && n >= 3 && (uint8_t)(n - 2u) <= SERVO_LINE_MAX;
+    if (!verify) { send_str(f, n); pump_rx(pdMS_TO_TICKS(2)); return true; }
+    /* thời gian phát khung (10 bit/byte) + thời gian chờ thêm */
+    uint32_t frame_ms = ((uint32_t)n * 10000u + s_uart.huart->Init.BaudRate - 1u) / s_uart.huart->Init.BaudRate;
+    for (uint8_t a = 0; ; a++) {
+        memcpy(s_vfy.line, f + 1, (uint8_t)(n - 2u));
+        s_vfy.len = (uint8_t)(n - 2u);
+        s_vfy.st  = 1;
+        send_str(f, n);
+        TickType_t end = xTaskGetTickCount() + pdMS_TO_TICKS(frame_ms + SERVO_ECHO_WAIT_MS);
+        while (s_vfy.st == 1 && (int32_t)(end - xTaskGetTickCount()) > 0) pump_rx(pdMS_TO_TICKS(1));
+        bool ok = (s_vfy.st == 2);
+        s_vfy.st = 0;
+        if (ok) { s_echo_ok++; return true; }
+        s_echo_bad++;
+        if (s_echo_ok == 0 && s_echo_bad >= SERVO_ECHO_AUTO_OFF) {             /* không có echo */
+            s_echo_on = 0; log_ev(0xFF, SVEV_ECHOOFF, 0, 0); return true;
+        }
+        if (!retry || a >= SERVO_TX_RETRY) {
+            if (retry) log_ev((uint8_t)atoi_id(f), SVEV_TXFAIL, frame_pwm(f, n), a + 1);
+            return false;
+        }
+        if (stream_id < NUM_SERVOS && s_box[stream_id].pending) return false;          /* có điểm mới hơn */
+        s_resend++;                                      /* gửi lại ngay: servo mới chạy sai ~2 ms */
+    }
+}
+
+/* Đọc vị trí 1 servo, chờ phản hồi tối đa SERVO_REPLY_TIMEOUT_MS */
+static bool read_position(uint8_t id, uint16_t *pwm)
+{
+    pump_rx(0);                                      /* bỏ dữ liệu cũ còn sót */
+    send_str(s_out, build_cmd(s_out, id, "PRAD!"));
+    TickType_t t0 = xTaskGetTickCount();
+    TickType_t t_end = t0 + pdMS_TO_TICKS(SERVO_REPLY_TIMEOUT_MS);
+    while ((int32_t)(t_end - xTaskGetTickCount()) > 0) {
+        if (pump_rx(pdMS_TO_TICKS(2)) == id) {
+            *pwm = s_pwm[id];
+            if (id < NUM_SERVOS && s_miss[id] >= SERVO_OFFLINE_MISSES) {
+                uint32_t dur = (uint32_t)(xTaskGetTickCount() - s_miss_t0[id]) * portTICK_PERIOD_MS;
+                log_ev(id, SVEV_ONLINE, (int32_t)dur, *pwm);
+                int32_t d = (int32_t)*pwm - (int32_t)s_cmd[id];
+                if (s_cmd[id] && (d > SERVO_TRIM_BLOCK_US || d < -SERVO_TRIM_BLOCK_US)) s_restore[id] = 1;
+            }
+            if (id < NUM_SERVOS) s_miss[id] = 0;
+            return true;
+        }
+        /* có điểm quỹ đạo đang chờ: bỏ lượt đọc này (sau khung giờ servo có thể đang trả lời,
+         * tránh hai bên cùng nói trên bus 1 dây) */
+        if (box_pending() && (xTaskGetTickCount() - t0) >= pdMS_TO_TICKS(6)) return false;
+    }
+    s_timeouts++;
+    if (id < NUM_SERVOS && s_miss[id] < 255) {
+        if (s_miss[id] == 0) s_miss_t0[id] = t0;
+        if (++s_miss[id] == SERVO_OFFLINE_MISSES) log_ev(id, SVEV_OFFLINE, s_cmd[id], s_pwm[id]);
+    }
+    return false;
+}
+
+/* Đọc n lần liên tiếp, trả trung vị (lọc nhiễu của PRAD). false nếu đọc được < n/2 + 1 lần */
+static bool read_position_median(uint8_t id, uint8_t n, uint16_t *pwm)
+{
+    uint16_t v[16];
+    uint8_t  got = 0;
+    if (n > 16) n = 16;
+    for (uint8_t i = 0; i < n; i++) {
+        if (box_pending() || uxQueueMessagesWaiting(s_reqq) > 0) return false;   /* có việc mới: nhường */
+        if (read_position(id, &v[got])) got++;
+    }
+    if (got < n / 2 + 1) return false;
+    *pwm = median_u16(v, got);
+    return true;
+}
+
+static void do_trim(uint8_t id)
+{
+    Trim *t = &s_trim[id];
+    uint16_t actual;
+    if (!read_position_median(id, SERVO_TRIM_READS, &actual)) {
+        bool interrupted = box_pending() || uxQueueMessagesWaiting(s_reqq) > 0;
+        t->due = xTaskGetTickCount() + pdMS_TO_TICKS(interrupted ? 20 : SERVO_TRIM_SETTLE_MS);
+        if (!interrupted && ++t->iter > SERVO_TRIM_MAX_ITER) t->pending = false;   /* không đọc được */
+        return;
+    }
+    int32_t err = (int32_t)t->target - (int32_t)actual;
+    int32_t ae  = err < 0 ? -err : err;
+    if (ae <= s_cfg.trim_tol_us) { trim_learn(id, t); t->pending = false; return; }   /* đã tới đích */
+    if (ae > SERVO_TRIM_BLOCK_US) {                  /* bị chặn (kẹp vật / vướng): không ép thêm */
+        s_trim_block++;
+        if (id != SERVO_ID_GRIPPER || t->target < GRIPPER_CLOSE_US - GRIPPER_GRASP_US)  /* kẹp vật thì bình thường */
+            log_ev(id, SVEV_BLOCKED, t->target, actual);
+        t->pending = false;
+        return;
+    }
+    if (t->iter >= SERVO_TRIM_MAX_ITER) { t->pending = false; return; }
+
+    int32_t mx  = s_cfg.trim_max_us;
+    int32_t cmd = (int32_t)t->cmd + err;
+    if (cmd > (int32_t)t->target + mx) cmd = t->target + mx;
+    if (cmd < (int32_t)t->target - mx) cmd = t->target - mx;
+    if ((uint16_t)cmd == t->cmd) { t->pending = false; return; }   /* đã bù tối đa, không đổi được nữa */
+    t->cmd = clamp_us(id, cmd);
+    t->iter++;
+    s_trim_count[id]++;
+    tx_frame(s_out, build_move(s_out, id, t->cmd, SERVO_TRIM_STEP_MS), true, 0xFF);
+    t->due = xTaskGetTickCount() + pdMS_TO_TICKS(SERVO_TRIM_STEP_MS + SERVO_TRIM_SETTLE_MS);
+}
+
+static void process_request(const ServoReq *rq)
+{
+    ServoReq r = *rq;
+    uint8_t n = 0;
+    switch (r.type) {
+    case SREQ_MOVE: {
+        uint16_t cmd;
+        r.pwm = clamp_us(r.id < NUM_SERVOS ? r.id : 0, r.pwm);
+        if (r.id < NUM_SERVOS) {
+            s_box[r.id].active = 0; s_box[r.id].pending = 0; s_cmd[r.id] = r.pwm;
+            cmd = trim_arm(r.id, r.pwm, r.time, true, 0);   /* cộng sẵn phần bù đã học theo chiều */
+        } else {
+            cmd = r.pwm;
+        }
+        note_move(r.id, r.time);
+        n = build_move(s_out, r.id, cmd, r.time);
+        break;
+    }
+    case SREQ_TORQUE:
+        n = build_cmd(s_out, r.id, r.on ? "PULR!" : "PULK!");
+        trim_cancel(r.id);
+        break;
+    case SREQ_STOP:
+        n = build_cmd(s_out, r.id, "PDST!");
+        trim_cancel(r.id);
+        if (r.id < NUM_SERVOS) { s_box[r.id].active = 0; s_box[r.id].pending = 0; }
+        break;
+    case SREQ_RAW:
+        memcpy(s_out, r.raw, r.raw_len); n = r.raw_len;
+        break;
+    default: break;
+    }
+    if (!n) return;
+    /* lệnh do PC tự soạn (RAW, vd. PSCK/PVER) không gửi lại tự động, chỉ kiểm tra */
+    tx_frame(s_out, n, r.type != SREQ_RAW, 0xFF);
+    /* lệnh move không có phản hồi; các lệnh khác trả "#OK!" / dữ liệu -> đọc (chuyển cho PC nếu bật) */
+    if (r.type != SREQ_MOVE) pump_rx(pdMS_TO_TICKS(SERVO_REPLY_TIMEOUT_MS));
+}
+
+/* Thứ tự ưu tiên mỗi vòng:
+ *   0) điểm quỹ đạo trong hộp thư (gửi ngay, chỉ điểm mới nhất)
+ *   1) lệnh thường trong hàng đợi (move / torque / stop / raw)
+ *   2) hết điểm quỹ đạo -> hiệu chỉnh 1 lần ở đích
+ *   3) hiệu chỉnh tới hạn
+ *   4) đọc vị trí định kỳ (thưa hơn khi đang nhận điểm quỹ đạo)
+ *   5) ngủ tới việc kế tiếp; Servo_* đánh thức task ngay khi có lệnh / điểm mới   */
+/* Khe trống: vừa có lệnh J7 (<= 5 ms trước), lệnh kế tiếp còn đủ xa, không có lệnh nào đang chờ,
+ * và tới lượt đọc gripper */
+static TickType_t s_j7_slot_last;
+static bool       s_j7_stream_read;
+
+/* Khe trống có dùng được không (chưa xét tới lượt servo nào) */
+static bool slot_free(TickType_t now)
+{
+    TickType_t st = s_slot_t;
+    if (st == 0 || (now - st) > pdMS_TO_TICKS(15)) return false;
+    if ((uint32_t)s_slot_quiet_ms < (uint32_t)(now - st) * portTICK_PERIOD_MS + SERVO_REPLY_TIMEOUT_MS + 20u) return false;
+    return !(box_pending() || uxQueueMessagesWaiting(s_reqq) > 0);
+}
+
+/* v0.20: J7 cũng được đọc ở khe trống, thưa hơn gripper (các khe còn lại vẫn dành cho gripper) */
+static bool j7_slot_due(TickType_t now)
+{
+    return !s_j7_stream_read || (now - s_j7_slot_last) >= pdMS_TO_TICKS(SERVO_J7_SLOT_POLL_MS);
+}
+
+/* Sau khi đọc J7 trong quỹ đạo: so với vị trí lệnh (nội suy), cho phép trễ ~150 ms theo vận tốc */
+static void j7_follow_check(uint16_t pos)
+{
+    const MoveEst *e = &s_est[SERVO_ID_J7];
+    if (!e->valid) return;
+    int32_t ref = est_now(SERVO_ID_J7);
+    int32_t v_lag = 0;
+    if (e->T) { v_lag = ((int32_t)e->to - (int32_t)e->from) * 150 / (int32_t)e->T; if (v_lag < 0) v_lag = -v_lag; }
+    int32_t err = (int32_t)pos - ref;
+    if (err < 0) err = -err;
+    if (err > SERVO_FOLLOW_ERR_US + v_lag) {
+        TickType_t now = xTaskGetTickCount();
+        if (++s_follow_bad[SERVO_ID_J7] >= 2 &&
+            (s_follow_logged[SERVO_ID_J7] == 0 || (now - s_follow_logged[SERVO_ID_J7]) > pdMS_TO_TICKS(2000))) {
+            log_ev(SERVO_ID_J7, SVEV_FOLLOW, ref, pos);
+            s_follow_logged[SERVO_ID_J7] = now ? now : 1;
+        }
+    } else {
+        s_follow_bad[SERVO_ID_J7] = 0;
+    }
+}
+
+static bool grip_slot_ok(TickType_t now)
+{
+    TickType_t st = s_slot_t;
+    /* v0.19: lệnh J7 có chờ echo (~2-5 ms) nên cho phép khe "cũ" tới 15 ms, miễn còn đủ thời gian yên */
+    if (st == 0 || (now - st) > pdMS_TO_TICKS(15)) return false;
+    if ((uint32_t)s_slot_quiet_ms < (uint32_t)(now - st) * portTICK_PERIOD_MS + SERVO_REPLY_TIMEOUT_MS + 20u) return false;
+    if (box_pending() || uxQueueMessagesWaiting(s_reqq) > 0) return false;
+    bool fast = s_mv_t0[SERVO_ID_GRIPPER] &&
+                (now - s_mv_t0[SERVO_ID_GRIPPER]) < pdMS_TO_TICKS(s_mv_T[SERVO_ID_GRIPPER] + GRIPPER_POLL_FAST_MS);
+    TickType_t per = pdMS_TO_TICKS(fast ? 0 : GRIPPER_POLL_STREAM_MS);
+    return !s_grip_stream_read || (now - s_grip_last_read) >= per;
+}
+
+static void ServoTask(void *arg)
+{
+    (void)arg;
+    ServoReq r;
+    uint8_t  poll_id = 0;
+    TickType_t next_poll = xTaskGetTickCount();
+
+    UartDma_Start(&s_uart);
+
+    for (;;) {
+        App_Heartbeat(APP_HB_SERVO);
+        TickType_t now = xTaskGetTickCount();
+
+        /* 0) điểm quỹ đạo */
+        bool sent = false;
+        if (box_pending() && !box_streaming()) {         /* bắt đầu quỹ đạo: chụp trạng thái online */
+            for (uint8_t k = 0; k < NUM_SERVOS; k++) { s_online_snap[k] = online_raw(k); s_follow_bad[k] = 0; }
+            s_grip_stream_read = false;
+            s_j7_stream_read = false;
+        }
+        for (uint8_t id = 0; id < NUM_SERVOS; id++) {
+            if (!s_box[id].pending) continue;
+            taskENTER_CRITICAL();
+            uint16_t pwm = s_box[id].pwm, t = s_box[id].time;
+            s_box[id].pending = 0;
+            s_box[id].active  = 1;
+            taskEXIT_CRITICAL();
+            pwm = clamp_us(id, pwm);
+            trim_cancel(id);
+            {
+                MoveEst *e = &s_est[id];
+                uint16_t from = e->valid ? est_now(id) : (s_pwm_med[id] ? s_pwm_med[id] : pwm);
+                e->from = from; e->to = pwm; e->t0 = xTaskGetTickCount(); e->T = t; e->valid = true;
+            }
+            if (s_cmd[id] && pwm != s_cmd[id]) s_stream_dir[id] = (pwm > s_cmd[id]) ? 1 : -1;
+            s_cmd[id] = pwm;
+            note_move(id, t);
+            if (tx_frame(s_out, build_move(s_out, id, pwm, t), true, id)) {
+                s_stream_requeue[id] = 0;
+            } else if (s_stream_requeue[id] < 3) {
+                /* vẫn hỏng sau SERVO_TX_RETRY lần gửi lại và chưa có điểm mới: đặt lại vào hộp thư,
+                 * vòng sau gửi tiếp (không để J7 giữ lệnh sai tới tận nhịp lệnh kế tiếp) */
+                taskENTER_CRITICAL();
+                if (!s_box[id].pending) { s_box[id].pwm = pwm; s_box[id].time = t; s_box[id].pending = 1; }
+                taskEXIT_CRITICAL();
+                s_stream_requeue[id]++;
+            }
+            sent = true;
+        }
+        if (sent) continue;
+
+        /* 1) lệnh thường */
+        if (xQueueReceive(s_reqq, &r, 0) == pdTRUE) { process_request(&r); continue; }
+
+        /* 2) hết điểm quỹ đạo -> hiệu chỉnh 1 lần ở đích */
+        uint32_t hold = 2u * s_cfg.period_ms + 50u;
+        if (hold < SERVO_STREAM_HOLD_MS) hold = SERVO_STREAM_HOLD_MS;
+        for (uint8_t id = 0; id < NUM_SERVOS; id++) {
+            if (s_box[id].active && (now - s_box[id].last) > pdMS_TO_TICKS(hold)) {
+                s_box[id].active = 0;
+                /* lệnh cuối có thể còn đang chạy (T dài): chờ hết T rồi mới đo */
+                int32_t rem = (int32_t)(s_mv_t0[id] + pdMS_TO_TICKS(s_mv_T[id]) - now);
+                uint16_t rem_ms = rem > 0 ? (uint16_t)((uint32_t)rem * portTICK_PERIOD_MS) : 0;
+                s_last_target[id] = 0;                      /* chiều lấy theo quỹ đạo, không theo lệnh trước */
+                trim_arm(id, s_cmd[id], rem_ms, false, s_stream_dir[id]);
+                s_stream_dir[id] = 0;
+            }
+        }
+
+        /* 3) hiệu chỉnh tới hạn */
+        /* v0.20: servo vừa trả lời lại sau khi mất liên lạc mà đứng xa vị trí lệnh -> gửi lại lệnh cuối */
+        for (uint8_t id = 0; id < NUM_SERVOS; id++) {
+            if (!s_restore[id]) continue;
+            s_restore[id] = 0;
+            if (s_box[id].active || !s_cmd[id]) continue;   /* trong quỹ đạo: điểm kế tiếp sẽ sửa */
+            log_ev(id, SVEV_RESTORE, s_cmd[id], s_pwm[id]);
+            uint16_t c = trim_arm(id, s_cmd[id], SERVO_RESTORE_MS, false, 0);
+            note_move(id, SERVO_RESTORE_MS);
+            tx_frame(s_out, build_move(s_out, id, c, SERVO_RESTORE_MS), true, 0xFF);
+        }
+
+        /* (không hiệu chỉnh khi J7 đang nhận điểm quỹ đạo: PRAD sẽ chen vào lệnh J7 - để sau) */
+        bool streaming = box_streaming();
+        TickType_t trim_due = now;
+        int tid = streaming ? -1 : trim_next(now, &trim_due);
+        if (tid >= 0 && (int32_t)(trim_due - now) <= 0) { do_trim((uint8_t)tid); continue; }
+
+        /* 4) đọc vị trí định kỳ */
+        TickType_t step = pdMS_TO_TICKS((streaming ? SERVO_POLL_PERIOD_STREAM_MS : SERVO_POLL_PERIOD_MS)
+                                        / NUM_SERVOS);
+        if (streaming) {
+            /* bus 1 dây chỉ dành cho lệnh di chuyển: một lần đọc PRAD bị lệnh J7 chen ngang làm hỏng
+             * CẢ câu trả lời (chấm J7 chuyển đỏ) LẪN lệnh di chuyển (J7 đứng im rồi lao tới).
+             * Ngoại lệ: đọc GRIPPER (đứng yên nên trả lời nhanh) trong khe trống ngay sau lệnh J7. */
+            next_poll = now + step;
+            if (slot_free(now) && j7_slot_due(now)) {      /* v0.20: J7 (thưa) */
+                uint16_t pos;
+                s_j7_slot_last = now;
+                s_j7_stream_read = true;
+                s_slot_t = 0;
+                s_slot_reads++;
+                if (read_position(SERVO_ID_J7, &pos)) j7_follow_check(pos);
+                continue;
+            }
+            if (grip_slot_ok(now)) {
+                uint16_t dummy;
+                s_grip_last_read = now;
+                s_grip_stream_read = true;
+                s_slot_t = 0;                            /* mỗi khe chỉ đọc 1 lần */
+                s_slot_reads++;
+                read_position(SERVO_ID_GRIPPER, &dummy);
+                continue;
+            }
+        } else if ((int32_t)(next_poll - now) <= 0) {
+            next_poll = now + step;
+            uint16_t dummy;
+            read_position(poll_id, &dummy);
+            poll_id = (uint8_t)((poll_id + 1u) % NUM_SERVOS);
+            continue;
+        }
+
+        /* 5) ngủ */
+        TickType_t wake = next_poll;
+        if (tid >= 0 && (int32_t)(trim_due - wake) < 0) wake = trim_due;
+        if (streaming && (int32_t)((now + pdMS_TO_TICKS(20)) - wake) < 0) wake = now + pdMS_TO_TICKS(20);
+        TickType_t dly = ((int32_t)(wake - now) > 0) ? (wake - now) : 0;
+        if (dly > pdMS_TO_TICKS(100)) dly = pdMS_TO_TICKS(100);
+        if (dly) ulTaskNotifyTake(pdTRUE, dly);
+    }
+}
+
+/* ------------------------------ API ------------------------------------- */
+void Servo_Init(void)
+{
+    UartDma_Init(&s_uart, &huart2, s_rx_dma, sizeof s_rx_dma, s_tx_buf, sizeof s_tx_buf, 256);
+    s_reqq = xQueueCreate(SERVO_REQ_QLEN, sizeof(ServoReq));
+    configASSERT(s_reqq);
+    TaskHandle_t h;
+    configASSERT(xTaskCreate(ServoTask, "servo", 384, NULL, TASK_PRIO_SERVO, &h) == pdPASS);
+    s_task = h;
+    App_TrackTask(h);
+}
+
+void Servo_SetReplyHook(ServoReplyHook hook) { s_hook = hook; }
+
+static bool post(const ServoReq *r)
+{
+    bool ok = xQueueSend(s_reqq, r, pdMS_TO_TICKS(10)) == pdTRUE;
+    if (s_task) xTaskNotifyGive(s_task);           /* đánh thức task ngay */
+    return ok;
+}
+
+bool Servo_StreamTarget(uint8_t id, uint16_t pwm_us, uint16_t time_ms)
+{
+    if (id >= NUM_SERVOS) return false;
+    taskENTER_CRITICAL();
+    s_box[id].pwm     = pwm_us;
+    s_box[id].time    = time_ms;
+    s_box[id].last    = xTaskGetTickCount();
+    s_box[id].pending = 1;
+    taskEXIT_CRITICAL();
+    if (s_task) xTaskNotifyGive(s_task);
+    return true;
+}
+
+void Servo_StreamEnd(uint8_t id)
+{
+    if (id >= NUM_SERVOS) return;
+    /* v0.20: lùi đủ xa so với thời gian giữ thực tế (max(HOLD, 2 x period + 50)) để kết thúc ngay */
+    s_box[id].last = xTaskGetTickCount() - pdMS_TO_TICKS(SERVO_STREAM_HOLD_MS + 2u * s_cfg.period_ms + 51u);
+    if (s_task) xTaskNotifyGive(s_task);
+}
+
+uint16_t Servo_GetCmd(uint8_t id)  { return (id < NUM_SERVOS) ? s_cmd[id] : 0; }
+uint32_t Servo_TimeoutCount(void)  { return s_timeouts; }
+uint32_t Servo_TrimCount(void)     { uint32_t n = 0; for (int i = 0; i < NUM_SERVOS; i++) n += s_trim_count[i]; return n; }
+
+bool Servo_Move(uint8_t id, uint16_t pwm_us, uint16_t time_ms)
+{
+    ServoReq r = { .type = SREQ_MOVE, .id = id, .pwm = pwm_us, .time = time_ms };
+    return post(&r);
+}
+
+bool Servo_Torque(uint8_t id, bool on)
+{
+    ServoReq r = { .type = SREQ_TORQUE, .id = id, .on = on ? 1 : 0 };
+    return post(&r);
+}
+
+bool Servo_Stop(uint8_t id)
+{
+    ServoReq r = { .type = SREQ_STOP, .id = id };
+    return post(&r);
+}
+
+bool Servo_SendRaw(const char *s, uint8_t len)
+{
+    if (len == 0 || len > SERVO_RAW_MAX) return false;
+    ServoReq r = { .type = SREQ_RAW, .raw_len = len };
+    memcpy(r.raw, s, len);
+    return post(&r);
+}
+
+/* Trung vị các lần đọc gần nhất (ổn định, dùng để báo góc). Servo_GetPwmLast: lần đọc cuối. */
+uint16_t Servo_GetPwm(uint8_t id)
+{
+    if (id >= NUM_SERVOS) return 0;
+    if (s_est[id].valid) return est_now(id);       /* trong/ngay sau quỹ đạo, chưa có số đọc mới */
+    return s_pwm_med[id];
+}
+uint16_t Servo_GetPwmLast(uint8_t id) { return (id < NUM_SERVOS) ? s_pwm[id] : 0; }
+
+bool Servo_IsOnline(uint8_t id)
+{
+    if (id >= NUM_SERVOS) return false;
+    if (box_streaming()) {
+        /* gripper vẫn được đọc ở khe trống: online theo lần đọc gần nhất (nới thời gian) */
+        if (id == SERVO_ID_GRIPPER && s_grip_stream_read)
+            return s_last_rx[id] && (xTaskGetTickCount() - s_last_rx[id]) <
+                   pdMS_TO_TICKS(GRIPPER_POLL_STREAM_MS * 3 + 200);
+        if (id == SERVO_ID_J7 && s_j7_stream_read)           /* v0.20: J7 cũng được đọc ở khe trống */
+            return s_last_rx[id] && (xTaskGetTickCount() - s_last_rx[id]) <
+                   pdMS_TO_TICKS(SERVO_J7_SLOT_POLL_MS * 3 + 400);
+        return s_online_snap[id];
+    }
+    return online_raw(id);
+}
+
+void Servo_StreamSlot(uint16_t quiet_ms)
+{
+    s_slot_quiet_ms = quiet_ms;
+    s_slot_t = xTaskGetTickCount() ? xTaskGetTickCount() : 1;
+    if (s_task) xTaskNotifyGive(s_task);
+}
+
+uint32_t Servo_SlotReads(void) { return s_slot_reads; }
+
+/* trung vị của k lần đọc gần nhất */
+static uint16_t recent_median(uint8_t id, uint8_t k)
+{
+    uint16_t v[SERVO_FB_MEDIAN];
+    uint8_t n = s_hist_n[id];
+    if (k > n) k = n;
+    for (uint8_t i = 0; i < k; i++)
+        v[i] = s_hist[id][(s_hist_i[id] + SERVO_FB_MEDIAN - 1u - i) % SERVO_FB_MEDIAN];
+    return median_u16(v, k);
+}
+
+uint8_t Servo_GripState(uint8_t id)
+{
+    if (id >= NUM_SERVOS || !Servo_IsOnline(id) || s_hist_n[id] == 0) return GRIP_ST_UNKNOWN;
+    TickType_t now = xTaskGetTickCount();
+    uint16_t cmd = s_cmd[id];
+    int32_t pos;
+    if (s_mv_t0[id] == 0 || cmd == 0) {              /* chưa có lệnh từ lúc khởi động: theo vị trí */
+        pos = s_pwm_med[id];
+        cmd = (uint16_t)pos;
+    } else {
+        if ((int32_t)(now - (s_mv_t0[id] + pdMS_TO_TICKS(s_mv_T[id] + GRIPPER_SETTLE_MS))) < 0 ||
+            s_rx_after[id] < 2)
+            return GRIP_ST_MOVING;
+        pos = recent_median(id, s_rx_after[id] < 3 ? s_rx_after[id] : 3);
+    }
+    int32_t err = (int32_t)cmd - pos;                /* + : chưa tới, phía ĐÓNG (xung tăng) */
+    int32_t ae = err < 0 ? -err : err;
+    if (ae <= GRIPPER_TOL_US) {
+        int32_t d;
+        d = (int32_t)cmd - GRIPPER_OPEN_US;   if ((d < 0 ? -d : d) <= GRIPPER_TOL_US) return GRIP_ST_OPEN;
+        d = (int32_t)cmd - GRIPPER_CLOSE_US;  if ((d < 0 ? -d : d) <= GRIPPER_TOL_US) return GRIP_ST_CLOSED;
+        d = (int32_t)cmd - GRIPPER_NORMAL_US; if ((d < 0 ? -d : d) <= GRIPPER_TOL_US) return GRIP_ST_NORMAL;
+        return GRIP_ST_OTHER;
+    }
+    if (err > GRIPPER_GRASP_US) return GRIP_ST_HOLDING;   /* đang đóng mà bị chặn: kẹp được vật */
+    return GRIP_ST_BLOCKED;
+}
+
+void Servo_StreamKeepAlive(uint8_t id)
+{
+    if (id < NUM_SERVOS && s_box[id].active) s_box[id].last = xTaskGetTickCount();
+}
+
+uint8_t Servo_BuildLog(uint8_t from, bool clear, uint8_t *out)
+{
+    uint8_t *p = out;
+    uint32_t now = (uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
+    taskENTER_CRITICAL();
+    for (int i = 0; i < 4; i++) *p++ = (uint8_t)(now >> (8 * i));
+    *p++ = s_log_total;
+    uint8_t cnt = 0;
+    uint8_t *pc = p++;
+    uint8_t oldest = (uint8_t)((s_log_head + SERVO_LOG_LEN - s_log_n) % SERVO_LOG_LEN);
+    for (uint8_t k = from; k < s_log_n && cnt < 8; k++, cnt++) {
+        const ServoEvt *e = &s_log[(oldest + k) % SERVO_LOG_LEN];
+        for (int i = 0; i < 4; i++) *p++ = (uint8_t)(e->t_ms >> (8 * i));
+        *p++ = e->id; *p++ = e->type;
+        *p++ = (uint8_t)e->a; *p++ = (uint8_t)((uint16_t)e->a >> 8);
+        *p++ = (uint8_t)e->b; *p++ = (uint8_t)((uint16_t)e->b >> 8);
+    }
+    *pc = cnt;
+    if (clear) { s_log_n = 0; s_log_total = 0; }
+    taskEXIT_CRITICAL();
+    return (uint8_t)(p - out);
+}
+
+const ServoCfg *Servo_GetCfg(void) { return &s_cfg; }
+
+bool Servo_SetCfg(const ServoCfg *c)
+{
+    if (c->period_ms < 20 || c->period_ms > 500) return false;
+    if (c->lead_ms < c->period_ms || c->lead_ms > 1000) return false;
+    if (c->t_ms != 0 && (c->t_ms < 20 || c->t_ms > 1500)) return false;
+    if (c->trim_mask > 0x03 || c->trim_tol_us < 1 || c->trim_tol_us > 20 || c->trim_max_us > 60) return false;
+    if (c->flags & ~(SERVO_CFG_ECHO | SERVO_CFG_LEARN)) return false;
+    taskENTER_CRITICAL();
+    s_cfg = *c;
+    if (c->flags & SERVO_CFG_ECHO) s_echo_on = 1;    /* bật lại: thử phát hiện echo từ đầu */
+    taskEXIT_CRITICAL();
+    if (c->flags & SERVO_CFG_ECHO) { s_echo_ok = 0; s_echo_bad = 0; }
+    for (int i = 0; i < NUM_SERVOS; i++) {
+        if (!(c->trim_mask & (1u << i))) s_trim[i].pending = false;
+        if (!(c->flags & SERVO_CFG_LEARN)) { s_bias[i][0] = s_bias[i][1] = 0; }
+    }
+    return true;
+}
+
+static uint8_t *w16le(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); return p + 2; }
+static uint8_t *w32le(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); return p + 4; }
+
+uint8_t Servo_BuildReport(uint8_t *out)
+{
+    uint8_t *p = out;
+    p = w16le(p, s_cfg.period_ms); p = w16le(p, s_cfg.lead_ms); p = w16le(p, s_cfg.t_ms);
+    *p++ = s_cfg.trim_mask; *p++ = s_cfg.trim_tol_us; *p++ = s_cfg.trim_max_us; *p++ = s_cfg.flags;
+    p = w32le(p, s_echo_ok);
+    p = w32le(p, s_echo_bad);
+    p = w32le(p, s_resend);
+    p = w32le(p, Servo_TrimCount());
+    p = w32le(p, s_trim_block);
+    p = w32le(p, s_timeouts);
+    p = w32le(p, s_uart.err_count);
+    *p++ = s_echo_on;
+    *p++ = (uint8_t)s_bias[0][0]; *p++ = (uint8_t)s_bias[0][1];
+    *p++ = (uint8_t)s_bias[1][0]; *p++ = (uint8_t)s_bias[1][1];
+    return (uint8_t)(p - out);
+}
+
+void Servo_UartRxEvent(uint16_t pos) { UartDma_OnRxEvent(&s_uart, pos); }
+void Servo_UartTxCplt(void)          { UartDma_OnTxCplt(&s_uart); }
+void Servo_UartError(void)           { UartDma_OnError(&s_uart); }
+UART_HandleTypeDef *Servo_Huart(void){ return &huart2; }
+
+void Servo_SetLimits(uint8_t id, uint16_t min_us, uint16_t max_us)
+{
+    if (id >= NUM_SERVOS) return;
+    s_lim_min[id] = (min_us < SERVO_US_MIN) ? SERVO_US_MIN : min_us;
+    s_lim_max[id] = (max_us > SERVO_US_MAX) ? SERVO_US_MAX : max_us;
+}

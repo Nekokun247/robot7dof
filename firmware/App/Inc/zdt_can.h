@@ -1,0 +1,111 @@
+/**
+ * @file    zdt_can.h
+ * @brief   Giao tiếp driver ZDT_X42S (firmware X) qua FDCAN1, chế độ Classic CAN,
+ *          khung mở rộng 29-bit, ID = (Addr << 8) | Packet, checksum 0x6B.
+ *
+ *  - Lệnh được đưa vào 1 trong 2 hàng đợi: điều khiển (ưu tiên cao) hoặc đọc định
+ *    kỳ (ưu tiên thấp). Task CanTx tự chia gói (1 byte mã lệnh + 7 byte dữ liệu)
+ *    và gửi liên tiếp để các gói của một lệnh không bị xen kẽ.
+ *  - Task CanRx ghép gói phản hồi, cập nhật bảng trạng thái từng motor.
+ */
+#ifndef ZDT_CAN_H
+#define ZDT_CAN_H
+
+#include "app_config.h"
+#include "FreeRTOS.h"
+#include <stdbool.h>
+#include <stdint.h>
+
+#define ZDT_MAX_ADDR        8       /* bảng trạng thái cho địa chỉ 0..8 */
+#define ZDT_CMD_MAX         40      /* mã lệnh + tham số (chưa gồm 0x6B) */
+#define ZDT_BROADCAST       0
+
+/* Mã trạng thái trong phản hồi 3 byte: [code][status][6B] */
+#define ZDT_ST_OK           0x02
+#define ZDT_ST_HOME_AT_ZERO 0x12
+#define ZDT_ST_HOME_LIMIT   0x22
+#define ZDT_ST_PARAM_ERR    0xE2
+#define ZDT_ST_FORMAT_ERR   0xEE
+#define ZDT_ST_HOME_FAIL    0x9E
+#define ZDT_ST_DONE         0x9F
+
+/* Chế độ chuyển động của lệnh vị trí */
+#define ZDT_MODE_REL_LAST   0x00    /* tương đối so với đích trước */
+#define ZDT_MODE_ABS        0x01    /* tuyệt đối so với gốc toạ độ */
+#define ZDT_MODE_REL_NOW    0x02    /* tương đối so với vị trí thực */
+
+/* Bit của cờ trạng thái motor (lệnh 0x3A/0x3C) */
+#define ZDT_MF_ENABLED      0x01
+#define ZDT_MF_REACHED      0x02
+#define ZDT_MF_STALL        0x04
+#define ZDT_MF_STALL_PROT   0x08
+/* Bit của cờ trạng thái về home (lệnh 0x3B/0x3C) */
+#define ZDT_OF_ENC_RDY      0x01
+#define ZDT_OF_CAL_RDY      0x02
+#define ZDT_OF_HOMING       0x04
+#define ZDT_OF_HOME_FAIL    0x08
+#define ZDT_OF_OVERTEMP     0x10
+#define ZDT_OF_OVERCURR     0x20
+
+/* Bit của cờ trạng thái driver (lệnh 0x1A) */
+#define ZDT_DF_MOTDIR_CCW   0x10    /* menu Dir = CCW: chiều dương của driver (lệnh + encoder) là CCW */
+
+typedef struct {
+    volatile int32_t    pos_raw;        /* vị trí đọc về (0x36), đơn vị theo ZDT_POS_READ_SCALE */
+    volatile int16_t    vel_x10;        /* tốc độ (0x35), 0.1 RPM */
+    volatile uint8_t    motor_flags;    /* 0x3A / 0x3C */
+    volatile uint8_t    org_flags;      /* 0x3B / 0x3C */
+    volatile uint8_t    last_code;      /* mã lệnh của phản hồi trạng thái gần nhất */
+    volatile uint8_t    last_status;    /* 02 / E2 / EE / 9F / 9E ... */
+    volatile uint8_t    reached;        /* đã nhận "FD/FC + 9F" kể từ lần xoá gần nhất */
+    volatile uint8_t    homed;          /* đã nhận "9A + 9F" hoặc "9A + 12/22" (đang ở sẵn điểm home) */
+    volatile uint8_t    home_failed;    /* đã nhận "9A + 9E" (home thất bại, vd quá thời gian) */
+    volatile uint8_t    pos_valid;      /* đã đọc được vị trí ít nhất 1 lần */
+    volatile uint16_t   fw_ver;         /* 0x1F */
+    volatile uint8_t    drv_flags;      /* 0x1A: bit4 = chiều dương motor (MotDir) là CCW */
+    volatile uint8_t    drv_flags_valid;/* đã đọc được 0x1A */
+    volatile uint32_t   err_count;      /* số phản hồi E2/EE/9E */
+    volatile TickType_t last_rx_tick;
+    volatile TickType_t pos_tick;       /* lúc nhận số đọc vị trí 0x36 gần nhất */
+} ZdtMotorState;
+
+/* Hàm móc: gọi trong task CanRx mỗi khi ghép xong 1 phản hồi.
+ * buf = [code][data...][6B] (không có địa chỉ). Không được chặn lâu. */
+typedef void (*ZdtRespHook)(uint8_t addr, const uint8_t *buf, uint8_t len);
+
+void Zdt_Init(void);                 /* tạo queue + task, gọi trước khi scheduler chạy */
+void Zdt_SetRespHook(ZdtRespHook hook);
+
+/* Gửi lệnh thô: bytes = mã lệnh + tham số (KHÔNG gồm 0x6B, module tự thêm) */
+bool Zdt_SendRaw(uint8_t addr, const uint8_t *bytes, uint8_t len, TickType_t wait);
+
+/* ---- Lệnh điều khiển (firmware X) ---- */
+bool Zdt_Enable(uint8_t addr, bool enable, bool sync);                         /* F3 */
+bool Zdt_MoveTrap(uint8_t addr, int32_t pos, uint16_t acc, uint16_t dec,
+                  uint16_t vmax_x10, uint8_t mode, bool sync);                 /* FD */
+bool Zdt_MoveTrapLimI(uint8_t addr, int32_t pos, uint16_t acc, uint16_t dec,
+                      uint16_t vmax_x10, uint8_t mode, bool sync, uint16_t imax_ma); /* CD */
+bool Zdt_Velocity(uint8_t addr, int16_t vel_x10, uint16_t acc, bool sync);     /* F6 */
+bool Zdt_FastSetup(uint8_t addr, uint16_t acc, uint16_t dec, uint16_t vmax_x10,
+                   uint8_t mode, bool sync, uint16_t imax_ma);                 /* F1 */
+bool Zdt_FastPos(uint8_t addr, int32_t pos);                                   /* FC */
+bool Zdt_DirectPos(uint8_t addr, int32_t pos, uint16_t vmax_x10, uint8_t mode, bool sync); /* FB */
+bool Zdt_SyncStart(void);                                                      /* 00 FF 66 */
+bool Zdt_Stop(uint8_t addr, bool sync);                                        /* FE */
+bool Zdt_Home(uint8_t addr, uint8_t mode, bool sync);                          /* 9A */
+bool Zdt_HomeAbort(uint8_t addr);                                              /* 9C */
+bool Zdt_ZeroPosition(uint8_t addr);                                           /* 0A */
+bool Zdt_ClearProtect(uint8_t addr);                                           /* 0E */
+bool Zdt_SetHeartbeat(uint8_t addr, uint32_t ms, bool store);                  /* 68 */
+bool Zdt_ReadReq(uint8_t addr, uint8_t code);   /* đọc, ưu tiên CAO: 0x1F,0x35,0x36,0x3A,0x3C,0x42,0x43... */
+bool Zdt_PollReq(uint8_t addr, uint8_t code);   /* đọc định kỳ, ưu tiên THẤP: chỉ gửi khi TX FIFO trống */
+
+/* ---- Trạng thái ---- */
+const ZdtMotorState *Zdt_State(uint8_t addr);
+bool  Zdt_IsOnline(uint8_t addr);
+void  Zdt_ClearReached(uint8_t addr);
+void  Zdt_ClearStatus(uint8_t addr);       /* xoá last_code/last_status trước khi chờ một phản hồi mới */
+uint32_t Zdt_BusOffCount(void);
+uint32_t Zdt_TxDropCount(void);
+
+#endif /* ZDT_CAN_H */

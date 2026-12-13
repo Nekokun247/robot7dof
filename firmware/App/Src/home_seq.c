@@ -1,0 +1,418 @@
+/**
+ * @file    home_seq.c
+ * @brief   Công tắc Start (tự giữ) + chuỗi homing + chuỗi về 0 (park).
+ */
+#include "home_seq.h"
+#include "app_config.h"
+#include "app_main.h"
+#include "zdt_can.h"
+#include "robot.h"
+#include "pc_link.h"
+#include "main.h"
+#include "FreeRTOS.h"
+#include "task.h"
+
+#define TASK_PRIO_HOME      (tskIDLE_PRIORITY + 2)
+#define HOME_TICK_MS        10
+
+static TaskHandle_t          s_task;
+static volatile HomeSeqState s_state = HS_IDLE;
+static volatile uint8_t      s_joint;
+static volatile bool         s_running;       /* đang chạy homing HOẶC park */
+static volatile bool         s_parking;       /* đang chạy park */
+static volatile bool         s_done_ok;
+static volatile bool         s_start_req;     /* yêu cầu homing */
+static volatile bool         s_park_req;      /* yêu cầu park */
+static volatile bool         s_abort_req;
+
+/* ------------------------------ công tắc -------------------------------- */
+/* Chân START_BTN (User Label trong CubeMX), Input, Pull-up: đóng = mức 0 */
+static bool button_raw(void)
+{
+#ifdef START_BTN_Pin
+    return HAL_GPIO_ReadPin(START_BTN_GPIO_Port, START_BTN_Pin) == GPIO_PIN_RESET;
+#else
+    return false;                       /* chưa khai báo chân: chỉ điều khiển được từ PC */
+#endif
+}
+
+static bool     s_btn_on;               /* trạng thái đã lọc nhiễu */
+static uint32_t s_btn_cnt;
+
+/* Cạnh của công tắc (đã lọc):
+ *  BẬT: bắt đầu homing (nếu đang park thì huỷ park rồi homing).
+ *  TẮT: đang homing -> huỷ và dừng; đã homing xong -> về 0 lần lượt (park). */
+static void on_button_edge(bool on)
+{
+    if (on) {
+        if (s_running) s_abort_req = true;
+        s_park_req  = false;
+        s_start_req = true;
+    } else {
+        s_start_req = false;
+        if (s_running && !s_parking) s_abort_req = true;
+        else if (!s_running && s_done_ok) s_park_req = true;
+    }
+}
+
+/* Gọi mỗi HOME_TICK_MS: đổi trạng thái khi mức mới giữ đủ lâu
+ * (đóng START_HOLD_MS, mở START_RELEASE_MS) -> chống dội và chạm nhầm. */
+static void scan_button(void)
+{
+    bool raw = button_raw();
+    if (raw == s_btn_on) { s_btn_cnt = 0; return; }
+    s_btn_cnt += HOME_TICK_MS;
+    if (s_btn_cnt >= (raw ? START_HOLD_MS : START_RELEASE_MS)) {
+        s_btn_on  = raw;
+        s_btn_cnt = 0;
+        on_button_edge(raw);
+    }
+}
+
+/* Ngủ 1 nhịp và quét công tắc (dùng trong mọi vòng chờ) */
+static void tick(void)
+{
+    App_Heartbeat(APP_HB_HOME);
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(HOME_TICK_MS));
+    scan_button();
+}
+
+/* ------------------------------ báo cáo --------------------------------- */
+static void report(HomeSeqState st, uint8_t joint, HomeSeqError err)
+{
+    s_state = st;
+    uint8_t e[3] = { (uint8_t)st, joint, (uint8_t)err };
+    PcLink_Post(PC_EVT_HOME_SEQ, 0, e, sizeof e);
+}
+
+/* ------------------------------ chờ ------------------------------------- */
+/* check(): 1 = xong, -1 = lỗi (đặt *err), 0 = chưa xong.
+ * wait_for trả về: 1 xong, 0 quá giờ, -1 lỗi, -2 bị huỷ. */
+typedef int (*CheckFn)(uint8_t addr, HomeSeqError *err);
+
+static int wait_for(CheckFn check, uint8_t addr, uint32_t timeout_ms, HomeSeqError *err)
+{
+    TickType_t t0 = xTaskGetTickCount();
+    for (;;) {
+        if (s_abort_req) return -2;
+        int r = check(addr, err);
+        if (r != 0) return r;
+        if ((xTaskGetTickCount() - t0) >= pdMS_TO_TICKS(timeout_ms)) return 0;
+        tick();
+    }
+}
+
+/* Chờ ms mili-giây, vẫn theo dõi lệnh huỷ. Trả về false nếu bị huỷ. */
+static bool delay_abortable(uint32_t ms)
+{
+    TickType_t t0 = xTaskGetTickCount();
+    while ((xTaskGetTickCount() - t0) < pdMS_TO_TICKS(ms)) {
+        if (s_abort_req) return false;
+        tick();
+    }
+    return !s_abort_req;
+}
+
+static int check_homed(uint8_t addr, HomeSeqError *err)
+{
+    const ZdtMotorState *s = Zdt_State(addr);
+    if (s->homed) return 1;
+    if (s->home_failed) { *err = HS_ERR_HOME_FAIL; return -1; }
+    if (s->last_code == 0x9A && (s->last_status == ZDT_ST_PARAM_ERR || s->last_status == ZDT_ST_FORMAT_ERR)) {
+        *err = HS_ERR_REJECTED; return -1;
+    }
+    return 0;
+}
+
+static int check_reached(uint8_t addr, HomeSeqError *err)
+{
+    const ZdtMotorState *s = Zdt_State(addr);
+    if (s->reached) return 1;
+    if (s->last_code == 0xFD && (s->last_status == ZDT_ST_PARAM_ERR || s->last_status == ZDT_ST_FORMAT_ERR)) {
+        *err = HS_ERR_REJECTED; return -1;
+    }
+    return 0;
+}
+
+static int check_zero_ack(uint8_t addr, HomeSeqError *err)
+{
+    const ZdtMotorState *s = Zdt_State(addr);
+    if (s->last_code != 0x0A) return 0;
+    if (s->last_status == ZDT_ST_OK) return 1;
+    *err = HS_ERR_ZERO;
+    return -1;
+}
+
+static void stop_all(uint8_t addr, bool homing)
+{
+    if (homing && addr) Zdt_HomeAbort(addr);  /* 9C: thoát chế độ home của khớp đang chạy */
+    Zdt_Stop(ZDT_BROADCAST, false);           /* FE: dừng mọi motor */
+}
+
+/* ------------------------------ homing ---------------------------------- */
+/* Tốc độ trục motor khi chạy bù lệch, đơn vị 0.1 RPM */
+static uint16_t offset_motor_rpm_x10(uint8_t j)
+{
+#if HOME_OFFSET_RPM_AT_JOINT
+    uint32_t v = (uint32_t)HOME_OFFSET_RPM_X10 * g_joint_cfg[j].gear;
+    return (uint16_t)((v > ZDT_VEL_MAX_X10) ? ZDT_VEL_MAX_X10 : v);
+#else
+    (void)j;
+    return HOME_OFFSET_RPM_X10;
+#endif
+}
+
+/* Thời gian dự kiến của lần chạy bù lệch, x2 + 3 s dự phòng.
+ * góc motor [°] = |off| / 100 ; tốc độ [°/s] = rpm_x10 / 10 * 6
+ * => t[ms] = |off| * 50 / (3 * rpm_x10)                                      */
+static uint32_t offset_timeout_ms(uint8_t j, int32_t off_motor_cdeg)
+{
+    uint64_t a = (uint64_t)((off_motor_cdeg < 0) ? -off_motor_cdeg : off_motor_cdeg);
+    uint64_t t = a * 50u / (3u * offset_motor_rpm_x10(j));
+    return (uint32_t)(t * 2u + 3000u);
+}
+
+/* Góc trục motor [0.01°] -> đơn vị lệnh vị trí của driver */
+static int32_t motor_cdeg_to_cmd(int32_t motor_cdeg)
+{
+    return (int32_t)((int64_t)motor_cdeg * ZDT_POS_CMD_SCALE / 100);
+}
+
+static void run_homing(void)
+{
+    static const uint8_t order[NUM_STEPPERS] = HOME_ORDER;
+    HomeSeqError err = HS_ERR_NONE;
+    uint8_t addr = 0;
+    int r;
+
+    s_running = true;
+    s_parking = false;
+    s_done_ok = false;
+    s_joint   = 0;
+    report(HS_DELAY, 0, HS_ERR_NONE);
+
+    /* 1. chờ người vận hành lùi ra */
+    if (!delay_abortable(HOME_START_DELAY_MS)) goto aborted;
+
+    for (uint8_t k = 0; k < NUM_STEPPERS; k++) {
+        uint8_t j = order[k];
+        if (j >= NUM_STEPPERS) continue;
+        const JointCfg *c = &g_joint_cfg[j];
+        addr    = c->addr;
+        s_joint = (uint8_t)(j + 1);
+
+        if (!Zdt_IsOnline(addr)) { err = HS_ERR_OFFLINE; goto failed; }
+
+        /* 2-3. về home */
+        report(HS_HOMING, s_joint, HS_ERR_NONE);
+        Zdt_Enable(addr, true, false);
+        vTaskDelay(pdMS_TO_TICKS(20));
+        Zdt_ClearStatus(addr);
+        Zdt_Home(addr, c->home_mode, false);
+        r = wait_for(check_homed, addr, (uint32_t)c->home_timeout_s * 1000u, &err);
+        if (r == -2) goto aborted;
+        if (r == 0)  { err = HS_ERR_TIMEOUT; goto failed; }
+        if (r < 0)   goto failed;
+
+        /* 4. bù lệch (chạy tương đối từ vị trí home) */
+        if (c->home_offset_motor_cdeg != 0) {
+            if (!delay_abortable(HOME_SETTLE_MS)) goto aborted;   /* chờ khớp ổn định sau home */
+            report(HS_OFFSET, s_joint, HS_ERR_NONE);
+            uint16_t am = Robot_JointAccToMotor(j, c->acc_default_dps2);
+            Zdt_ClearReached(addr);
+            Zdt_ClearStatus(addr);
+            Zdt_MoveTrap(addr, motor_cdeg_to_cmd(c->home_offset_motor_cdeg), am, am,
+                         offset_motor_rpm_x10(j), ZDT_MODE_REL_NOW, false);
+            r = wait_for(check_reached, addr, offset_timeout_ms(j, c->home_offset_motor_cdeg), &err);
+            if (r == -2) goto aborted;
+            if (r == 0)  { err = HS_ERR_TIMEOUT; goto failed; }
+            if (r < 0)   goto failed;
+            if (!delay_abortable(HOME_ZERO_DELAY_MS)) goto aborted;  /* chờ khớp đứng yên rồi mới đặt 0 */
+        }
+
+        /* 5. đặt vị trí hiện tại = 0 motor */
+        report(HS_ZERO, s_joint, HS_ERR_NONE);
+        Zdt_ClearStatus(addr);
+        Zdt_ZeroPosition(addr);
+        r = wait_for(check_zero_ack, addr, HOME_ZERO_ACK_MS, &err);
+        if (r == -2) goto aborted;
+        if (r <= 0)  { if (r == 0) err = HS_ERR_ZERO; goto failed; }
+
+        report(HS_JOINT_DONE, s_joint, HS_ERR_NONE);
+    }
+
+    s_done_ok = true;
+    s_joint   = 0;
+    report(HS_DONE, 0, HS_ERR_NONE);
+    s_running = false;
+    return;
+
+failed:
+    stop_all(addr, true);
+    report(HS_FAILED, s_joint, err);
+    s_running = false;
+    return;
+
+aborted:
+    stop_all(addr, true);
+    report(HS_ABORTED, s_joint, HS_ERR_NONE);
+    s_running = false;
+}
+
+/* ------------------------------ park (về 0) ----------------------------- */
+static void run_park(void)
+{
+    static const uint8_t order[NUM_STEPPERS] = PARK_ORDER;
+    HomeSeqError err = HS_ERR_NONE;
+    uint8_t addr = 0;
+    int r;
+
+    s_running = true;
+    s_parking = true;
+    s_joint   = 0;
+    report(HS_PARK_START, 0, HS_ERR_NONE);
+
+    /* dừng chuyển động đang dở (vd đang stream) trước khi về 0 */
+    Robot_CancelStream();
+    Zdt_Stop(ZDT_BROADCAST, false);
+    if (!delay_abortable(300)) goto aborted;
+
+    for (uint8_t k = 0; k < NUM_STEPPERS; k++) {
+        uint8_t j = order[k];
+        if (j >= NUM_STEPPERS) continue;
+        const JointCfg *c = &g_joint_cfg[j];
+        addr    = c->addr;
+        s_joint = (uint8_t)(j + 1);
+
+        if (!Zdt_IsOnline(addr)) { err = HS_ERR_OFFLINE; goto failed; }
+
+        int32_t cur = Robot_JointCdeg(j);
+        uint32_t d  = (uint32_t)((cur < 0) ? -cur : cur);
+        if (d > PARK_TOL_CDEG) {
+            report(HS_PARK_MOVE, s_joint, HS_ERR_NONE);
+            uint32_t v = (uint32_t)c->vmax_x10dps * PARK_SPEED_PCT / 100u;       /* 0.1 °/s */
+            uint32_t a = (uint32_t)c->acc_default_dps2 * PARK_SPEED_PCT / 100u;  /* °/s² */
+            if (v < 1u) v = 1u;
+            if (a < 1u) a = 1u;
+            uint16_t am = Robot_JointAccToMotor(j, (uint16_t)a);
+            Zdt_ClearReached(addr);
+            Zdt_ClearStatus(addr);
+            Zdt_MoveTrap(addr, Robot_JointToMotorCmd(j, 0), am, am,
+                         Robot_JointVelToMotor(j, (uint16_t)v), ZDT_MODE_ABS, false);
+            /* t[ms] = d[0.01°]*100/v[0.1°/s] + thời gian tăng tốc v/a; x2 + 3 s */
+            uint32_t t = d * 100u / v + v * 100u / a;
+            r = wait_for(check_reached, addr, t * 2u + 3000u, &err);
+            if (r == -2) goto aborted;
+            if (r == 0)  { err = HS_ERR_TIMEOUT; goto failed; }
+            if (r < 0)   goto failed;
+        }
+        report(HS_JOINT_DONE, s_joint, HS_ERR_NONE);
+    }
+
+#if PARK_J7
+    {
+        s_joint = 7;
+        int32_t cur = Robot_JointCdeg(J7_INDEX);
+        uint32_t d  = (uint32_t)((cur < 0) ? -cur : cur);
+        if (d > PARK_TOL_CDEG) {
+            report(HS_PARK_MOVE, 7, HS_ERR_NONE);
+            uint32_t v = (uint32_t)g_j7_cfg.vmax_x10dps * PARK_SPEED_PCT / 100u;
+            if (v < 1u) v = 1u;
+            uint32_t t = d * 100u / v;
+            if (t > 9999u) t = 9999u;
+            Robot_ServoMove(SERVO_ID_J7, Robot_J7CdegToPwm(0), (uint16_t)t);
+            if (!delay_abortable(t + 300u)) goto aborted;
+        }
+        report(HS_JOINT_DONE, 7, HS_ERR_NONE);
+    }
+#endif
+
+    s_joint = 0;
+    report(HS_PARK_DONE, 0, HS_ERR_NONE);
+    s_running = false;
+    s_parking = false;
+    return;
+
+failed:
+    stop_all(addr, false);
+    report(HS_FAILED, s_joint, err);
+    s_running = false;
+    s_parking = false;
+    return;
+
+aborted:
+    stop_all(addr, false);
+    report(HS_ABORTED, s_joint, HS_ERR_NONE);
+    s_running = false;
+    s_parking = false;
+}
+
+/* ------------------------------ task ------------------------------------ */
+static void HomeTask(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(ZDT_BOOT_DELAY_MS + 500));   /* chờ driver online */
+
+    /* Lấy trạng thái công tắc lúc khởi động làm mốc: công tắc đang BẬT sẵn khi
+     * cấp nguồn thì KHÔNG tự homing - phải tắt rồi bật lại (an toàn). */
+    s_btn_on = button_raw();
+
+    for (;;) {
+        if (s_start_req) {
+            s_start_req = false;
+            s_abort_req = false;
+            run_homing();
+            s_abort_req = false;
+            s_state = HS_IDLE;
+        } else if (s_park_req) {
+            s_park_req  = false;
+            s_abort_req = false;
+            run_park();
+            s_abort_req = false;
+            s_state = HS_IDLE;
+        }
+        tick();
+    }
+}
+
+/* ------------------------------ API ------------------------------------- */
+void HomeSeq_Init(void)
+{
+    TaskHandle_t h;
+    configASSERT(xTaskCreate(HomeTask, "home", 384, NULL, TASK_PRIO_HOME, &h) == pdPASS);
+    s_task = h;
+    App_TrackTask(h);
+}
+
+bool HomeSeq_Request(void)
+{
+    if (s_running) return false;
+    s_park_req  = false;
+    s_start_req = true;
+    if (s_task) xTaskNotifyGive(s_task);
+    return true;
+}
+
+HomeSeqError HomeSeq_RequestPark(void)
+{
+    if (s_running || s_start_req) return HS_ERR_BUSY;
+    if (!s_done_ok)               return HS_ERR_NOT_HOMED;
+    s_park_req = true;
+    if (s_task) xTaskNotifyGive(s_task);
+    return HS_ERR_NONE;
+}
+
+void HomeSeq_Abort(void)
+{
+    s_start_req = false;
+    s_park_req  = false;
+    if (!s_running) return;
+    s_abort_req = true;
+    if (s_task) xTaskNotifyGive(s_task);
+}
+
+bool         HomeSeq_IsRunning(void) { return s_running || s_start_req || s_park_req; }
+bool         HomeSeq_IsParking(void) { return s_parking; }
+bool         HomeSeq_DoneOk(void)    { return s_done_ok; }
+HomeSeqState HomeSeq_State(void)     { return s_state; }
+uint8_t      HomeSeq_Joint(void)     { return s_joint; }

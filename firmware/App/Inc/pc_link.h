@@ -1,0 +1,79 @@
+/**
+ * @file    pc_link.h
+ * @brief   Giao thức nhị phân giữa máy tính và MCU qua USART1.
+ *
+ *  Khung:  AA 55 | LEN | CMD | SEQ | PAYLOAD[LEN] | CRC16_L CRC16_H
+ *          CRC16-CCITT (poly 0x1021, init 0xFFFF) tính trên LEN..PAYLOAD.
+ *          Mọi số nhiều byte trong PAYLOAD là little-endian.
+ *  Trả lời: CMD | 0x80, cùng SEQ, PAYLOAD[0] = mã trạng thái (RbStatus).
+ */
+#ifndef PC_LINK_H
+#define PC_LINK_H
+
+#include "main.h"
+#include "FreeRTOS.h"
+#include <stdbool.h>
+#include <stdint.h>
+
+#define PC_MAX_PAYLOAD      96
+
+/* Lệnh PC -> MCU */
+#define PC_CMD_PING             0x01
+#define PC_CMD_GET_STATE        0x02
+#define PC_CMD_SET_TELEMETRY    0x03
+#define PC_CMD_ENABLE           0x10
+#define PC_CMD_MOVE_JOINTS      0x11
+#define PC_CMD_STOP             0x12
+#define PC_CMD_HOME             0x13
+#define PC_CMD_SET_ZERO         0x14
+#define PC_CMD_CLEAR_PROTECT    0x15
+#define PC_CMD_STREAM_SETUP     0x16
+#define PC_CMD_STREAM_POINT     0x17
+#define PC_CMD_SERVO_MOVE       0x18
+#define PC_CMD_SERVO_TORQUE     0x19
+#define PC_CMD_ZDT_RAW          0x20
+#define PC_CMD_SERVO_RAW        0x21
+#define PC_CMD_SET_FORWARD      0x22
+#define PC_CMD_HOME_SEQ         0x23    /* u8 action: 1 = homing, 2 = về 0 (park), 0 = huỷ */
+#define PC_CMD_GRIPPER          0x25    /* u8 state (0 mở, 1 đóng, 2 bình thường) [, u16 time_ms] */
+#define PC_CMD_SERVO_CFG        0x26    /* v0.19: [u16 period_ms, u16 lead_ms, u16 t_ms, u8 trim_mask, u8 trim_tol_us,
+                                           u8 trim_max_us, u8 flags] (10 B, hoặc 0 B = chỉ đọc)
+                                           -> báo cáo SERVO_REPORT_LEN byte (zl_servo.h). Không lưu flash. */
+#define PC_CMD_SERVO_LOG        0x27    /* v0.20: [u8 from [, u8 clear]] -> nhật ký sự kiện servo (zl_servo.h) */
+#define PC_CMD_MOVE_SYNC        0x24    /* mask, 7 x i32 pos, u8 speed_pct, u16 min_time_ms -> trả u32 T_ms */
+#define PC_CMD_BOOTLOADER       0x30    /* "BOOT" (4 byte) -> trả OK, dừng motor, nhảy vào bootloader ROM
+                                           (nạp lại firmware qua USART1 bằng tools/flash_uart.py) */
+
+/* Gói MCU -> PC chủ động gửi (0xC0..; trả lời lệnh nằm trong 0x81..0xBF) */
+#define PC_CMD_GET_DIAG         0x31    /* -> thời gian chạy, nguyên nhân reset, bộ đếm lỗi, stack từng task */
+#define PC_CMD_GET_TASKS        0x32    /* -> tên các task (ASCII, cách nhau bởi dấu phẩy), cùng thứ tự GET_DIAG */
+#define PC_CMD_TRAJ_BEGIN       0x34    /* u16 dt_ms, u8 prefill, u16 vel_gain_x100 -> u8 dung lượng, u8 số điểm/khung */
+#define PC_CMD_TRAJ_POINTS      0x35    /* u32 index điểm đầu, n x (7 x i32 cdeg, u16 gripper_us) (n = 1..3) */
+#define PC_CMD_TRAJ_END         0x36    /* không còn điểm: phát hết rồi dừng */
+#define PC_CMD_TRAJ_STATUS      0x37    /* -> trạng thái đầy đủ */
+
+/* Mã trả lời = CMD | 0x80 phải nằm trong 0x80..0xBF (0xC0.. là sự kiện): mọi lệnh phải < 0x40.
+ * (v0.14 đầu tiên dùng 0x40..0x43 -> trả lời 0xC0..0xC3 trùng mã sự kiện, PC không nhận được.) */
+_Static_assert(PC_CMD_TRAJ_STATUS < 0x40 && PC_CMD_GET_TASKS < 0x40 && PC_CMD_GRIPPER < 0x40 &&
+               PC_CMD_SERVO_CFG < 0x40 && PC_CMD_SERVO_LOG < 0x40, "ma lenh PC phai < 0x40");
+
+#define PC_EVT_TELEMETRY        0xC0
+#define PC_EVT_ZDT_RESP         0xC1
+#define PC_EVT_SERVO_RESP       0xC2
+#define PC_EVT_ZDT_STATUS       0xC3    /* addr, code, status (9F/E2/EE/9E) */
+#define PC_EVT_HOME_SEQ         0xC4    /* state, joint (1..6), error (xem home_seq.h) */
+
+void     PcLink_Init(void);
+bool     PcLink_Post(uint8_t cmd, uint8_t seq, const uint8_t *payload, uint8_t len);
+uint16_t PcLink_TelemetryPeriod(void);
+TickType_t PcLink_LastRxTick(void);
+uint32_t PcLink_CrcErrors(void);
+uint32_t PcLink_FramesOk(void);
+
+/* Gọi từ callback HAL */
+void     PcLink_UartRxEvent(uint16_t pos);
+void     PcLink_UartTxCplt(void);
+void     PcLink_UartError(void);
+UART_HandleTypeDef *PcLink_Huart(void);
+
+#endif

@@ -1,0 +1,71 @@
+/**
+ * @file    home_seq.h
+ * @brief   Công tắc Start (loại tự giữ) + chuỗi homing + chuỗi về 0 (park).
+ *
+ *  Công tắc NO nối chân START_BTN với GND:
+ *    BẬT (đóng liên tục START_HOLD_MS)  -> chạy chuỗi homing (bên dưới).
+ *    TẮT (mở liên tục START_RELEASE_MS) -> đang homing: huỷ và dừng;
+ *                                          đã homing xong: về 0 lần lượt (park).
+ *  Công tắc đang BẬT sẵn lúc cấp nguồn thì không tự chạy: phải tắt rồi bật lại.
+ *  Máy tính cũng điều khiển được bằng lệnh HOME_SEQ (1 homing, 2 park, 0 huỷ).
+ *
+ *  Park: dừng chuyển động đang dở, rồi lần lượt từng khớp theo PARK_ORDER chạy
+ *  tuyệt đối về góc khớp 0 (tốc độ = PARK_SPEED_PCT % vmax/acc), chờ "FD + 9F",
+ *  cuối cùng J7 về 0° (nếu PARK_J7). Gripper không bị điều khiển.
+ *
+ *  Homing (thứ tự HOME_ORDER, mặc định J4, J6, J2 rồi J1, J3, J5):
+ *
+ *  Trình tự (lần lượt theo HOME_ORDER, khớp sau chỉ chạy khi khớp trước xong):
+ *    1. Chờ HOME_START_DELAY_MS.
+ *    2. Enable driver, gửi 9A (chế độ home_mode của khớp).
+ *    3. Chờ "9A + 9F" (hoặc 12/22 = đã ở sẵn home). Lỗi: 9E, E2/EE, quá giờ.
+ *    4. Nếu home_offset_motor_cdeg != 0: chờ HOME_SETTLE_MS (3 s), rồi trục motor quay tương đối
+ *       đúng góc đó (FD, mode 02, HOME_OFFSET_RPM_X10), chờ "FD + 9F".
+ *    5. Gửi 0A: vị trí hiện tại = 0 motor (= zero_offset_cdeg của khớp).
+ *  Có lỗi ở bất kỳ bước nào: huỷ home (9C), dừng mọi motor, báo lỗi về PC.
+ *  Lệnh STOP từ máy tính huỷ chuỗi bất cứ lúc nào.
+ */
+#ifndef HOME_SEQ_H
+#define HOME_SEQ_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef enum {
+    HS_IDLE = 0,
+    HS_DELAY,        /* đã kích, đang chờ HOME_START_DELAY_MS */
+    HS_HOMING,       /* khớp đang về home (9A) */
+    HS_OFFSET,       /* khớp đang chạy bù lệch */
+    HS_ZERO,         /* đang đặt lại vị trí 0 (0A) */
+    HS_JOINT_DONE,   /* một khớp xong (sự kiện) */
+    HS_DONE,         /* cả 6 khớp xong */
+    HS_FAILED,
+    HS_ABORTED,
+    HS_PARK_START,   /* bắt đầu về 0 */
+    HS_PARK_MOVE,    /* một khớp đang về 0 */
+    HS_PARK_DONE     /* mọi khớp đã về 0 */
+} HomeSeqState;
+
+typedef enum {
+    HS_ERR_NONE = 0,
+    HS_ERR_OFFLINE,      /* driver không phản hồi */
+    HS_ERR_TIMEOUT,      /* quá home_timeout_s / thời gian bù lệch */
+    HS_ERR_HOME_FAIL,    /* driver báo 9E */
+    HS_ERR_REJECTED,     /* driver báo E2/EE (sai tham số, đang bảo vệ...) */
+    HS_ERR_ZERO,         /* không nhận được xác nhận lệnh 0A */
+    HS_ERR_NOT_HOMED,    /* yêu cầu park khi chưa homing thành công */
+    HS_ERR_BUSY          /* đang chạy homing/park */
+} HomeSeqError;
+
+void HomeSeq_Init(void);           /* tạo task, gọi trong App_Init */
+bool HomeSeq_Request(void);        /* bắt đầu homing (từ PC); false nếu đang chạy */
+HomeSeqError HomeSeq_RequestPark(void);   /* về 0 (từ PC); lỗi nếu chưa homing / đang chạy */
+void HomeSeq_Abort(void);          /* huỷ (gọi từ Robot_Stop) */
+
+bool         HomeSeq_IsRunning(void);       /* đang chạy homing HOẶC park */
+bool         HomeSeq_IsParking(void);
+bool         HomeSeq_DoneOk(void);         /* đã home thành công cả 6 khớp kể từ khi bật nguồn */
+HomeSeqState HomeSeq_State(void);
+uint8_t      HomeSeq_Joint(void);          /* khớp đang xử lý: 1..6, 0 = không */
+
+#endif

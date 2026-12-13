@@ -1,0 +1,324 @@
+/**
+ * @file    traj.c
+ * @brief   Bộ đệm quỹ đạo + task phát lại đúng nhịp (xem traj.h).
+ *
+ *  Một nhà sản xuất (task pcRx: Traj_Push) - một người tiêu thụ (task traj).
+ *  s_head chỉ do pcRx tăng, s_tail chỉ do traj tăng; cả hai là bộ đếm tăng dần
+ *  (vị trí trong mảng = đếm % TRAJ_BUF_LEN). Huỷ (Traj_Abort) có thể đến từ task khác:
+ *  chỉ đổi trạng thái + tăng s_gen trong vùng găng, task traj tự dừng ở nhịp kế tiếp.
+ *  Việc gửi lệnh CAN của một điểm nằm trong mutex của lớp robot (Robot_TrajSendPoint),
+ *  còn Robot_Stop gọi Traj_Abort khi đang giữ chính mutex đó -> không thể có lệnh FB
+ *  nào lọt ra sau lệnh dừng.
+ */
+#include "traj.h"
+#include "main.h"          /* CMSIS: __DMB */
+#include "FreeRTOS.h"
+#include "task.h"
+#include "app_main.h"
+#include "home_seq.h"
+#include "zdt_can.h"
+#include "zl_servo.h"
+#include <string.h>
+
+#define TASK_PRIO_TRAJ  (tskIDLE_PRIORITY + 4)
+
+typedef struct {
+    int32_t  q[NUM_JOINTS];
+    uint16_t grip;
+} TrajPt;
+
+static TrajPt            s_buf[TRAJ_BUF_LEN];
+static volatile uint32_t s_head, s_tail;          /* bộ đếm tăng dần */
+static volatile uint8_t  s_state = TRAJ_IDLE;
+static volatile bool     s_end;
+static volatile uint32_t s_gen;                    /* đổi mỗi lần BEGIN / ABORT */
+static uint16_t          s_dt_ms = 20, s_gain = TRAJ_VEL_GAIN_X100;
+static uint8_t           s_mode = TRAJ_MODE_DEFAULT, s_look = TRAJ_LOOKAHEAD_DEFAULT, s_fb = TRAJ_FB_PCT_DEFAULT;
+static uint8_t           s_prefill = 4;
+static volatile uint32_t s_next_index, s_played, s_underruns, s_late;
+static int32_t           s_last_q[NUM_JOINTS];     /* điểm nhận gần nhất (để kiểm tra tốc độ) */
+static bool              s_have_last;
+static TaskHandle_t      s_task;
+
+/* ------------------------------ tiện ích -------------------------------- */
+static int32_t rd32le(const uint8_t *p)
+{
+    return (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+}
+
+static int32_t iabs(int32_t v) { return v < 0 ? -v : v; }
+
+/* Quãng đường tối đa cho phép giữa 2 điểm liên tiếp (0.01°): vmax x dt x hệ số kiểm tra */
+static int32_t max_step_cdeg(uint8_t j)
+{
+    uint32_t vmax = (j < NUM_STEPPERS) ? g_joint_cfg[j].vmax_x10dps : g_j7_cfg.vmax_x10dps;
+    /* v[0.1°/s] x dt[ms] / 100 = 0.01° */
+    uint32_t step = vmax * s_dt_ms / 100u;
+    return (int32_t)(step * TRAJ_VEL_CHECK_X100 / 100u) + 2;
+}
+
+static void wake_task(void) { if (s_task) xTaskNotifyGive(s_task); }
+
+/* ------------------------------ API ------------------------------------- */
+RbStatus Traj_Begin(uint16_t dt_ms, uint8_t prefill, uint16_t vel_gain_x100,
+                    uint8_t mode, uint8_t look, uint8_t fb_pct)
+{
+    if (mode > 3 || look > TRAJ_LOOKAHEAD_MAX || fb_pct > 100) return RB_ERR_PARAM;
+    if (look == 0 && dt_ms > 0) {                             /* tự tính: nhìn trước ~TRAJ_LOOK_MS */
+        uint32_t n = (TRAJ_LOOK_MS + dt_ms - 1) / dt_ms + 1;
+        look = (uint8_t)((n > TRAJ_LOOKAHEAD_MAX) ? TRAJ_LOOKAHEAD_MAX : n);
+    }
+    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;
+    if (dt_ms < TRAJ_DT_MIN_MS || dt_ms > TRAJ_DT_MAX_MS) return RB_ERR_PARAM;
+    if (prefill == 0 || prefill > TRAJ_BUF_LEN / 2) return RB_ERR_PARAM;
+    if (vel_gain_x100 == 0) vel_gain_x100 = TRAJ_VEL_GAIN_X100;
+    if (vel_gain_x100 < 100 || vel_gain_x100 > 200) return RB_ERR_PARAM;
+    for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
+        const ZdtMotorState *s = Zdt_State(g_joint_cfg[j].addr);
+        if (!Zdt_IsOnline(g_joint_cfg[j].addr) || !s->pos_valid) return RB_ERR_OFFLINE;
+    }
+    if (!Robot_DirKnown(0x3F)) return RB_ERR_OFFLINE;
+
+    if (!Robot_PrepareTraj(mode)) return RB_ERR_PARAM;   /* chế độ 3 mà chưa STREAM_SETUP */
+
+    taskENTER_CRITICAL();
+    s_gen++;
+    s_head = s_tail = 0;
+    s_end = false;
+    s_dt_ms = dt_ms;
+    s_prefill = prefill;
+    s_gain = vel_gain_x100;
+    s_mode = mode;
+    s_look = look;
+    s_fb   = fb_pct;
+    s_next_index = 0;
+    s_played = 0;
+    s_have_last = false;
+    s_state = TRAJ_FILL;
+    taskEXIT_CRITICAL();
+    wake_task();
+    return RB_OK;
+}
+
+RbStatus Traj_Push(uint32_t first_index, const uint8_t *wire, uint8_t n)
+{
+    uint8_t st = s_state;
+    if (st != TRAJ_FILL && st != TRAJ_RUN && st != TRAJ_STARVED) return RB_ERR_PARAM;
+    if (s_end) return RB_ERR_PARAM;
+    if (first_index > s_next_index) return RB_ERR_PARAM;          /* thiếu điểm: PC gửi lại từ next */
+
+    uint32_t skip = s_next_index - first_index;                   /* điểm trùng (PC gửi lại) */
+    RbStatus res = RB_OK;
+    for (uint32_t i = skip; i < n; i++) {
+        if (s_head - s_tail >= TRAJ_BUF_LEN) { res = (i == skip) ? RB_ERR_BUSY : RB_OK; break; }
+
+        TrajPt pt;
+        const uint8_t *p = &wire[i * TRAJ_PT_WIRE_BYTES];
+        for (uint8_t j = 0; j < NUM_JOINTS; j++) pt.q[j] = rd32le(&p[4 * j]);
+        pt.grip = (uint16_t)(p[NUM_JOINTS * 4] | (p[NUM_JOINTS * 4 + 1] << 8));
+
+        /* kiểm tra: giới hạn khớp, nhảy cóc so với điểm trước (hoặc vị trí hiện tại ở điểm đầu) */
+        bool bad = false;
+        for (uint8_t j = 0; j < NUM_JOINTS && !bad; j++) {
+            if (!Robot_InLimit(j, pt.q[j])) { bad = true; break; }
+            if (s_have_last) {
+                if (iabs(pt.q[j] - s_last_q[j]) > max_step_cdeg(j)) bad = true;
+            } else {
+                int32_t tol = (j < NUM_STEPPERS) ? TRAJ_START_TOL_CDEG : TRAJ_START_TOL_J7_CDEG;
+                if (iabs(pt.q[j] - Robot_JointCdeg(j)) > tol) bad = true;
+            }
+        }
+        if (pt.grip != 0 && (pt.grip < GRIPPER_MIN_US || pt.grip > GRIPPER_MAX_US)) bad = true;
+        if (bad) { res = RB_ERR_LIMIT; break; }
+
+        s_buf[s_head % TRAJ_BUF_LEN] = pt;
+        memcpy(s_last_q, pt.q, sizeof s_last_q);
+        s_have_last = true;
+        __DMB();                                 /* dữ liệu điểm ghi xong trước khi công bố */
+        s_head++;
+        s_next_index++;
+    }
+    wake_task();
+    return res;
+}
+
+RbStatus Traj_End(void)
+{
+    uint8_t st = s_state;
+    if (st == TRAJ_DONE) return RB_OK;            /* TRAJ_END gửi lại (trả lời lần trước bị mất) */
+    if (st != TRAJ_FILL && st != TRAJ_RUN && st != TRAJ_STARVED) return RB_ERR_PARAM;
+    s_end = true;
+    wake_task();
+    return RB_OK;
+}
+
+void Traj_Abort(void)
+{
+    taskENTER_CRITICAL();
+    if (s_state == TRAJ_FILL || s_state == TRAJ_RUN || s_state == TRAJ_STARVED) s_state = TRAJ_ABORTED;
+    s_gen++;
+    taskEXIT_CRITICAL();
+    wake_task();
+}
+
+bool Traj_Active(void)
+{
+    uint8_t st = s_state;
+    return st == TRAJ_FILL || st == TRAJ_RUN || st == TRAJ_STARVED;
+}
+
+void Traj_GetStatus(TrajStatus *s)
+{
+    s->state      = s_state;
+    s->fill       = (uint8_t)(s_head - s_tail);
+    s->capacity   = TRAJ_BUF_LEN;
+    s->dt_ms      = s_dt_ms;
+    s->next_index = s_next_index;
+    s->played     = s_played;
+    s->underruns  = s_underruns;
+    s->late_ticks = s_late;
+    s->mode       = s_mode;
+    s->look       = s_look;
+    s->fb_pct     = s_fb;
+}
+
+/* ------------------------------ task phát lại ---------------------------- */
+static bool pop(uint32_t gen, TrajPt *out)
+{
+    bool got = false;
+    taskENTER_CRITICAL();
+    if (s_gen == gen && s_head != s_tail) {
+        *out = s_buf[s_tail % TRAJ_BUF_LEN];
+        s_tail++;
+        got = true;
+    }
+    taskEXIT_CRITICAL();
+    return got;
+}
+
+/* Cửa sổ nhìn trước: min/max từng khớp bước của pt và (look - 1) điểm kế tiếp đang chờ trong bộ đệm.
+ * Chỉ đọc (không lấy ra); s_head chỉ tăng nên các ô đọc được không bị ghi đè trong lúc đọc. */
+static void window(uint32_t gen, const TrajPt *pt, int32_t wmin[NUM_STEPPERS], int32_t wmax[NUM_STEPPERS])
+{
+    for (uint8_t j = 0; j < NUM_STEPPERS; j++) wmin[j] = wmax[j] = pt->q[j];
+    taskENTER_CRITICAL();
+    if (s_gen == gen) {
+        uint32_t avail = s_head - s_tail;
+        uint32_t n = (s_look > 1) ? (uint32_t)(s_look - 1) : 0;
+        if (n > avail) n = avail;
+        for (uint32_t k = 0; k < n; k++) {
+            const TrajPt *p = &s_buf[(s_tail + k) % TRAJ_BUF_LEN];
+            for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
+                if (p->q[j] < wmin[j]) wmin[j] = p->q[j];
+                if (p->q[j] > wmax[j]) wmax[j] = p->q[j];
+            }
+        }
+    }
+    taskEXIT_CRITICAL();
+}
+
+/* J7 (v0.19, "bám đuổi"): đích = điểm ở trước LEAD (hoặc điểm cuối đang có trong bộ đệm),
+ * T tỉ lệ theo số điểm thực có; lệnh gửi mỗi PERIOD (xem SERVO_STREAM_* trong app_config.h). */
+static void j7_ahead(uint32_t gen, const TrajPt *pt)
+{
+    const ServoCfg *c = Servo_GetCfg();
+    uint32_t dt = s_dt_ms ? s_dt_ms : 20u;
+    uint32_t period = (c->period_ms + dt / 2u) / dt;
+    if (period < 1) period = 1;
+    if (period > 50) period = 50;
+    uint32_t lead = (c->lead_ms + dt / 2u) / dt;
+    if (lead < period) lead = period;
+    if (lead > TRAJ_BUF_LEN - 1) lead = TRAJ_BUF_LEN - 1;
+    uint32_t tms = c->t_ms ? c->t_ms : c->lead_ms;
+    int32_t  v = pt->q[J7_INDEX];
+    uint32_t k = 0;
+    taskENTER_CRITICAL();
+    if (s_gen == gen) {
+        uint32_t avail = s_head - s_tail;
+        k = (lead < avail) ? lead : avail;
+        if (k) v = s_buf[(s_tail + k - 1) % TRAJ_BUF_LEN].q[J7_INDEX];
+    }
+    taskEXIT_CRITICAL();
+    uint32_t t = k ? tms * k / lead : dt;          /* gần cuối quỹ đạo: đích gần hơn -> T ngắn lại */
+    if (t > 9999u) t = 9999u;
+    Robot_TrajSetJ7Ahead(v, (uint16_t)t, (uint8_t)period);
+}
+
+static void set_state_if(uint32_t gen, uint8_t st)
+{
+    taskENTER_CRITICAL();
+    if (s_gen == gen) s_state = st;
+    taskEXIT_CRITICAL();
+}
+
+static void TrajTask(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        App_Heartbeat(APP_HB_TRAJ);
+        if (s_state != TRAJ_FILL) {                       /* nghỉ tới khi có BEGIN */
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+            continue;
+        }
+        uint32_t gen = s_gen;
+
+        /* chờ đủ điểm đệm (hoặc END với quỹ đạo ngắn hơn số điểm đệm) */
+        while (s_gen == gen && s_state == TRAJ_FILL) {
+            App_Heartbeat(APP_HB_TRAJ);
+            uint32_t fill = s_head - s_tail;
+            if (fill >= s_prefill || (s_end && fill > 0)) {
+                TrajParams tp = { s_dt_ms, s_gain, s_mode, s_look, s_fb };
+                Robot_TrajStart(&tp);                     /* lấy vị trí hiện tại làm điểm xuất phát */
+                set_state_if(gen, TRAJ_RUN);
+                break;
+            }
+            if (s_end && fill == 0) { set_state_if(gen, TRAJ_DONE); break; }
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+        }
+        if (s_gen != gen || s_state != TRAJ_RUN) continue;
+
+        const TickType_t period = pdMS_TO_TICKS(s_dt_ms);
+        TickType_t wake = xTaskGetTickCount();
+        bool first = true;
+        while (s_gen == gen && (s_state == TRAJ_RUN || s_state == TRAJ_STARVED)) {
+            if (!first) {
+                vTaskDelayUntil(&wake, period);
+                if ((TickType_t)(xTaskGetTickCount() - wake) > pdMS_TO_TICKS(2)) s_late++;
+            }
+            first = false;
+            App_Heartbeat(APP_HB_TRAJ);
+
+            TrajPt pt;
+            if (!pop(gen, &pt)) {
+                if (s_gen != gen) break;
+                if (s_end) {                              /* phát xong */
+                    set_state_if(gen, TRAJ_DONE);
+                    Robot_TrajFinish();
+                    break;
+                }
+                if (s_state == TRAJ_RUN) {               /* hết điểm giữa chừng: giữ nguyên tại chỗ */
+                    set_state_if(gen, TRAJ_STARVED);
+                    s_underruns++;
+                }
+                continue;
+            }
+            if (s_state == TRAJ_STARVED) set_state_if(gen, TRAJ_RUN);
+            int32_t wmin[NUM_STEPPERS], wmax[NUM_STEPPERS];
+            window(gen, &pt, wmin, wmax);
+            j7_ahead(gen, &pt);
+            if (!Robot_TrajSendPoint(pt.q, wmin, wmax, pt.grip)) break;   /* bị huỷ */
+            s_played++;
+        }
+    }
+}
+
+void Traj_Init(void)
+{
+    TaskHandle_t h;
+    configASSERT(xTaskCreate(TrajTask, "traj", 512, NULL, TASK_PRIO_TRAJ, &h) == pdPASS);
+    s_task = h;
+    App_TrackTask(h);
+}
+
+/* Bù vòng kín (chế độ 1, 2) cần đọc vị trí dày; chế độ 0, 3 thì không */
+bool Traj_FastPoll(void) { return Traj_Active() && (s_mode == 1 || s_mode == 2); }
