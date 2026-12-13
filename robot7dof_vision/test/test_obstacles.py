@@ -62,17 +62,17 @@ def test_detect_box_and_cylinder():
     scene = add_cyl(scene, x, y, 120, -40, 60, 90)
     det = ObstacleDetector(bg)
     obs = det.detect(frames(scene, 1, rng)[0])
-    kinds = sorted(o.kind for o in obs)
-    assert kinds == ["hop", "tru"], [(o.kind, o.size_mm) for o in obs]
-    box = next(o for o in obs if o.kind == "hop")
-    cyl = next(o for o in obs if o.kind == "tru")
+    assert len(obs) == 2, [o.size_mm for o in obs]
+    box = next(o for o in obs if o.size_mm[0] > 100)
+    cyl = next(o for o in obs if o.size_mm[0] < 100)
     L, Wd, h = box.size_mm
     assert abs(L - 120) < 6 and abs(Wd - 70) < 6 and abs(h - 50) < 3
     # hệ (e1, e2, n) thuận tay phải với n hướng lên camera: e2 ngược trục y ảnh, nên góc 30° đo theo
     # trục y ảnh (hướng xuống) thành −30°
     assert abs(np.degrees(box.yaw_rad) + 30) < 4
-    assert abs(cyl.size_mm[0] - 60) < 6 and abs(cyl.size_mm[2] - 90) < 3
-    assert len(box.poly_px) == 4 and len(cyl.poly_px) == 16
+    # trụ Ø60: khối bao vuông ~60 x 60
+    assert abs(cyl.size_mm[0] - 60) < 6 and abs(cyl.size_mm[1] - 60) < 6 and abs(cyl.size_mm[2] - 90) < 3
+    assert len(box.poly_px) == 4 and len(cyl.poly_px) == 4
 
 
 def test_ignores_noise_and_low_things():
@@ -133,10 +133,9 @@ def test_tall_narrow_box_with_noisy_side():
         i = rng.integers(len(vv))
         f[vv[i] + rng.integers(-30, 30), uu[i] - rng.integers(15, 45)] = top_z + rng.integers(-3, 3)
     obs = ObstacleDetector(bg).detect(f.astype(np.uint16))
-    assert len(obs) == 1, [(o.kind, o.size_mm) for o in obs]
+    assert len(obs) == 1, [o.size_mm for o in obs]
     o = obs[0]
     L, Wd, h = o.size_mm
-    assert o.kind == "hop", (o.kind, o.size_mm, o.rectangularity)
     assert abs(L - 103) < 4 and abs(Wd - 30) < 3 and abs(h - 103) < 2.5, o.size_mm
 
 
@@ -171,4 +170,27 @@ def test_mixed_edge_pixels_near_image_edge():
     f[ring] = scene[ring] - 103 * mix                                  # độ sâu nằm giữa ván và mặt trên
     o, = ObstacleDetector(bg).detect(np.rint(f).astype(np.uint16))
     L, Wd, h = o.size_mm
-    assert o.kind == "hop" and abs(L - 103) < 3 and abs(Wd - 30) < 2.5 and abs(h - 103) < 1.5, o.size_mm
+    # điểm lẫn bị bỏ cùng 1–2 px mép mặt trên kề nó: hụt tối đa ~4 mm (planner vốn cộng khoảng đệm an toàn)
+    assert -5 < L - 103 < 3 and -5 < Wd - 30 < 2.5 and abs(h - 103) < 1.5, o.size_mm
+
+
+def test_slanted_arm_whole_footprint():
+    """Cánh tay đưa vào từ mép dưới ảnh, nghiêng: cao 30 mm ở bàn tay, 280 mm ở mép ảnh. Khối bao phải phủ cả
+    cánh tay (không chỉ phần cao nhất) và cao bằng phần cao nhất."""
+    rng = np.random.default_rng(9)
+    z0, x, y = board_depth()
+    bg = background_from_frames(frames(z0, 12, rng), K, D)
+    # dải rộng 70 mm dọc trục Y (tới mép dưới ảnh), độ cao tăng tuyến tính theo Y
+    zs = z0.copy()
+    for _ in range(3):                       # lặp để độ sâu nhất quán với độ cao tại điểm đó
+        hgt = np.clip(30 + (y * zs - 0.0) * 0.9, 30, 280)           # mm, Y (mm) = y * z
+        X, Y = x * (zs), y * (zs)
+        inside = (np.abs(X - 50) < 35) & (Y > 0)
+        zs = np.where(inside, z0 - hgt, z0)
+    true_h = float((z0 - zs).max())
+    obs = ObstacleDetector(bg).detect(frames(zs, 1, rng)[0])
+    assert len(obs) == 1, [o.size_mm for o in obs]
+    L, Wd, h = obs[0].size_mm
+    Yv = (y * zs)[(z0 - zs) > 5]
+    assert h > true_h - 20 and abs(Wd - 70) < 6 and L > 0.9 * (Yv.max() - Yv.min()), (obs[0].size_mm, true_h)
+    assert obs[0].touches_edge

@@ -127,7 +127,6 @@ def compose(frames, mode="height", grid=False, ref_roi=None, help_on=True, sizes
     return out, board
 
 
-OBS_COLOR = {"hop": (0, 160, 255), "tru": (255, 170, 40), "khac": (60, 60, 255)}
 
 
 def draw_obstacles(img, data, sizes):
@@ -141,12 +140,10 @@ def draw_obstacles(img, data, sizes):
         sx, sy = W / sz[0], H / sz[1]
         for o in data.get("obstacles", []):
             pts = np.array([[ox + u * sx, oy + v * sy] for u, v in o["poly_px"]], np.int32)
-            c = OBS_COLOR.get(o["kind"], (255, 255, 255))
+            c = (60, 60, 255) if o.get("touches_edge") else (0, 160, 255)
             cv2.polylines(img, [pts], True, c, 2, cv2.LINE_AA)
-            name = {"hop": "hop", "tru": "tru", "khac": "khac"}[o["kind"]]
             s = o["size_mm"]
-            txt = (f"{o['id']} {name} D{s[0]:.0f} h{s[2]:.0f}" if o["kind"] == "tru"
-                   else f"{o['id']} {name} {s[0]:.0f}x{s[1]:.0f}x{s[2]:.0f} {o['yaw_deg']:+.0f}d")
+            txt = f"{o['id']} {s[0]:.0f}x{s[1]:.0f}x{s[2]:.0f} {o['yaw_deg']:+.0f}d"
             if o.get("touches_edge"):
                 txt += " (mep)"
             x0, y0 = pts[:, 0].min(), max(pts[:, 1].min() - 6, oy + 14)

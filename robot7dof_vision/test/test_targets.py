@@ -72,7 +72,7 @@ def test_obstacle_detector_skips_targets(scene):
     assert len(det.detect(scene["depth"])) == 2
     ex = exclusion_mask([scene["pb"]], scene["depth"].shape)
     obs = det.detect(scene["depth"], ex)
-    assert [o.kind for o in obs] == ["tru"]
+    assert len(obs) == 1 and obs[0].size_mm[0] < 40         # chỉ còn trụ Ø30
 
 
 def test_yolo_seg_roundtrip(tmp_path):

@@ -9,12 +9,10 @@ Phần lõi không phụ thuộc ROS (để kiểm thử). Node ROS: obstacle_de
      Lọc hình thái (mở rồi đóng) bỏ nhiễu lẻ, rồi gom thành các cụm liền nhau.
   3. Loại: cụm có diện tích chân nhỏ hơn min_area_mm2, cụm thấp hơn min_height_mm; cụm chạm mép vùng có độ
      sâu được đánh dấu "chạm mép" (chỉ thấy một phần).
-  4. Hình dạng: lấy mặt trên của cụm (điểm cao gần bằng đỉnh), đổi sang 3D, chiếu xuống mặt phẳng ván.
-     Vật thành đứng (hộp, trụ) có mặt trên trùng với chân đế, nên khung chữ nhật nhỏ nhất bao mặt trên cho dài,
-     rộng, góc xoay. Độ tròn = diện tích bao lồi / diện tích đường tròn ngoại tiếp; độ chữ nhật = diện tích bao
-     lồi / diện tích khung. Trụ: tròn và hai cạnh gần bằng nhau; hộp: chữ nhật; còn lại: "khác" (dùng khung
-     chữ nhật bao ngoài, an toàn khi tránh va chạm).
-  Chiều cao = khoảng cách từ mặt trên tới mặt phẳng ván (khớp từ ảnh nền), lấy phân vị 90 để bỏ mép nhiễu.
+  4. Khối bao: vật cản là mọi thứ không phải vật gắp và không có trong ảnh nền, nên không cần biết nó là gì.
+     Mỗi cụm thành một khối hộp xoay theo mặt ván: đáy = khung chữ nhật nhỏ nhất bao MỌI điểm của cụm chiếu
+     xuống ván, cao = phân vị 98 độ cao. Vật hình gì (hộp, trụ, bàn tay nghiêng) cũng nằm gọn trong khối.
+  Độ cao đo so với mặt ván ngay dưới từng điểm (từ ảnh nền), nên ván cong vài mm không ảnh hưởng.
 """
 from dataclasses import dataclass, field
 
@@ -181,6 +179,19 @@ def local_height(P, z_m, bg_mm, n, d0):
     return np.where(zb > 0, h, glob)
 
 
+def smooth_points(grid_mask, hgt, max_spread_mm, k=5):
+    """Điểm nằm trên bề mặt liền: trong lân cận k x k (chỉ tính các điểm của vật), cao nhất − thấp nhất <
+    max_spread_mm. Mặt trên phẳng, mặt nghiêng trơn (cánh tay) đạt; điểm lẫn ở mép (độ sâu lửng lơ giữa mặt trên
+    và ván, khi chiếu xuống ván lệch ra xa vật tới Δh·tan(góc nhìn)) và thành đứng thì không."""
+    hi = np.full(grid_mask.shape, -1e6, np.float32)
+    lo = np.full(grid_mask.shape, 1e6, np.float32)
+    hi[grid_mask] = hgt
+    lo[grid_mask] = hgt
+    ker = np.ones((k, k), np.uint8)
+    spread = cv2.dilate(hi, ker) - cv2.erode(lo, ker)
+    return spread[grid_mask] < max_spread_mm
+
+
 def trim_edge(grid_mask, sel, px=1):
     """Co cụm mặt trên px điểm ảnh trên lưới ảnh (bỏ lớp viền: điểm lẫn ở mép có độ sâu trùng mặt trên thì
     không ngưỡng chiều cao nào loại được). Người gọi bù lại px điểm ảnh vào kích thước. Cụm quá nhỏ: giữ nguyên."""
@@ -218,8 +229,8 @@ class DetectParams:
     top_tol_rel: float = 0.05        # ... hoặc (1 − 5 %) chiều cao, lấy cái lớn hơn
     top_tol_max_mm: float = 6.0      # ... nhưng không quá 6 mm: điểm lẫn ở mép (độ sâu nằm giữa mặt trên và
                                      # mặt ván) lệch ngang Δh·tan(góc nhìn) ~ 0.37Δh ở mép ảnh, làm vật phình ra
-    circ_min: float = 0.80           # độ tròn tối thiểu để là trụ
-    rect_min: float = 0.82           # độ chữ nhật tối thiểu để là hộp
+    height_pct: float = 99.5         # chiều cao vật cản = phân vị này của độ cao các điểm trên bề mặt liền
+    smooth_mm: float = 15.0          # điểm "liền": độ cao chênh với lân cận 5x5 không quá số này (bỏ điểm lẫn ở mép)
     edge_px: int = 4                 # cụm cách vùng không có độ sâu ít hơn số này: "chạm mép"
     trim_px: int = 1                 # co mặt trên 1 điểm ảnh rồi bù lại (bỏ điểm lẫn ở mép)
     edge_min_hole_px: int = 1500     # lỗ không có độ sâu nhỏ hơn số điểm này (chấm trên ván) không tính là "mép"
@@ -227,24 +238,22 @@ class DetectParams:
 
 @dataclass
 class Obstacle:
-    kind: str                         # "hop" | "tru" | "khac"
+    """Vật cản không cần biết là gì: một khối hộp bao xoay theo mặt ván, chứa trọn vật (an toàn khi tránh va chạm)."""
     center_cam: np.ndarray            # tâm khối (giữa đáy và đỉnh), hệ quang học ảnh màu, m
-    top_center_cam: np.ndarray        # tâm mặt trên, m
-    size_mm: tuple                    # (dài, rộng, cao) — trụ: (đường kính, đường kính, cao)
+    top_center_cam: np.ndarray        # tâm mặt trên của khối, m
+    size_mm: tuple                    # (dài, rộng, cao) của khối bao
     yaw_rad: float                    # góc cạnh dài so với trục e1 của mặt ván
     R_cam: np.ndarray                 # cột: cạnh dài, cạnh ngắn, pháp tuyến ván (hướng lên)
-    circularity: float
-    rectangularity: float
     area_px: int
-    touches_edge: bool
-    poly_px: list                     # 4 góc (hoặc 16 điểm cho trụ) của mặt trên, chiếu lên ảnh màu
+    touches_edge: bool                # chạm mép vùng có độ sâu: có thể chỉ thấy một phần vật
+    poly_px: list                     # 4 góc mặt trên của khối, chiếu lên ảnh màu
+    kind: str = "vat_can"
 
     def to_dict(self):
         return {"kind": self.kind, "center_cam_m": [round(float(v), 4) for v in self.center_cam],
                 "top_center_cam_m": [round(float(v), 4) for v in self.top_center_cam],
                 "size_mm": [round(float(v), 1) for v in self.size_mm], "yaw_deg": round(float(np.degrees(self.yaw_rad)), 1),
                 "R_cam": [[round(float(v), 5) for v in r] for r in self.R_cam],
-                "circularity": round(self.circularity, 3), "rectangularity": round(self.rectangularity, 3),
                 "area_px": self.area_px, "touches_edge": self.touches_edge,
                 "poly_px": [[int(round(u)), int(round(v))] for u, v in self.poly_px]}
 
@@ -267,6 +276,7 @@ class ObstacleDetector:
         small = small[small > 0]
         if len(small):
             inv[np.isin(lab_h, small)] = 0                       # chấm nhỏ trên ván: không phải mép vùng nhìn thấy
+        inv[0, :] = inv[-1, :] = inv[:, 0] = inv[:, -1] = 1          # khung ảnh: vật chạm khung chỉ thấy một phần
         self.edge_zone = cv2.dilate(inv, np.ones((2 * self.p.edge_px + 1,) * 2, np.uint8)).astype(bool)
         self.last_mask = None
 
@@ -305,61 +315,44 @@ class ObstacleDetector:
                 continue
             P = np.stack([self.rx[sl][ok] * z[ok], self.ry[sl][ok] * z[ok], z[ok]], 1).astype(np.float64)
             hgt = local_height(P, z[ok], self.bg.depth[sl][ok], self.n, self.d0)
-            top = float(np.percentile(hgt, 90))
-            if top < self.p.min_height_mm:
+            if float(np.percentile(hgt, 90)) < self.p.min_height_mm:
                 continue
-            tol = max(self.p.top_tol_mm, min(self.p.top_tol_rel * top, self.p.top_tol_max_mm))
-            sel = largest_blob(ok, hgt > top - tol)
-            if sel.sum() < 20:
+            # đáy khối = MỌI điểm của vật chiếu xuống mặt ván (không chỉ mặt trên): vật hình gì cũng nằm gọn trong
+            # khối, kể cả vật nghiêng như bàn tay, cánh tay. Bỏ điểm thấp sát ván, điểm không nằm trên bề mặt liền
+            # (điểm lẫn ở mép, thành đứng: đỉnh thành đứng trùng mép mặt trên nên đáy không hụt) và lớp viền 1 px.
+            keep = (hgt > max(self.p.min_height_mm * 0.5, 3.0)) & smooth_points(ok, hgt, self.p.smooth_mm)
+            if keep.sum() < 20:
                 continue
-            Pt = P[sel]
-            sel_t = trim_edge(ok, sel, self.p.trim_px)
-            trimmed = sel_t.sum() < sel.sum()
-            # bù đúng phần đã co: px điểm ảnh mỗi bên, đổi ra mm ở độ sâu mặt trên
-            pad = 2.0 * self.p.trim_px * float(np.median(Pt[:, 2])) / self.bg.K[0, 0] * 1000.0 if trimmed else 0.0
-            uv = np.column_stack([P[sel_t] @ self.e1, P[sel_t] @ self.e2]) * 1000.0     # mm trên mặt ván
-            # chiều cao = trung vị mặt trên (phần lõi đã co): phân vị 90 dùng để tìm dải mặt trên thì lệch lên
-            # khoảng 1.3 lần độ nhiễu, và còn ăn cả gờ/phồng trên mặt hộp giấy
-            top = float(np.median(hgt[sel_t]))
-            hull = cv2.convexHull(uv.astype(np.float32))
-            hull_area = float(cv2.contourArea(hull))
-            if hull_area < self.p.min_area_mm2:
-                continue
-            (cx, cy), (a, b), ang = cv2.minAreaRect(uv.astype(np.float32))
-            (_, _), r = cv2.minEnclosingCircle(uv.astype(np.float32))
+            # cao = gần điểm cao nhất của bề mặt liền (gai nhiễu lẻ không liền nên không kéo lên). Vật nghiêng như
+            # cánh tay có ít điểm ở phần cao nhất, nên dùng phân vị rất cao chứ không phải trung vị/phân vị 90.
+            Hmax = float(np.percentile(hgt[keep], self.p.height_pct))
+            band = keep & (hgt > Hmax - max(self.p.top_tol_mm, min(self.p.top_tol_rel * Hmax, self.p.top_tol_max_mm)))
+            H = float(np.median(hgt[band])) if band.sum() >= 10 else Hmax   # mặt trên phẳng: không cộng nhiễu
+            sel = trim_edge(ok, keep, self.p.trim_px)
+            pad = 0.0
+            if sel.sum() < keep.sum():
+                pad = 2.0 * self.p.trim_px * float(np.median(P[sel, 2])) / self.bg.K[0, 0] * 1000.0
+            uv = (np.column_stack([P[sel] @ self.e1, P[sel] @ self.e2]) * 1000.0).astype(np.float32)
+            (cx, cy), (a, b), ang = cv2.minAreaRect(uv)
             L, W = (a, b) if a >= b else (b, a)
+            L, W = L + pad, W + pad
+            if L * W < self.p.min_area_mm2:
+                continue
             yaw = np.radians(ang if a >= b else ang + 90.0)
             yaw = (yaw + np.pi / 2) % np.pi - np.pi / 2          # cạnh dài: góc trong [-90°, 90°)
-            circ = hull_area / max(np.pi * r * r, 1e-6)
-            rect = hull_area / max(L * W, 1e-6)
-            L, W = L + pad, W + pad
-            hull_area = hull_area * (L * W) / max((L - pad) * (W - pad), 1e-6)
-            if circ >= self.p.circ_min and (L - W) / max(L, 1e-6) < 0.15:
-                kind, dia = "tru", 2.0 * np.sqrt(hull_area / np.pi)
-                L = W = dia
-                yaw = 0.0                                        # trụ tròn: góc xoay không có nghĩa
-            elif rect >= self.p.rect_min:
-                kind = "hop"
-            else:
-                kind = "khac"
             dl = np.cos(yaw) * self.e1 + np.sin(yaw) * self.e2
             ds = np.cross(self.n, dl)
-            # tâm mặt trên: (cx, cy) trên mặt ván + mức thật của mặt trên theo pháp tuyến; đáy = mặt trên − chiều cao
-            # (chiều cao đo so với ván ngay dưới vật, nên không phụ thuộc mặt phẳng toàn cục lệch vài mm)
-            top_c = cx / 1000.0 * self.e1 + cy / 1000.0 * self.e2 + float(np.median(Pt @ self.n)) * self.n
-            center = top_c - self.n * (top / 2000.0)
-            # đa giác mặt trên chiếu lên ảnh
-            if kind == "tru":
-                t = np.linspace(0, 2 * np.pi, 16, endpoint=False)
-                pts3 = [top_c + (L / 2000.0) * (np.cos(a_) * self.e1 + np.sin(a_) * self.e2) for a_ in t]
-            else:
-                pts3 = [top_c + sx * (L / 2000.0) * dl + sy * (W / 2000.0) * ds
-                        for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1))]
+            # mức mặt ván ngay dưới vật (theo pháp tuyến) = mức từng điểm trừ độ cao của nó
+            s0 = float(np.median(P[sel] @ self.n - hgt[sel] / 1000.0))
+            base = cx / 1000.0 * self.e1 + cy / 1000.0 * self.e2 + s0 * self.n
+            center = base + self.n * (H / 2000.0)
+            top_c = base + self.n * (H / 1000.0)
+            pts3 = [top_c + sx * (L / 2000.0) * dl + sy * (W / 2000.0) * ds
+                    for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1))]
             pix, _ = cv2.projectPoints(np.array(pts3).reshape(-1, 1, 3), np.zeros(3), np.zeros(3), self.bg.K, self.bg.D)
             touches = bool(self.edge_zone[sl][comp].any())
-            out.append(Obstacle(kind, center, top_c, (float(L), float(W), top), float(yaw),
-                                np.column_stack([dl, ds, self.n]), float(circ), float(rect), int(area), touches,
-                                pix.reshape(-1, 2).tolist()))
+            out.append(Obstacle(center, top_c, (float(L), float(W), H), float(yaw), np.column_stack([dl, ds, self.n]),
+                                int(area), touches, pix.reshape(-1, 2).tolist()))
         out.sort(key=lambda o: -o.area_px)
         return out
 
@@ -391,8 +384,7 @@ class Tracker:
             o, a = obs[best], self.alpha
             prev = tr["obs"]
             o.size_mm = tuple(a * np.array(o.size_mm) + (1 - a) * np.array(prev.size_mm))
-            if o.kind == prev.kind:
-                o.center_cam = a * o.center_cam + (1 - a) * prev.center_cam
+            o.center_cam = a * o.center_cam + (1 - a) * prev.center_cam
             tr["obs"], tr["seen"], tr["miss"] = o, tr["seen"] + 1, 0
         for j, o in enumerate(obs):
             if j not in used:

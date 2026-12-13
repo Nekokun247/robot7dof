@@ -4,8 +4,8 @@
     ros2 launch robot7dof_vision camera.launch.py obstacles:=true view:=true
 
 Cần ảnh nền chụp trước bằng capture_background (cùng độ phân giải). Phát:
-  /obstacles/json     std_msgs/String: {"stamp", "frame_id", "obstacles": [{id, kind, size_mm, yaw_deg, ...}]}
-                      kind: "hop" (dài, rộng, cao), "tru" (đường kính, đường kính, cao), "khac" (khung bao ngoài)
+  /obstacles/json     std_msgs/String: {"stamp", "frame_id", "obstacles": [{id, size_mm, yaw_deg, center_cam_m, ...}]}
+                      mỗi vật cản là một khối hộp bao (dài, rộng, cao) xoay theo mặt ván, chứa trọn vật
   /obstacles/markers  visualization_msgs/MarkerArray (khối hộp / trụ + nhãn) để xem trong RViz
   /obstacles/mask     mono8: điểm ứng viên (chỉ phát khi có node nhận)
 Tất cả trong hệ quang học ảnh màu (frame_id của ảnh độ sâu). Sang hệ world: sau Phần B, dùng TF.
@@ -33,7 +33,6 @@ from .ros_utils import DATA_DIR, array_to_msg, depth16_view
 from .targets import exclusion_mask
 
 LATEST_ONLY = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
-KIND_COLOR = {"hop": (0.95, 0.55, 0.1), "tru": (0.2, 0.6, 1.0), "khac": (0.9, 0.2, 0.2)}
 
 
 class ObstacleDetectorNode(Node):
@@ -139,14 +138,14 @@ class ObstacleDetectorNode(Node):
         for i, o in tracked:
             m = Marker()
             m.header, m.ns, m.id = header, "obstacles", i
-            m.type = Marker.CYLINDER if o.kind == "tru" else Marker.CUBE
+            m.type = Marker.CUBE
             m.action = Marker.ADD
             m.pose.position.x, m.pose.position.y, m.pose.position.z = (float(v) for v in o.center_cam)
             qx, qy, qz, qw = R_to_quat(o.R_cam)
             m.pose.orientation.x, m.pose.orientation.y, m.pose.orientation.z, m.pose.orientation.w = (
                 float(qx), float(qy), float(qz), float(qw))
             m.scale.x, m.scale.y, m.scale.z = (max(float(v) / 1000.0, 0.001) for v in o.size_mm)
-            r, g, b = KIND_COLOR[o.kind]
+            r, g, b = (0.9, 0.2, 0.2) if o.touches_edge else (0.95, 0.55, 0.1)
             m.color.r, m.color.g, m.color.b, m.color.a = r, g, b, 0.6
             ma.markers.append(m)
             t = Marker()
@@ -156,7 +155,7 @@ class ObstacleDetectorNode(Node):
                                                                         o.top_center_cam - 0.02 * o.R_cam[:, 2])
             t.scale.z = 0.02
             t.color.r = t.color.g = t.color.b = t.color.a = 1.0
-            t.text = f"{i} {o.kind} " + "x".join(f"{v:.0f}" for v in o.size_mm)
+            t.text = f"{i} " + "x".join(f"{v:.0f}" for v in o.size_mm)
             ma.markers.append(t)
         self.pub_mk.publish(ma)
         self.n_pub = len(tracked)
