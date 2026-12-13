@@ -1,0 +1,99 @@
+import os
+import sys
+
+import numpy as np
+import pytest
+
+cv2 = pytest.importorskip("cv2")
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from robot7dof_vision.obstacles import ObstacleDetector, Tracker, background_from_frames  # noqa: E402
+
+K = np.array([[907.9, 0, 645.8], [0, 907.9, 366.4], [0, 0, 1]])
+D = np.array([0.0497, -0.0662, 0.0003, 0.0007, 0.0])
+H, W = 720, 1280
+
+
+def board_depth():
+    """Mặt ván nghiêng nhẹ ở ~0.71 m (độ sâu theo trục z, mm)."""
+    vv, uu = np.mgrid[0:H, 0:W].astype(np.float32)
+    n = cv2.undistortPoints(np.stack([uu.ravel(), vv.ravel()], 1).reshape(-1, 1, 2), K, D).reshape(H, W, 2)
+    x, y = n[..., 0], n[..., 1]
+    z = 0.710 / (1 - 0.01 * x - 0.005 * y)
+    return z * 1000, x, y
+
+
+def add_box(z, x, y, cx, cy, L, Wd, h, yaw_deg):
+    """Hộp đứng trên mặt ván: mặt trên ở độ cao h (mm). Pixel thuộc mặt trên khi điểm 3D của nó ở độ sâu z − h
+    rơi vào trong hộp (phối cảnh: mặt trên gần camera hơn nên trông to hơn đáy)."""
+    X, Y = x * (z - h), y * (z - h)
+    c, s = np.cos(np.radians(yaw_deg)), np.sin(np.radians(yaw_deg))
+    a = (X - cx) * c + (Y - cy) * s
+    b = -(X - cx) * s + (Y - cy) * c
+    inside = (np.abs(a) <= L / 2) & (np.abs(b) <= Wd / 2)
+    z2 = z.copy()
+    z2[inside] = z[inside] - h
+    return z2
+
+
+def add_cyl(z, x, y, cx, cy, dia, h):
+    X, Y = x * (z - h), y * (z - h)
+    inside = (X - cx) ** 2 + (Y - cy) ** 2 <= (dia / 2) ** 2
+    z2 = z.copy()
+    z2[inside] = z[inside] - h
+    return z2
+
+
+def frames(zmm, n, rng, holes=0.01):
+    out = []
+    for _ in range(n):
+        f = np.rint(zmm + rng.normal(0, 0.6, zmm.shape)).astype(np.uint16)
+        f[rng.random(f.shape) < holes] = 0
+        f[:10] = 0
+        out.append(f)
+    return out
+
+
+def test_detect_box_and_cylinder():
+    rng = np.random.default_rng(0)
+    z0, x, y = board_depth()
+    bg = background_from_frames(frames(z0, 15, rng), K, D)
+    assert bg.plane is not None and bg.meta["valid_pct"] > 95
+    scene = add_box(z0, x, y, -80, 20, 120, 70, 50, 30)
+    scene = add_cyl(scene, x, y, 120, -40, 60, 90)
+    det = ObstacleDetector(bg)
+    obs = det.detect(frames(scene, 1, rng)[0])
+    kinds = sorted(o.kind for o in obs)
+    assert kinds == ["hop", "tru"], [(o.kind, o.size_mm) for o in obs]
+    box = next(o for o in obs if o.kind == "hop")
+    cyl = next(o for o in obs if o.kind == "tru")
+    L, Wd, h = box.size_mm
+    assert abs(L - 120) < 6 and abs(Wd - 70) < 6 and abs(h - 50) < 3
+    # hệ (e1, e2, n) thuận tay phải với n hướng lên camera: e2 ngược trục y ảnh, nên góc 30° đo theo
+    # trục y ảnh (hướng xuống) thành −30°
+    assert abs(np.degrees(box.yaw_rad) + 30) < 4
+    assert abs(cyl.size_mm[0] - 60) < 6 and abs(cyl.size_mm[2] - 90) < 3
+    assert len(box.poly_px) == 4 and len(cyl.poly_px) == 16
+
+
+def test_ignores_noise_and_low_things():
+    rng = np.random.default_rng(1)
+    z0, x, y = board_depth()
+    bg = background_from_frames(frames(z0, 15, rng), K, D)
+    scene = add_box(z0, x, y, 0, 0, 40, 40, 4, 0)          # vật quá thấp (4 mm)
+    scene = add_box(scene, x, y, 150, 100, 6, 6, 40, 0)    # quá nhỏ (6 x 6 mm)
+    f = frames(scene, 1, rng)[0]
+    f[300:302, 600:602] = 400                              # vài điểm nhiễu lẻ
+    assert ObstacleDetector(bg).detect(f) == []
+
+
+def test_tracker_confirms_and_holds():
+    rng = np.random.default_rng(2)
+    z0, x, y = board_depth()
+    bg = background_from_frames(frames(z0, 10, rng), K, D)
+    det = ObstacleDetector(bg)
+    scene = add_box(z0, x, y, 0, 0, 80, 80, 60, 0)
+    tr = Tracker(confirm=3, hold=2)
+    pub = [len(tr.update(det.detect(frames(scene, 1, rng)[0]))) for _ in range(4)]
+    assert pub == [0, 0, 1, 1]
+    pub = [len(tr.update([])) for _ in range(4)]            # mất vật: giữ 2 khung rồi bỏ
+    assert pub == [1, 1, 0, 0]

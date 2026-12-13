@@ -9,10 +9,11 @@ màu B G R, điểm 3D trong hệ quang học (đã khử méo ống kính) và 
 khoảng cách tới camera.
 
 Phím: q/Esc thoát · s chụp (4 ảnh PNG + độ sâu .npy vào ~/.ros/robot7dof_vision/snap_<giờ>/)
-      d đổi kiểu tô độ sâu · p dừng/chạy hình · g bật/tắt lưới 50 px · h ẩn/hiện hướng dẫn
+      d đổi kiểu tô độ sâu · p dừng/chạy hình · g bật/tắt lưới 50 px · o bật/tắt vật cản · h ẩn/hiện hướng dẫn
 Chữ trên ảnh không dấu vì OpenCV không vẽ được tiếng Việt có dấu.
 """
 import datetime
+import json
 import os
 import sys
 import threading
@@ -25,6 +26,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
+from std_msgs.msg import String
 
 from .ros_utils import DATA_DIR, camera_info_KD, color_view, depth16_view, spin_in_thread, stop_spin
 from .vision_core import deproject
@@ -118,10 +120,36 @@ def compose(frames, mode="height", grid=False, ref_roi=None, help_on=True, sizes
         tiles.append(tile)
     bar = np.full((BAR, 2 * W, 3), 30, np.uint8)
     if help_on:
-        cv2.putText(bar, "q thoat | s chup | d kieu do sau | p dung | g luoi | h huong dan", (2 * W - 560, 20),
+        cv2.putText(bar, "q thoat | s chup | d kieu do sau | p dung | g luoi | o vat can | h huong dan", (2 * W - 640, 20),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (180, 255, 180), 1, cv2.LINE_AA)
     out = np.vstack([np.hstack(tiles[:2]), np.hstack(tiles[2:]), bar])
     return out, board
+
+
+OBS_COLOR = {"hop": (0, 160, 255), "tru": (255, 170, 40), "khac": (60, 60, 255)}
+
+
+def draw_obstacles(img, data, sizes):
+    """Vẽ vật cản (đa giác mặt trên + nhãn) lên ô ảnh màu, ảnh màu đã chuẩn hóa và ảnh độ sâu đã lọc."""
+    if not data:
+        return
+    for key, (ox, oy) in (("color", (0, 0)), ("enhanced", (W, 0)), ("filtered", (W, H))):
+        sz = sizes.get(key)
+        if not sz:
+            continue
+        sx, sy = W / sz[0], H / sz[1]
+        for o in data.get("obstacles", []):
+            pts = np.array([[ox + u * sx, oy + v * sy] for u, v in o["poly_px"]], np.int32)
+            c = OBS_COLOR.get(o["kind"], (255, 255, 255))
+            cv2.polylines(img, [pts], True, c, 2, cv2.LINE_AA)
+            name = {"hop": "hop", "tru": "tru", "khac": "khac"}[o["kind"]]
+            s = o["size_mm"]
+            txt = (f"{o['id']} {name} D{s[0]:.0f} h{s[2]:.0f}" if o["kind"] == "tru"
+                   else f"{o['id']} {name} {s[0]:.0f}x{s[1]:.0f}x{s[2]:.0f} {o['yaw_deg']:+.0f}d")
+            if o.get("touches_edge"):
+                txt += " (mep)"
+            x0, y0 = pts[:, 0].min(), max(pts[:, 1].min() - 6, oy + 14)
+            label(img, txt, (int(x0), int(y0)), 0.45, c)
 
 
 def status_text(img, text):
@@ -224,6 +252,8 @@ class CameraView(Node):
         self.param_cli = self.create_client(GetParameters,
                                             self.get_parameter("enhance_node").value.rstrip("/") + "/get_parameters")
         self.create_timer(2.0, self.poll_ref_roi)
+        self.obstacles = None          # (thời điểm nhận, dict) từ /obstacles/json
+        self.create_subscription(String, "/obstacles/json", self.on_obstacles, 10)
         for key, _ in PANELS:
             self.create_subscription(Image, self.get_parameter(f"{key}_topic").value,
                                      lambda m, k=key: self.on_img(k, m), qos_profile_sensor_data)
@@ -235,6 +265,12 @@ class CameraView(Node):
             self.tf_buffer = tf2_ros.Buffer()
             self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         except Exception:  # noqa: BLE001 - không có tf2 thì bỏ tọa độ world
+            pass
+
+    def on_obstacles(self, msg):
+        try:
+            self.obstacles = (time.monotonic(), json.loads(msg.data))
+        except ValueError:
             pass
 
     def poll_ref_roi(self):
@@ -354,7 +390,7 @@ def main(args=None):
         mouse["x"], mouse["y"] = x, y
 
     cv2.setMouseCallback(win, on_mouse)
-    mode, grid, paused, help_on = "height", False, False, True
+    mode, grid, paused, help_on, show_obs = "height", False, False, True, True
     frames, sizes, T_w, t_tf = {}, {}, None, 0.0
     print(__doc__.split("Phím:")[0].strip().splitlines()[0])
     try:
@@ -368,6 +404,8 @@ def main(args=None):
             # chỉ vẽ khi ref_roi chọn đúng trên ảnh cỡ đang chạy (ref_roi_size [0,0] = không ghi cỡ)
             ref_roi = rr[:4] if rr and (rr[4:] in ((0, 0), tuple(csz or ()))) else None
             img, board = compose(frames, mode, grid, ref_roi, help_on, sizes)
+            if show_obs and node.obstacles and time.monotonic() - node.obstacles[0] < 2.0:
+                draw_obstacles(img, node.obstacles[1], sizes)
             if rr and ref_roi is None:
                 label(img, f"ref_roi cua color_enhance chon tren anh {rr[4]}x{rr[5]}: chay pick_roi chon lai",
                       (W + 10, 50), 0.5, (0, 200, 255))
@@ -400,6 +438,8 @@ def main(args=None):
                 grid = not grid
             elif k == ord("h"):
                 help_on = not help_on
+            elif k == ord("o"):
+                show_obs = not show_obs
     except KeyboardInterrupt:
         pass
     finally:

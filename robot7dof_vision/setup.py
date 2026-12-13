@@ -33,6 +33,8 @@ setup(
             "camera_view = robot7dof_vision.camera_view:main",
             "derive_intrinsics = robot7dof_vision.derive_intrinsics:main",
             "depth_flatfield = robot7dof_vision.depth_flatfield:main",
+            "capture_background = robot7dof_vision.capture_background:main",
+            "obstacle_detector = robot7dof_vision.obstacle_detector:main",
         ],
     },
 )

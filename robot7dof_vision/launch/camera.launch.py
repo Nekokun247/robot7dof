@@ -19,6 +19,7 @@ Các phần khác:
                  (config/color_enhance_<profile>.yaml; ref_roi chọn riêng cho từng profile bằng pick_roi)
   camera_tf      TF world -> camera_link (khi đã hiệu chuẩn ở Phần B)
 Tắt từng phần: filter:=false enhance:=false tf:=false. Mở giao diện xem: view:=true.
+Phát hiện vật cản (cần ảnh nền từ capture_background): obstacles:=true.
 Mọi tham số trong PASS (độ phân giải, phơi sáng...) vẫn đổi được từ dòng lệnh và thắng profile.
 """
 import os
@@ -119,6 +120,10 @@ def setup(context):
         actions.append(Node(package="robot7dof_vision", executable="color_enhance", name="color_enhance",
                             parameters=[ep]))
 
+    # ---- phát hiện vật cản (cần ảnh nền: capture_background)
+    if lc("obstacles") == "true":
+        actions.append(Node(package="robot7dof_vision", executable="obstacle_detector", name="obstacle_detector"))
+
     # ---- giao diện xem
     if lc("view") == "true":
         actions.append(Node(package="robot7dof_vision", executable="camera_view", name="camera_view"))
@@ -137,6 +142,7 @@ def generate_launch_description():
          DeclareLaunchArgument("filter", default_value="true"),
          DeclareLaunchArgument("enhance", default_value="true"),
          DeclareLaunchArgument("view", default_value="false"),
+         DeclareLaunchArgument("obstacles", default_value="false"),
          DeclareLaunchArgument("inv_offset", default_value="",
                                description="ghi đè inv_offset theo profile (INV_OFFSET)"),
          DeclareLaunchArgument("enhance_params", default_value="",
