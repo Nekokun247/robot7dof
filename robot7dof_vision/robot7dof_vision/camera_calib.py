@@ -77,13 +77,15 @@ class CameraCalib(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.create_subscription(CameraInfo, tp.get("color_info", "/camera/color/camera_info"),
                                  self.on_info, qos_profile_sensor_data)
-        self.create_subscription(Image, tp.get("depth", "/camera/depth/image_raw"),
+        self.create_subscription(Image, tp.get("depth", "/camera/depth_filtered/image_raw"),
                                  self.on_depth, qos_profile_sensor_data)
         self.create_subscription(Image, tp.get("color", "/camera/color/image_raw"),
                                  self.on_color, qos_profile_sensor_data)
         self.get_logger().info(
-            f"cấu hình: {cfg_path}\n  bảng {self.board.cols}x{self.board.rows}, marker "
-            f"{self.board.marker_mm:.2f} mm, khoảng cách {self.board.gap_mm:.2f} mm, "
+            f"cấu hình: {cfg_path}\n  bảng {self.board.cols}x{self.board.rows}, "
+            f"marker {self.board.sx:.2f}x{self.board.sy:.2f} mm, "
+            f"gap {self.board.gx:.2f}x{self.board.gy:.2f} mm "
+            f"(pitch {self.board.pitch_x:.2f}x{self.board.pitch_y:.2f} mm), "
             f"{self.board.dictionary}; cần {self.n_target} khung")
 
     def on_info(self, msg):
@@ -222,7 +224,7 @@ class CameraCalib(Node):
             lines.append(f"{ok(abs(dstat['mean_mm']) < 5)} độ sâu − PnP tại tâm marker: "
                          f"{dstat['mean_mm']:+.2f} ± {dstat['std_mm']:.2f} mm (n={dstat['n']}, đạt |TB| < 5)")
         elif skip:
-            lines.append(f"  (bỏ kiểm tra độ sâu: {skip}; bật depth_registration:=true)")
+            lines.append(f"  (bỏ kiểm tra độ sâu: {skip}; kiểm tra align:=sw/hw và topics.depth)")
         else:
             lines.append("  (bỏ kiểm tra độ sâu: không có ảnh độ sâu cùng lúc)")
         lines += [

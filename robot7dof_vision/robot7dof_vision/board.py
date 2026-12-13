@@ -8,6 +8,7 @@ Hệ tọa độ của bảng (board):
 Hàng r = 0 là hàng trên cùng khi nhìn tờ giấy đúng chiều chữ.
 """
 from dataclasses import dataclass, field
+from typing import Optional
 
 import numpy as np
 import yaml
@@ -22,8 +23,36 @@ class BoardSpec:
     rows: int = 3
     marker_mm: float = 60.0
     gap_mm: float = 30.0
+    marker_x_mm: Optional[float] = None
+    marker_y_mm: Optional[float] = None
+    gap_x_mm: Optional[float] = None
+    gap_y_mm: Optional[float] = None
     first_id: int = 0
     page: str = "A3"
+
+    @property
+    def sx(self):
+        return self.marker_mm if self.marker_x_mm is None else self.marker_x_mm
+
+    @property
+    def sy(self):
+        return self.marker_mm if self.marker_y_mm is None else self.marker_y_mm
+
+    @property
+    def gx(self):
+        return self.gap_mm if self.gap_x_mm is None else self.gap_x_mm
+
+    @property
+    def gy(self):
+        return self.gap_mm if self.gap_y_mm is None else self.gap_y_mm
+
+    @property
+    def pitch_x(self):
+        return self.sx + self.gx
+
+    @property
+    def pitch_y(self):
+        return self.sy + self.gy
 
     @property
     def pitch(self):
@@ -40,14 +69,18 @@ class BoardSpec:
     def corners_mm(self, marker_id):
         """4 góc TL, TR, BR, BL (đúng thứ tự ArUco trả về) trong hệ board, mm, z = 0."""
         r, c = self.rc(marker_id)
-        s = self.marker_mm
-        x = c * self.pitch
-        y = (self.rows - 1 - r) * self.pitch + s
-        return np.array([[x, y, 0], [x + s, y, 0], [x + s, y - s, 0], [x, y - s, 0]], dtype=float)
+        x = c * self.pitch_x
+        y = (self.rows - 1 - r) * self.pitch_y + self.sy
+        return np.array([
+            [x, y, 0],
+            [x + self.sx, y, 0],
+            [x + self.sx, y - self.sy, 0],
+            [x, y - self.sy, 0],
+        ], dtype=float)
 
     def center_mm(self):
-        w = (self.cols - 1) * self.pitch + self.marker_mm
-        h = (self.rows - 1) * self.pitch + self.marker_mm
+        w = (self.cols - 1) * self.pitch_x + self.sx
+        h = (self.rows - 1) * self.pitch_y + self.sy
         return np.array([w / 2, h / 2, 0.0])
 
 
@@ -68,6 +101,10 @@ def load_config(path):
         rows=int(b.get("rows", 3)),
         marker_mm=float(b.get("marker_mm", 60.0)),
         gap_mm=float(b.get("gap_mm", 30.0)),
+        marker_x_mm=float(b["marker_x_mm"]) if b.get("marker_x_mm") is not None else None,
+        marker_y_mm=float(b["marker_y_mm"]) if b.get("marker_y_mm") is not None else None,
+        gap_x_mm=float(b["gap_x_mm"]) if b.get("gap_x_mm") is not None else None,
+        gap_y_mm=float(b["gap_y_mm"]) if b.get("gap_y_mm") is not None else None,
         first_id=int(b.get("first_id", 0)),
         page=str(b.get("page", "A3")),
     )

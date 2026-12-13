@@ -8,6 +8,6 @@ color_enhance:
     input: /camera/color/image_raw
     output: /camera/color_enhanced/image_raw
     mode: reference
-    ref_roi: [0, 0, 0, 0]           # u0 v0 u1 v1 (pixel) của mảng giấy trắng trên ảnh 1280x720
+    ref_roi: [360, 598, 400, 638]           # u0 v0 u1 v1 (pixel) của mảng giấy trắng trên ảnh 1280x720
     ref_roi_size: [1280, 720]
     ref_target: 200.0
