@@ -186,6 +186,46 @@ RbStatus Traj_SetSafety(uint16_t wd_ms, uint8_t vlim_pct, uint8_t flags)
     return RB_OK;
 }
 
+/* v0.22 TRAJ_TRIM: gọi từ task pcRx (cùng task với Traj_Push - người duy nhất ghi s_head), nên lùi s_head ở đây không
+ * tranh chấp với nhà sản xuất. Task traj chỉ lấy điểm trong vùng găng (pop) nên không lấy được điểm đã bỏ. window() /
+ * j7_ahead() đọc trước không khoá: trong tối đa 1 nhịp có thể còn nhìn thấy điểm vừa bỏ - dữ liệu vẫn hợp lệ (chưa bị
+ * ghi đè vì chỉ pcRx ghi, và nó đang ở đây), chỉ làm cửa sổ tốc độ của nhịp đó rộng hơn một chút. */
+RbStatus Traj_Trim(uint16_t keep, uint8_t flags, TrajTrim *o)
+{
+    RbStatus st = RB_OK;
+    taskENTER_CRITICAL();
+    if (!Traj_Active()) {
+        st = RB_ERR_PARAM;
+    } else {
+        uint32_t avail = s_head - s_tail;
+        uint32_t k = (keep < avail) ? keep : avail;
+        uint32_t drop = avail - k;
+        s_head -= drop;
+        s_next_index -= drop;
+        if (k >= 1) {
+            memcpy(s_last_q, s_buf[(s_head - 1) % TRAJ_BUF_LEN].q, sizeof s_last_q);
+            s_have_last = true;
+        } else if (s_have_sent) {
+            memcpy(s_last_q, s_sent_q, sizeof s_last_q);
+            s_have_last = true;
+        } else {
+            s_have_last = false;                 /* chưa phát điểm nào: điểm kế tiếp so với vị trí hiện tại */
+        }
+        memcpy(o->q_last, s_last_q, sizeof o->q_last);
+        if (k >= 2)                       memcpy(o->q_prev, s_buf[(s_head - 2) % TRAJ_BUF_LEN].q, sizeof o->q_prev);
+        else if (k == 1 && s_have_sent)   memcpy(o->q_prev, s_sent_q, sizeof o->q_prev);
+        else                              memcpy(o->q_prev, s_last_q, sizeof o->q_prev);
+        s_end = (flags & TRAJ_TRIM_END) != 0;
+        o->kept = (uint16_t)k;
+    }
+    o->state = s_state;
+    o->next_index = s_next_index;
+    o->played = s_played;
+    taskEXIT_CRITICAL();
+    if (st == RB_OK) wake_task();
+    return st;
+}
+
 void Traj_GetSafety(TrajSafety *o)
 {
     o->wd_ms = s_wd_ms;

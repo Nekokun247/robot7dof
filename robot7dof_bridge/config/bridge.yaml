@@ -60,6 +60,14 @@ robot_bridge:
     # rồi hãm khi tốc độ thật thấp hơn trần nhiều, nhất là lúc tăng/giảm tốc ở hai đầu đoạn). 1 = FB nhìn trước: tốc độ
     # driver tính lại cho TỪNG điểm (= quãng tới điểm kế / dt) + bù theo vị trí đọc về, không cần trần F1.
     online_mode: 3
+    # ---- Chế độ lai (pick_place --online, firmware ≥ v0.22): quỹ đạo nạp trước chạy bình thường, vật cản động tới gần
+    # -> TRAJ_TRIM cắt bộ đệm MCU còn handoff_keep_s rồi CBF-QP trực tuyến chạy nốt.
+    # traj_mode: chế độ phát của QUỸ ĐẠO NẠP TRƯỚC. 3 = F1/FC (như cũ). Với 3, F1 cả phiên = 1.3 × đỉnh vận tốc quỹ đạo
+    # (khớp ít chạy có trần ~1 °/s) nên CBF-QP không nối tiếp được trong cùng phiên -> robot DỪNG ÊM dọc đường sau
+    # handoff_keep_s rồi mở phiên trực tuyến mới. traj_mode: 1 (FB nhìn trước) -> NỐI TIẾP, robot không dừng.
+    traj_mode: 3
+    handoff_keep_s: 0.1      # s quỹ đạo MCU còn giữ lúc chuyển giao: ngắn = phản ứng sớm; quá ngắn -> MCU hết điểm trước điểm trực tuyến đầu (đứng yên chốc lát)
+    handoff_seamless_mode3: false   # true: nối tiếp cả ở chế độ 3 (CBF-QP bị trần F1 của quỹ đạo cũ giới hạn)
     # SSM theo ISO 10218-2:2025 (đã gộp ISO/TS 15066): S_p = v_h(T_r + T_s) + v_r T_r + S_s + C + Z_d + Z_r.
     # Camera / PC / firmware KHÔNG phải thiết bị an toàn được chứng nhận: đây là kiểm chứng thuật toán, không thay
     # nút dừng khẩn cứng và đánh giá rủi ro theo ISO 12100 khi có người làm việc cạnh robot.

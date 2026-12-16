@@ -39,9 +39,14 @@ class ServoGuard:
         self.d_min = math.inf
         self.last = {}
 
-    def reset(self, q):
+    def set_dt(self, dt):
+        from robot7dof_bridge.trajectory import DEFAULT_VMAX
+        self.dt = float(dt)
+        self.max_step = np.radians(DEFAULT_VMAX) * self.dt * 1.4
+
+    def reset(self, q, qd=None):
         self.q = np.asarray(q, float).copy()
-        self.qd = np.zeros(kin.N)
+        self.qd = np.zeros(kin.N) if qd is None else np.asarray(qd, float).copy()
 
     def _items(self, q, t):
         """[(d, v_h, C, human, n_all (m×3), d_all (m))] cho từng vật cản động trong tầm."""

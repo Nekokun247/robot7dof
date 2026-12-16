@@ -367,3 +367,77 @@ def test_guard_never_sends_step_above_mcu_limit():
     g.reset(Q_A)
     q_out, _ = g.filter(Q_A + np.radians(2.0), 0.0)
     assert np.all(np.abs(q_out - Q_A) <= np.radians(DEFAULT_VMAX) * 0.01 * 1.4 + 1e-12)
+
+
+# ------------------------------------------------------------------ v0.22: TRAJ_TRIM (chế độ lai, chuyển giao không dừng)
+def test_sim_mcu_trim_keeps_session_open_and_continues():
+    """TRAJ_TRIM giữ đúng keep điểm, phiên vẫn mở; điểm gửi tiếp từ next_index mới, nối với điểm cuối còn giữ."""
+    import time
+    L = _sim()
+    try:
+        q0 = np.r_[L.q[:6], 0.0]
+        step = np.r_[0.5, 0, 0, 0, 0, 0, 0]
+        assert L.traj_begin(20, 2, 0, 1)[0] == "OK"
+        pts = [(q0 + step * k, 0) for k in range(1, 46)]
+        for i in range(0, 45, 3):
+            assert L.traj_points(i, pts[i:i + 3])[0] == "OK"
+        time.sleep(0.15)
+        st, d = L.traj_trim(5)
+        assert st == "OK" and d["kept"] == 5
+        assert d["next_index"] == d["played"] + 5 or d["next_index"] == d["played"] + 4   # MCU có thể vừa phát 1 điểm
+        k_last = d["next_index"]                                   # điểm thứ k_last (1-based) là điểm cuối giữ lại
+        assert np.allclose(d["q_last"], q0 + step * k_last)
+        assert np.allclose(np.subtract(d["q_last"], d["q_prev"]), step)
+        # gửi tiếp hướng khác (khớp 2), nối từ q_last: phải được nhận (không bị coi là nhảy cóc)
+        step2 = np.r_[0, 0.4, 0, 0, 0, 0, 0]
+        more = [(np.asarray(d["q_last"]) + step2 * k, 0) for k in range(1, 7)]
+        assert L.traj_points(d["next_index"], more[:3])[0] == "OK"
+        assert L.traj_points(d["next_index"] + 3, more[3:])[0] == "OK"
+        L.traj_end()
+        time.sleep(0.5)
+        s = L.traj_status()[1]
+        assert s["state"] == 4
+        assert s["played"] == d["next_index"] + 6
+        assert np.allclose(L.target[:2], more[-1][0][:2], atol=0.05)
+        assert abs(L.target[0] - (q0[0] + 0.5 * k_last)) < 0.05      # khớp 1 dừng ở điểm cuối giữ lại, không tới cuối
+    finally:
+        L.close()
+
+
+def test_online_runner_adopts_trimmed_session_without_new_begin():
+    """OnlineRunner(adopt=...) tiếp quản phiên sau TRAJ_TRIM: không TRAJ_BEGIN (MCU không bị huỷ/khởi động lại)."""
+    import os
+    import sys
+    import time
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "robot7dof_bridge"))
+    from traj_runner import OnlineRunner
+    L = _sim()
+    try:
+        q0 = np.r_[L.q[:6], 0.0]
+        step = np.r_[0.4, 0, 0, 0, 0, 0, 0]
+        assert L.traj_begin(20, 2, 0, 1)[0] == "OK"
+        pts = [(q0 + step * k, 0) for k in range(1, 31)]
+        for i in range(0, 30, 3):
+            L.traj_points(i, pts[i:i + 3])
+        time.sleep(0.1)
+        st, d = L.traj_trim(6)
+        assert st == "OK"
+        begins = []
+        orig = L.traj_begin
+        L.traj_begin = lambda *a, **k: (begins.append(a), orig(*a, **k))[1]
+        r = OnlineRunner(L, L.vmax[:7], np.full(7, 500.0), 10, 2, 0.15, mode=3,
+                         adopt=dict(d, dt_ms=20, mode=1))
+        r.start()
+        q = np.asarray(d["q_last"], float)
+        for _ in range(10):
+            q = q + step
+            assert r.push(q)
+            time.sleep(0.02)
+        r.join(3.0)
+        assert not begins
+        assert r.status()["err"] == ""
+        assert r.dt_ms == 20 and r.mode == 1
+        assert abs(L.target[0] - q[0]) < 0.05
+        assert L.tj_under == 0 or L.tj_under <= 2
+    finally:
+        L.close()

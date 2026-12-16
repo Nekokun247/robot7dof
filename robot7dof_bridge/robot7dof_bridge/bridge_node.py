@@ -100,6 +100,9 @@ class RobotBridgeNode(Node):
         dp("online_dt_ms", 10)
         dp("online_prefill", 2)
         dp("online_idle_s", 0.25)
+        dp("traj_mode", 3)                # chế độ phát của quỹ đạo nạp trước: 3 = F1/FC (mặc định), 1 = FB nhìn trước
+        dp("handoff_keep_s", 0.1)         # chế độ lai (v0.22): giữ lại bao nhiêu giây quỹ đạo khi chuyển sang trực tuyến
+        dp("handoff_seamless_mode3", False)   # chế độ 3: F1 của phiên = 1.3 x đỉnh quỹ đạo -> mặc định dừng êm thay vì nối
         dp("online_mode", 3)              # chế độ phát của firmware cho phiên trực tuyến: 3 = F1/FC, 1 = FB nhìn trước
         dp("online_f1_acc_factor", 3.0)   # gia tốc F1 = hệ số × gia tốc bảng khớp (chỉ phiên trực tuyến)
         dp("online_f1_vel_pct", 100.0)    # % vmax: tốc độ trần F1 của driver trong phiên trực tuyến (xem bridge.yaml)
@@ -150,6 +153,9 @@ class RobotBridgeNode(Node):
             self.get_logger().fatal(f"không mở được cổng {p('port')}: {e}")
             raise
         self.br.quintic_max_ratio = float(p("quintic_max_ratio"))
+        self.br.traj_mode = int(p("traj_mode"))
+        self.ho_keep = float(p("handoff_keep_s"))
+        self.ho_seam3 = bool(p("handoff_seamless_mode3"))
         self.br.fir_width_s = int(p("fir_width_ms")) / 1000.0
         self.br.fir_max_dev_deg = float(p("fir_max_dev_deg"))
         self.cb = ReentrantCallbackGroup()
@@ -161,6 +167,7 @@ class RobotBridgeNode(Node):
         self.create_service(Trigger, "robot/home", self._srv_home, callback_group=self.cb)
         self.create_service(Trigger, "robot/park", self._srv_park, callback_group=self.cb)
         self.create_service(Trigger, "robot/stop", self._srv_stop, callback_group=self.cb)
+        self.create_service(Trigger, "robot/handoff", self._srv_handoff, callback_group=self.cb)
         self.arm_as = ActionServer(
             self, FollowJointTrajectory, "arm_controller/follow_joint_trajectory",
             execute_callback=self._execute, goal_callback=self._goal,
@@ -280,7 +287,15 @@ class RobotBridgeNode(Node):
                 return                                             # điểm cũ đến muộn: bỏ
             self._last_seq = seq
             if new_session:
-                self.guard.reset(q)                                # phiên mới: tầng giám sát bắt đầu từ điểm đầu
+                ad = self.br.adopt_pending()
+                if ad is not None:                                 # tiếp quản quỹ đạo nạp trước: bắt đầu từ điểm cuối
+                    dts = ad["dt_ms"] / 1000.0                     # MCU còn giữ, với vận tốc đang có
+                    ql, qp = np.radians(ad["q_last"]), np.radians(ad["q_prev"])
+                    self.guard.set_dt(dts)
+                    self.guard.reset(ql, (ql - qp) / dts)
+                else:
+                    self.guard.set_dt(self.on_dt_ms / 1000.0)
+                    self.guard.reset(q)                            # phiên mới: tầng giám sát bắt đầu từ điểm đầu
             try:
                 q_out, info = self.guard.filter(q, t)
             except Exception as e:                             # noqa: BLE001 - tầng giám sát lỗi: giữ yên (an toàn)
@@ -320,6 +335,21 @@ class RobotBridgeNode(Node):
     def _srv_park(self, _req, res):
         st, _ = self.br.link.home_seq("park")
         res.success, res.message = st == "OK", f"về 0: {st}"
+        return res
+
+    def _srv_handoff(self, _req, res):
+        """Chế độ lai: chuyển quỹ đạo nạp trước đang chạy sang điều khiển trực tuyến (TRAJ_TRIM, firmware ≥ v0.22).
+        message = JSON {seamless, dt_ms, kept, next_index, q_last°, q_prev°}."""
+        seamless = self.br.traj_mode != 3 or self.ho_seam3
+        ok, why, info = self.br.handoff(self.ho_keep, seamless)
+        res.success = bool(ok)
+        if ok:
+            res.message = json.dumps(dict(seamless=seamless, dt_ms=info["dt_ms"], kept=info["kept"],
+                                          next_index=info["next_index"], q_last=info["q_last"], q_prev=info["q_prev"]))
+            self.get_logger().info(f"chuyển giao trực tuyến: giữ {info['kept']} điểm, "
+                                   f"{'nối tiếp' if seamless else 'dừng êm'}")
+        else:
+            res.message = why
         return res
 
     def _srv_stop(self, _req, res):

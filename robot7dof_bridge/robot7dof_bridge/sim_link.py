@@ -294,6 +294,35 @@ class SimLink:
                               flags=getattr(self, "tj_flags", 0), halts=getattr(self, "tj_halts", 0),
                               reason=getattr(self, "tj_halt_reason", 0), sls_ticks=getattr(self, "tj_sls", 0))
 
+    def traj_trim(self, keep, end=False, timeout=0.5):
+        """Giả lập v0.22 TRAJ_TRIM: bỏ các điểm chờ sau keep điểm kế tiếp, phiên vẫn mở."""
+        self.t_rx = time.time()
+        with self.tj_lock:
+            if self.tj_state not in (1, 2, 3):
+                return "ERR_PARAM", None
+            k = min(int(keep), len(self.tj_buf))
+            drop = len(self.tj_buf) - k
+            del self.tj_buf[k:]
+            self.tj_next -= drop
+            sent = getattr(self, "tj_sent", None)
+            if k >= 1:
+                self.tj_last = self.tj_buf[-1][0].copy()
+            elif sent is not None:
+                self.tj_last = np.asarray(sent, float).copy()
+            else:
+                self.tj_last = None
+            last = self.tj_last if self.tj_last is not None else np.r_[self.q[:6], self._j7_now()]
+            if k >= 2:
+                prev = self.tj_buf[-2][0]
+            elif k == 1 and sent is not None:
+                prev = sent
+            else:
+                prev = last
+            self.tj_end = bool(end)
+            d = self._tj_short()
+            d.update(kept=k, q_last=[float(v) for v in last], q_prev=[float(v) for v in prev])
+            return "OK", d
+
     def traj_end(self, timeout=0.5):
         self.t_rx = time.time()                              # v0.21: mốc khung cuối từ PC (watchdog)
         with self.tj_lock:

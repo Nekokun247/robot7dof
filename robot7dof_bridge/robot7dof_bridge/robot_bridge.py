@@ -286,6 +286,8 @@ class RobotBridge:
         self._prev = None
         self._runner: Optional[StreamRunner] = None
         self._online: Optional[OnlineRunner] = None     # giai đoạn 3: phiên điểm đặt trực tuyến (servo_push)
+        self._adopt: Optional[dict] = None              # v0.22: phiên TRAJ được chuyển giao, chờ điểm trực tuyến đầu
+        self.traj_mode = 3                              # chế độ phát của quỹ đạo nạp trước (bridge.yaml traj_mode)
         self._done = threading.Event()
         self._result = (False, "")
         self.last_traj: Optional[TimedTrajectory] = None
@@ -359,6 +361,12 @@ class RobotBridge:
             err = r.status().get("err", "")
             if err:                                          # phiên trước hỏng: báo một lần cho bộ điều khiển dừng
                 return False, err
+        adopt, self._adopt = self._adopt, None
+        if adopt is not None and time.time() - adopt["t"] < 1.0 and (r is None or not r.is_alive()):
+            lim = JointLimits.default()                      # tiếp quản phiên của quỹ đạo nạp trước (không dừng)
+            r = self._online = OnlineRunner(self.link, lim.vmax, lim.amax, adopt["dt_ms"], prefill, idle_s,
+                                            mode=adopt.get("mode"), acc_factor=f1_acc_factor, adopt=adopt)
+            r.start()
         if r is None or not r.is_alive():
             lim = JointLimits.default()
             # F1 (chế độ 3): tốc độ trần của driver cho mọi lệnh FC trong phiên. Trần quá cao so với tốc độ thật
@@ -369,10 +377,31 @@ class RobotBridge:
             r.start()
         return r.push(q_deg), ""
 
+    def handoff(self, keep_s: float = 0.2, seamless: bool = True):
+        """Chế độ lai (v0.22): quỹ đạo nạp trước đang chạy -> cắt bộ đệm MCU còn keep_s giây (TRAJ_TRIM).
+        seamless=True: phiên vẫn mở, điểm trực tuyến đầu tiên (servo_push) gửi nối tiếp - robot không dừng.
+        seamless=False: robot dừng êm dọc đường sau keep_s, rồi phiên trực tuyến mở phiên mới.
+        Trả về (ok, lý do, dict TRAJ_TRIM + dt_ms, mode, end)."""
+        r = self._runner
+        if r is None or not r.is_alive() or not hasattr(r, "handoff"):
+            return False, "không có quỹ đạo nạp trước đang chạy", None
+        keep = int(round(keep_s / r.dt))
+        info = r.handoff(keep, end=not seamless)
+        if info is None:
+            return False, "MCU không thực hiện TRAJ_TRIM (firmware < v0.22?)", None
+        if seamless:
+            self._adopt = dict(info, t=time.time())
+        r.join(4.0)
+        return True, "", info
+
     def servo_vlim(self, pct: int):
         r = self._online
         if r is not None and r.is_alive():
             r.set_vlim(pct)
+
+    def adopt_pending(self):
+        a = self._adopt
+        return a if a is not None and time.time() - a["t"] < 1.0 else None
 
     def servo_status(self) -> dict:
         r = self._online
@@ -465,7 +494,9 @@ class RobotBridge:
             self._result = (ok, msg)
             self._done.set()
 
-        self._runner = StreamRunner(self.link, tt, self.dt, on_progress=on_progress, on_done=done)
+        self._adopt = None
+        self._runner = StreamRunner(self.link, tt, self.dt, on_progress=on_progress, on_done=done,
+                                    mode=self.traj_mode)
         self._runner.start()
         if not wait:
             return None

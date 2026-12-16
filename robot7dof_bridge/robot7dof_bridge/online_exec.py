@@ -37,6 +37,8 @@ CLEAR_WAIT_S = 6.0         # kẹt vì vật cản động: giữ an toàn tại
 # underruns tăng) thì tăng lên (ROBOT7DOF_ONLINE_LEAD=8), đổi lại trễ phản ứng tăng thêm 10 ms mỗi điểm.
 ENGAGE_M = 0.15            # chế độ lai: vật cản động sẽ cách robot < 15 cm trong 0.6 s tới -> chuyển sang trực tuyến
 ENGAGE_HUMAN_M = 0.40      # vật đi vào từ mép ảnh (có thể là người)
+T_TTC = float(os.environ.get("ROBOT7DOF_HYBRID_TTC", "1.0"))   # còn < T_TTC giây tới ngưỡng -> chuyển sang trực tuyến
+KEEPALIVE_S = 0.1          # lâu hơn mức này không có /robot/servo_state mới -> vẫn tính và gửi 1 điểm
 LEAD_TARGET = int(os.environ.get("ROBOT7DOF_ONLINE_LEAD", "8"))
 
 
@@ -54,6 +56,7 @@ class OnlineExec:
         self._st_lock = threading.Lock()
         self._state = None
         self.runs = []                    # thống kê mỗi lần chạy (cho thực nghiệm)
+        self.qd_scale_fb = self.p.cbf.qd_scale
         self.auto = True                  # chế độ lai (mặc định): chỉ trực tuyến khi có vật cản động ở gần
         self.n_handoff = 0
         self._T = None
@@ -89,9 +92,15 @@ class OnlineExec:
             self.log(f"  (không đọc được tham số bridge: {e}; dùng 10 ms, F1 100 %)")
             dt_ms, f1, mode = 10, 100.0, 3
         self.p.dt = dt_ms / 1000.0
+        self.qd_scale_fb = self.p.cbf.qd_scale             # phiên tiếp quản ở chế độ FB: không có trần F1
         self.p.cbf.qd_scale = min(self.p.cbf.qd_scale, f1 / 100.0 / 1.3)
         self.log(f"  (trực tuyến: chu kỳ {dt_ms} ms, chế độ phát {mode}, F1 {f1:.0f} % vmax -> vận tốc khớp ≤ "
                  f"{100 * self.p.cbf.qd_scale:.0f} % vmax)")
+
+    def has_moving(self):
+        """Có vật cản động (luồng vật cản còn mới) không."""
+        obs, _ = self.store.snapshot()
+        return bool(obs) and not self.store.stale(self.now())
 
     # ---------------- chế độ lai: có cần chuyển sang trực tuyến không
     def threat(self, poses):
@@ -105,14 +114,25 @@ class OnlineExec:
             mir = self.node.mirror
             self._T = self.node.T_base(mir.geom.robot.root)
         Rb, tb = self._T[:3, :3], self._T[:3, 3]
-        for h, q in poses:
-            C, r, _ = robot_spheres(kin.fk_frames(q))
-            for ob in obs:
-                lim = ENGAGE_HUMAN_M if ob.motion in ("entering", "human") else ENGAGE_M
+        # Kích hoạt theo THỜI GIAN TỚI VA CHẠM: d_h = khoảng cách dự đoán sau h giây; vận tốc khép lại ước lượng
+        # (d_0 − d_h)/h. Chuyển sang trực tuyến khi d_h < ngưỡng, hoặc khi với vận tốc khép lại đó robot chỉ còn
+        # < T_TTC giây trước khi chạm ngưỡng -> vật lao nhanh được phát hiện sớm hơn vật đi chậm (đủ thời gian lùi).
+        for ob in obs:
+            lim = ENGAGE_HUMAN_M if ob.motion in ("entering", "human") else ENGAGE_M
+            d0 = None
+            for h, q in poses:
+                C, r, _ = robot_spheres(kin.fk_frames(q))
                 c = Rb @ ob.center_at(t + h) + tb
                 d, _ = box_distance(C, c, ob.size / 2.0, Rb @ ob.R())
-                if float(np.min(d - r)) < lim:
+                dh = float(np.min(d - r))
+                if dh < lim:
                     return True
+                if d0 is None:
+                    d0 = dh
+                elif h > 0:
+                    closing = (d0 - dh) / h
+                    if closing > 1e-3 and (d0 - lim) / closing < T_TTC:
+                        return True
         return False
 
     # ---------------- ROS
@@ -160,13 +180,19 @@ class OnlineExec:
         self.pub.publish(m)
 
     # ---------------- chạy một đường
-    def run(self, qs, exclude=(), what="", d_plan=None, timeout=None):
+    def run(self, qs, exclude=(), what="", d_plan=None, timeout=None, start=None):
+        """start (chế độ lai, firmware ≥ v0.22): tiếp quản quỹ đạo nạp trước KHÔNG dừng — dict q (rad, điểm cuối MCU còn
+        giữ), qd (rad/s), dt (s, chu kỳ của phiên đang chạy), kept (số điểm MCU còn giữ)."""
         node = self.node
         mir = node.mirror
         mir.refresh()
         T = node.T_base(mir.geom.robot.root)
         Rb, tb = T[:3, :3], T[:3, 3]
         p = copy.deepcopy(self.p)
+        if start is not None:
+            p.dt = float(start["dt"])
+            if start.get("mode", 3) != 3:
+                p.cbf.qd_scale = self.qd_scale_fb
         # vật cản tĩnh: như tầng giám sát bán tĩnh, đường được phép sát hơn d_s nếu lúc lập đã sát như vậy
         if d_plan is not None and d_plan < p.cbf.d_safe:
             p.cbf.d0 = max(0.0, d_plan - 0.001 - p.cbf.e_track)
@@ -192,9 +218,11 @@ class OnlineExec:
                                        exclude=excl)
 
         sys.setswitchinterval(0.001)          # luồng lập trước (Python) không giữ GIL lâu làm trễ nhịp 10 ms
-        q0 = node.arm_q()
+        q0 = node.arm_q() if start is None else np.asarray(start["q"], float)
+        qd0 = None if start is None else np.asarray(start["qd"], float)
+        lead0 = 0 if start is None else int(start.get("kept", 0))
         path = [q0] + [np.asarray(x, float) for x in qs]
-        tr = OnlineTracker(path, p, static_fn, dyn_fn, secondary=node.far_secondary, q0=q0)
+        tr = OnlineTracker(path, p, static_fn, dyn_fn, secondary=node.far_secondary, q0=q0, qd0=qd0)
         dt = p.dt
         seq0 = int(time.time() * 1000) % 1_000_000_000
         sent = {}
@@ -259,10 +287,10 @@ class OnlineExec:
                     after = 0
                 lead_est = st.get("lead", 0) + after - (time.perf_counter() - rep_t) / dt
             else:
-                lead_est = seq - seq0 - (time.perf_counter() - t_loop0) / dt
+                lead_est = lead0 + seq - seq0 - (time.perf_counter() - t_loop0) / dt
             n_make = int(min(MAX_BURST, max(0, math.ceil(LEAD_TARGET - lead_est))))
-            if seq == seq0:
-                n_make = max(n_make, 1)
+            if seq == seq0 or time.perf_counter() - t_state > KEEPALIVE_S:
+                n_make = max(n_make, 1)                        # điểm đầu / lâu không có trạng thái: vẫn gửi 1 điểm
             stop = False
             for _ in range(n_make):
                 # vật cản dự đoán tới lúc MCU thật sự phát điểm này (sau ~lead điểm), không phải lúc tính

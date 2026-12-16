@@ -144,9 +144,40 @@ class StreamRunner(threading.Thread):
         self.max_late_ms = 0.0                 # giữ cho tương thích (giờ giấc do MCU lo)
         self.underruns = 0
         self.resends = 0
+        self._ho_req = None                   # v0.22: yêu cầu chuyển giao (keep, end) từ luồng khác
+        self._ho_evt = threading.Event()
+        self.handoff_info = None
 
     def stop(self):
         self._stop_evt.set()
+
+    def handoff(self, keep: int, end: bool, timeout: float = 1.0):
+        """v0.22 TRAJ_TRIM: cắt bộ đệm MCU còn keep điểm. end=False: phiên vẫn mở để điều khiển trực tuyến gửi tiếp
+        (robot KHÔNG dừng); end=True: robot dừng êm dọc đường sau keep điểm. Runner kết thúc với ok=False
+        ("chuyển giao"), KHÔNG gửi lệnh dừng. Trả về dict của TRAJ_TRIM hoặc None (firmware cũ / không trả lời)."""
+        self._ho_evt.clear()
+        self._ho_req = (int(max(0, keep)), bool(end))
+        if not self._ho_evt.wait(timeout):
+            return None
+        return self.handoff_info
+
+    def _do_handoff(self):
+        keep, end = self._ho_req
+        self._ho_req = None
+        info = None
+        L = self.link
+        if hasattr(L, "traj_trim"):
+            for _ in range(3):
+                try:
+                    st, d = L.traj_trim(keep, end, timeout=COMM_TIMEOUT_S)
+                except TimeoutError:
+                    continue
+                if st == "OK" and d is not None:
+                    info = dict(d, dt_ms=self.dt_ms, mode=self.mode, end=end)
+                break
+        self.handoff_info = info
+        self._ho_evt.set()
+        return info
 
     def _finish(self, ok: bool, msg: str):
         if self.on_done:
@@ -214,6 +245,18 @@ class StreamRunner(threading.Thread):
                 if self._stop_evt.is_set():
                     L.stop()
                     return self._finish(False, f"Đã dừng tại t = {played * self.dt:.2f} s")
+                if self._ho_req is not None:
+                    info = self._do_handoff()
+                    if info is not None:
+                        if info["end"]:                            # dừng êm: chờ MCU phát nốt điểm giữ lại
+                            t_end = time.perf_counter() + 3.0
+                            while time.perf_counter() < t_end:
+                                r = call(L.traj_status)
+                                if r and r[1] and r[1]["state"] in (0, 4, 5):
+                                    break
+                                time.sleep(self.dt)
+                        return self._finish(False, f"chuyển giao cho điều khiển trực tuyến tại t = "
+                                                   f"{info['played'] * self.dt:.2f} s (giữ {info['kept']} điểm)")
 
                 if idx < n and idx - played < ahead:
                     k = min(per, n - idx)
@@ -306,9 +349,13 @@ class OnlineRunner(threading.Thread):
 
     def __init__(self, link, vmax_dps, amax_dps2, dt_ms: int = SERVO_DT_MS, prefill: int = SERVO_PREFILL,
                  idle_s: float = SERVO_IDLE_S, mode: Optional[int] = MODE_DEFAULT,
-                 on_done: Optional[Callable[[bool, str], None]] = None, acc_factor: Optional[float] = None):
+                 on_done: Optional[Callable[[bool, str], None]] = None, acc_factor: Optional[float] = None,
+                 adopt: Optional[dict] = None):
         super().__init__(daemon=True)
         self.link = link
+        self.adopt = adopt                   # v0.22: tiếp quản phiên TRAJ của quỹ đạo nạp trước (sau TRAJ_TRIM)
+        if adopt is not None:
+            dt_ms, mode = adopt["dt_ms"], adopt.get("mode", mode)
         self.dt_ms = max(10, min(100, int(dt_ms)))
         self.dt = self.dt_ms / 1000.0
         self.prefill, self.idle_s, self.mode = int(prefill), float(idle_s), mode
@@ -353,7 +400,15 @@ class OnlineRunner(threading.Thread):
             with self._cv:
                 self._st.update(state=sh.get("state", 0), next_index=sh.get("next_index", 0),
                                 played=sh.get("played", 0))
-                self._st["lead"] = max(0, self._st["next_index"] - self._st["played"])
+                # lead = số điểm còn chờ trong MCU. Dùng "fill" của MCU khi có: sau khi MCU tự dừng (watchdog) hay cắt bộ
+                # đệm, next_index − played không còn đúng (điểm bị bỏ không tính là đã phát) -> bộ điều khiển tưởng bộ
+                # đệm đầy mãi và ngừng gửi điểm. Phiên đã kết thúc (DONE/ABORTED): 0.
+                if self._st["state"] not in (1, 2, 3):
+                    self._st["lead"] = 0
+                elif "fill" in sh:
+                    self._st["lead"] = int(sh["fill"])
+                else:
+                    self._st["lead"] = max(0, self._st["next_index"] - self._st["played"])
                 if "underruns" in sh:
                     self._st["underruns"] = sh["underruns"]
 
@@ -367,16 +422,22 @@ class OnlineRunner(threading.Thread):
 
     def run(self):
         L = self.link
-        try:
-            if self.mode == 3:                                  # F1: tốc độ / gia tốc tối đa của driver cho mọi điểm
-                st = L.stream_setup(list(self.vmax[:6]), list(self.amax[:6] * self.acc_factor))[0]
+        idx = 0
+        info = None
+        if self.adopt is not None:                              # phiên đang chạy: không STREAM_SETUP / TRAJ_BEGIN
+            idx = int(self.adopt["next_index"])
+            self._upd(self.adopt)
+        else:
+            try:
+                if self.mode == 3:                              # F1: tốc độ / gia tốc tối đa của driver cho mọi điểm
+                    st = L.stream_setup(list(self.vmax[:6]), list(self.amax[:6] * self.acc_factor))[0]
+                    if st != "OK":
+                        return self._finish(False, f"STREAM_SETUP bị từ chối: {st}")
+                st, info = L.traj_begin(self.dt_ms, self.prefill, 0, self.mode, 0, FB_PCT_DEFAULT)
                 if st != "OK":
-                    return self._finish(False, f"STREAM_SETUP bị từ chối: {st}")
-            st, info = L.traj_begin(self.dt_ms, self.prefill, 0, self.mode, 0, FB_PCT_DEFAULT)
-            if st != "OK":
-                return self._finish(False, f"TRAJ_BEGIN bị từ chối: {st}")
-        except Exception as e:                                  # noqa: BLE001
-            return self._finish(False, f"TRAJ_BEGIN lỗi: {e}")
+                    return self._finish(False, f"TRAJ_BEGIN bị từ chối: {st}")
+            except Exception as e:                              # noqa: BLE001
+                return self._finish(False, f"TRAJ_BEGIN lỗi: {e}")
         with self._cv:
             self._st["begun"] = True
         if hasattr(L, "safety_cfg"):                            # v0.21: watchdog liên lạc + cờ trực tuyến
@@ -386,7 +447,6 @@ class OnlineRunner(threading.Thread):
             except Exception:                                   # noqa: BLE001 - firmware cũ: bỏ qua
                 self.safety_fw = False
         per = (info or {}).get("per_frame", 3) or 3
-        idx = 0
         last_poll = 0.0
         try:
             while not self._stop_evt.is_set():

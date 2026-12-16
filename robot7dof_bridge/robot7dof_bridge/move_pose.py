@@ -33,6 +33,7 @@ import contextlib
 import copy
 import math
 import os
+import json
 import sys
 import threading
 import time
@@ -147,6 +148,10 @@ def make_executor():
     return SingleThreadedExecutor()
 
 
+# công cụ thử: ép chuyển giao một lần sau X giây của đoạn đầu tiên đủ dài (kiểm tra TRAJ_TRIM không cần vật cản)
+FORCE_HANDOFF_S = float(os.environ.get("ROBOT7DOF_FORCE_HANDOFF_S", "0") or 0)
+
+
 def remaining_path(qs, ts, q_now, t_elapsed, back=5):
     """Phần đường CÒN LẠI khi đang chạy: điểm gần q_now nhất (chuẩn ∞), nhưng không lùi quá `back` điểm so với điểm
     lẽ ra đã tới theo thời gian (đường có thể đi qua gần một điểm cũ hai lần). Trả về (k, các bộ góc từ q_now)."""
@@ -226,6 +231,7 @@ class MovePose(Node):
         self.cart = self.create_client(GetCartesianPath, "compute_cartesian_path")
         self.plan_cli = self.create_client(GetMotionPlan, "plan_kinematic_path")
         self.ps_cli = self.create_client(GetPlanningScene, "get_planning_scene")
+        self.handoff_cli = self.create_client(Trigger, "/robot/handoff")   # chế độ lai (firmware ≥ v0.22)
         self.stop_cli = self.create_client(Trigger, "/robot/stop")   # dừng ngay qua bridge (huỷ goal của MoveIt
                                                                       # ExecuteTrajectory không dừng được robot)
         self.monitor_events = []        # các lần giám sát phát hiện vật cản mới chắn đường và dừng robot
@@ -775,9 +781,10 @@ class MovePose(Node):
                 if monitor.get("dyn_watch"):
                     t_el = time.time() - t0
                     ahead = [(h, np.array([np.interp(t_el + h, ts_m, qs_m[:, j]) for j in range(7)]))
-                             for h in (0.0, 0.3, 0.6)]
+                             for h in (0.0, 0.3, 0.6, 1.0)]
                     ahead[0] = (0.0, self.arm_q())
-                    if self.online.threat(ahead):
+                    if self.online.threat(ahead) or (FORCE_HANDOFF_S and self.online.n_handoff == 0
+                                                     and t_el > FORCE_HANDOFF_S):
                         return self._handoff_online(gh, fut, monitor, qs_m, ts_m, t0)
                 got = self.scene_evt.wait(timeout=MONITOR_FAST_S if (in_window or monitor.get("dyn_watch")) else 0.1)
                 if got:
@@ -812,6 +819,10 @@ class MovePose(Node):
                           f"kiểm mất {1000 * (time.time() - t_det):.0f} ms")
                 if not bad:
                     continue
+                if monitor.get("dyn_watch") and self.online.has_moving():
+                    # chế độ lai: cảnh đổi vì vật cản ĐỘNG (camera đưa nó vào Planning Scene) -> né trực tuyến thay vì
+                    # dừng rồi lập lại (đường lập trên ảnh chụp của vật đang chạy sẽ sai ngay sau đó)
+                    return self._handoff_online(gh, fut, monitor, qs_m, ts_m, t0)
                 if self.stop_cli.wait_for_service(timeout_sec=0.5):
                     self.wait(self.stop_cli.call_async(Trigger.Request()), timeout=2.0)
                 t_stop = time.time()
@@ -842,23 +853,47 @@ class MovePose(Node):
         return code
 
     def _handoff_online(self, gh, fut, monitor, qs_m, ts_m, t0):
-        """Chế độ lai: vật cản động tới gần khi đang chạy quỹ đạo nạp trước -> dừng robot (như tầng giám sát bán tĩnh),
-        rồi chạy nốt phần đường còn lại bằng CBF-QP trực tuyến từ chỗ đang đứng."""
+        """Chế độ lai: vật cản động tới gần khi đang chạy quỹ đạo nạp trước -> chuyển sang CBF-QP trực tuyến.
+        Firmware ≥ v0.22 (/robot/handoff, TRAJ_TRIM): MCU chỉ giữ ~0.2 s quỹ đạo phía trước, CBF-QP nối tiếp từ điểm
+        cuối đó với vận tốc đang có — robot KHÔNG dừng (chế độ phát FB), hoặc dừng êm dọc đường (chế độ 3 F1/FC).
+        Firmware cũ: dừng ngay bằng /robot/stop như tầng giám sát bán tĩnh."""
         t_det = time.time()
-        if self.stop_cli.wait_for_service(timeout_sec=0.5):
+        start, how = None, "dừng"
+        if self.handoff_cli.wait_for_service(timeout_sec=0.2):
+            try:
+                r = self.wait(self.handoff_cli.call_async(Trigger.Request()), timeout=3.0)
+            except (RuntimeError, TimeoutError):
+                r = None
+            if r is not None and r.success:
+                info = json.loads(r.message)
+                if info["seamless"]:
+                    dts = info["dt_ms"] / 1000.0
+                    ql, qp = np.radians(info["q_last"]), np.radians(info["q_prev"])
+                    start = dict(q=ql, qd=(ql - qp) / dts, dt=dts, kept=info["kept"], mode=1)
+                    how = f"nối tiếp (MCU giữ {info['kept']} điểm)"
+                else:
+                    how = f"dừng êm dọc đường sau {info['kept']} điểm"
+            elif r is not None:
+                self.get_logger().warn(f"/robot/handoff: {r.message} -> dừng ngay")
+        if how == "dừng" and self.stop_cli.wait_for_service(timeout_sec=0.5):
             self.wait(self.stop_cli.call_async(Trigger.Request()), timeout=2.0)
-        gh.cancel_goal_async()
+            gh.cancel_goal_async()
         try:
             self.wait(fut, timeout=10.0)
         except (RuntimeError, TimeoutError):
             pass
-        self.wait_reached(None, timeout=3.0, quiet=0.1)
-        k, rem = remaining_path(qs_m, ts_m, self.arm_q(), t_det - t0)
+        if start is None:
+            self.wait_reached(None, timeout=3.0, quiet=0.1)
+            q_from, t_from = self.arm_q(), time.time() - t0
+        else:
+            q_from, t_from = start["q"], t_det - t0 + start["kept"] * start["dt"]
+        k, rem = remaining_path(qs_m, ts_m, q_from, t_from)
         self.online.n_handoff += 1
         print(f"  >> vật cản động tới gần ở giây {t_det - t0:.1f} của đoạn ({100 * k / max(len(qs_m) - 1, 1):.0f} % đường): "
-              f"dừng sau {1000 * (time.time() - t_det):.0f} ms, chạy nốt bằng CBF-QP trực tuyến")
+              f"{how} sau {1000 * (time.time() - t_det):.0f} ms, chạy nốt bằng CBF-QP trực tuyến")
         rest = rem[1:] if len(rem) > 1 else rem
-        return self.online.run(rest, monitor.get("exclude", ()), monitor.get("what", ""), monitor.get("d_plan"))
+        return self.online.run(rest, monitor.get("exclude", ()), monitor.get("what", ""), monitor.get("d_plan"),
+                               start=start)
 
     def wait_reached(self, q_goal, tol=REACH_TOL, timeout=REACH_TIMEOUT_S, quiet=None, still_deg=0.1):
         """Chờ /joint_states báo robot đã ở q_goal (sai lệch <= tol từng khớp) VÀ đứng yên `quiet` giây

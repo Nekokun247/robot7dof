@@ -206,6 +206,21 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         reply(cmd, seq, (uint8_t)st, o, sizeof o);
         return;
     }
+    case PC_CMD_TRAJ_TRIM: {            /* v0.22: [u16 keep, u8 flags] */
+        if (len != 3) { st = RB_ERR_LEN; break; }
+        TrajTrim tt;
+        memset(&tt, 0, sizeof tt);
+        st = Traj_Trim(rd16(p), p[2], &tt);
+        uint8_t o[1 + 4 + 4 + 2 + 8 * NUM_JOINTS], *q = o;
+        *q++ = tt.state;
+        q = wr32(q, tt.next_index);
+        q = wr32(q, tt.played);
+        *q++ = (uint8_t)tt.kept; *q++ = (uint8_t)(tt.kept >> 8);
+        for (uint8_t j = 0; j < NUM_JOINTS; j++) q = wr32(q, (uint32_t)tt.q_last[j]);
+        for (uint8_t j = 0; j < NUM_JOINTS; j++) q = wr32(q, (uint32_t)tt.q_prev[j]);
+        reply(cmd, seq, (uint8_t)st, o, (uint8_t)(q - o));
+        return;
+    }
     case PC_CMD_TRAJ_END: {
         uint8_t o[10];
         st = Traj_End();

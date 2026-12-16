@@ -77,6 +77,17 @@ typedef struct {
 
 RbStatus Traj_SetSafety(uint16_t wd_ms, uint8_t vlim_pct, uint8_t flags);
 void     Traj_GetSafety(TrajSafety *s);
-bool     Traj_OnlinePoll(void);           /* phiên trực tuyến đang chạy: PollTask đọc vị trí dày hơn */
+bool     Traj_OnlinePoll(void);
+
+/* v0.22: cắt bộ đệm (TRAJ_TRIM) - chuyển từ quỹ đạo nạp trước sang điều khiển trực tuyến mà không dừng robot */
+#define TRAJ_TRIM_END   0x01
+typedef struct {
+    uint8_t  state;
+    uint32_t next_index, played;
+    uint16_t kept;
+    int32_t  q_last[NUM_JOINTS];             /* điểm cuối còn trong bộ đệm (hoặc điểm vừa phát nếu giữ 0 điểm) */
+    int32_t  q_prev[NUM_JOINTS];             /* điểm ngay trước nó (PC suy ra vận tốc = (last - prev) / dt) */
+} TrajTrim;
+RbStatus Traj_Trim(uint16_t keep, uint8_t flags, TrajTrim *o);           /* phiên trực tuyến đang chạy: PollTask đọc vị trí dày hơn */
 
 #endif /* TRAJ_H */
