@@ -100,6 +100,7 @@ class RobotBridgeNode(Node):
         dp("online_dt_ms", 10)
         dp("online_prefill", 2)
         dp("online_idle_s", 0.25)
+        dp("online_mode", 3)              # chế độ phát của firmware cho phiên trực tuyến: 3 = F1/FC, 1 = FB nhìn trước
         dp("online_f1_acc_factor", 3.0)   # gia tốc F1 = hệ số × gia tốc bảng khớp (chỉ phiên trực tuyến)
         dp("online_f1_vel_pct", 100.0)    # % vmax: tốc độ trần F1 của driver trong phiên trực tuyến (xem bridge.yaml)
         dp("ssm_enable", True)
@@ -173,6 +174,7 @@ class RobotBridgeNode(Node):
         self.on_idle = float(p("online_idle_s"))
         self.on_f1 = float(p("online_f1_vel_pct"))
         self.on_f1_acc = float(p("online_f1_acc_factor"))
+        self.on_mode = int(p("online_mode"))
         cfg = SSMConfig(T_r=float(p("ssm_T_r")), a_stop=float(p("ssm_a_stop")), t_s0=float(p("ssm_t_s0")),
                         Z_d=float(p("ssm_Z_d")), Z_r=float(p("ssm_Z_r")), v_reduced=float(p("ssm_v_reduced")),
                         resume_s=float(p("ssm_resume_s")), entering_is_human=bool(p("ssm_entering_is_human")))
@@ -288,7 +290,7 @@ class RobotBridgeNode(Node):
                     self._servo_err_t = time.time()
                     self.get_logger().error(f"tầng giám sát lỗi ({e}): giữ yên robot")
             ok, why = self.br.servo_push(np.degrees(q_out), self.on_dt_ms, self.on_prefill, self.on_idle,
-                                           self.on_f1, self.on_f1_acc)
+                                           self.on_f1, self.on_f1_acc, self.on_mode)
             # SLS trên MCU (firmware ≥ v0.21) khi có NGƯỜI trong tầm (hồ sơ người, ISO 13855): lớp chặn tốc độ thứ ba,
             # độc lập với PC. Vật cản thường thì không: robot cần tốc độ để lùi tránh.
             va, mode = info.get("v_allow"), info.get("mode")

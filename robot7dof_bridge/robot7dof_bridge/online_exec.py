@@ -68,20 +68,23 @@ class OnlineExec:
             if not cli.wait_for_service(timeout_sec=2.0):
                 raise RuntimeError("không thấy /robot_bridge")
             rq = GetParameters.Request()
-            rq.names = ["online_dt_ms", "online_f1_vel_pct"]
+            rq.names = ["online_dt_ms", "online_f1_vel_pct", "online_mode"]
             r = self.node.wait(cli.call_async(rq), timeout=3.0)
             def num(v, default):                                  # tham số có thể là số nguyên hoặc số thực
                 x = v.double_value if v.type == 3 else (v.integer_value if v.type == 2 else 0)
                 return x or default
             dt_ms = int(round(num(r.values[0], 10)))
             f1 = float(num(r.values[1], 100.0))
+            mode = int(round(num(r.values[2], 3))) if len(r.values) > 2 else 3
+            if mode != 3:
+                f1 = 130.0                                      # FB: tốc độ tính theo từng điểm, không có trần F1
             self.node.destroy_client(cli)
         except Exception as e:                                   # noqa: BLE001
             self.log(f"  (không đọc được tham số bridge: {e}; dùng 10 ms, F1 100 %)")
-            dt_ms, f1 = 10, 100.0
+            dt_ms, f1, mode = 10, 100.0, 3
         self.p.dt = dt_ms / 1000.0
         self.p.cbf.qd_scale = min(self.p.cbf.qd_scale, f1 / 100.0 / 1.3)
-        self.log(f"  (trực tuyến: chu kỳ {dt_ms} ms, F1 {f1:.0f} % vmax -> vận tốc khớp ≤ "
+        self.log(f"  (trực tuyến: chu kỳ {dt_ms} ms, chế độ phát {mode}, F1 {f1:.0f} % vmax -> vận tốc khớp ≤ "
                  f"{100 * self.p.cbf.qd_scale:.0f} % vmax)")
 
     # ---------------- ROS

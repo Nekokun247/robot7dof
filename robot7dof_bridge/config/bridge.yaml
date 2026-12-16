@@ -56,6 +56,10 @@ robot_bridge:
     # Gia tốc F1 (× gia tốc bảng khớp) trong phiên trực tuyến. Thấp hơn -> driver không kịp hãm hẳn giữa hai lệnh FC
     # 10 ms, chuyển động liền hơn; quá thấp -> robot tụt sau lệnh. Thử 1.5 nếu vẫn tăng/hãm từng nhịp.
     online_f1_acc_factor: 3.0
+    # Chế độ phát của firmware cho phiên trực tuyến. 3 = F1/FC (trần tốc độ F1 cố định cả phiên: driver tới điểm sớm
+    # rồi hãm khi tốc độ thật thấp hơn trần nhiều, nhất là lúc tăng/giảm tốc ở hai đầu đoạn). 1 = FB nhìn trước: tốc độ
+    # driver tính lại cho TỪNG điểm (= quãng tới điểm kế / dt) + bù theo vị trí đọc về, không cần trần F1.
+    online_mode: 3
     # SSM theo ISO 10218-2:2025 (đã gộp ISO/TS 15066): S_p = v_h(T_r + T_s) + v_r T_r + S_s + C + Z_d + Z_r.
     # Camera / PC / firmware KHÔNG phải thiết bị an toàn được chứng nhận: đây là kiểm chứng thuật toán, không thay
     # nút dừng khẩn cứng và đánh giá rủi ro theo ISO 12100 khi có người làm việc cạnh robot.
