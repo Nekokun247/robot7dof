@@ -26,7 +26,8 @@ CMD = dict(PING=0x01, GET_STATE=0x02, SET_TELEMETRY=0x03, ENABLE=0x10, MOVE_JOIN
            STREAM_POINT=0x17, SERVO_MOVE=0x18, SERVO_TORQUE=0x19, ZDT_RAW=0x20,
            SERVO_RAW=0x21, SET_FORWARD=0x22, HOME_SEQ=0x23, MOVE_SYNC=0x24, BOOTLOADER=0x30,
            GET_DIAG=0x31, GET_TASKS=0x32,
-           TRAJ_BEGIN=0x34, TRAJ_POINTS=0x35, TRAJ_END=0x36, TRAJ_STATUS=0x37)
+           TRAJ_BEGIN=0x34, TRAJ_POINTS=0x35, TRAJ_END=0x36, TRAJ_STATUS=0x37,
+           SAFETY_CFG=0x28)
 # trả lời = CMD | 0x80 phải nằm trong 0x80..0xBF, nếu không sẽ bị hiểu nhầm là sự kiện (0xC0..)
 assert all(v < 0x40 for v in CMD.values()), "mã lệnh PC phải < 0x40"
 TRAJ_STATE = ["IDLE", "FILL", "RUN", "STARVED", "DONE", "ABORTED"]
@@ -244,6 +245,16 @@ class RobotLink:
             struct.pack(TRAJ_PT_FMT, *[round(d * 100) for d in q], int(g or 0)) for q, g in points)
         st, p = self.request("TRAJ_POINTS", pay, timeout=timeout)
         return st, (parse_traj_short(p) if len(p) >= 10 else None)
+
+    def safety_cfg(self, wd_ms=None, vlim_pct=100, flags=0, timeout=0.5):
+        """v0.21: an toàn cho phiên trực tuyến (watchdog liên lạc wd_ms, giới hạn tốc độ vlim_pct, cờ ONLINE = 1).
+        wd_ms None: chỉ đọc. Trả về (trạng thái, dict) — firmware cũ trả ERR_UNKNOWN."""
+        pay = b"" if wd_ms is None else struct.pack("<HBB", int(wd_ms), int(vlim_pct), int(flags))
+        st, p = self.request("SAFETY_CFG", pay, timeout=timeout)
+        if len(p) >= 13:
+            wd, vl, fl, halts, reason, sls = struct.unpack_from("<HBBIBI", p, 0)
+            return st, dict(wd_ms=wd, vlim_pct=vl, flags=fl, halts=halts, reason=reason, sls_ticks=sls)
+        return st, None
 
     def traj_end(self, timeout=0.5):
         st, p = self.request("TRAJ_END", timeout=timeout)

@@ -31,7 +31,7 @@ import numpy as np
 
 import trajectory as trj
 from pc_tool import EVT_TELEMETRY, parse_telemetry
-from traj_runner import StreamRunner
+from traj_runner import OnlineRunner, StreamRunner
 from trajectory import JointLimits
 
 NJ = 7
@@ -285,6 +285,7 @@ class RobotBridge:
         self._state = JointState()
         self._prev = None
         self._runner: Optional[StreamRunner] = None
+        self._online: Optional[OnlineRunner] = None     # giai đoạn 3: phiên điểm đặt trực tuyến (servo_push)
         self._done = threading.Event()
         self._result = (False, "")
         self.last_traj: Optional[TimedTrajectory] = None
@@ -335,7 +336,40 @@ class RobotBridge:
 
     # ------------------------------------------------------------ thực thi quỹ đạo
     def busy(self) -> bool:
-        return self._runner is not None and self._runner.is_alive()
+        return (self._runner is not None and self._runner.is_alive()) or self.online_active()
+
+    # ------------------------------------------------------------ giai đoạn 3: điểm đặt trực tuyến
+    def online_active(self) -> bool:
+        r = self._online
+        return r is not None and r.is_alive()
+
+    def servo_push(self, q_deg, dt_ms: int = 10, prefill: int = 2, idle_s: float = 0.25):
+        """Đẩy MỘT điểm đặt (7 góc °) của bộ điều khiển trực tuyến. Tự mở phiên TRAJ mới khi chưa có / phiên cũ đã
+        kết thúc. Trả về (ok, lý do)."""
+        if self._runner is not None and self._runner.is_alive():
+            return False, "đang chạy quỹ đạo khác"
+        r = self._online
+        if r is not None and r.is_alive() and r.ending:      # phiên cũ đang kết thúc: chờ nó xong rồi mở phiên mới
+            r.join(1.0)
+        if r is not None and not r.is_alive() and not getattr(r, "reported", False):
+            r.reported = True
+            err = r.status().get("err", "")
+            if err:                                          # phiên trước hỏng: báo một lần cho bộ điều khiển dừng
+                return False, err
+        if r is None or not r.is_alive():
+            lim = JointLimits.default()
+            r = self._online = OnlineRunner(self.link, lim.vmax, lim.amax, dt_ms, prefill, idle_s)
+            r.start()
+        return r.push(q_deg), ""
+
+    def servo_vlim(self, pct: int):
+        r = self._online
+        if r is not None and r.is_alive():
+            r.set_vlim(pct)
+
+    def servo_status(self) -> dict:
+        r = self._online
+        return r.status() if r is not None else {"alive": False, "lead": 0, "state": 0}
 
     def execute(self, times: Sequence[float], positions_deg, velocities_dps=None,
                 accelerations_dps2=None, gripper_events: Sequence[tuple] = (),
@@ -441,6 +475,8 @@ class RobotBridge:
     def cancel(self):
         if self._runner is not None:
             self._runner.stop()
+        if self._online is not None:
+            self._online.stop()
         self.link.stop(0xFF)
 
     # ------------------------------------------------------------ lệnh khác

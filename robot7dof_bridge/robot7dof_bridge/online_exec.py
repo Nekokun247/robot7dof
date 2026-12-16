@@ -1,0 +1,234 @@
+"""Giai đoạn 3 — chạy một đường trong không gian khớp bằng CBF-QP TRỰC TUYẾN (100 Hz) thay cho gửi cả quỹ đạo.
+
+MovePose.execute() gọi OnlineExec.run() khi bật chế độ trực tuyến (pick_place --online). Mỗi chu kỳ:
+  1. vật cản tĩnh + tự va chạm: geom.SceneGeom (mesh lồi, Planning Scene), bỏ các khối cam_obs_<id> của chính vật
+     cản đang chuyển động (đã có bản động chính xác hơn, không bị nới theo vận tốc và trễ của Planning Scene);
+  2. vật cản động: /obstacles/json (camera thật hoặc dyn_obstacle_sim), dự đoán tới t + τ;
+  3. online_cbf.OnlineTracker.step -> một điểm đặt -> /robot/servo_cmd (seq trong header.frame_id);
+  4. /robot/servo_state của bridge: q_sent sau tầng giám sát SSM (đồng bộ lại khi bị ghi đè), lead = số điểm đang chờ
+     trong MCU -> canh nhịp vòng lặp (giữ ~4 điểm = 40 ms).
+Kẹt thật (blocked) -> trả MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE để pick_place lập lại đường từ chỗ đang đứng.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+import sys
+import threading
+import time
+
+import numpy as np
+from moveit_msgs.msg import MoveItErrorCodes
+from sensor_msgs.msg import JointState
+from std_msgs.msg import String
+
+from robot7dof_bridge import kin
+from robot7dof_bridge.dyn_obstacles import ObstacleStore, dyn_proximities, parse_obstacles_json
+from robot7dof_bridge.online_cbf import OnlineParams, OnlineTracker
+
+CLEAR_WAIT_S = 6.0         # kẹt vì vật cản động: giữ an toàn tại chỗ tối đa ngần này giây chờ nó rời đi
+# số điểm muốn có sẵn trong bộ đệm MCU (5 × 10 ms): chịu được Python / WSL khựng ~50 ms. Robot hay hụt điểm (TRAJ_STATUS
+# underruns tăng) thì tăng lên (ROBOT7DOF_ONLINE_LEAD=8), đổi lại trễ phản ứng tăng thêm 10 ms mỗi điểm.
+LEAD_TARGET = int(os.environ.get("ROBOT7DOF_ONLINE_LEAD", "5"))
+
+
+class OnlineExec:
+    def __init__(self, node, params: OnlineParams | None = None, obstacles_topic="/obstacles/json",
+                 cam_prefix="cam_obs_", log=print):
+        self.node = node
+        self.p = params or OnlineParams()
+        self.log = log
+        self.cam_prefix = cam_prefix
+        self.store = ObstacleStore(stale_s=0.5)
+        self.pub = node.create_publisher(JointState, "/robot/servo_cmd", 10)
+        node.create_subscription(String, "/robot/servo_state", self._on_state, 10)
+        node.create_subscription(String, obstacles_topic, self._on_obs, 10)
+        self._st_lock = threading.Lock()
+        self._state = None
+        self.runs = []                    # thống kê mỗi lần chạy (cho thực nghiệm)
+        self._refresh_stop = threading.Event()
+        threading.Thread(target=self._refresher, daemon=True).start()
+
+    # ---------------- ROS
+    def now(self):
+        return self.node.get_clock().now().nanoseconds * 1e-9
+
+    def _on_obs(self, msg):
+        try:
+            data = json.loads(msg.data)
+        except ValueError:
+            return
+        t = self.now()
+        self.store.update(parse_obstacles_json(data, t, only_moving=True), t)
+
+    def _on_state(self, msg):
+        try:
+            d = json.loads(msg.data)
+        except ValueError:
+            return
+        with self._st_lock:
+            self._state = d
+
+    def state(self):
+        with self._st_lock:
+            return self._state
+
+    def _refresher(self):
+        """Đọc lại Planning Scene (vật cản bán tĩnh mới) ngoài vòng điều khiển, tối đa 10 lần / s."""
+        while not self._refresh_stop.is_set():
+            try:
+                if self.node.geom_mode == "inproc" and self.node._mirror is not None:
+                    self.node._mirror.refresh()
+            except Exception:                                   # noqa: BLE001
+                pass
+            time.sleep(0.1)
+
+    def _publish(self, q, seq):
+        m = JointState()
+        m.header.stamp = self.node.get_clock().now().to_msg()
+        m.header.frame_id = str(seq)
+        m.name = [f"joint{i}" for i in range(1, 8)]
+        m.position = [float(x) for x in q]
+        self.pub.publish(m)
+
+    # ---------------- chạy một đường
+    def run(self, qs, exclude=(), what="", d_plan=None, timeout=None):
+        node = self.node
+        mir = node.mirror
+        mir.refresh()
+        T = node.T_base(mir.geom.robot.root)
+        Rb, tb = T[:3, :3], T[:3, 3]
+        p = copy.deepcopy(self.p)
+        # vật cản tĩnh: như tầng giám sát bán tĩnh, đường được phép sát hơn d_s nếu lúc lập đã sát như vậy
+        if d_plan is not None and d_plan < p.cbf.d_safe:
+            p.cbf.d0 = max(0.0, d_plan - 0.001 - p.cbf.e_track)
+        excl = tuple(exclude)
+        dyn_ids = set()
+
+        def static_fn(q):
+            ign = excl + tuple(f"{self.cam_prefix}{i}" for i in dyn_ids)
+            with mir.lock:
+                mir._sync_fingers()
+                rows = mir.geom.distances(q, p.cbf.d_act, True, ign)
+            return [kin.Proximity(d, int(k), Rb @ pp + tb, Rb @ n, int(ko), Rb @ po + tb, body, other)
+                    for d, body, _l, k, other, ko, pp, po, n in rows]
+
+        def dyn_fn(q, t):
+            obs, _ = self.store.snapshot()
+            dyn_ids.clear()
+            dyn_ids.update(o.oid for o in obs)
+            if not obs:
+                return []
+            with mir.lock:
+                return dyn_proximities(mir.geom, q, obs, t, T, max_distance=p.d_act_dyn + 0.05, k_std=2.0,
+                                       exclude=excl)
+
+        sys.setswitchinterval(0.001)          # luồng lập trước (Python) không giữ GIL lâu làm trễ nhịp 10 ms
+        q0 = node.arm_q()
+        path = [q0] + [np.asarray(x, float) for x in qs]
+        tr = OnlineTracker(path, p, static_fn, dyn_fn, secondary=node.far_secondary, q0=q0)
+        dt = p.dt
+        seq0 = int(time.time() * 1000) % 1_000_000_000
+        sent = {}
+        seq = seq0
+        t_loop = time.perf_counter()
+        t_start = self.now()
+        t_lim = (timeout or (tr.L / max(p.v_path, 1e-3) * 4 + 30.0))
+        n_resync = n_override = n_late = 0
+        lead_hist, modes = [], {}
+        code = MoveItErrorCodes.SUCCESS
+        reason = ""
+        last_seq_seen = None
+        t_clear = t_free = None
+        t_state = time.perf_counter()
+        with self._st_lock:
+            self._state = None
+        while True:
+            t = self.now()
+            if t - t_start > t_lim:
+                code, reason = MoveItErrorCodes.TIMED_OUT, "quá thời gian"
+                break
+            st = self.state()
+            if st is not None:
+                t_state = time.perf_counter() if st.get("seq") != last_seq_seen else t_state
+            if time.perf_counter() - t_state > 0.3:              # bridge không trả lời: dừng (MCU tự đứng yên)
+                code, reason = MoveItErrorCodes.CONTROL_FAILED, "mất /robot/servo_state từ bridge"
+                break
+            hold = False
+            if st is not None and st.get("seq") != last_seq_seen:
+                last_seq_seen = st.get("seq")
+                try:
+                    k = int(st["seq"])
+                except (KeyError, TypeError, ValueError):
+                    k = None
+                if k is not None and k in sent:
+                    lead_hist.append(st.get("lead", 0))
+                    modes[st.get("mode")] = modes.get(st.get("mode"), 0) + 1
+                    hold = st.get("mode") == "stop"
+                    if st.get("override"):
+                        n_override += 1
+                        q_s = np.asarray(st["q_sent"], float)
+                        if np.max(np.abs(q_s - sent[k])) > 1e-6:      # tầng giám sát đã ghi đè: đồng bộ lại
+                            tr.resync(q_s + (tr.q - sent[k]), None)
+                            n_resync += 1
+                    for kk in [x for x in sent if x <= k]:
+                        sent.pop(kk, None)
+                    if st.get("err") and not st.get("ok", True):
+                        code, reason = MoveItErrorCodes.CONTROL_FAILED, st["err"]
+                        break
+            q_cmd, info = tr.step(t, hold=hold or t_clear is not None)
+            seq += 1
+            sent[seq] = q_cmd.copy()
+            self._publish(q_cmd, seq)
+            if tr.state == "done" and t_clear is None:
+                break
+            if tr.state == "blocked" and t_clear is None:
+                code = MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE
+                reason = info.get("reason", "kẹt")
+                t_clear = t                                    # chờ vật cản động rời đi rồi mới trả về để lập lại
+                t_free = None
+            if t_clear is not None:
+                # vẫn chạy QP mỗi chu kỳ (giữ yên, lùi nếu vật cản lao tới); vật cản động đã cách xa đủ 0.5 s
+                # (hoặc quá CLEAR_WAIT_S) thì trả về cho pick_place lập lại đường trên cảnh sạch
+                near = info.get("n_dyn", 0) > 0
+                t_free = None if near else (t_free if t_free is not None else t)
+                if (t_free is not None and t - t_free > 0.5) or t - t_clear > CLEAR_WAIT_S:
+                    break
+            # canh nhịp theo số điểm đang chờ trong MCU
+            lead = st.get("lead", LEAD_TARGET) if st else LEAD_TARGET
+            per = dt * min(2.0, max(0.5, 1.0 + 0.15 * (lead - LEAD_TARGET)))
+            t_loop += per
+            rem = t_loop - time.perf_counter()
+            if rem > 0:
+                time.sleep(rem)
+            else:
+                n_late += 1
+                if rem < -0.1:
+                    t_loop = time.perf_counter()
+        # chờ MCU phát hết các điểm đã gửi và robot đứng yên
+        q_last = tr.q.copy()
+        if code == MoveItErrorCodes.SUCCESS:
+            node.wait_reached(q_last, timeout=3.0)
+        else:
+            node.wait_reached(None, timeout=3.0)
+        s = tr.stats
+        under = (st or {}).get("under", 0) if st else 0
+        rec = {"what": what, "underruns": under, "code": int(code), "reason": reason, "t": self.now() - t_start, "steps": tr.k,
+               "d_dyn_min_mm": None if s["d_dyn_min"] == math.inf else round(s["d_dyn_min"] * 1000, 1),
+               "pair_dyn": s["pair_dyn"],
+               "d_static_min_mm": None if s["d_static_min"] == math.inf else round(s["d_static_min"] * 1000, 1),
+               "slack_max": round(s["slack_max"], 5), "slack_static_max": round(s.get("slack_static_max", 0.0), 6), "ssm_active": s["n_ssm_active"], "dyn_active": s["n_dyn_active"],
+               "t_wait": round(s["t_wait"], 2), "dev_max_deg": round(math.degrees(s["dev_max"]), 1),
+               "t_step_ms_max": round(s["t_step_max"] * 1000, 2),
+               "t_step_ms_mean": round(s["t_step_sum"] / max(tr.k, 1) * 1000, 2),
+               "late": n_late, "resync": n_resync, "override": n_override,
+               "lead_mean": round(float(np.mean(lead_hist)), 2) if lead_hist else None, "modes": modes}
+        self.runs.append(rec)
+        tag = "trực tuyến" + (f" {what}" if what else "")
+        self.log(f"  [{tag}] {rec['t']:.2f} s, d_động_min {rec['d_dyn_min_mm']} mm, d_tĩnh_min {rec['d_static_min_mm']} "
+                 f"mm, chờ {rec['t_wait']} s, SSM giới hạn {rec['ssm_active']} chu kỳ, giám sát ghi đè {n_override}, "
+                 f"chu kỳ tính {rec['t_step_ms_mean']}/{rec['t_step_ms_max']} ms, trễ nhịp {n_late}"
+                 + (f" -> {reason}" if reason else ""))
+        return code

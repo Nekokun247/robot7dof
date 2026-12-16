@@ -244,6 +244,7 @@ class SimLink:
             self.tj_gen += 1
             self.tj_state, self.tj_buf, self.tj_next, self.tj_played = 1, [], 0, 0
             self.tj_end, self.tj_dt, self.tj_prefill, self.tj_last = False, dt_ms / 1000.0, prefill, None
+            self.tj_wd, self.tj_vlim, self.tj_flags, self.tj_sent = 0, 100, 0, None
             gen = self.tj_gen
         threading.Thread(target=self._tj_play, args=(gen,), daemon=True).start()
         return "OK", dict(capacity=64, per_frame=3)
@@ -252,6 +253,7 @@ class SimLink:
         return (self._j7_prad() - 1500) * 0.135
 
     def traj_points(self, first_index, points, timeout=0.5):
+        self.t_rx = time.time()                              # v0.21: mốc khung cuối từ PC (watchdog)
         with self.tj_lock:
             if self.tj_state not in (1, 2, 3) or self.tj_end:
                 return "ERR_PARAM", self._tj_short()
@@ -278,7 +280,22 @@ class SimLink:
                 self.tj_next += 1
             return st, self._tj_short()
 
+    def safety_cfg(self, wd_ms=None, vlim_pct=100, flags=0, timeout=0.5):
+        """Giả lập v0.21: watchdog liên lạc + giới hạn tốc độ (SLS) trong phiên TRAJ."""
+        self.t_rx = time.time()                              # v0.21: mốc khung cuối từ PC (watchdog)
+        with self.tj_lock:
+            if wd_ms is not None:
+                if self.tj_state not in (1, 2, 3):
+                    return "ERR_PARAM", None
+                if (wd_ms and not 50 <= wd_ms <= 2000) or not 5 <= vlim_pct <= 100:
+                    return "ERR_PARAM", None
+                self.tj_wd, self.tj_vlim, self.tj_flags = int(wd_ms), int(vlim_pct), int(flags)
+            return "OK", dict(wd_ms=getattr(self, "tj_wd", 0), vlim_pct=getattr(self, "tj_vlim", 100),
+                              flags=getattr(self, "tj_flags", 0), halts=getattr(self, "tj_halts", 0),
+                              reason=getattr(self, "tj_halt_reason", 0), sls_ticks=getattr(self, "tj_sls", 0))
+
     def traj_end(self, timeout=0.5):
+        self.t_rx = time.time()                              # v0.21: mốc khung cuối từ PC (watchdog)
         with self.tj_lock:
             if self.tj_state not in (1, 2, 3):
                 return "ERR_PARAM", self._tj_short()
@@ -286,6 +303,7 @@ class SimLink:
             return "OK", self._tj_short()
 
     def traj_status(self, timeout=0.5):
+        self.t_rx = time.time()                              # v0.21: mốc khung cuối từ PC (watchdog)
         with self.tj_lock:
             d = self._tj_short()
         d.update(capacity=64, dt_ms=int(self.tj_dt * 1000), underruns=self.tj_under, late_ticks=0,
@@ -320,6 +338,10 @@ class SimLink:
             with self.tj_lock:
                 if self.tj_gen != gen or self.tj_state not in (2, 3):
                     return
+                wd = getattr(self, "tj_wd", 0)                   # v0.21: watchdog liên lạc -> dừng có điều khiển
+                if wd and not self.tj_end and time.time() - getattr(self, "t_rx", time.time()) > wd / 1000.0:
+                    self.tj_buf, self.tj_end = [], True
+                    self.tj_halts, self.tj_halt_reason = getattr(self, "tj_halts", 0) + 1, 1
                 if self.tj_buf:
                     q, g = self.tj_buf.pop(0)
                     win = [p for p, _ in self.tj_buf[:look - 1]]
@@ -337,6 +359,14 @@ class SimLink:
                         self.tj_state, self.tj_under = 3, self.tj_under + 1
                     q = None
             if q is not None:
+                vl = getattr(self, "tj_vlim", 100)               # v0.21: SLS — kéo điểm về vlim% x vmax x dt
+                if self.tj_sent is not None and (vl < 100 or getattr(self, "tj_flags", 0) & 1):
+                    lim = self.vmax[:7] * self.tj_dt * vl / 100.0 + 0.01
+                    qc = np.clip(q, self.tj_sent - lim, self.tj_sent + lim)
+                    if np.any(qc != q):
+                        self.tj_sls = getattr(self, "tj_sls", 0) + 1
+                    q = qc
+                self.tj_sent = np.asarray(q, float).copy()
                 last_q = q
                 with self._lock:
                     if mode == 3:                            # F1/FC như v0.13: đích = điểm này, tốc độ F1

@@ -671,6 +671,7 @@ class SceneMirror:
     def __init__(self, node, arm_joints):
         self.node = node
         self.lock = threading.RLock()
+        self._rlock = threading.Lock()
         self.dirty = True
         self.t_load = 0.0
         self.n_load = 0
@@ -707,9 +708,13 @@ class SceneMirror:
             self.dirty = True
 
     def refresh(self, force=False):
-        with self.lock:
+        # Hỏi dịch vụ NGOÀI khoá self.lock (giai đoạn 3: vòng điều khiển 100 Hz đọc self.geom dưới khoá này, không
+        # được đứng chờ một lần hỏi Planning Scene); chỉ giữ khoá lúc nạp cảnh mới. _rlock: một lần hỏi tại một thời điểm.
+        if not (force or self.dirty or time.time() - self.t_load > self.REFRESH_MAX_AGE_S):
+            return
+        with self._rlock:
             if not (force or self.dirty or time.time() - self.t_load > self.REFRESH_MAX_AGE_S):
-                return
+                return                          # luồng khác vừa nạp xong
             from moveit_msgs.msg import PlanningSceneComponents as C
             from moveit_msgs.srv import GetPlanningScene
             self.dirty = False                  # đặt trước khi hỏi: tin đến trong lúc hỏi sẽ đánh dấu lại
@@ -717,8 +722,9 @@ class SceneMirror:
             rq.components.components = (C.WORLD_OBJECT_NAMES | C.WORLD_OBJECT_GEOMETRY | C.ROBOT_STATE
                                          | C.ROBOT_STATE_ATTACHED_OBJECTS | C.ALLOWED_COLLISION_MATRIX)
             sc = self.node.wait(self.node.ps_cli.call_async(rq), timeout=5.0).scene
-            self.geom.load_scene(sc)
-            self.t_load, self.n_load = time.time(), self.n_load + 1
+            with self.lock:
+                self.geom.load_scene(sc)
+                self.t_load, self.n_load = time.time(), self.n_load + 1
 
     def _sync_fingers(self):
         if self.node.js is None:

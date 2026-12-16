@@ -18,6 +18,7 @@
 #include "home_seq.h"
 #include "zdt_can.h"
 #include "zl_servo.h"
+#include "pc_link.h"       /* v0.21: PcLink_LastRxTick cho watchdog liên lạc */
 #include <string.h>
 
 #define TASK_PRIO_TRAJ  (tskIDLE_PRIORITY + 4)
@@ -39,6 +40,13 @@ static volatile uint32_t s_next_index, s_played, s_underruns, s_late;
 static int32_t           s_last_q[NUM_JOINTS];     /* điểm nhận gần nhất (để kiểm tra tốc độ) */
 static bool              s_have_last;
 static TaskHandle_t      s_task;
+/* v0.21: an toàn trực tuyến (SAFETY_CFG). Ghi từ pcRx (16/8 bit, nguyên tử trên Cortex-M4), đọc ở task traj. */
+static volatile uint16_t s_wd_ms;
+static volatile uint8_t  s_vlim_pct = 100, s_safe_flags;
+static volatile uint32_t s_halts, s_sls_ticks;
+static volatile uint8_t  s_halt_reason;
+static int32_t           s_sent_q[NUM_JOINTS];     /* điểm đã gửi gần nhất (SLS) */
+static bool              s_have_sent;
 
 /* ------------------------------ tiện ích -------------------------------- */
 static int32_t rd32le(const uint8_t *p)
@@ -94,6 +102,10 @@ RbStatus Traj_Begin(uint16_t dt_ms, uint8_t prefill, uint16_t vel_gain_x100,
     s_next_index = 0;
     s_played = 0;
     s_have_last = false;
+    s_have_sent = false;
+    s_wd_ms = 0;                           /* v0.21: mỗi quỹ đạo mới bắt đầu với an toàn trực tuyến TẮT */
+    s_vlim_pct = 100;
+    s_safe_flags = 0;
     s_state = TRAJ_FILL;
     taskEXIT_CRITICAL();
     wake_task();
@@ -159,6 +171,61 @@ void Traj_Abort(void)
     s_gen++;
     taskEXIT_CRITICAL();
     wake_task();
+}
+
+RbStatus Traj_SetSafety(uint16_t wd_ms, uint8_t vlim_pct, uint8_t flags)
+{
+    if (!Traj_Active()) return RB_ERR_PARAM;
+    if (wd_ms != 0 && (wd_ms < TRAJ_WD_MIN_MS || wd_ms > TRAJ_WD_MAX_MS)) return RB_ERR_PARAM;
+    if (vlim_pct < TRAJ_VLIM_MIN_PCT || vlim_pct > 100) return RB_ERR_PARAM;
+    taskENTER_CRITICAL();
+    s_wd_ms = wd_ms;
+    s_vlim_pct = vlim_pct;
+    s_safe_flags = flags;
+    taskEXIT_CRITICAL();
+    return RB_OK;
+}
+
+void Traj_GetSafety(TrajSafety *o)
+{
+    o->wd_ms = s_wd_ms;
+    o->vlim_pct = s_vlim_pct;
+    o->flags = s_safe_flags;
+    o->halts = s_halts;
+    o->last_reason = s_halt_reason;
+    o->sls_ticks = s_sls_ticks;
+}
+
+bool Traj_OnlinePoll(void) { return Traj_Active() && (s_safe_flags & TRAJ_SAFE_ONLINE); }
+
+/* Dừng có điều khiển từ chính task traj: bỏ mọi điểm đang chờ (s_tail do task này giữ) và coi như END. Đích của
+ * driver vẫn là điểm vừa phát -> driver tự giảm tốc theo gia tốc F1 (chế độ 3) / FB về điểm cuối (chế độ 1, 2). */
+static void halt_from_task(uint32_t gen, uint8_t reason)
+{
+    taskENTER_CRITICAL();
+    if (s_gen == gen) {
+        s_tail = s_head;
+        s_end = true;
+        s_halts++;
+        s_halt_reason = reason;
+    }
+    taskEXIT_CRITICAL();
+}
+
+/* SLS: kéo điểm về trong giới hạn vlim% x vmax x dt so với điểm đã gửi trước (chỉ khi phiên trực tuyến / vlim < 100) */
+static void sls_clamp(TrajPt *pt)
+{
+    uint8_t vl = s_vlim_pct;
+    if (!s_have_sent || (vl >= 100 && !(s_safe_flags & TRAJ_SAFE_ONLINE))) return;
+    bool hit = false;
+    for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+        uint32_t vmax = (j < NUM_STEPPERS) ? g_joint_cfg[j].vmax_x10dps : g_j7_cfg.vmax_x10dps;
+        int32_t lim = (int32_t)(vmax * s_dt_ms / 100u * vl / 100u) + 1;       /* 0.01° */
+        int32_t d = pt->q[j] - s_sent_q[j];
+        if (d > lim)       { pt->q[j] = s_sent_q[j] + lim; hit = true; }
+        else if (d < -lim) { pt->q[j] = s_sent_q[j] - lim; hit = true; }
+    }
+    if (hit) s_sls_ticks++;
 }
 
 bool Traj_Active(void)
@@ -288,6 +355,14 @@ static void TrajTask(void *arg)
             first = false;
             App_Heartbeat(APP_HB_TRAJ);
 
+            /* v0.21: watchdog liên lạc (chỉ khi PC bật bằng SAFETY_CFG) */
+            uint16_t wd = s_wd_ms;
+            if (wd && !s_end) {
+                TickType_t rx = PcLink_LastRxTick();
+                if (rx != 0 && (TickType_t)(xTaskGetTickCount() - rx) > pdMS_TO_TICKS(wd))
+                    halt_from_task(gen, TRAJ_HALT_LINK_LOST);
+            }
+
             TrajPt pt;
             if (!pop(gen, &pt)) {
                 if (s_gen != gen) break;
@@ -305,8 +380,11 @@ static void TrajTask(void *arg)
             if (s_state == TRAJ_STARVED) set_state_if(gen, TRAJ_RUN);
             int32_t wmin[NUM_STEPPERS], wmax[NUM_STEPPERS];
             window(gen, &pt, wmin, wmax);
+            sls_clamp(&pt);
             j7_ahead(gen, &pt);
             if (!Robot_TrajSendPoint(pt.q, wmin, wmax, pt.grip)) break;   /* bị huỷ */
+            memcpy(s_sent_q, pt.q, sizeof s_sent_q);
+            s_have_sent = true;
             s_played++;
         }
     }

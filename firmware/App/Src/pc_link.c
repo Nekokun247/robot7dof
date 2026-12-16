@@ -193,6 +193,19 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         reply(cmd, seq, (uint8_t)st, o, traj_short(o));   /* luôn kèm next_index để PC đồng bộ lại */
         return;
     }
+    case PC_CMD_SAFETY_CFG: {           /* v0.21: [u16 wd_ms, u8 vlim_pct, u8 flags] hoặc rỗng = chỉ đọc */
+        if (len != 0 && len != 4) { st = RB_ERR_LEN; break; }
+        st = (len == 4) ? Traj_SetSafety(rd16(p), p[2], p[3]) : RB_OK;
+        TrajSafety sf;
+        Traj_GetSafety(&sf);
+        uint8_t o[13] = { (uint8_t)sf.wd_ms, (uint8_t)(sf.wd_ms >> 8), sf.vlim_pct, sf.flags,
+                          (uint8_t)sf.halts, (uint8_t)(sf.halts >> 8), (uint8_t)(sf.halts >> 16), (uint8_t)(sf.halts >> 24),
+                          sf.last_reason,
+                          (uint8_t)sf.sls_ticks, (uint8_t)(sf.sls_ticks >> 8), (uint8_t)(sf.sls_ticks >> 16),
+                          (uint8_t)(sf.sls_ticks >> 24) };
+        reply(cmd, seq, (uint8_t)st, o, sizeof o);
+        return;
+    }
     case PC_CMD_TRAJ_END: {
         uint8_t o[10];
         st = Traj_End();

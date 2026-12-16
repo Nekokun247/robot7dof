@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define FW_VERSION_MAJOR        0
-#define FW_VERSION_MINOR        20
+#define FW_VERSION_MINOR        21
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */
@@ -39,6 +39,9 @@
 #define ZDT_POLL_PERIOD_MS      50      /* chu kỳ đọc vị trí + cờ của cả 6 khớp (bình thường) */
 #define ZDT_POLL_PERIOD_STREAM_MS 200   /* chu kỳ khi đang stream quỹ đạo (giảm tải bus) */
 #define ZDT_POLL_PERIOD_TRAJ_MS 60      /* khi phát quỹ đạo có bộ đệm (TRAJ): đọc vị trí mỗi khớp 60 ms (~17 Hz) */
+#define ZDT_POLL_PERIOD_ONLINE_MS 30    /* v0.21: phiên TRỰC TUYẾN (SAFETY_CFG cờ ONLINE): đọc vị trí mỗi khớp 30 ms
+                                           thay cho 200 ms khi stream -> vị trí đọc về mới hơn cho tầng giám sát.
+                                           Tải CAN 500 kbps: điểm 10 ms ~35 %, đọc 30 ms ~10 % -> còn dư ~55 % */
 #define ZDT_POLL_FLAGS_DIV_STREAM 4     /* khi stream: cờ 0x3C chỉ đọc 1 trong 4 vòng */
 #define ZDT_STREAM_HOLD_MS      300     /* sau điểm stream cuối cùng bao lâu thì coi là hết stream */
 #define ZDT_ONLINE_TIMEOUT_MS   1000    /* quá thời gian này không có phản hồi => offline
@@ -83,6 +86,17 @@
 #define TRAJ_START_TOL_J7_CDEG  500     /*                                     <= 5° (J7) */
 #define TRAJ_J7_TIME_PCT        150     /* lệnh servo J7 mỗi điểm: T = 1.5 x dt -> chuyển động liền mạch */
 #define TRAJ_GRIP_TIME_MS       400     /* thời gian đóng/mở gripper khi điểm có lệnh gripper */
+
+/* ---------------- v0.21 (giai đoạn 3): an toàn cho điều khiển trực tuyến (lệnh SAFETY_CFG 0x28) ----------------
+ * Mỗi TRAJ_BEGIN đặt lại về mặc định (tắt) để quỹ đạo cũ (bộ đệm ~1.1 s) chạy y như trước; PC bật sau TRAJ_BEGIN.
+ *  - Watchdog liên lạc: đang phát quỹ đạo mà quá wd_ms không nhận được khung nào từ PC -> DỪNG CÓ ĐIỀU KHIỂN
+ *    (bỏ các điểm còn chờ, giữ đích = điểm vừa phát; driver giảm tốc theo gia tốc F1) — dừng loại 2 theo IEC 60204-1,
+ *    độc lập với máy tính. Không phụ thuộc bộ đệm còn bao nhiêu điểm.
+ *  - Giới hạn tốc độ an toàn (SLS): vlim_pct < 100 -> mỗi nhịp mỗi khớp chỉ được đi tối đa vlim% x vmax x dt;
+ *    điểm nhanh hơn bị kéo chậm lại (robot tụt sau quỹ đạo, không nhảy). Dùng khi tầng SSM giảm tốc.            */
+#define TRAJ_WD_MIN_MS          50      /* watchdog ngắn nhất cho phép (> 4 x chu kỳ 10 ms + dao động USB) */
+#define TRAJ_WD_MAX_MS          2000
+#define TRAJ_VLIM_MIN_PCT       5
 
 /* ============================== Servo bus ================================ */
 #define SERVO_US_MIN            500

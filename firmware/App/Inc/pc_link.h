@@ -40,6 +40,10 @@
                                            u8 trim_max_us, u8 flags] (10 B, hoặc 0 B = chỉ đọc)
                                            -> báo cáo SERVO_REPORT_LEN byte (zl_servo.h). Không lưu flash. */
 #define PC_CMD_SERVO_LOG        0x27    /* v0.20: [u8 from [, u8 clear]] -> nhật ký sự kiện servo (zl_servo.h) */
+#define PC_CMD_SAFETY_CFG       0x28    /* v0.21: [u16 wd_ms, u8 vlim_pct, u8 flags] (4 B, hoặc 0 B = chỉ đọc)
+                                           -> [u16 wd_ms, u8 vlim_pct, u8 flags, u32 số lần dừng, u8 lý do cuối,
+                                               u32 số nhịp bị SLS kéo chậm]. Chỉ khi quỹ đạo TRAJ đang chạy.
+                                           flags bit0 = ONLINE (đọc vị trí 30 ms). Lý do: 1 = mất liên lạc PC */
 #define PC_CMD_MOVE_SYNC        0x24    /* mask, 7 x i32 pos, u8 speed_pct, u16 min_time_ms -> trả u32 T_ms */
 #define PC_CMD_BOOTLOADER       0x30    /* "BOOT" (4 byte) -> trả OK, dừng motor, nhảy vào bootloader ROM
                                            (nạp lại firmware qua USART1 bằng tools/flash_uart.py) */
@@ -55,7 +59,8 @@
 /* Mã trả lời = CMD | 0x80 phải nằm trong 0x80..0xBF (0xC0.. là sự kiện): mọi lệnh phải < 0x40.
  * (v0.14 đầu tiên dùng 0x40..0x43 -> trả lời 0xC0..0xC3 trùng mã sự kiện, PC không nhận được.) */
 _Static_assert(PC_CMD_TRAJ_STATUS < 0x40 && PC_CMD_GET_TASKS < 0x40 && PC_CMD_GRIPPER < 0x40 &&
-               PC_CMD_SERVO_CFG < 0x40 && PC_CMD_SERVO_LOG < 0x40, "ma lenh PC phai < 0x40");
+               PC_CMD_SERVO_CFG < 0x40 && PC_CMD_SERVO_LOG < 0x40 && PC_CMD_SAFETY_CFG < 0x40,
+               "ma lenh PC phai < 0x40");
 
 #define PC_EVT_TELEMETRY        0xC0
 #define PC_EVT_ZDT_RESP         0xC1

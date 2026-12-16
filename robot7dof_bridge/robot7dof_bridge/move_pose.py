@@ -257,6 +257,7 @@ class MovePose(Node):
         # luật lập đoạn đi thẳng: own = IK vi phân + null-space (giai đoạn 4); cbf = CBF-QP (giai đoạn 5, đề xuất);
         # paper = tầng cao bài báo ICMT2025 mở rộng 7 bậc (đối chứng)
         self.line_method = "own"
+        self.online = None                     # giai đoạn 3: online_exec.OnlineExec khi chạy pick_place --online
         self.cbf_params = cbf_qp.CBFParams()
         self.paper_params = cbf_qp.PaperParams()
         self.last_line = None                   # kin.LineResult của lần đi thẳng gần nhất
@@ -721,6 +722,20 @@ class MovePose(Node):
         hiện / bị dời) trong lúc chạy, kiểm phần đường CÒN LẠI; nếu có va chạm, hoặc khoảng cách nhỏ nhất giảm xuống
         dưới min(d_s, khoảng cách lúc bắt đầu) − 1 mm, huỷ quỹ đạo (robot dừng) và trả về
         MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE để tầng trên lập lại từ vị trí đang đứng."""
+        jt0 = goal.trajectory.joint_trajectory
+        if self.online is not None and jt0.points and all(j in jt0.joint_names for j in ARM_JOINTS):
+            # giai đoạn 3: bám đường bằng CBF-QP trực tuyến 100 Hz (vật cản động), không gửi cả quỹ đạo
+            idx = [list(jt0.joint_names).index(j) for j in ARM_JOINTS]
+            qs = np.array([[pt.positions[i] for i in idx] for pt in jt0.points], float)
+            mon = monitor or {}
+            excl = mon.get("exclude", ())
+            d0, coll0, pair0 = self.path_risk(qs, excl)
+            if coll0:
+                print(f"  !! Planning Scene đã đổi sau khi lập đường: đường va chạm ({pair0}) -> không chạy, lập lại")
+                return MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE
+            d_plan = mon.get("d_plan")
+            d_plan = d0 if d_plan is None else (min(d_plan, d0) if d0 is not None else d_plan)
+            return self.online.run(qs, excl, mon.get("what", ""), d_plan)
         if not self.exe.wait_for_server(timeout_sec=10.0):
             raise RuntimeError("không thấy action execute_trajectory của move_group")
         base = None

@@ -42,3 +42,27 @@ robot_bridge:
     stale_s: 0.5             # telemetry cũ hơn mức này = mất liên lạc, từ chối goal
     j7_deadband_deg: 1.5     # J7 đứng yên: giữ giá trị, chỉ cập nhật khi lệch quá mức nhiễu servo
     require_homed: true      # robot thật: từ chối quỹ đạo khi chưa homing
+
+    # ---- giai đoạn 3: điều khiển trực tuyến (pick_place --online) + tầng giám sát SSM độc lập
+    # Điểm đặt 100 Hz đi thẳng vào bộ đệm MCU (TRAJ, 2 điểm đệm trước khi chạy); hết điểm 0.25 s thì kết thúc phiên.
+    online_dt_ms: 10
+    online_prefill: 2
+    online_idle_s: 0.25
+    # SSM theo ISO 10218-2:2025 (đã gộp ISO/TS 15066): S_p = v_h(T_r + T_s) + v_r T_r + S_s + C + Z_d + Z_r.
+    # Camera / PC / firmware KHÔNG phải thiết bị an toàn được chứng nhận: đây là kiểm chứng thuật toán, không thay
+    # nút dừng khẩn cứng và đánh giá rủi ro theo ISO 12100 khi có người làm việc cạnh robot.
+    ssm_enable: true
+    ssm_T_r: 0.15            # s: camera (~33 ms) + phát hiện + chu kỳ 10 ms + bộ đệm MCU 40 ms + driver. ĐO LẠI.
+    ssm_a_stop: 1.0          # m/s²: gia tốc dừng Descartes (stop_test). ĐO LẠI.
+    ssm_t_s0: 0.02
+    ssm_Z_d: 0.010           # m: bất định vị trí vật cản (ngân sách sai số camera)
+    ssm_Z_r: 0.005           # m: bất định vị trí robot (sai số bám + độ rơ)
+    ssm_v_reduced: 0.25      # m/s: tốc độ giảm khi có vật cản động trong tầm (ISO 10218-1:2025 lớp I)
+    ssm_resume_s: 0.5        # s: khoảng cách đủ lớn liên tục bao lâu mới tự chạy lại sau dừng bảo vệ
+    ssm_entering_is_human: true   # vật đi vào từ mép ảnh: hồ sơ NGƯỜI (K = 2.0 m/s, ISO 13855:2024)
+    ssm_human_speed: 2.0
+    ssm_a_brake: 4.0         # rad/s²: giảm tốc khớp khi dừng bảo vệ loại 2
+    obstacles_topic: /obstacles/json
+    obstacles_stale_s: 0.5
+    base_xyz_m: [0.07, 0.25, 0.0]
+    base_yaw_deg: 0.0

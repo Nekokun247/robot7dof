@@ -1,0 +1,359 @@
+"""Kiểm thử giai đoạn 3: công thức SSM (ISO 10218-2:2025), tầng giám sát, CBF-QP trực tuyến với vật cản động.
+Chạy không cần ROS / coal (vật cản động đo bằng mô hình cầu của safety.robot_spheres)."""
+import math
+
+import numpy as np
+import pytest
+
+from robot7dof_bridge import kin
+from robot7dof_bridge import safety as sf
+from robot7dof_bridge.dyn_obstacles import DynObstacle, parse_obstacles_json, sphere_proximities
+from robot7dof_bridge.online_cbf import OnlineParams, OnlineTracker, online_qp, simulate
+
+Q_A = np.radians([-40, 30, 0, -60, 0, 30, 0])
+Q_B = np.radians([40, 30, 0, -60, 0, 30, 0])
+I4 = np.eye(4)
+
+
+# ------------------------------------------------------------------ SSM
+def test_max_approach_speed_is_root_of_protective_distance():
+    cfg = sf.SSMConfig()
+    for d, vh in [(0.10, 0.0), (0.20, 0.3), (0.5, 2.0), (0.08, 0.1)]:
+        v = sf.max_approach_speed(d, vh, cfg)
+        if v > 0:
+            assert sf.protective_distance(vh, v, cfg) == pytest.approx(d, abs=1e-9)
+            assert sf.protective_distance(vh, v * 1.01, cfg) > d
+        else:
+            assert sf.protective_distance(vh, 0.0, cfg) >= d
+
+
+def test_human_profile_forces_stop_in_small_workcell():
+    """K = 2000 mm/s (ISO 13855): bàn tay cách 0.3 m đã nằm trong vùng bảo vệ ⇒ không được tiến lại."""
+    cfg = sf.SSMConfig()
+    vh = sf.approach_speed([1, 0, 0], [0, 0, 0], 0.0, cfg.human)
+    assert vh == pytest.approx(2.0)
+    assert sf.max_approach_speed(0.30, vh, cfg) == 0.0
+    assert sf.max_approach_speed(0.60, vh, cfg) > 0.0
+
+
+def test_intrusion_distance_iso13855():
+    assert sf.intrusion_c_iso13855(14) == 0.0
+    assert sf.intrusion_c_iso13855(40) == pytest.approx(0.208)
+    assert sf.intrusion_c_iso13855(60) == pytest.approx(0.850)
+
+
+def test_monitor_stop_and_auto_resume_with_hysteresis():
+    cfg = sf.SSMConfig(resume_s=0.3)
+    m = sf.SSMMonitor(cfg)
+    assert m.step([], 0.0)[0] == sf.FULL
+    mode, sc, v = m.step([(0.30, 0.2, 0.0)], 0.1)
+    assert mode == sf.REDUCED and 0 < sc < 1
+    assert m.step([(0.04, 0.3, 0.0)], 0.2)[0] == sf.STOP
+    # vừa đủ xa nhưng chưa qua phần trễ khoảng cách: vẫn dừng
+    d_edge = sf.protective_distance(0.3, cfg.v_stop, cfg) + 0.002
+    assert m.step([(d_edge, 0.3, 0.0)], 0.3)[0] == sf.STOP
+    # đủ xa: phải liên tục resume_s giây mới chạy lại
+    assert m.step([(0.4, 0.3, 0.0)], 0.4)[0] == sf.STOP
+    assert m.step([(0.4, 0.3, 0.0)], 0.6)[0] == sf.STOP
+    assert m.step([(0.4, 0.3, 0.0)], 0.75)[0] == sf.REDUCED
+    assert m.n_stop == 1
+
+
+def test_box_distance_matches_brute_force():
+    rng = np.random.default_rng(3)
+    c, half = np.array([0.3, -0.1, 0.2]), np.array([0.05, 0.02, 0.08])
+    a = 0.6
+    R = np.array([[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0], [0, 0, 1]])
+    P = c + rng.uniform(-0.2, 0.2, (200, 3))
+    d, n = sf.box_distance(P, c, half, R)
+    for p, di, ni in zip(P, d, n):
+        loc = R.T @ (p - c)
+        cl = np.clip(loc, -half, half)
+        if np.all(np.abs(loc) <= half):
+            assert di <= 0
+        else:
+            assert di == pytest.approx(np.linalg.norm(loc - cl), abs=1e-12)
+            assert np.allclose(R @ (loc - cl) / np.linalg.norm(loc - cl), ni)
+
+
+def test_parse_obstacles_json_only_moving_and_future_stamp():
+    data = {"stamp": 100.0, "obstacles": [
+        {"id": 1, "center_world_mm": [300, 200, 50], "size_mm": [40, 40, 100], "yaw_world_deg": 30,
+         "vel_world_mps": [0.2, 0, 0], "vel_std_mps": 0.02, "is_moving": True, "motion": "moving"},
+        {"id": 2, "center_world_mm": [100, 100, 50], "size_mm": [40, 40, 100], "is_moving": False},
+        {"id": 3, "center_world_mm": [1, 2], "size_mm": [1, 1, 1]}]}
+    obs = parse_obstacles_json(data, t_recv=100.02, only_moving=True)
+    assert [o.oid for o in obs] == ["1"]
+    assert obs[0].center_at(100.5) == pytest.approx([0.4, 0.2, 0.05])
+    obs = parse_obstacles_json({**data, "stamp": 200.0}, t_recv=100.0)
+    assert obs[0].stamp == 100.0                            # stamp ở tương lai -> lấy lúc nhận
+
+
+# ------------------------------------------------------------------ CBF-QP trực tuyến
+def _dyn_fn(obs_list, t_stop=math.inf):
+    """Vật cản chuyển động thẳng đều (dừng sau t_stop); mỗi lần đo là một tin mới (stamp = t) như camera thật."""
+    def at(t):
+        out = []
+        for o in obs_list:
+            tt = min(t, t_stop)
+            mv = t < t_stop
+            out.append(DynObstacle(o.oid, o.center + o.vel * tt, o.size, o.yaw, o.vel if mv else np.zeros(3),
+                                   o.vel_std, t, mv, o.motion))
+        return out
+
+    def fn(q, t):
+        return sphere_proximities(kin.fk_frames(q), at(t), t, I4, max_distance=0.4)
+    fn.at = at
+    return fn
+
+
+def test_online_qp_retreats_from_approaching_obstacle():
+    """Vật cản lao vào khuỷu: ràng buộc phụ thuộc thời gian bắt robot lùi (nᵀJ q̇ ≥ nᵀv_O − α h > 0).
+    Một chu kỳ từ đứng yên: bỏ giới hạn gia tốc để xét riêng ràng buộc (giới hạn gia tốc được thử ở bài khác)."""
+    p = OnlineParams(a_max=np.full(7, 1e3), a_brake=np.full(7, 1e3))
+    q = Q_A.copy()
+    F = kin.fk_frames(q)
+    elbow = F[4][:3, 3]
+    ob = DynObstacle("x", elbow + np.array([0.0, 0.0, 0.20]), np.array([0.04, 0.04, 0.04]), 0.0,
+                     np.array([0.0, 0.0, -0.25]), 0.0, 0.0, True, "moving")
+    pd = sphere_proximities(F, [ob], 0.0, I4)
+    x = min(pd, key=lambda r: r.d)
+    qd, info = online_qp(q, np.zeros(7), np.zeros(7), [], pd, p, F=F)
+    a = x.n @ kin.jacobian(F, upto=x.k, point=x.p)[:3]
+    v_n = float(x.n @ x.v_o)
+    h = x.d - p.cbf.d_safe - p.z_d - v_n * (p.t_react + v_n / (2 * p.a_esc))
+    need = -p.cbf.alpha_eff * h + v_n
+    assert need > 0
+    assert a @ qd >= need - 1e-6 - info["slack"]
+    assert info["slack"] < 1e-4
+
+
+def test_online_qp_respects_accel_limit():
+    p = OnlineParams()
+    q = Q_A.copy()
+    qd_prev = np.zeros(7)
+    v_ref = np.full(7, 0.5)
+    for _ in range(20):
+        qd, _ = online_qp(q, qd_prev, v_ref, [], [], p)
+        assert np.all(np.abs(qd - qd_prev) <= p.a_max * p.dt + 1e-9)
+        qd_prev = qd
+        q = q + p.dt * qd
+
+
+def test_tracker_reaches_goal_without_obstacles():
+    p = OnlineParams()
+    tr = OnlineTracker([Q_A, Q_B], p)
+    Qc, _, infos = simulate(tr, t_max=10.0)
+    assert tr.state == "done"
+    assert np.max(np.abs(Qc[-1] - Q_B)) < p.tol
+    v = np.diff(Qc, axis=0) / p.dt
+    a = np.diff(v, axis=0) / p.dt
+    assert np.all(np.abs(v) <= p.cbf.qd_max * p.cbf.qd_scale + 1e-6)
+    assert np.all(np.abs(a) <= p.a_brake + 1e-6)
+
+
+def _min_dist(Qc, fn, dt):
+    dm = math.inf
+    for i, q in enumerate(Qc):
+        pr = sphere_proximities(kin.fk_frames(q), fn.at(i * dt), i * dt, I4, max_distance=1.0)
+        if pr:
+            dm = min(dm, min(x.d for x in pr))
+    return dm
+
+
+def test_tracker_avoids_obstacle_crossing_the_path():
+    """Khối 6 cm đi ngang qua vùng quét của cánh tay ở 0.15–0.3 m/s: robot giảm tốc / né, vẫn tới đích, không chạm."""
+    p = OnlineParams()
+    tr0 = OnlineTracker([Q_A, Q_B], p)
+    Q0, _, _ = simulate(tr0, t_max=10.0)
+    mid = kin.fk_frames(Q0[len(Q0) // 2])[7][:3, 3]
+    for vx in (0.15, 0.3):
+        fn = _dyn_fn([DynObstacle("c", mid + np.array([-0.35, 0.0, 0.0]), np.full(3, 0.06), 0.0,
+                                  np.array([vx, 0.0, 0.0]), 0.01, 0.0, True, "moving")])
+        tr = OnlineTracker([Q_A, Q_B], p, dyn_fn=fn)
+        Qc, _, infos = simulate(tr, t_max=20.0)
+        assert tr.state == "done", infos[-1]
+        assert np.max(np.abs(Qc[-1] - Q_B)) < p.tol
+        assert _min_dist(Qc, fn, p.dt) >= p.cbf.d_safe, vx
+        assert len(Qc) > len(Q0)                                # robot đã phải nhường đường
+
+
+def _side(p, side, q=np.radians([20, 40, 0, -70, 0, 30, 0]), speed=0.2):
+    el = kin.fk_frames(q)[4][:3, 3]
+    v = -np.array(side) / np.linalg.norm(side) * speed
+    fn = _dyn_fn([DynObstacle("h", el + np.array(side), np.full(3, 0.05), 0.0, v, 0.01, 0.0, True, "moving")],
+                 t_stop=0.24 / speed)
+    tr = OnlineTracker([q, q], p, dyn_fn=fn)
+    tcp0 = kin.fk(q)[:3, 3]
+    dmin, dev = math.inf, 0.0
+    for k in range(300):
+        qq, _ = tr.step(k * p.dt)
+        dev = max(dev, float(np.linalg.norm(kin.fk(qq)[:3, 3] - tcp0)))
+        dmin = min(dmin, min(x.d for x in fn(qq, k * p.dt)))
+    return dmin, dev
+
+
+def test_tracker_dodges_obstacle_coming_at_elbow_using_redundancy():
+    """Khối lao vào khuỷu 0.2 m/s rồi dừng sát chỗ khuỷu đứng: robot đang giữ ở đích phải né. Trọng số giữ đầu công
+    cụ (w_tcp) làm QP né bằng chuyển động trong không gian rỗng: đầu công cụ lệch ít hơn so với w_tcp = 0."""
+    for side in ([0, 0.3, 0], [0, 0, 0.3]):
+        d5, dev5 = _side(OnlineParams(), side)
+        d0, dev0 = _side(OnlineParams(w_tcp=0.0), side)
+        assert d5 >= OnlineParams().cbf.d_safe, (side, d5)
+        assert dev5 < dev0, (side, dev5, dev0)
+
+
+# ------------------------------------------------------------------ tầng giám sát độc lập (bridge)
+def _guard(motion="moving", vel=(-0.2, 0.0, 0.0), d_off=0.12):
+    from robot7dof_bridge.dyn_obstacles import ObstacleStore
+    from robot7dof_bridge.servo_guard import ServoGuard
+    st = ObstacleStore()
+    g = ServoGuard(sf.SSMConfig(), st, np.eye(4), dt=0.01)
+    q = Q_B.copy()
+    el = kin.fk_frames(q)[4][:3, 3]
+    ob = DynObstacle("1", el + np.array([d_off, 0, 0]), np.full(3, 0.05), 0.0, np.array(vel, float), 0.01, 0.0,
+                     True, motion)
+    st.update([ob], 0.0)
+    g.reset(q)
+    return g, q, el
+
+
+def test_guard_brakes_for_human_and_lets_robot_retreat_from_object():
+    # người (đi vào từ mép ảnh): mọi lệnh bị thay bằng giảm tốc rồi đứng yên (dừng loại 2)
+    g, q, el = _guard("entering")
+    q_cmd = q + np.radians([0, -2, 0, 0, 0, 0, 0])
+    q_out, info = g.filter(q_cmd, 0.0)
+    assert info["mode"] == sf.STOP and info["override"] and np.allclose(q_out, q)
+    # vật thường đã vào vùng bảo vệ: lệnh làm robot tách xa được cho qua, lệnh lại gần bị chặn
+    g, q, el = _guard("moving", d_off=0.09)
+    best = None
+    for j in range(7):
+        for s in (+1, -1):
+            dq = np.zeros(7)
+            dq[j] = s * math.radians(0.5)
+            d_new = min(it[0] for it in g._items(q + dq, 0.0)[0])
+            if best is None or d_new > best[0]:
+                best = (d_new, dq)
+    g.reset(q)
+    _, info = g.filter(q + best[1], 0.0)
+    assert info["mode"] == sf.STOP and not info["override"]
+    g.reset(q)
+    q_out, info = g.filter(q - best[1], 0.0)
+    assert info["override"] and np.allclose(q_out, q)
+
+
+def test_guard_scales_step_in_reduced_mode():
+    g, q, el = _guard("moving", vel=(-0.05, 0.0, 0.0), d_off=0.25)
+    worst = None
+    for j in range(7):
+        for s in (+1, -1):
+            dq = np.zeros(7)
+            dq[j] = s * math.radians(1.0)
+            d_new = min(it[0] for it in g._items(q + dq, 0.0)[0])
+            if worst is None or d_new < worst[0]:
+                worst = (d_new, dq)
+    q_out, info = g.filter(q + worst[1], 0.0)
+    assert info["mode"] == sf.REDUCED
+    if info["v_dir"] > info["v_allow"]:
+        assert info["override"]
+        assert np.linalg.norm(q_out - q) < np.linalg.norm(worst[1])
+
+
+# ------------------------------------------------------------------ MCU (robot ảo): watchdog liên lạc + SLS (v0.21)
+def _sim():
+    import os
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "robot7dof_bridge"))
+    from sim_link import SimLink
+    return SimLink()
+
+
+def test_sim_mcu_link_watchdog_halts_trajectory():
+    import time
+    L = _sim()
+    try:
+        q0 = np.r_[L.q[:6], 0.0]
+        assert L.traj_begin(10, 2, 0, 3)[0] == "OK"
+        assert L.safety_cfg(100, 100, 1)[0] == "OK"
+        pts = [(q0 + [0.3 * k, 0, 0, 0, 0, 0, 0], 0) for k in range(1, 40)]
+        for i in range(0, 39, 3):
+            L.traj_points(i, pts[i:i + 3])
+        time.sleep(0.25)                              # PC im lặng > 100 ms: MCU bỏ các điểm còn chờ và dừng
+        st, s = L.traj_status()
+        sc = L.safety_cfg()[1]
+        assert sc["halts"] == 1 and sc["reason"] == 1
+        assert s["state"] == 4 and s["played"] < 39
+    finally:
+        L.close()
+
+
+def test_sim_mcu_safety_limited_speed():
+    import time
+    L = _sim()
+    try:
+        q0 = np.r_[L.q[:6], 0.0]
+        assert L.traj_begin(10, 2, 0, 3)[0] == "OK"
+        assert L.safety_cfg(0, 10, 1)[0] == "OK"      # 10 % vmax
+        step = 0.9 * L.vmax[0] * 0.01                 # lệnh J1 chạy 90 % vmax
+        pts = [(q0 + [step * k, 0, 0, 0, 0, 0, 0], 0) for k in range(1, 31)]
+        for i in range(0, 30, 3):
+            L.traj_points(i, pts[i:i + 3])
+        L.traj_end()
+        time.sleep(0.6)
+        moved = L.target[0] - q0[0]
+        assert moved <= 30 * (0.1 * L.vmax[0] * 0.01 + 0.01) + step + 1e-6, moved   # tụt sau quỹ đạo
+        assert moved < 0.2 * 30 * step                 # chỉ đi ~10–20 % quãng lệnh
+        assert L.safety_cfg()[1]["sls_ticks"] > 0
+    finally:
+        L.close()
+
+
+def test_sphere_model_covers_collision_meshes():
+    """Mô hình cầu của tầng giám sát (safety.SPHERE_CHAIN) phải BẢO THỦ so với mesh va chạm: khoảng cách theo mô hình
+    cầu ≤ khoảng cách mesh + 3 mm (đo bằng coal, 300 tư thế / vị trí hộp ngẫu nhiên)."""
+    pytest.importorskip("coal")
+    pytest.importorskip("xacro")
+    import os
+    import sys
+    sys.path.insert(0, os.path.dirname(__file__))
+    from eval_dynamic import robot_model
+    from robot7dof_bridge import geom
+    from robot7dof_bridge.dyn_obstacles import dyn_proximities
+    try:
+        rm = robot_model()
+    except Exception as e:                                         # noqa: BLE001
+        pytest.skip(f"không dựng được mô hình robot ({e})")
+    sg = geom.SceneGeom(rm)
+    Tw = rm.link_poses(np.zeros(7))["base_link"]
+    Tb = np.linalg.inv(Tw)
+    rng = np.random.default_rng(7)
+    worst = -1.0
+    for _ in range(300):
+        q = rng.uniform(kin.Q_MIN, kin.Q_MAX)
+        c = Tw[:3, :3] @ rng.uniform([-0.3, -0.4, 0.0], [0.6, 0.4, 0.6]) + Tw[:3, 3]
+        ob = DynObstacle("o", c, np.full(3, 0.03), 0.0, np.zeros(3), 0.0, 0.0, False, "static")
+        pm = [x for x in dyn_proximities(sg, q, [ob], 0.0, Tb, max_distance=0.6)
+              if x.k >= 1 and x.body not in ("left_link", "right_link")]
+        ps = sphere_proximities(kin.fk_frames(q), [ob], 0.0, Tb, max_distance=0.6)
+        if pm and ps:
+            worst = max(worst, min(x.d for x in ps) - min(x.d for x in pm))
+    assert worst <= 0.003, worst
+
+
+def test_static_constraints_win_over_dynamic_ones():
+    """Vật cản động ép khuỷu xuống, ngay dưới khuỷu là vật cản tĩnh: QP không được đổi việc né vật cản động lấy việc
+    lấn vật cản tĩnh (biến chùng tĩnh ≈ 0, phần không thỏa dồn vào biến chùng động)."""
+    p = OnlineParams(a_max=np.full(7, 1e3), a_brake=np.full(7, 1e3))
+    q = Q_A.copy()
+    F = kin.fk_frames(q)
+    pe = F[4][:3, 3]
+    stat = [kin.Proximity(p.cbf.d_safe + 0.002, 4, pe.copy(), np.array([0.0, 0.0, 1.0]), -1, pe - [0, 0, 0.012],
+                          "link4", "ban")]
+    from robot7dof_bridge.dyn_obstacles import DynProximity
+    dyn = [DynProximity(0.03, 4, pe.copy(), np.array([0.0, 0.0, -1.0]), -1, pe + [0, 0, 0.03], "link4", "dyn_1",
+                        v_o=np.array([0.0, 0.0, -0.3]), v_std=0.0, motion="moving", oid="1", moving=True)]
+    qd, info = online_qp(q, np.zeros(7), np.zeros(7), stat, dyn, p, F=F)
+    a_s = stat[0].n @ kin.jacobian(F, upto=4, point=pe)[:3]
+    assert info["slack_static"] < 1e-6
+    assert info["slack"] > 0.05
+    assert a_s @ qd >= -p.cbf.alpha_eff * 0.002 - 1e-6

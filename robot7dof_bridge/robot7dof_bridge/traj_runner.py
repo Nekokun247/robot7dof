@@ -286,3 +286,170 @@ class StreamRunner(threading.Thread):
                       f"bù {fs['fb_count']} lần, chạm trần tốc độ {fs['vcap_count']} lần, nhịp trễ {fs['late_ticks']}, "
                       f"lỗi gửi CAN {fs['tx_fail']}")
         self._finish(True, f"Xong {self.traj.duration:.2f} s, {n} điểm, MCU phát đúng nhịp {self.dt_ms} ms{extra}")
+
+
+# ============================================================================ giai đoạn 3: điểm đặt trực tuyến
+SERVO_DT_MS = 10             # chu kỳ phát điểm của MCU khi điều khiển trực tuyến (100 Hz)
+SERVO_PREFILL = 2            # MCU bắt đầu phát khi có 2 điểm (20 ms)
+SERVO_IDLE_S = 0.25          # không có điểm mới quá lâu: TRAJ_END (MCU phát nốt bộ đệm rồi đứng yên)
+SERVO_WD_MS = 150            # firmware ≥ v0.21: mất liên lạc PC quá 150 ms giữa phiên -> MCU tự dừng có điều khiển
+
+
+class OnlineRunner(threading.Thread):
+    """Phiên TRAJ_* mở liên tục cho bộ điều khiển trực tuyến (CBF-QP 100 Hz): mỗi điểm đặt từ máy tính được đẩy ngay
+    vào bộ đệm MCU, bộ đệm chỉ giữ vài điểm (độ trễ = số điểm chờ × dt ≈ 30–50 ms thay cho ~1.1 s của StreamRunner).
+
+    Không còn điểm mới (máy tính treo, node chết): MCU hết điểm thì đứng yên tại điểm cuối (STARVED) — tương đương dừng
+    loại 2; quá SERVO_IDLE_S thì gửi TRAJ_END. Firmware ≥ v0.21 còn tự dừng có điều khiển khi mất liên lạc
+    (PC_TRAJ_WATCHDOG_MS) kể cả khi bộ đệm còn điểm.
+    status(): lead = số điểm đang chờ trong MCU (next_index − played), dùng để bộ điều khiển canh nhịp."""
+
+    def __init__(self, link, vmax_dps, amax_dps2, dt_ms: int = SERVO_DT_MS, prefill: int = SERVO_PREFILL,
+                 idle_s: float = SERVO_IDLE_S, mode: Optional[int] = MODE_DEFAULT,
+                 on_done: Optional[Callable[[bool, str], None]] = None):
+        super().__init__(daemon=True)
+        self.link = link
+        self.dt_ms = max(10, min(100, int(dt_ms)))
+        self.dt = self.dt_ms / 1000.0
+        self.prefill, self.idle_s, self.mode = int(prefill), float(idle_s), mode
+        self.vmax, self.amax = np.asarray(vmax_dps, float), np.asarray(amax_dps2, float)
+        self.on_done = on_done
+        self._q = []                         # điểm chờ gửi: (q°, gripper_us)
+        self._cv = threading.Condition()
+        self._stop_evt = threading.Event()
+        self._t_last_push = time.perf_counter()
+        self._st = {"state": 0, "next_index": 0, "played": 0, "lead": 0, "underruns": 0, "sent": 0, "alive": True,
+                    "begun": False, "err": ""}
+        self.ending = False
+        self._vlim = 100                     # % giới hạn tốc độ an toàn (SLS) muốn đặt trên MCU
+        self._vlim_sent = 100
+        self.safety_fw = False               # firmware có SAFETY_CFG (v0.21)
+
+    # ---------------- giao diện cho bridge
+    def set_vlim(self, pct: int):
+        """Tầng SSM yêu cầu giới hạn tốc độ trên MCU (SLS, firmware ≥ v0.21): 5..100 %."""
+        self._vlim = int(min(100, max(5, pct)))
+    def push(self, q_deg, grip_us: int = 0):
+        with self._cv:
+            if self.ending:
+                return False
+            self._q.append((np.asarray(q_deg, float).copy(), int(grip_us or 0)))
+            self._t_last_push = time.perf_counter()
+            self._cv.notify()
+        return True
+
+    def status(self):
+        with self._cv:
+            return dict(self._st, queued=len(self._q))
+
+    def stop(self):
+        self._stop_evt.set()
+        with self._cv:
+            self._cv.notify()
+
+    def _upd(self, sh):
+        if sh:
+            with self._cv:
+                self._st.update(state=sh.get("state", 0), next_index=sh.get("next_index", 0),
+                                played=sh.get("played", 0))
+                self._st["lead"] = max(0, self._st["next_index"] - self._st["played"])
+                if "underruns" in sh:
+                    self._st["underruns"] = sh["underruns"]
+
+    def _finish(self, ok, msg):
+        with self._cv:
+            self._st["alive"] = False
+            self._st["err"] = "" if ok else msg
+            self.ending = True
+        if self.on_done:
+            self.on_done(ok, msg)
+
+    def run(self):
+        L = self.link
+        try:
+            if self.mode == 3:                                  # F1: tốc độ / gia tốc tối đa của driver cho mọi điểm
+                st = L.stream_setup(list(self.vmax[:6]), list(self.amax[:6] * DRIVER_ACC_FACTOR))[0]
+                if st != "OK":
+                    return self._finish(False, f"STREAM_SETUP bị từ chối: {st}")
+            st, info = L.traj_begin(self.dt_ms, self.prefill, 0, self.mode, 0, FB_PCT_DEFAULT)
+            if st != "OK":
+                return self._finish(False, f"TRAJ_BEGIN bị từ chối: {st}")
+        except Exception as e:                                  # noqa: BLE001
+            return self._finish(False, f"TRAJ_BEGIN lỗi: {e}")
+        with self._cv:
+            self._st["begun"] = True
+        if hasattr(L, "safety_cfg"):                            # v0.21: watchdog liên lạc + cờ trực tuyến
+            try:
+                st, _ = L.safety_cfg(SERVO_WD_MS, 100, 1, timeout=COMM_TIMEOUT_S)
+                self.safety_fw = st == "OK"
+            except Exception:                                   # noqa: BLE001 - firmware cũ: bỏ qua
+                self.safety_fw = False
+        per = (info or {}).get("per_frame", 3) or 3
+        idx = 0
+        last_poll = 0.0
+        try:
+            while not self._stop_evt.is_set():
+                with self._cv:
+                    if not self._q:
+                        self._cv.wait(timeout=self.dt / 2)
+                    pts = self._q[:per]
+                    idle = time.perf_counter() - self._t_last_push
+                if self.safety_fw and self._vlim != self._vlim_sent:
+                    try:
+                        if L.safety_cfg(SERVO_WD_MS, self._vlim, 1, timeout=COMM_TIMEOUT_S)[0] == "OK":
+                            self._vlim_sent = self._vlim
+                    except TimeoutError:
+                        pass
+                if pts:
+                    try:
+                        st, sh = L.traj_points(idx, pts, timeout=COMM_TIMEOUT_S)
+                    except TimeoutError:                        # mất trả lời: gửi lại (MCU bỏ điểm trùng)
+                        continue
+                    if st in ("OK", "ERR_BUSY"):
+                        n_ok = (sh or {}).get("next_index", idx + len(pts)) - idx
+                        with self._cv:
+                            del self._q[:max(0, min(n_ok, len(pts)))]
+                            self._st["sent"] += max(0, n_ok)
+                        idx += max(0, n_ok)
+                        self._upd(sh)
+                        if st == "ERR_BUSY":
+                            time.sleep(self.dt)
+                    elif st == "ERR_PARAM" and sh and sh.get("state") in (1, 2, 3):
+                        idx = sh["next_index"]                   # MCU thiếu điểm: gửi lại từ chỗ nó chờ
+                        self._upd(sh)
+                    else:
+                        why = "điểm vượt giới hạn / nhảy quá xa" if st == "ERR_LIMIT" else st
+                        L.stop()
+                        return self._finish(False, f"MCU từ chối điểm trực tuyến {idx}: {why}")
+                    continue
+                now = time.perf_counter()
+                if idle > self.idle_s:                          # hết điểm: kết thúc phiên
+                    with self._cv:
+                        self.ending = True
+                    L.traj_end(timeout=COMM_TIMEOUT_S)
+                    t_end = time.perf_counter() + 2.0
+                    while time.perf_counter() < t_end:
+                        st, ss = L.traj_status(timeout=COMM_TIMEOUT_S)
+                        self._upd(ss)
+                        if ss and ss["state"] in (0, 4, 5):
+                            break
+                        time.sleep(self.dt)
+                    return self._finish(True, f"phiên trực tuyến xong: {self._st['sent']} điểm, "
+                                              f"hụt điểm {self._st['underruns']} lần")
+                if now - last_poll > 0.05:                      # vẫn cập nhật lead khi đang chờ điểm
+                    last_poll = now
+                    try:
+                        st, ss = L.traj_status(timeout=COMM_TIMEOUT_S)
+                    except TimeoutError:
+                        continue
+                    self._upd(ss)
+                    if ss and ss["state"] in (0, 5):
+                        return self._finish(False, "phiên trực tuyến bị huỷ trên MCU")
+            L.stop()
+            return self._finish(False, "đã dừng")
+        except Exception as e:                                  # noqa: BLE001
+            try:
+                L.stop()
+            except Exception:                                   # noqa: BLE001
+                pass
+            return self._finish(False, f"lỗi liên lạc (trực tuyến): {e}")

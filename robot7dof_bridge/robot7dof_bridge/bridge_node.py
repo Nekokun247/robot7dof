@@ -11,6 +11,9 @@ nên moveit_controllers.yaml giữ nguyên.
   /gripper_controller/follow_joint_trajectory  (control_msgs/FollowJointTrajectory) right_joint (m) -> xung servo
   /gripper_us                                  (std_msgs/UInt16, µs 1400..2300)    lệnh gripper trực tiếp
   /robot/home, /robot/park, /robot/stop        (std_srvs/Trigger)
+  /robot/servo_cmd    (sensor_msgs/JointState, rad)  giai đoạn 3: điểm đặt trực tuyến 100 Hz của online_exec
+  /robot/servo_state  (std_msgs/String JSON)         q_sent (sau tầng giám sát SSM), mode, lead bộ đệm MCU, ...
+  /obstacles/json     (std_msgs/String JSON)         vật cản động cho tầng giám sát SSM (servo_guard.py)
 
 Tham số:
   port (/dev/ttyUSB0), baud (921600), sim (false), rate_hz (50), dt_ms (20)
@@ -47,10 +50,17 @@ from rclpy.node import Node                                          # noqa: E40
 
 from control_msgs.action import FollowJointTrajectory               # noqa: E402
 from sensor_msgs.msg import JointState                               # noqa: E402
-from std_msgs.msg import UInt16                                      # noqa: E402
+from std_msgs.msg import String, UInt16                              # noqa: E402
 from std_srvs.srv import Trigger                                     # noqa: E402
 
 from robot_bridge import RobotBridge                                 # noqa: E402
+
+import json                                                          # noqa: E402
+import threading                                                     # noqa: E402
+
+from robot7dof_bridge.dyn_obstacles import ObstacleStore, parse_obstacles_json   # noqa: E402
+from robot7dof_bridge.safety import SSMConfig                                   # noqa: E402
+from robot7dof_bridge.servo_guard import ServoGuard                             # noqa: E402
 
 DEG = math.pi / 180.0
 US_MIN, US_MAX = 1400, 2300                                          # giới hạn gripper trong firmware
@@ -83,6 +93,25 @@ class RobotBridgeNode(Node):
         dp("stale_s", 0.5)                 # telemetry cũ hơn mức này = mất liên lạc
         dp("j7_deadband_deg", 1.5)         # J7 đứng yên: chỉ cập nhật khi lệch quá mức nhiễu của servo
         dp("require_homed", True)          # robot thật: từ chối quỹ đạo khi chưa homing (robot ảo bỏ qua)
+        # giai đoạn 3: điểm đặt trực tuyến + tầng giám sát SSM (ISO 10218-2:2025)
+        dp("online_dt_ms", 10)
+        dp("online_prefill", 2)
+        dp("online_idle_s", 0.25)
+        dp("ssm_enable", True)
+        dp("ssm_T_r", 0.15)                # s: thời gian phản ứng toàn hệ (camera -> MCU); đo lại trên robot thật
+        dp("ssm_a_stop", 1.0)              # m/s²: gia tốc dừng Descartes (stop_test)
+        dp("ssm_t_s0", 0.02)
+        dp("ssm_Z_d", 0.010)
+        dp("ssm_Z_r", 0.005)
+        dp("ssm_v_reduced", 0.25)          # m/s (ISO 10218-1:2025 lớp I)
+        dp("ssm_resume_s", 0.5)
+        dp("ssm_entering_is_human", True)  # vật đi vào từ mép ảnh: hồ sơ người (K = 2 m/s, ISO 13855)
+        dp("ssm_human_speed", 2.0)
+        dp("ssm_a_brake", 4.0)             # rad/s²: giảm tốc khớp khi dừng bảo vệ
+        dp("obstacles_topic", "/obstacles/json")
+        dp("obstacles_stale_s", 0.5)
+        dp("base_xyz_m", [0.07, 0.25, 0.0])   # world -> base_link (robot7dof_description: BASE_X/Y/Z)
+        dp("base_yaw_deg", 0.0)
 
         p = lambda n: self.get_parameter(n).value                    # noqa: E731
         self.names = list(p("joint_names"))
@@ -134,6 +163,26 @@ class RobotBridgeNode(Node):
             self, FollowJointTrajectory, "gripper_controller/follow_joint_trajectory",
             execute_callback=self._execute_gripper, goal_callback=self._goal_gripper,
             cancel_callback=lambda _g: CancelResponse.ACCEPT, callback_group=self.cb)
+        # ---- giai đoạn 3
+        self.on_dt_ms, self.on_prefill = int(p("online_dt_ms")), int(p("online_prefill"))
+        self.on_idle = float(p("online_idle_s"))
+        cfg = SSMConfig(T_r=float(p("ssm_T_r")), a_stop=float(p("ssm_a_stop")), t_s0=float(p("ssm_t_s0")),
+                        Z_d=float(p("ssm_Z_d")), Z_r=float(p("ssm_Z_r")), v_reduced=float(p("ssm_v_reduced")),
+                        resume_s=float(p("ssm_resume_s")), entering_is_human=bool(p("ssm_entering_is_human")))
+        cfg.human.v_fixed = float(p("ssm_human_speed"))
+        bx = [float(v) for v in p("base_xyz_m")]
+        yaw = math.radians(float(p("base_yaw_deg")))
+        T_wb = np.eye(4)
+        T_wb[:3, :3] = [[math.cos(yaw), -math.sin(yaw), 0], [math.sin(yaw), math.cos(yaw), 0], [0, 0, 1]]
+        T_wb[:3, 3] = bx
+        self.obs_store = ObstacleStore(stale_s=float(p("obstacles_stale_s")))
+        self.guard = ServoGuard(cfg, self.obs_store, np.linalg.inv(T_wb), dt=self.on_dt_ms / 1000.0,
+                                a_brake=float(p("ssm_a_brake")), enable=bool(p("ssm_enable")))
+        self._guard_lock = threading.Lock()
+        self.pub_servo = self.create_publisher(String, "robot/servo_state", 10)
+        self.create_subscription(JointState, "robot/servo_cmd", self._servo_cmd, 10, callback_group=self.cb)
+        self.create_subscription(String, str(p("obstacles_topic")), self._obstacles, 10, callback_group=self.cb)
+        self._servo_err_t = 0.0
         self._warned_no_tlm = False
         self._warned_stale = False
         self._t0 = time.time()
@@ -186,6 +235,56 @@ class RobotBridgeNode(Node):
         m.position = [x * DEG for x in q] + [g, g]
         m.velocity = [x * DEG for x in v] + [0.0, 0.0]
         self.pub.publish(m)
+
+    # ------------------------------------------------------------ giai đoạn 3: điểm đặt trực tuyến
+    def _now(self):
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def _obstacles(self, msg):
+        try:
+            data = json.loads(msg.data)
+        except ValueError:
+            return
+        t = self._now()
+        self.obs_store.update(parse_obstacles_json(data, t), t)
+
+    def _servo_cmd(self, msg):
+        try:
+            idx = [list(msg.name).index(n) for n in self.names]
+            q = np.array([msg.position[i] for i in idx], float)
+        except (ValueError, IndexError):
+            return
+        t = self._now()
+        with self._guard_lock:
+            if not self.br.online_active():
+                self.guard.reset(q)                                # phiên mới: tầng giám sát bắt đầu từ điểm đầu
+            try:
+                q_out, info = self.guard.filter(q, t)
+            except Exception as e:                             # noqa: BLE001 - tầng giám sát lỗi: giữ yên (an toàn)
+                q_out = self.guard.q if self.guard.q is not None else q
+                info = {"mode": "stop", "override": True, "err": str(e)}
+                if time.time() - self._servo_err_t > 1.0:
+                    self._servo_err_t = time.time()
+                    self.get_logger().error(f"tầng giám sát lỗi ({e}): giữ yên robot")
+            ok, why = self.br.servo_push(np.degrees(q_out), self.on_dt_ms, self.on_prefill, self.on_idle)
+            # SLS trên MCU (firmware ≥ v0.21) khi có NGƯỜI trong tầm (hồ sơ người, ISO 13855): lớp chặn tốc độ thứ ba,
+            # độc lập với PC. Vật cản thường thì không: robot cần tốc độ để lùi tránh.
+            va, mode = info.get("v_allow"), info.get("mode")
+            if info.get("human") and mode == "stop":
+                self.br.servo_vlim(5)
+            elif info.get("human") and va is not None:
+                self.br.servo_vlim(int(100 * min(1.0, max(va, 0.0) / max(self.guard.cfg.v_robot_max, 1e-6))))
+            else:
+                self.br.servo_vlim(100)
+        st = self.br.servo_status()
+        if not ok and time.time() - self._servo_err_t > 1.0:
+            self._servo_err_t = time.time()
+            self.get_logger().warn(f"điểm đặt trực tuyến bị bỏ: {why}")
+        out = {"seq": msg.header.frame_id, "t": t, "q_sent": [round(float(x), 6) for x in q_out], "ok": bool(ok),
+               "mode": info.get("mode"), "override": bool(info.get("override")), "v_allow": info.get("v_allow"),
+               "d_min": info.get("d_min"), "stale": bool(info.get("stale", False)), "lead": st.get("lead", 0),
+               "played": st.get("played", 0), "state": st.get("state", 0), "under": st.get("underruns", 0), "err": why or st.get("err", "")}
+        self.pub_servo.publish(String(data=json.dumps(out)))
 
     # ------------------------------------------------------------ services
     def _srv_home(self, _req, res):

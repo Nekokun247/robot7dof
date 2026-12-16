@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import builtins
 import itertools
+import json
 import math
 import os
 import sys
@@ -1207,6 +1208,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vision-gate", choices=["auto", "on", "off"], default="auto",
                     help="chặn chuyển động khi luồng vật cản camera không tươi (auto: bật nếu thấy vision_scene_sync)")
     ap.add_argument("--vision-wait", type=float, default=3.0, help="chờ tối đa (s) cho luồng vật cản tươi lại")
+    ap.add_argument("--online", action="store_true",
+                    help="giai đoạn 3: chạy mọi đoạn bằng CBF-QP trực tuyến 100 Hz (vật cản động, SSM ISO 10218-2)")
+    ap.add_argument("--online-speed", type=float, default=None, help="tốc độ tiến dọc đường khi trực tuyến (rad/s)")
+    ap.add_argument("--obstacles-topic", default="/obstacles/json", help="nguồn vật cản động (camera / dyn_obstacle_sim)")
     return ap
 
 
@@ -1265,6 +1270,16 @@ def configure_planner(mp: MovePose, pp: PickPlace, a):
         )
     if a.null == "off":
         mp.null_w = kin.NullWeights(**kin.NULL_OFF)
+    if a.online:
+        from robot7dof_bridge.online_cbf import OnlineParams
+        from robot7dof_bridge.online_exec import OnlineExec
+        op = OnlineParams()
+        op.cbf.alpha, op.cbf.e_track, op.cbf.tau = mp.cbf_params.alpha, mp.cbf_params.e_track, mp.cbf_params.tau
+        if a.online_speed:
+            op.v_path = float(a.online_speed)
+        mp.online = OnlineExec(mp, op, obstacles_topic=a.obstacles_topic)
+        print(f"TRỰC TUYẾN: CBF-QP {1 / op.dt:.0f} Hz, d_s động = {1000 * (op.cbf.d_safe + op.z_d):.0f} mm + v·(τ + v/2a), "
+              f"SSM T_r = {op.ssm.T_r * 1000:.0f} ms, a_dừng = {op.ssm.a_stop} m/s², nguồn vật cản {a.obstacles_topic}")
 
 
 def run_yolo_cycles(mp, sc, pp, yolo_cli, a, place, mode, rpy, place_rpy_list):
@@ -1380,6 +1395,18 @@ def print_statistics(mp, pp, a, exclude_ids, elapsed_s, picked_count):
             + (f", hai khâu gần nhau nhất {cs.d * 1000:.0f} mm ({cs.name})" if cs else "")
             + f", khả năng thao tác ≥ {100 * min(kin.manip_rel(q) for q in Q):.0f} % so với home"
         )
+    if mp.online is not None and mp.online.runs:
+        R = mp.online.runs
+        dd = [r["d_dyn_min_mm"] for r in R if r["d_dyn_min_mm"] is not None]
+        print(f"trực tuyến: {len(R)} đoạn, vật cản động gần nhất {min(dd) if dd else '-'} mm, "
+              f"chờ {sum(r['t_wait'] for r in R):.1f} s, SSM giới hạn {sum(r['ssm_active'] for r in R)} chu kỳ, "
+              f"giám sát ghi đè {sum(r['override'] for r in R)} lần, chu kỳ tính lớn nhất "
+              f"{max(r['t_step_ms_max'] for r in R):.1f} ms")
+        dump = os.environ.get("ROBOT7DOF_ONLINE_DUMP")
+        if dump:
+            with open(dump, "a", encoding="utf-8") as f:
+                for r in R:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
     for ev in mp.monitor_events:
         print(
             f"vật cản mới chắn đường lúc {ev['what']}: dừng sau {ev['t_check_ms']:.0f} ms, "

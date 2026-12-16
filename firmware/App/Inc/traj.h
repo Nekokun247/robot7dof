@@ -63,4 +63,20 @@ void     Traj_Abort(void);        /* huỷ ngay (không gửi lệnh CAN; ngư�
 bool     Traj_Active(void);       /* FILL / RUN / STARVED */
 void     Traj_GetStatus(TrajStatus *s);
 
+/* v0.21: an toàn cho điều khiển trực tuyến (xem TRAJ_WD_* trong app_config.h) */
+#define TRAJ_SAFE_ONLINE     0x01         /* cờ: phiên trực tuyến (đọc vị trí ZDT_POLL_PERIOD_ONLINE_MS) */
+#define TRAJ_HALT_LINK_LOST  1            /* lý do dừng: quá wd_ms không có khung từ PC */
+typedef struct {
+    uint16_t wd_ms;                       /* 0 = tắt */
+    uint8_t  vlim_pct;                    /* 100 = không giới hạn thêm */
+    uint8_t  flags;
+    uint32_t halts;                       /* số lần dừng có điều khiển do watchdog */
+    uint8_t  last_reason;
+    uint32_t sls_ticks;                   /* số nhịp có khớp bị SLS kéo chậm */
+} TrajSafety;
+
+RbStatus Traj_SetSafety(uint16_t wd_ms, uint8_t vlim_pct, uint8_t flags);
+void     Traj_GetSafety(TrajSafety *s);
+bool     Traj_OnlinePoll(void);           /* phiên trực tuyến đang chạy: PollTask đọc vị trí dày hơn */
+
 #endif /* TRAJ_H */

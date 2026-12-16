@@ -1,0 +1,340 @@
+"""Giai đoạn 3 — CBF-QP TRỰC TUYẾN cho vật cản động (numpy thuần, không phụ thuộc ROS).
+
+Khác với giai đoạn 5 (lập cả đoạn trên mô hình rồi mới gửi), ở đây MỖI CHU KỲ dt = 10 ms bộ điều khiển đọc lại vật
+cản (vị trí + vận tốc), giải một QP 7 biến và gửi ngay MỘT điểm đặt xuống robot. Tham chiếu là đường đã lập sẵn trong
+không gian khớp (OMPL + bộ lọc + làm mượt, hoặc đường thẳng của CBF), bám theo tham số độ dài cung s như follow_path.
+
+QP mỗi chu kỳ (x = [q̇; δ_s; δ_d], δ ≥ 0 là biến chùng, phạt chính xác ρ₁δ + ½ρ₂δ², ρ của δ_s lớn gấp 1000 lần δ_d):
+    min ½(q̇ − v_ref)ᵀ (I + w Jᵀ W J)(q̇ − v_ref) + Σ (ρ₁δ + ½ρ₂δ²)
+    s.t.  nⱼᵀ J_pⱼ q̇ + δ_s ≥ −α (dⱼ − d_s)                              vật cản tĩnh, tự va chạm (như giai đoạn 5)
+          nⱼᵀ J_pⱼ q̇ + δ_d ≥ −α (dⱼ − d_s,dyn) + nⱼᵀ v_O,j              vật cản động: ḣ = nᵀ(ṗ − v_O) ≥ −α h
+          nⱼᵀ J_pⱼ q̇ + δ_d ≥ −v_r,max(dⱼ, v_h,j)                        SSM (ISO 10218-2:2025): tốc độ robot tiến về
+                                                                       vật cản không vượt tốc độ cho phép
+          max(q̇_min, q̇_k − a dt) ≤ q̇ ≤ min(q̇_max, q̇_k + a dt)           giới hạn vận tốc + GIA TỐC khớp
+  * Số hạng nᵀv_O là ∂h/∂t của hàm chắn phụ thuộc thời gian: vật cản tiến lại thì vế phải dương, robot PHẢI chủ động
+    lùi ra (q̇ = 0 không còn khả thi) — vì vậy cần biến chùng δ_d: khi vật cản lao tới nhanh hơn khả năng lùi của robot
+    (giới hạn vận tốc / gia tốc), QP vẫn có nghiệm, vi phạm nhỏ nhất, và tầng giám sát SSM sẽ dừng bảo vệ. Hàng tĩnh có
+    biến chùng riêng phạt nặng hơn 1000 lần (chỉ khác 0 khi giới hạn gia tốc không cho dừng kịp): robot không bao giờ
+    đổi việc né vật cản động lấy việc đâm vào vật cản tĩnh hay tự va chạm.
+  * Ma trận I + w JᵀWJ phạt lệch vận tốc đầu công cụ nặng hơn lệch vận tốc khớp ⇒ khi phải né, QP ưu tiên chuyển
+    động trong không gian rỗng (khuỷu tay né, đầu kẹp giữ nguyên) — khai thác bậc dư của tay 7 khớp.
+  * Biên an toàn động d_s,dyn = d_s + Z_d + v_n (t_react + v_n / 2a_esc): bất định cảm biến cộng quãng vật cản tiến
+    thêm trong lúc robot tăng tốc lùi (v_n = tốc độ tiến lại dọc pháp tuyến) — biên tự nới theo tốc độ; phần bất định vận tốc tích luỹ theo tuổi dữ liệu đã
+    cộng vào kích thước hộp (dyn_obstacles.pad_at); vật cản được dự đoán tới thời điểm t + τ (trễ chấp hành).
+  * Gia tốc khớp bị chặn để động cơ bước không trượt bước; khi giới hạn vận tốc bị siết đột ngột (SSM), cho phép
+    giảm tốc mạnh hơn (a_brake).
+"""
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from robot7dof_bridge import kin
+from robot7dof_bridge.cbf_qp import CBFParams, _stuck_reason, barrier_rows, solve_qp, update_planes, velocity_bounds
+from robot7dof_bridge.safety import SSMConfig, approach_speed, max_approach_speed
+
+
+@dataclass
+class OnlineParams:
+    dt: float = 0.01                      # s: chu kỳ điều khiển (100 Hz)
+    cbf: CBFParams = field(default_factory=lambda: CBFParams(qd_scale=0.8))
+    d_act_dyn: float = 0.20               # m: thêm ràng buộc cho vật cản động gần hơn mức này
+    z_d: float = 0.010                    # m: bất định vị trí vật cản (cảm biến) cộng vào d_s
+    a_esc: float = 0.3                    # m/s²: gia tốc Descartes robot chắc chắn đạt được khi lùi tránh (bảo thủ)
+    t_react: float = 0.05                 # s: trễ chấp hành (bộ đệm MCU + driver), phần chưa bù bằng dự đoán
+    a_max: np.ndarray = field(default_factory=lambda: np.full(kin.N, 2.0))    # rad/s²
+    a_brake: np.ndarray = field(default_factory=lambda: np.full(kin.N, 4.0))  # rad/s² khi phải giảm tốc gấp
+    rho: float = 1e2                      # phạt bậc hai biến chùng của hàng vật cản ĐỘNG
+    rho_lin: float = 1e3                  # phạt bậc nhất (phạt chính xác: chùng = 0 khi bài toán khả thi)
+    rho_static: float = 1e4               # hàng vật cản tĩnh + tự va chạm có biến chùng RIÊNG, phạt nặng hơn nhiều:
+    rho_lin_static: float = 1e6           # né vật cản động không bao giờ được đổi lấy việc lấn vật cản tĩnh / tự va chạm
+    w_tcp: float = 5.0                    # trọng số giữ vận tốc đầu công cụ (ưu tiên né bằng không gian rỗng)
+    k_q: float = 4.0
+    v_path: float = 0.5                   # rad/s: tốc độ tiến dọc đường (chuẩn Euclid trong ℝ⁷)
+    e_lag: float = math.radians(3.0)
+    e_max: float = math.radians(25.0)
+    sigma_min: float = 0.2
+    ramp_s: float = 0.3
+    tol: float = math.radians(0.3)        # sai lệch điểm cuối để coi là tới đích
+    stuck_s: float = 1.0                  # không tiến được ngần này giây ⇒ xét kẹt
+    wait_s: float = 4.0                   # kẹt do vật cản ĐỘNG ở gần: chờ tối đa ngần này giây (vật cản đi qua)
+    use_ssm: bool = True
+    ssm: SSMConfig = field(default_factory=SSMConfig)
+    sec_gain: float = 0.05
+    sec_cap: float = 0.2
+
+
+def _box_with_accel(lo, hi, qd, dt, p: OnlineParams):
+    a_lo, a_hi = qd - p.a_max * dt, qd + p.a_max * dt
+    lo2, hi2 = np.maximum(lo, a_lo), np.minimum(hi, a_hi)
+    bad = lo2 > hi2
+    if np.any(bad):                                 # đang nhanh hơn giới hạn mới: được phanh gấp
+        b_lo, b_hi = qd - p.a_brake * dt, qd + p.a_brake * dt
+        lo2[bad] = np.maximum(lo[bad], b_lo[bad])
+        hi2[bad] = np.minimum(hi[bad], b_hi[bad])
+        bad = lo2 > hi2
+        if np.any(bad):                             # vẫn không đủ: về giá trị gần nhất trong giới hạn vận tốc
+            v = np.clip(qd[bad], lo[bad], hi[bad])
+            v = np.clip(v, b_lo[bad], b_hi[bad])
+            lo2[bad] = hi2[bad] = v
+    return lo2, hi2
+
+
+def online_qp(q, qd_prev, v_ref, prox_static, prox_dyn, p: OnlineParams, planes=(), speed_scale=1.0, F=None):
+    """Một chu kỳ QP. Trả về (q̇, info)."""
+    F = F if F is not None else kin.fk_frames(q)
+    c = p.cbf
+    J = kin.jacobian(F)
+    Wd = np.array([1.0, 1.0, 1.0, c.w_rot ** 2, c.w_rot ** 2, c.w_rot ** 2])
+    M = np.eye(kin.N) + p.w_tcp * (J.T * Wd) @ J
+    Hq = M + c.lam * np.eye(kin.N)
+    fq = -M @ v_ref
+    if planes:
+        prox_static = [x for x in prox_static if x.is_self]
+    Ab, bb, hs = barrier_rows(q, F, prox_static, c, planes)
+    rows, rhs, kinds = [Ab], [bb], [np.zeros(len(bb), int)]
+    al = c.alpha_eff
+    d_s_dyn = c.d_safe + p.z_d
+    h_dyn, v_allow_min, n_dyn = math.inf, math.inf, 0
+    dr, db, dk = [], [], []
+    # mỗi (vật cản, khâu) chỉ giữ thân gần nhất: các thân cùng khâu (mesh khâu, ngón kẹp, vật đang cầm) cho hàng gần
+    # như trùng nhau, làm tập hoạt động suy biến và QP lặp lâu
+    best = {}
+    for x in prox_dyn:
+        if x.d >= p.d_act_dyn or x.k <= 0:
+            continue
+        key = (x.oid, x.k)
+        if key not in best or x.d < best[key].d:
+            best[key] = x
+    for x in best.values():
+        a = x.n @ kin.jacobian(F, upto=x.k, point=x.p)[:3]
+        if np.linalg.norm(a) < 1e-9:
+            continue
+        n_dyn += 1
+        # biên nới theo tốc độ tiến lại của vật cản: robot cần thời gian t_react + v/(2a) để đạt tốc độ lùi bằng v
+        v_n = max(0.0, float(x.n @ x.v_o)) if (x.v_o is not None and x.moving) else 0.0
+        h = x.d - d_s_dyn - v_n * (p.t_react + v_n / (2.0 * p.a_esc))
+        h_dyn = min(h_dyn, h)
+        v_o = np.zeros(3) if x.v_o is None or not x.moving else x.v_o
+        b_cbf = -al * h + float(x.n @ v_o)
+        kind_x = 1
+        if p.use_ssm and x.moving:
+            # SSM (ISO 10218-2:2025): tốc độ robot tiến về vật cản ≤ v_r,max(d, v_h). Cùng véc-tơ a với hàng CBF nên
+            # gộp thành một hàng: a q̇ ≥ max(b_CBF, −v_r,max)
+            prof = p.ssm.profile_for(x.motion)
+            v_h = approach_speed(x.n, v_o, x.v_std, prof)
+            v_r = max_approach_speed(x.d, v_h, p.ssm, prof.C)
+            v_allow_min = min(v_allow_min, v_r)
+            if -v_r > b_cbf:
+                b_cbf, kind_x = -v_r, 2
+        dr.append(a)
+        db.append(b_cbf)
+        dk.append(kind_x)
+    if dr:
+        rows.append(np.array(dr))
+        rhs.append(np.array(db))
+        kinds.append(np.array(dk))
+    A_c = np.vstack(rows) if rows else np.zeros((0, kin.N))
+    b_c = np.concatenate(rhs) if rhs else np.zeros(0)
+    kind = np.concatenate(kinds) if kinds else np.zeros(0, int)
+
+    c_s = CBFParams(**{**c.__dict__, "qd_scale": c.qd_scale * max(min(speed_scale, 1.0), 0.0)})
+    lo, hi = velocity_bounds(q, p.dt, c_s)
+    lo, hi = _box_with_accel(lo, hi, np.asarray(qd_prev, float), p.dt, p)
+
+    # hai biến chùng: δ_s cho hàng tĩnh / tự va chạm (kind 0), δ_d cho hàng động + SSM (kind 1, 2)
+    n, m = kin.N, len(b_c)
+    S = np.zeros((m, 2))
+    S[kind == 0, 0] = 1.0
+    S[kind != 0, 1] = 1.0
+    H = np.zeros((n + 2, n + 2))
+    H[:n, :n] = Hq
+    H[n, n], H[n + 1, n + 1] = p.rho_static, p.rho
+    f = np.concatenate([fq, [p.rho_lin_static, p.rho_lin]])
+    A = np.vstack([np.hstack([A_c, S]),
+                   np.hstack([np.eye(n), np.zeros((n, 2))]),
+                   np.hstack([-np.eye(n), np.zeros((n, 2))]),
+                   np.hstack([np.zeros((2, n)), np.eye(2)])])
+    b = np.concatenate([b_c, lo, -hi, [0.0, 0.0]])
+    x0q = np.clip(np.asarray(qd_prev, float), lo, hi)
+    r0 = b_c - A_c @ x0q if m else np.zeros(0)
+    s0 = [max(0.0, float(np.max(r0[kind == 0]))) + 1e-9 if np.any(kind == 0) else 0.0,
+          max(0.0, float(np.max(r0[kind != 0]))) + 1e-9 if np.any(kind != 0) else 0.0]
+    t0 = time.perf_counter()
+    x, lam, it, act = solve_qp(H, f, A, b, x0=np.concatenate([x0q, s0]), max_iter=200)
+    t_qp = time.perf_counter() - t0
+    qd = x[:n]
+    info = {"t_qp": t_qp, "iters": it, "slack": float(x[n + 1]), "slack_static": float(x[n]), "n_cbf": m,
+            "n_dyn": n_dyn,
+            "n_active": sum(1 for i in act if i < m),
+            "n_active_dyn": sum(1 for i in act if i < m and kind[i] == 1),
+            "n_active_ssm": sum(1 for i in act if i < m and kind[i] == 2),
+            "h_min": float(hs.min()) if len(hs) else None,
+            "h_dyn": None if h_dyn == math.inf else h_dyn,
+            "v_allow": None if v_allow_min == math.inf else v_allow_min}
+    return qd, info
+
+
+class OnlineTracker:
+    """Bám đường trong không gian khớp, mỗi lần gọi step() là MỘT chu kỳ thời gian thực.
+
+    static_fn(q) -> [kin.Proximity] (vật cản tĩnh + tự va chạm, hệ base);
+    dyn_fn(q, t_eval) -> [DynProximity] (vật cản động dự đoán tới t_eval).
+    Trạng thái: "run" | "wait" (kẹt vì vật cản động ở gần, chờ nó đi qua) | "blocked" (kẹt thật, cần lập lại đường)
+    | "done"."""
+
+    def __init__(self, path, params: OnlineParams | None = None, static_fn=None, dyn_fn=None,
+                 secondary: kin.NullWeights | None = None, q0=None, qd0=None):
+        self.p = params or OnlineParams()
+        self.static_fn, self.dyn_fn, self.secondary = static_fn, dyn_fn, secondary
+        self.q = np.asarray(q0 if q0 is not None else path[0], float).copy()
+        self.qd = np.zeros(kin.N) if qd0 is None else np.asarray(qd0, float).copy()
+        self.set_path(path)
+        self.k = 0
+        self.state = "run"
+        self.planes = []
+        self.stats = {"d_dyn_min": math.inf, "d_static_min": math.inf, "slack_max": 0.0, "n_ssm_active": 0,
+                      "n_dyn_active": 0, "t_wait": 0.0, "dev_max": 0.0, "t_step_max": 0.0, "t_step_sum": 0.0,
+                      "v_allow_min": math.inf, "pair_dyn": "", "pair_static": ""}
+
+    def set_path(self, path):
+        P = np.asarray(path, float)
+        if np.max(np.abs(P[0] - self.q)) > 1e-6:          # đường mới luôn bắt đầu từ tư thế hiện tại
+            P = np.vstack([self.q, P])
+        seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
+        keep = np.concatenate([[True], seg > 1e-9])
+        self.P, self.seg = P[keep], seg[seg > 1e-9]
+        self.cum = np.concatenate([[0.0], np.cumsum(self.seg)])
+        self.L = float(self.cum[-1])
+        self.q_end = self.P[-1].copy()
+        self.s = 0.0
+        self.t_run = 0.0
+        self.best, self.t_best = math.inf, 0.0
+        self.t_wait = 0.0
+        self.state = "run"
+
+    def _ref(self, sv):
+        if len(self.seg) == 0:
+            return self.q_end.copy(), np.zeros(kin.N)
+        i = int(np.clip(np.searchsorted(self.cum, sv, side="right") - 1, 0, len(self.seg) - 1))
+        u = (sv - self.cum[i]) / self.seg[i]
+        t = (self.P[i + 1] - self.P[i]) / self.seg[i]
+        return self.P[i] + min(max(u, 0.0), 1.0) * (self.P[i + 1] - self.P[i]), t
+
+    def resync(self, q, qd=None):
+        """Đặt lại trạng thái lệnh (vd. tầng giám sát đã ghi đè điểm đặt): q = điểm robot thật sự nhận."""
+        self.q = np.asarray(q, float).copy()
+        self.qd = np.zeros(kin.N) if qd is None else np.asarray(qd, float).copy()
+
+    def step(self, t_now, speed_scale=1.0, hold=False):
+        """Một chu kỳ: trả về (q lệnh kế tiếp, info). hold=True: tầng giám sát đang dừng bảo vệ — không tiến dọc đường,
+        chỉ giữ an toàn (vẫn né nếu vật cản lao tới)."""
+        p = self.p
+        t0 = time.perf_counter()
+        dt = p.dt
+        q = self.q
+        F = kin.fk_frames(q)
+        ps = self.static_fn(q) if self.static_fn else []
+        pd = self.dyn_fn(q, t_now + p.cbf.tau) if self.dyn_fn else []
+        st = self.stats
+        for x in ps:
+            if not x.is_self and x.k > 0 and x.d < st["d_static_min"]:
+                st["d_static_min"], st["pair_static"] = x.d, x.name
+        dyn_near = False
+        for x in pd:
+            if x.d < st["d_dyn_min"]:
+                st["d_dyn_min"], st["pair_dyn"] = x.d, x.name
+            if x.d < p.d_act_dyn:
+                dyn_near = True
+        q_r, tan = self._ref(self.s)
+        e = q_r - q
+        en = float(np.linalg.norm(e))
+        st["dev_max"] = max(st["dev_max"], float(np.max(np.abs(e))))
+        # tiến dọc đường
+        if en <= p.e_lag:
+            sigma = 1.0
+        elif en <= p.e_max:
+            sigma = 1.0 - (1.0 - p.sigma_min) * (en - p.e_lag) / (p.e_max - p.e_lag)
+        else:
+            sigma = 0.0
+        sc = 0.0 if hold else max(min(speed_scale, 1.0), 0.0)
+        v_nom = p.v_path * sc * min(1.0, (self.t_run + dt) / p.ramp_s,
+                                    math.sqrt(max(self.L - self.s, 0.0) / max(p.v_path * p.ramp_s, 1e-9)))
+        sd = v_nom * sigma if self.s < self.L else 0.0
+        self.s = min(self.L, self.s + sd * dt)
+        if not hold:
+            self.t_run += dt
+        self.planes = update_planes(self.planes, ps, F, self.k, dt, p.cbf)
+        planes = [(c[1], c[2], c[3], c[4]) for c in self.planes]
+        v_ref = tan * sd + p.k_q * e * (0.0 if hold else 1.0)
+        if self.secondary is not None and not hold and self.s < self.L:
+            g = p.sec_gain * kin.null_gradient(q, F, self.secondary, [x for x in ps if x.is_self])
+            gn = float(np.linalg.norm(g))
+            if gn > p.sec_cap:
+                g *= p.sec_cap / gn
+            v_ref = v_ref + g
+        qd, info = online_qp(q, self.qd, v_ref, ps, pd, p, planes, F=F)
+        q_new = np.clip(q + dt * qd, kin.Q_MIN, kin.Q_MAX)
+        self.qd = (q_new - q) / dt
+        self.q = q_new
+        self.k += 1
+        # tới đích? (vẫn chạy QP mỗi chu kỳ: đang giữ ở đích mà vật cản lao tới thì robot vẫn né, rồi quay về)
+        if self.s >= self.L - 1e-9 and float(np.max(np.abs(self.q_end - q_new))) < p.tol \
+                and float(np.max(np.abs(self.qd))) < 0.05:
+            self.state = "done"
+            info.update(state="done", s=1.0, t_step=time.perf_counter() - t0, dev=en)
+            return self.q.copy(), info
+        if self.state == "done":
+            self.state = "run"
+        # kẹt?
+        rem = (self.L - self.s) + en
+        if rem < self.best - 1e-4:
+            self.best, self.t_best = rem, t_now
+            if self.state == "wait":
+                self.state = "run"
+        elif not hold and t_now - self.t_best > p.stuck_s:
+            if dyn_near:
+                self.state = "wait"
+                self.t_wait += dt
+                st["t_wait"] += dt
+                if self.t_wait > p.wait_s:
+                    self.state = "blocked"
+                    info["reason"] = "vật cản động đứng chắn quá lâu"
+            else:
+                self.state = "blocked"
+                info["reason"] = _stuck_reason(q, info["n_active"])
+        st["slack_max"] = max(st["slack_max"], info["slack"])
+        st["slack_static_max"] = max(st.get("slack_static_max", 0.0), info["slack_static"])
+        st["n_ssm_active"] += info["n_active_ssm"] > 0
+        st["n_dyn_active"] += info["n_active_dyn"] > 0
+        if info["v_allow"] is not None:
+            st["v_allow_min"] = min(st["v_allow_min"], info["v_allow"])
+        t_step = time.perf_counter() - t0
+        st["t_step_max"] = max(st["t_step_max"], t_step)
+        st["t_step_sum"] += t_step
+        info.update(state=self.state, s=self.s / max(self.L, 1e-9), t_step=t_step, dev=en)
+        return self.q.copy(), info
+
+
+def simulate(tracker: OnlineTracker, t_max=30.0, plant_tau=0.0, on_step=None):
+    """Chạy vòng kín trên mô hình (không ROS): robot bám lệnh với trễ bậc nhất plant_tau. Trả về (Q lệnh, Q thật, info)."""
+    dt = tracker.p.dt
+    q_real = tracker.q.copy()
+    Qc, Qr, infos = [], [], []
+    t = 0.0
+    while t < t_max and tracker.state not in ("done", "blocked"):
+        qc, info = tracker.step(t)
+        if plant_tau > 0:
+            q_real = q_real + (qc - q_real) * min(1.0, dt / plant_tau)
+        else:
+            q_real = qc
+        Qc.append(qc)
+        Qr.append(q_real.copy())
+        infos.append(info)
+        if on_step:
+            on_step(t, qc, q_real, info)
+        t += dt
+    return np.array(Qc), np.array(Qr), infos
