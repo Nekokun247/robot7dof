@@ -362,3 +362,41 @@ def test_removed_while_partly_covered_drops_without_waiting_robot():
     assert len(pub) == 1 and pub[0][1].occluded                  # còn vật: giữ nguyên
     pub, t = _run(tr, det, rng, lambda: frames(z0, 1, rng)[0], occ, t, 7)   # lấy vật đi, robot vẫn che 30 %
     assert pub == []
+
+
+def _contaminated_pass(near_robot):
+    """Robot lướt sát vật cản đã xác nhận, mặt nạ trễ: thân robot dính vào vật -> phát hiện cao vọt lên ~300 mm.
+    near_robot=True: mặt nạ robot nằm ngay cạnh khối (chưa che >= occ_frac) -> phải giữ khối cũ.
+    near_robot=False: không có robot gần -> vật thật to lên thì nhận kích thước mới (hành vi cũ)."""
+    import copy
+    rng, z0, scene, box_px, det, tr = _tracker_scene()
+    clear = np.zeros_like(box_px)
+    pub, t = _run(tr, det, rng, lambda: frames(scene, 1, rng)[0], clear, 0.0, 5)
+    assert len(pub) == 1
+    occ = np.zeros_like(box_px)
+    if near_robot:
+        vv, uu = np.nonzero(box_px)
+        occ[vv.min():vv.max(), uu.max() + 8: uu.max() + 60] = True        # thân robot ngay cạnh, ngoài khối
+        assert tr.occluded_fraction(pub[0][1], occ) < tr.occ_frac
+    for _ in range(8):
+        t += 0.1
+        obs = det.detect(frames(scene, 1, rng)[0], occ)
+        big = []
+        for o in obs:
+            o = copy.copy(o)
+            h0 = float(o.size_mm[2])
+            o.size_mm = np.asarray(o.size_mm, float) * [1.0, 1.0, 3.0]
+            o.center_cam = o.center_cam + o.R_cam[:, 2] * (h0 / 1000.0)    # đáy giữ nguyên trên ván
+            big.append(o)
+        pub = tr.update(big, stamp=t, occlusion=occ)
+    return pub
+
+
+def test_robot_stuck_to_obstacle_does_not_inflate_it():
+    pub = _contaminated_pass(True)
+    assert len(pub) == 1 and pub[0][1].size_mm[2] < 115, [(i, o.size_mm) for i, o in pub]
+
+
+def test_real_growth_without_robot_nearby_is_accepted():
+    pub = _contaminated_pass(False)
+    assert len(pub) == 1 and pub[0][1].size_mm[2] > 200, [(i, o.size_mm) for i, o in pub]

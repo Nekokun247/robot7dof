@@ -648,7 +648,7 @@ class Tracker:
                  K=None, D=None, basis=None,
                  h_median_win=3, h_deadband_mm=2.5, h_alpha=0.30,
                  occ_frac=0.03, occ_hold_s=60.0, occ_grow_mm=15.0, occ_absorb_mm=20.0,
-                 free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5):
+                 free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5, contam_frac=0.02):
         self.match = float(match_m)
         # Che khuất bởi thân robot (cần mặt nạ robot):
         #  - Track chỉ được GIỮ khi bị che nếu đã "xác nhận tự do": từng được thấy với mặt nạ robot có mặt mà khối
@@ -671,6 +671,10 @@ class Tracker:
         # Không còn phát hiện khớp mà robot che < occ_hold_frac khối bao: phần lớn khối đang nhìn thấy được và ở đó
         # trống -> vật đã bị lấy đi, đếm hết hạn bình thường (không chờ robot rời hẳn khỏi khối bao).
         self.occ_hold_frac = float(occ_hold_frac)
+        # Phát hiện khớp với track đã xác nhận mà TO HƠN rõ rệt (occ_grow_mm) trong khi khối bao của nó chạm mặt nạ
+        # robot nở resid_px >= contam_frac: phần lớn là thân robot (mặt nạ trễ khi robot lướt qua) dính vào vật ->
+        # KHÔNG nhận kích thước mới, giữ nguyên khối cũ; nhận lại khi robot đã rời xa.
+        self.contam_frac = float(contam_frac)
         self.confirm = int(confirm)
         self.confirm_moving = int(confirm_moving) if confirm_moving is not None else int(confirm)
         self.hold = int(hold)
@@ -756,6 +760,13 @@ class Tracker:
         tr["obs"].vel_cam = np.zeros(3)
         tr["obs"].size_vel_mps = np.zeros(3)
 
+    def _grows(self, raw, prev):
+        """Phát hiện raw to hơn khối prev quá occ_grow_mm theo ít nhất một chiều (xét cả hoán đổi dài/rộng)."""
+        sz_r = np.asarray(raw.size_mm, float)
+        sz_p = np.asarray(prev.size_mm, float)
+        return bool(np.any(sz_r - sz_p > self.occ_grow_mm)) and bool(
+            np.any(sz_r[[1, 0, 2]] - sz_p > self.occ_grow_mm))
+
     @staticmethod
     def _obs_base(o):
         return o.center_cam - o.R_cam[:, 2] * (float(o.size_mm[2]) / 2000.0)
@@ -816,11 +827,14 @@ class Tracker:
         # 0. Che khuất bởi thân robot (xem __init__): bỏ phần sót của thân robot, tìm track đã xác nhận đang bị che
         occ = set()
         cover = {}
+        near_frac = None
         if occlusion is not None:
-            if obs and self.resid_frac < 1.0:
+            if obs:
                 ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * self.resid_px + 1,) * 2)
                 near = cv2.dilate(occlusion.view(np.uint8), ker) > 0
-                obs = [o for o in obs if self.occluded_fraction(o, near, top_only=True) < self.resid_frac]
+                if self.resid_frac < 1.0:
+                    obs = [o for o in obs if self.occluded_fraction(o, near, top_only=True) < self.resid_frac]
+                near_frac = [self.occluded_fraction(o, near) for o in obs]
             for ti, tr in enumerate(self.tracks):
                 cover[ti] = self.occluded_fraction(tr["obs"], occlusion)
                 if (tr.get("free", 0) >= self.confirm and not tr["moving"] and cover[ti] >= self.occ_frac
@@ -871,10 +885,9 @@ class Tracker:
                 # bị che: chỉ cập nhật khi phát hiện (dở dang) lại TO HƠN rõ rệt khối đang giữ; ngược lại giữ nguyên
                 grow = False
                 if ti in matched_tr:
-                    sz_r = np.asarray(obs[matched_tr[ti]].size_mm, float)
-                    sz_p = np.asarray(tr["obs"].size_mm, float)
-                    grow = bool(np.any(sz_r - sz_p > self.occ_grow_mm)) and bool(
-                        np.any(sz_r[[1, 0, 2]] - sz_p > self.occ_grow_mm))
+                    oi = matched_tr[ti]
+                    grow = self._grows(obs[oi], tr["obs"]) and (
+                        near_frac is None or near_frac[oi] < self.contam_frac)
                 if not grow:
                     self._freeze_occluded(tr, t_now)
                     continue
@@ -913,6 +926,12 @@ class Tracker:
 
             oi = matched_tr[ti]
             raw = obs[oi]
+            if (near_frac is not None and tr.get("free", 0) >= self.confirm and not tr["moving"]
+                    and near_frac[oi] >= self.contam_frac and self._grows(raw, tr["obs"])):
+                # thân robot dính vào vật (xem __init__): giữ khối cũ, không tính miss
+                self._freeze_occluded(tr, t_now)
+                tr["obs"].occluded = False
+                continue
             base_o = obs_bases[oi]
             prev = tr["obs"]
             dt_obs = max(1e-3, min(t_now - tr["t_obs"], 1.0))
