@@ -648,7 +648,7 @@ class Tracker:
                  K=None, D=None, basis=None,
                  h_median_win=3, h_deadband_mm=2.5, h_alpha=0.30,
                  occ_frac=0.03, occ_hold_s=60.0, occ_grow_mm=15.0, occ_absorb_mm=20.0,
-                 free_frac=0.01, resid_px=25, resid_frac=0.6):
+                 free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5):
         self.match = float(match_m)
         # Che khuất bởi thân robot (cần mặt nạ robot):
         #  - Track chỉ được GIỮ khi bị che nếu đã "xác nhận tự do": từng được thấy với mặt nạ robot có mặt mà khối
@@ -668,6 +668,9 @@ class Tracker:
         self.free_frac = float(free_frac)
         self.resid_px = int(resid_px)
         self.resid_frac = float(resid_frac)
+        # Không còn phát hiện khớp mà robot che < occ_hold_frac khối bao: phần lớn khối đang nhìn thấy được và ở đó
+        # trống -> vật đã bị lấy đi, đếm hết hạn bình thường (không chờ robot rời hẳn khỏi khối bao).
+        self.occ_hold_frac = float(occ_hold_frac)
         self.confirm = int(confirm)
         self.confirm_moving = int(confirm_moving) if confirm_moving is not None else int(confirm)
         self.hold = int(hold)
@@ -861,6 +864,9 @@ class Tracker:
         # 3. Cập nhật track khớp và track tạm mất
         for ti, tr in enumerate(self.tracks):
             dt, p_pred, p00_p, p01_p, p11_p = preds[ti]
+            if ti in occ and ti not in matched_tr and cover.get(ti, 0.0) < self.occ_hold_frac:
+                occ.discard(ti)                      # phần lớn khối thấy được mà trống: vật đã bị lấy đi
+                tr["obs"].occluded = False
             if ti in occ:
                 # bị che: chỉ cập nhật khi phát hiện (dở dang) lại TO HƠN rõ rệt khối đang giữ; ngược lại giữ nguyên
                 grow = False

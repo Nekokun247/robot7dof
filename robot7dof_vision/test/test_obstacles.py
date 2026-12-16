@@ -345,3 +345,20 @@ def test_startup_ghost_is_held_without_reset():
     """Đối chứng: không hủy xác nhận thì bóng ma bị giữ (đúng lỗi ~60 s quan sát được trên hệ thật)."""
     pub = _startup_ghost(reset=False)
     assert len(pub) == 1 and pub[0][1].occluded
+
+
+def test_removed_while_partly_covered_drops_without_waiting_robot():
+    """Vật đã xác nhận bị lấy đi trong khi robot vẫn che ~30 % khối bao: phần thấy được trống -> xóa sau hold,
+    không chờ robot rời hẳn."""
+    rng, z0, scene, box_px, det, tr = _tracker_scene()
+    clear = np.zeros_like(box_px)
+    pub, t = _run(tr, det, rng, lambda: frames(scene, 1, rng)[0], clear, 0.0, 5)
+    assert len(pub) == 1
+    vv, uu = np.nonzero(box_px)
+    u0, u1 = int(uu.min()), int(uu.max())
+    occ = np.zeros_like(box_px)
+    occ[:, : u0 + int(0.3 * (u1 - u0))] = True                 # robot che ~30 % bên trái
+    pub, t = _run(tr, det, rng, lambda: _hide(scene, z0, occ, rng), occ, t, 3)
+    assert len(pub) == 1 and pub[0][1].occluded                  # còn vật: giữ nguyên
+    pub, t = _run(tr, det, rng, lambda: frames(z0, 1, rng)[0], occ, t, 7)   # lấy vật đi, robot vẫn che 30 %
+    assert pub == []

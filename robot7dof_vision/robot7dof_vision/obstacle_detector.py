@@ -58,6 +58,7 @@ _TRACKER_MAP = {
     "free_frac": ("free_frac", float),
     "resid_px": ("resid_px", int),
     "resid_frac": ("resid_frac", float),
+    "occ_hold_frac": ("occ_hold_frac", float),
 }
 
 
@@ -135,6 +136,7 @@ class ObstacleDetectorNode(Node):
         self.declare_parameter("free_frac", 0.01)
         self.declare_parameter("resid_px", 25)
         self.declare_parameter("resid_frac", 0.6)
+        self.declare_parameter("occ_hold_frac", 0.5)
         # Loại trừ vật gắp từ YOLO
         self.declare_parameter("exclude_targets", True)
         self.declare_parameter("targets_max_age_s", 0.5)
@@ -211,6 +213,7 @@ class ObstacleDetectorNode(Node):
             free_frac=float(p("free_frac")),
             resid_px=int(p("resid_px")),
             resid_frac=float(p("resid_frac")),
+            occ_hold_frac=float(p("occ_hold_frac")),
         )
         self.t_last = 0.0
         self._use_msg_stamp = None
