@@ -25,10 +25,24 @@
   </xacro:macro>
 
   <link name="cam_frame">
-    <visual>
+    <visual name="cam_frame_alu_visual">
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><mesh filename="package://robot7dof_gazebo/meshes/cam_frame.STL"/></geometry>
-      <material name="aluminium"><color rgba="0.75 0.76 0.78 1"/></material>
+      <geometry>
+        <mesh filename="package://robot7dof_gazebo/meshes/cam_frame_alu.stl"/>
+      </geometry>
+      <material name="aluminum_silver">
+        <color rgba="0.78 0.80 0.82 1.0"/>
+      </material>
+    </visual>
+
+    <visual name="cam_head_black_visual">
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://robot7dof_gazebo/meshes/cam_head_black.stl"/>
+      </geometry>
+      <material name="camera_black">
+        <color rgba="0.25098 0.25098 0.25098 1"/>
+      </material>
     </visual>
     <!-- va chạm: cùng các hộp bao với world.py / Planning Scene (m, hệ world) -->
     <xacro:cbox x="0.576" y="0.25" z="0.015" sx="0.048" sy="0.076" sz="0.030"/>
