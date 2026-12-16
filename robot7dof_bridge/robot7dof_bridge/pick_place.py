@@ -31,6 +31,7 @@ from shape_msgs.msg import SolidPrimitive
 
 from robot7dof_bridge import kin
 from robot7dof_bridge.move_pose import ARM_JOINTS, ERR, MovePose, fmt, make_executor, mat_to_quat, rpy_to_mat
+from robot7dof_bridge.pick_safety import Fail, VisionGate, ghost_overlap_frac
 from robot7dof_bridge.scene import SceneClient, default_scene_file, load_yaml, obj_pose_mm, objects_from_yaml
 from robot7dof_bridge.target_vision import (
     TargetFilterConfig,
@@ -142,10 +143,6 @@ class Prefetch:
         return self.gen, self.first, self.cnt
 
 
-class Fail(Exception):
-    pass
-
-
 class PlanFail(Fail):
     """Có tư thế hợp lệ nhưng bộ lập đường đi xa không lập được đường tới."""
 
@@ -178,8 +175,10 @@ class PickPlace:
         self.floor_z_mm = float(self.p.get("floor_z") or 0.0)
         self.round = False
         self.attached_now = False
+        self.vision = VisionGate()
 
     def say(self, msg):
+        self.vision.require(msg)
         self.n += 1
         now = time.time()
         print(
@@ -199,16 +198,18 @@ class PickPlace:
         except Exception:  # noqa: BLE001
             return 0.0, 0.0
 
-    def target_ghost_obstacles(self, c_mm, size_mm, margin_mm=15.0, world=None) -> tuple[str, ...]:
-        """Tìm các khối `cam_obs_*` nhỏ nằm đúng dấu chân vật (bóng mờ khi tay kẹp che YOLO)."""
+    def target_ghost_obstacles(self, c_mm, size_mm, margin_mm=8.0, world=None, yaw_deg=0.0) -> tuple[str, ...]:
+        """Các khối `cam_obs_*` là BÓNG MỜ của chính vật gắp (camera thấy vật, hoặc tay kẹp che làm YOLO mất vật).
+
+        Chỉ nhận khi >= 70 % đáy khối nằm TRONG đáy vật gắp nới margin_mm (8 mm: vision_scene_sync nới +5 mm mỗi bên
+        + sai số đo) và khối không to hơn vật quá 45 mm.
+        (Trước đây xét tâm cách tâm vật <= nửa cạnh + 15 mm: vật cản thật nhỏ đứng SÁT vật gắp cũng bị coi là bóng
+        mờ và bị bỏ qua khi tay hạ xuống gắp.)"""
         if world is None:
             try:
                 world = self.sc.world_objects()
             except Exception:  # noqa: BLE001
                 return ()
-        max_tgt_xy = max(float(size_mm[0]), float(size_mm[1]))
-        r_allow = 0.5 * max_tgt_xy + float(margin_mm)
-        max_obs_span = max_tgt_xy + 45.0
         out = []
         for oid, co in world.items():
             if not oid.startswith("cam_obs_") or not co.primitives:
@@ -216,11 +217,10 @@ class PickPlace:
             pr = co.primitives[0]
             if pr.type != SolidPrimitive.BOX:
                 continue
-            oc, _ = obj_pose_mm(co)
+            oc, oyaw = obj_pose_mm(co)
             d = [x * 1000.0 for x in pr.dimensions]
-            if max(d[0], d[1]) > max_obs_span:
-                continue
-            if math.hypot(oc[0] - c_mm[0], oc[1] - c_mm[1]) <= r_allow:
+            if ghost_overlap_frac(oc[:2], d[:2], oyaw, c_mm[:2], size_mm[:2], yaw_deg, margin_mm,
+                                  max_extra_mm=45.0) >= 0.7:
                 out.append(oid)
         return tuple(out)
 
@@ -251,9 +251,9 @@ class PickPlace:
         """Nếu đang có neo bóng mờ tại vùng gắp/thả, cập nhật thêm các cam_obs_* vừa phát sinh đúng chân hộp."""
         if self._ghost_anchor is None:
             return ()
-        c_mm, size_mm = self._ghost_anchor
+        c_mm, size_mm, yaw_deg = self._ghost_anchor
         cur_set = set(self.excl)
-        added = tuple(g for g in self.target_ghost_obstacles(c_mm, size_mm) if g not in cur_set)
+        added = tuple(g for g in self.target_ghost_obstacles(c_mm, size_mm, yaw_deg=yaw_deg) if g not in cur_set)
         if added:
             self.excl = self.excl + added
             self._ghost_ids = tuple(dict.fromkeys(self._ghost_ids + added))
@@ -598,6 +598,7 @@ class PickPlace:
             yield opt
 
     def access(self, cands, speed, what, after_mm=None, pre=None, grasp_axes=None):
+        self.vision.require(f"tới {what}")
         taken = pre.take(self) if pre is not None else None
         if taken is not None:
             gen, first, cnt = taken
@@ -635,6 +636,7 @@ class PickPlace:
         raise Fail(f"không có tư thế nào đi thẳng tới {what} mà không va chạm (đã thử {tried})")
 
     def straight(self, v_mm, speed, min_mm=None, on_path=None):
+        self.vision.require("đi thẳng")
         v = np.asarray(v_mm, float)
         p0, R0 = self.mp.pose(FRAME)
         what = f"đi thẳng {np.linalg.norm(v):.0f} mm"
@@ -1010,7 +1012,7 @@ class PickPlace:
             if bottom < self.floor_z_mm - 1.0:
                 print(f"  cảnh báo: đáy vật ở z = {bottom:.0f} mm, lún dưới mặt bàn (z = {self.floor_z_mm:.0f} mm)")
 
-            ghosts = self.target_ghost_obstacles(c, size, world=world)
+            ghosts = self.target_ghost_obstacles(c, size, world=world, yaw_deg=yaw)
             if ghosts:
                 print(f"  (bỏ qua mảnh bóng mờ trùng vật gắp khi tiếp cận: {', '.join(ghosts)})")
             self._ghost_ids = ghosts
@@ -1035,7 +1037,7 @@ class PickPlace:
             )
             self.grasp_axes = None
 
-            self._ghost_anchor = (c, size)
+            self._ghost_anchor = (c, size, yaw)
             self._refresh_excl_with_ghosts()
             self.say("tiến thẳng vào vật")
             for att in range(3):
@@ -1055,7 +1057,7 @@ class PickPlace:
             self.attach_held(obj_id, co, c, yaw)
             place_excl = (f"{obj_id}:base_link",)
             world_now = self.sc.world_objects()
-            lift_ghosts = self.target_ghost_obstacles(c, size, world=world_now)
+            lift_ghosts = self.target_ghost_obstacles(c, size, world=world_now, yaw_deg=yaw)
             self._ghost_ids = lift_ghosts
             self.excl = place_excl + lift_ghosts
 
@@ -1120,8 +1122,8 @@ class PickPlace:
             self.mp.scene_changed()
 
             place_center = np.array([px, py, self.floor_z_mm + sz / 2.0])
-            self._ghost_anchor = (place_center, size)
-            retreat_ghosts = self.target_ghost_obstacles(place_center, size)
+            self._ghost_anchor = (place_center, size, pyaw)
+            retreat_ghosts = self.target_ghost_obstacles(place_center, size, yaw_deg=pyaw)
             self._ghost_ids = retreat_ghosts
             self.excl = (obj_id,) + retreat_ghosts
             self.say(f"rút thẳng lên {P['approach']} mm")
@@ -1202,6 +1204,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--place-ignore-radius", type=float, default=30.0,
                     help="bán kính bỏ qua vật YOLO quanh điểm đã thả (mm; tự mở rộng nếu vật nằm ngang)")
     ap.add_argument("--stop-on-fail", action="store_true", help="trong --loop: dừng ngay khi 1 vật không tìm được đường")
+    ap.add_argument("--vision-gate", choices=["auto", "on", "off"], default="auto",
+                    help="chặn chuyển động khi luồng vật cản camera không tươi (auto: bật nếu thấy vision_scene_sync)")
+    ap.add_argument("--vision-wait", type=float, default=3.0, help="chờ tối đa (s) cho luồng vật cản tươi lại")
     return ap
 
 
@@ -1419,8 +1424,10 @@ def main():
                 if obj in sc.attached_objects():
                     sc.detach(obj)
                 objs = objects_from_yaml(cfg)
-                gone = sc.load(objs)
-                print(f"đã nạp scene ({len(objs)} đối tượng)" + (f", xoá {', '.join(gone)}" if gone else ""))
+                # GIỮ vật cản từ camera (cam_obs_*): sc.load() xóa mọi thứ không có trong file, làm robot lập kế
+                # hoạch trên cảnh thiếu vật cản thật tới khi vision_scene_sync tự nạp lại (tới ~2 s)
+                gone = load_scene_preserve(sc, objs, preserve_prefixes=("cam_obs_",))
+                print(f"đã nạp scene ({len(objs)} đối tượng, giữ nguyên cam_obs_*)" + (f", xoá {', '.join(gone)}" if gone else ""))
 
         mp.current_state()
         mode = a.grasp or (cfg.get("pick") or {}).get("grasp", "top")
@@ -1440,6 +1447,7 @@ def main():
 
         pp = PickPlace(mp, sc, cfg, a.step)
         configure_planner(mp, pp, a)
+        pp.vision.setup(mp, a.vision_gate, a.vision_wait)
 
         t0 = time.time()
         mp.rec = []
