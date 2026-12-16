@@ -735,7 +735,12 @@ class MovePose(Node):
                 return MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE
             d_plan = mon.get("d_plan")
             d_plan = d0 if d_plan is None else (min(d_plan, d0) if d0 is not None else d_plan)
-            return self.online.run(qs, excl, mon.get("what", ""), d_plan)
+            ts = np.array([pt.time_from_start.sec + pt.time_from_start.nanosec * 1e-9 for pt in jt0.points])
+            if not self.online.auto or len(qs) < 2 or self.online.threat([(0.0, self.arm_q())]):
+                return self.online.run(qs, excl, mon.get("what", ""), d_plan)
+            # chế độ LAI: chưa có vật cản động ở gần -> chạy quỹ đạo nạp trước (mượt) và theo dõi; vật cản động tới gần
+            # -> dừng, chạy nốt phần còn lại bằng CBF-QP trực tuyến (vòng lặp giám sát bên dưới)
+            monitor = dict(mon, qs=qs, ts=ts, d_plan=d_plan, dyn_watch=True)
         if not self.exe.wait_for_server(timeout_sec=10.0):
             raise RuntimeError("không thấy action execute_trajectory của move_group")
         base = None
@@ -767,7 +772,14 @@ class MovePose(Node):
                 # hai nguồn báo cảnh đổi: (1) tin trên /monitored_planning_scene (sự kiện, trễ vài ms); (2) dự phòng:
                 # hỏi chữ ký cảnh qua dịch vụ get_planning_scene mỗi 0.5 s (khi topic không có / mất tin)
                 in_window = time.time() - t_change < RECHECK_S
-                got = self.scene_evt.wait(timeout=MONITOR_FAST_S if in_window else 0.1)
+                if monitor.get("dyn_watch"):
+                    t_el = time.time() - t0
+                    ahead = [(h, np.array([np.interp(t_el + h, ts_m, qs_m[:, j]) for j in range(7)]))
+                             for h in (0.0, 0.3, 0.6)]
+                    ahead[0] = (0.0, self.arm_q())
+                    if self.online.threat(ahead):
+                        return self._handoff_online(gh, fut, monitor, qs_m, ts_m, t0)
+                got = self.scene_evt.wait(timeout=MONITOR_FAST_S if (in_window or monitor.get("dyn_watch")) else 0.1)
                 if got:
                     self.scene_evt.clear()
                     t_change = self.scene_evt_t
@@ -828,6 +840,25 @@ class MovePose(Node):
             if all(j in end for j in ARM_JOINTS):
                 self.wait_reached([end[j] for j in ARM_JOINTS])
         return code
+
+    def _handoff_online(self, gh, fut, monitor, qs_m, ts_m, t0):
+        """Chế độ lai: vật cản động tới gần khi đang chạy quỹ đạo nạp trước -> dừng robot (như tầng giám sát bán tĩnh),
+        rồi chạy nốt phần đường còn lại bằng CBF-QP trực tuyến từ chỗ đang đứng."""
+        t_det = time.time()
+        if self.stop_cli.wait_for_service(timeout_sec=0.5):
+            self.wait(self.stop_cli.call_async(Trigger.Request()), timeout=2.0)
+        gh.cancel_goal_async()
+        try:
+            self.wait(fut, timeout=10.0)
+        except (RuntimeError, TimeoutError):
+            pass
+        self.wait_reached(None, timeout=3.0, quiet=0.1)
+        k, rem = remaining_path(qs_m, ts_m, self.arm_q(), t_det - t0)
+        self.online.n_handoff += 1
+        print(f"  >> vật cản động tới gần ở giây {t_det - t0:.1f} của đoạn ({100 * k / max(len(qs_m) - 1, 1):.0f} % đường): "
+              f"dừng sau {1000 * (time.time() - t_det):.0f} ms, chạy nốt bằng CBF-QP trực tuyến")
+        rest = rem[1:] if len(rem) > 1 else rem
+        return self.online.run(rest, monitor.get("exclude", ()), monitor.get("what", ""), monitor.get("d_plan"))
 
     def wait_reached(self, q_goal, tol=REACH_TOL, timeout=REACH_TIMEOUT_S, quiet=None, still_deg=0.1):
         """Chờ /joint_states báo robot đã ở q_goal (sai lệch <= tol từng khớp) VÀ đứng yên `quiet` giây

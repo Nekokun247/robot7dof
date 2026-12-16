@@ -29,11 +29,14 @@ from rclpy import ok as rclpy_ok
 from robot7dof_bridge import kin
 from robot7dof_bridge.dyn_obstacles import ObstacleStore, dyn_proximities, parse_obstacles_json
 from robot7dof_bridge.online_cbf import OnlineParams, OnlineTracker
+from robot7dof_bridge.safety import box_distance, robot_spheres
 
 MAX_BURST = 6              # tính bù tối đa ngần này điểm trong một lần thức
 CLEAR_WAIT_S = 6.0         # kẹt vì vật cản động: giữ an toàn tại chỗ tối đa ngần này giây chờ nó rời đi
 # số điểm muốn có sẵn trong bộ đệm MCU (8 × 10 ms): chịu được Python / WSL khựng ~50 ms. Robot hay hụt điểm (TRAJ_STATUS
 # underruns tăng) thì tăng lên (ROBOT7DOF_ONLINE_LEAD=8), đổi lại trễ phản ứng tăng thêm 10 ms mỗi điểm.
+ENGAGE_M = 0.15            # chế độ lai: vật cản động sẽ cách robot < 15 cm trong 0.6 s tới -> chuyển sang trực tuyến
+ENGAGE_HUMAN_M = 0.40      # vật đi vào từ mép ảnh (có thể là người)
 LEAD_TARGET = int(os.environ.get("ROBOT7DOF_ONLINE_LEAD", "8"))
 
 
@@ -51,6 +54,9 @@ class OnlineExec:
         self._st_lock = threading.Lock()
         self._state = None
         self.runs = []                    # thống kê mỗi lần chạy (cho thực nghiệm)
+        self.auto = True                  # chế độ lai (mặc định): chỉ trực tuyến khi có vật cản động ở gần
+        self.n_handoff = 0
+        self._T = None
         self._apply_bridge_params()
         self.qlog = os.environ.get("ROBOT7DOF_ONLINE_QLOG")      # CSV điểm đặt: giờ PHÁT trên MCU (số điểm × dt), q1..q7
         self._qt = 0.0
@@ -86,6 +92,28 @@ class OnlineExec:
         self.p.cbf.qd_scale = min(self.p.cbf.qd_scale, f1 / 100.0 / 1.3)
         self.log(f"  (trực tuyến: chu kỳ {dt_ms} ms, chế độ phát {mode}, F1 {f1:.0f} % vmax -> vận tốc khớp ≤ "
                  f"{100 * self.p.cbf.qd_scale:.0f} % vmax)")
+
+    # ---------------- chế độ lai: có cần chuyển sang trực tuyến không
+    def threat(self, poses):
+        """poses = [(h giây tới, q)]: robot (mô hình cầu) tại các tư thế sắp tới so với vật cản động dự đoán tới cùng lúc.
+        True khi có vật cản động sẽ cách robot < ENGAGE_M (người / vật đi vào từ mép ảnh: < ENGAGE_HUMAN_M)."""
+        obs, t_rx = self.store.snapshot()
+        t = self.now()
+        if not obs or self.store.stale(t):
+            return False
+        if self._T is None:
+            mir = self.node.mirror
+            self._T = self.node.T_base(mir.geom.robot.root)
+        Rb, tb = self._T[:3, :3], self._T[:3, 3]
+        for h, q in poses:
+            C, r, _ = robot_spheres(kin.fk_frames(q))
+            for ob in obs:
+                lim = ENGAGE_HUMAN_M if ob.motion in ("entering", "human") else ENGAGE_M
+                c = Rb @ ob.center_at(t + h) + tb
+                d, _ = box_distance(C, c, ob.size / 2.0, Rb @ ob.R())
+                if float(np.min(d - r)) < lim:
+                    return True
+        return False
 
     # ---------------- ROS
     def now(self):

@@ -348,7 +348,9 @@ class RobotBridge:
         """Đẩy MỘT điểm đặt (7 góc °) của bộ điều khiển trực tuyến. Tự mở phiên TRAJ mới khi chưa có / phiên cũ đã
         kết thúc. Trả về (ok, lý do)."""
         if self._runner is not None and self._runner.is_alive():
-            return False, "đang chạy quỹ đạo khác"
+            self._runner.join(0.5)                            # chế độ lai: quỹ đạo nạp trước vừa bị dừng, chờ nó kết thúc
+            if self._runner.is_alive():
+                return False, "đang chạy quỹ đạo khác"
         r = self._online
         if r is not None and r.is_alive() and r.ending:      # phiên cũ đang kết thúc: chờ nó xong rồi mở phiên mới
             r.join(1.0)

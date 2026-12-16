@@ -1210,6 +1210,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vision-wait", type=float, default=3.0, help="chờ tối đa (s) cho luồng vật cản tươi lại")
     ap.add_argument("--online", action="store_true",
                     help="giai đoạn 3: chạy mọi đoạn bằng CBF-QP trực tuyến 100 Hz (vật cản động, SSM ISO 10218-2)")
+    ap.add_argument("--online-always", action="store_true",
+                    help="với --online: chạy MỌI đoạn bằng CBF-QP trực tuyến (mặc định: lai — chỉ khi có vật cản động ở gần)")
     ap.add_argument("--online-speed", type=float, default=None, help="tốc độ tiến dọc đường khi trực tuyến (rad/s)")
     ap.add_argument("--obstacles-topic", default="/obstacles/json", help="nguồn vật cản động (camera / dyn_obstacle_sim)")
     return ap
@@ -1278,7 +1280,9 @@ def configure_planner(mp: MovePose, pp: PickPlace, a):
         if a.online_speed:
             op.v_path = float(a.online_speed)
         mp.online = OnlineExec(mp, op, obstacles_topic=a.obstacles_topic)
-        print(f"TRỰC TUYẾN: CBF-QP {1 / op.dt:.0f} Hz, d_s động = {1000 * (op.cbf.d_safe + op.z_d):.0f} mm + v·(τ + v/2a), "
+        mp.online.auto = not a.online_always
+        print(("LAI: quỹ đạo nạp trước, chuyển sang " if mp.online.auto else "TRỰC TUYẾN mọi đoạn: ")
+              + f"CBF-QP {1 / mp.online.p.dt:.0f} Hz, d_s động = {1000 * (op.cbf.d_safe + op.z_d):.0f} mm + v·(τ + v/2a), "
               f"SSM T_r = {op.ssm.T_r * 1000:.0f} ms, a_dừng = {op.ssm.a_stop} m/s², nguồn vật cản {a.obstacles_topic}")
 
 
@@ -1395,10 +1399,12 @@ def print_statistics(mp, pp, a, exclude_ids, elapsed_s, picked_count):
             + (f", hai khâu gần nhau nhất {cs.d * 1000:.0f} mm ({cs.name})" if cs else "")
             + f", khả năng thao tác ≥ {100 * min(kin.manip_rel(q) for q in Q):.0f} % so với home"
         )
+    if mp.online is not None and not mp.online.runs:
+        print("lai: không có vật cản động ở gần, mọi đoạn chạy quỹ đạo nạp trước")
     if mp.online is not None and mp.online.runs:
         R = mp.online.runs
         dd = [r["d_dyn_min_mm"] for r in R if r["d_dyn_min_mm"] is not None]
-        print(f"trực tuyến: {len(R)} đoạn, vật cản động gần nhất {min(dd) if dd else '-'} mm, "
+        print(f"trực tuyến: {len(R)} đoạn ({mp.online.n_handoff} lần chuyển từ quỹ đạo nạp trước), vật cản động gần nhất {min(dd) if dd else '-'} mm, "
               f"chờ {sum(r['t_wait'] for r in R):.1f} s, SSM giới hạn {sum(r['ssm_active'] for r in R)} chu kỳ, "
               f"giám sát ghi đè {sum(r['override'] for r in R)} lần, chu kỳ tính lớn nhất "
               f"{max(r['t_step_ms_max'] for r in R):.1f} ms")
