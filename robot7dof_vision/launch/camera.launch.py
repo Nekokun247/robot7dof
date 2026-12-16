@@ -47,7 +47,8 @@ PROFILES = {
             "depth_width": "640", "depth_height": "400", "depth_fps": "30", "depth_format": "Y11"},
 }
 # inv_offset (hiệu chỉnh độ sâu, A7) đo riêng cho từng chế độ độ sâu: 640x400 ngày 13/12 = 0.0841,
-# 1280x800 ngày 13/12 = 0.08907. Truyền inv_offset:=<số> để ghi đè.
+# 1280x800: 0.08907 (13/12, đo bằng hộp) -> 0.07700 (14/12, chỉnh lại khi hiệu chuẩn Phần B, đã kiểm chứng).
+# Truyền inv_offset:=<số> để ghi đè. Đổi giá trị này thì phải chụp lại ảnh nền (capture_background).
 INV_OFFSET = {"hd": 0.07700, "vga": 0.0841}
 # Mặc định chung. NoiseRemovalFilter của SDK xóa mặt trên của vật cao và hẹp (hộp 3 cm x 104 mm
 # lúc thấy lúc không), nên tắt; nhiễu đốm do node depth_filter xử lý (lọc điểm bay + trung vị).

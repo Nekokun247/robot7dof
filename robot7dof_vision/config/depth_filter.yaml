@@ -6,7 +6,7 @@ depth_filter:
     output: /camera/depth_filtered/image_raw
     output_info: /camera/depth_filtered/camera_info
     # register (căn ảnh bằng phần mềm) do camera.launch.py đặt theo align:=hw|sw, không đặt ở đây
-    inv_offset: 0.08907    # 1/m, 1/Z_đúng = 1/Z_đo − inv_offset; camera.launch.py đặt theo profile (hd 0.08907, vga 0.0841)
+    inv_offset: 0.07700    # 1/m, 1/Z_đúng = 1/Z_đo − inv_offset; camera.launch.py đặt theo profile (hd 0.07700, vga 0.0841)
     min_m: 0.30            # gần hơn: bỏ (camera cao ~0.70 m, robot vươn tới ~0.05 m dưới camera)
     max_m: 1.20            # xa hơn mặt ván: bỏ (sàn nhà, tường)
     flying: true
