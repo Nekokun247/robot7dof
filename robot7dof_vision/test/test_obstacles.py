@@ -263,3 +263,72 @@ def test_no_occlusion_mask_keeps_old_behaviour():
         t += 0.1
         pub = tr.update(det.detect(frames(z0, 1, rng)[0]), stamp=t)
     assert pub == []
+
+
+def _robot_in_front(f, occ, top_depth_mm, gap_mm=150):
+    """Vùng occ: camera thấy bề mặt robot nằm trước (gần camera hơn) mặt trên vật gap_mm."""
+    f = f.copy()
+    f[occ] = int(top_depth_mm - gap_mm)
+    return f
+
+
+def test_real_occlusion_with_depth_is_held():
+    rng, z0, scene, box_px, det, tr = _tracker_scene()
+    t = 0.0
+    for _ in range(5):
+        t += 0.1
+        pub = tr.update(det.detect(frames(scene, 1, rng)[0]), stamp=t)
+    top_mm = float(pub[0][1].top_center_cam[2]) * 1000.0
+    occ = cv2.dilate(box_px.astype(np.uint8), np.ones((61, 61), np.uint8)) > 0
+    for _ in range(20):
+        t += 0.1
+        f = _robot_in_front(frames(scene, 1, rng)[0], occ, top_mm)
+        pub = tr.update(det.detect(f, occ), stamp=t, occlusion=occ, depth16=f)
+    assert len(pub) == 1 and pub[0][1].occluded
+
+
+def test_robot_ghost_is_not_held():
+    """Camera chạy trước MoveIt: thân robot thành 'vật cản'. Khi mặt nạ robot xuất hiện (độ sâu không đổi vì
+    vẫn chính là robot) thì bóng ma phải hết hạn, không được giữ như vật bị che."""
+    rng, z0, scene, box_px, det, tr = _tracker_scene()          # 'scene' đóng vai thân robot
+    t = 0.0
+    for _ in range(5):                                         # chưa có mặt nạ: robot bị nhận là vật cản
+        t += 0.1
+        pub = tr.update(det.detect(frames(scene, 1, rng)[0]), stamp=t)
+    assert len(pub) == 1
+    occ = cv2.dilate(box_px.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    for _ in range(8):                                         # mặt nạ có, robot vẫn ở đó
+        t += 0.1
+        f = frames(scene, 1, rng)[0]
+        pub = tr.update(det.detect(f, occ), stamp=t, occlusion=occ, depth16=f)
+    assert pub == []
+
+
+def test_split_fragment_of_occluded_obstacle_absorbed():
+    """Robot che một dải ngang giữa vật: phần còn thấy tách làm hai mảnh, không được sinh thêm vật cản."""
+    from robot7dof_vision.obstacles import Tracker
+    rng = np.random.default_rng(12)
+    z0, x, y = board_depth()
+    bg = background_from_frames(frames(z0, 12, rng), K, D)
+    det = ObstacleDetector(bg)
+    tr = Tracker(confirm=3, hold=5)
+    tr.set_camera(bg.K, bg.D, (det.e1, det.e2, det.n))
+    scene = add_box(z0, x, y, 0, 0, 140, 60, 80, 0)
+    box_px = (z0 - scene) > 1
+    t = 0.0
+    for _ in range(5):
+        t += 0.1
+        pub = tr.update(det.detect(frames(scene, 1, rng)[0]), stamp=t)
+    assert len(pub) == 1
+    size0 = np.asarray(pub[0][1].size_mm)
+    top_mm = float(pub[0][1].top_center_cam[2]) * 1000.0
+    vv, uu = np.nonzero(box_px)
+    um = int(np.median(uu))
+    occ = np.zeros_like(box_px)
+    occ[:, um - 30: um + 30] = True                            # dải che dọc ở giữa -> 2 mảnh trái, phải
+    for _ in range(10):
+        t += 0.1
+        f = _robot_in_front(frames(scene, 1, rng)[0], occ, top_mm)
+        pub = tr.update(det.detect(f, occ), stamp=t, occlusion=occ, depth16=f)
+    assert len(pub) == 1 and pub[0][1].occluded, [(i, o.size_mm) for i, o in pub]
+    assert np.all(np.asarray(pub[0][1].size_mm) >= size0 - 1.0)
