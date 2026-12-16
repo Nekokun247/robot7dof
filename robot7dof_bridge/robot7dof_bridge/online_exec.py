@@ -70,8 +70,11 @@ class OnlineExec:
             rq = GetParameters.Request()
             rq.names = ["online_dt_ms", "online_f1_vel_pct"]
             r = self.node.wait(cli.call_async(rq), timeout=3.0)
-            dt_ms = r.values[0].integer_value or 10
-            f1 = r.values[1].double_value or 100.0
+            def num(v, default):                                  # tham số có thể là số nguyên hoặc số thực
+                x = v.double_value if v.type == 3 else (v.integer_value if v.type == 2 else 0)
+                return x or default
+            dt_ms = int(round(num(r.values[0], 10)))
+            f1 = float(num(r.values[1], 100.0))
             self.node.destroy_client(cli)
         except Exception as e:                                   # noqa: BLE001
             self.log(f"  (không đọc được tham số bridge: {e}; dùng 10 ms, F1 100 %)")

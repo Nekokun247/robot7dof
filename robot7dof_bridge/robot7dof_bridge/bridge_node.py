@@ -69,7 +69,10 @@ US_MIN, US_MAX = 1400, 2300                                          # giới h�
 class RobotBridgeNode(Node):
     def __init__(self):
         super().__init__("robot_bridge")
-        dp = self.declare_parameter
+        from rcl_interfaces.msg import ParameterDescriptor
+        _dyn = ParameterDescriptor(dynamic_typing=True)
+        # mọi tham số nhận cả số nguyên lẫn số thực (ghi "50" hay "50.0" trong bridge.yaml đều được); nơi dùng tự ép kiểu
+        dp = lambda name, value: self.declare_parameter(name, value, _dyn)          # noqa: E731
         dp("port", "/dev/ttyUSB0")
         dp("baud", 921600)
         dp("sim", False)
