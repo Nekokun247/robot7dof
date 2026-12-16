@@ -296,7 +296,8 @@ class RobotBridgeNode(Node):
             self.get_logger().warn(f"điểm đặt trực tuyến bị bỏ: {why}")
         out = {"seq": msg.header.frame_id, "t": t, "q_sent": [round(float(x), 6) for x in q_out], "ok": bool(ok),
                "mode": info.get("mode"), "override": bool(info.get("override")), "v_allow": info.get("v_allow"),
-               "d_min": info.get("d_min"), "stale": bool(info.get("stale", False)), "lead": st.get("lead", 0),
+               "d_min": info.get("d_min"), "stale": bool(info.get("stale", False)),
+               "lead": st.get("lead", 0) + st.get("queued", 0),
                "played": st.get("played", 0), "state": st.get("state", 0), "under": st.get("underruns", 0), "err": why or st.get("err", "")}
         self.pub_servo.publish(String(data=json.dumps(out)))
 

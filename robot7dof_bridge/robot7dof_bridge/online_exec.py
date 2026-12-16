@@ -30,6 +30,7 @@ from robot7dof_bridge import kin
 from robot7dof_bridge.dyn_obstacles import ObstacleStore, dyn_proximities, parse_obstacles_json
 from robot7dof_bridge.online_cbf import OnlineParams, OnlineTracker
 
+MAX_BURST = 6              # tính bù tối đa ngần này điểm trong một lần thức
 CLEAR_WAIT_S = 6.0         # kẹt vì vật cản động: giữ an toàn tại chỗ tối đa ngần này giây chờ nó rời đi
 # số điểm muốn có sẵn trong bộ đệm MCU (8 × 10 ms): chịu được Python / WSL khựng ~50 ms. Robot hay hụt điểm (TRAJ_STATUS
 # underruns tăng) thì tăng lên (ROBOT7DOF_ONLINE_LEAD=8), đổi lại trễ phản ứng tăng thêm 10 ms mỗi điểm.
@@ -148,6 +149,8 @@ class OnlineExec:
         reason = ""
         last_seq_seen = None
         t_clear = t_free = None
+        rep_seq, rep_t, lead_min = None, time.perf_counter(), 99
+        t_loop0 = time.perf_counter()
         t_state = time.perf_counter()
         with self._st_lock:
             self._state = None
@@ -184,35 +187,59 @@ class OnlineExec:
                     if st.get("err") and not st.get("ok", True):
                         code, reason = MoveItErrorCodes.CONTROL_FAILED, st["err"]
                         break
-            q_cmd, info = tr.step(t, hold=hold or t_clear is not None)
-            seq += 1
-            sent[seq] = q_cmd.copy()
-            self._publish(q_cmd, seq)
-            if tr.state == "done" and t_clear is None:
-                break
-            if tr.state == "blocked" and t_clear is None:
-                code = MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE
-                reason = info.get("reason", "kẹt")
-                t_clear = t                                    # chờ vật cản động rời đi rồi mới trả về để lập lại
-                t_free = None
-            if t_clear is not None:
-                # vẫn chạy QP mỗi chu kỳ (giữ yên, lùi nếu vật cản lao tới); vật cản động đã cách xa đủ 0.5 s
-                # (hoặc quá CLEAR_WAIT_S) thì trả về cho pick_place lập lại đường trên cảnh sạch
-                near = info.get("n_dyn", 0) > 0
-                t_free = None if near else (t_free if t_free is not None else t)
-                if (t_free is not None and t - t_free > 0.5) or t - t_clear > CLEAR_WAIT_S:
+            # Số điểm cần tính NGAY lần thức này để bộ đệm MCU luôn có ~LEAD_TARGET điểm. Ước lượng số điểm đang chờ
+            # trong MCU = lead lần báo cuối + điểm gửi sau lần báo đó − số nhịp 10 ms đã trôi qua. Bị khựng (GIL, WSL)
+            # thì lần thức sau tính bù một loạt điểm ngay — bộ đệm không cạn trừ khi khựng lâu hơn LEAD_TARGET × dt.
+            if st is not None and st.get("seq") is not None:
+                if st.get("seq") != rep_seq:
+                    rep_seq, rep_t = st.get("seq"), time.perf_counter()
+                try:
+                    after = seq - int(rep_seq)
+                except (TypeError, ValueError):
+                    after = 0
+                lead_est = st.get("lead", 0) + after - (time.perf_counter() - rep_t) / dt
+            else:
+                lead_est = seq - seq0 - (time.perf_counter() - t_loop0) / dt
+            n_make = int(min(MAX_BURST, max(0, math.ceil(LEAD_TARGET - lead_est))))
+            if seq == seq0:
+                n_make = max(n_make, 1)
+            stop = False
+            for _ in range(n_make):
+                # vật cản dự đoán tới lúc MCU thật sự phát điểm này (sau ~lead điểm), không phải lúc tính
+                t_play = t + max(lead_est, 0.0) * dt
+                q_cmd, info = tr.step(t_play, hold=hold or t_clear is not None)
+                lead_est += 1
+                seq += 1
+                sent[seq] = q_cmd.copy()
+                self._publish(q_cmd, seq)
+                if tr.state == "done" and t_clear is None:
+                    stop = True
                     break
-            # canh nhịp theo số điểm đang chờ trong MCU
-            lead = st.get("lead", LEAD_TARGET) if st else LEAD_TARGET
-            per = dt * min(2.0, max(0.5, 1.0 + 0.15 * (lead - LEAD_TARGET)))
-            t_loop += per
+                if tr.state == "blocked" and t_clear is None:
+                    code = MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE
+                    reason = info.get("reason", "kẹt")
+                    t_clear = t                                # chờ vật cản động rời đi rồi mới trả về để lập lại
+                    t_free = None
+                if t_clear is not None:
+                    # vẫn chạy QP mỗi chu kỳ (giữ yên, lùi nếu vật cản lao tới); vật cản động đã cách xa đủ 0.5 s
+                    # (hoặc quá CLEAR_WAIT_S) thì trả về cho pick_place lập lại đường trên cảnh sạch
+                    near = info.get("n_dyn", 0) > 0
+                    t_free = None if near else (t_free if t_free is not None else t)
+                    if (t_free is not None and t - t_free > 0.5) or t - t_clear > CLEAR_WAIT_S:
+                        stop = True
+                        break
+            if stop:
+                break
+            if n_make > 1:
+                n_late += 1                                   # lần thức này phải tính bù
+            if st is not None:
+                lead_min = min(lead_min, st.get("lead", LEAD_TARGET))
+            t_loop += dt
             rem = t_loop - time.perf_counter()
             if rem > 0:
                 time.sleep(rem)
-            else:
-                n_late += 1
-                if rem < -0.1:
-                    t_loop = time.perf_counter()
+            elif rem < -0.2:
+                t_loop = time.perf_counter()
         # chờ MCU phát hết các điểm đã gửi và robot đứng yên
         q_last = tr.q.copy()
         if code == MoveItErrorCodes.SUCCESS:
@@ -229,12 +256,13 @@ class OnlineExec:
                "t_wait": round(s["t_wait"], 2), "dev_max_deg": round(math.degrees(s["dev_max"]), 1),
                "t_step_ms_max": round(s["t_step_max"] * 1000, 2),
                "t_step_ms_mean": round(s["t_step_sum"] / max(tr.k, 1) * 1000, 2),
-               "late": n_late, "resync": n_resync, "override": n_override,
+               "late": n_late, "lead_min": lead_min, "resync": n_resync, "override": n_override,
                "lead_mean": round(float(np.mean(lead_hist)), 2) if lead_hist else None, "modes": modes}
         self.runs.append(rec)
         tag = "trực tuyến" + (f" {what}" if what else "")
         self.log(f"  [{tag}] {rec['t']:.2f} s, d_động_min {rec['d_dyn_min_mm']} mm, d_tĩnh_min {rec['d_static_min_mm']} "
                  f"mm, chờ {rec['t_wait']} s, SSM giới hạn {rec['ssm_active']} chu kỳ, giám sát ghi đè {n_override}, "
-                 f"chu kỳ tính {rec['t_step_ms_mean']}/{rec['t_step_ms_max']} ms, trễ nhịp {n_late}"
+                 f"chu kỳ tính {rec['t_step_ms_mean']}/{rec['t_step_ms_max']} ms, tính bù {n_late} lần, "
+                 f"bộ đệm MCU thấp nhất {lead_min} điểm"
                  + (f" -> {reason}" if reason else ""))
         return code
