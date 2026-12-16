@@ -1,20 +1,30 @@
-"""Node tăng cường ảnh màu (tùy chọn): /camera/color/image_raw -> /camera/color_enhanced/image_raw.
+"""Node chuẩn hóa màu, nâng sáng gamma cố định và khử nhiễu không gian cho ảnh màu.
 
-    ros2 run robot7dof_vision color_enhance --ros-args -p mode:=auto_gamma -p target:=110.0
-    ros2 run robot7dof_vision color_enhance --ros-args -p mode:=reference -p ref_roi:="[u0,v0,u1,v1]"
-    # mode: none | gamma | clahe | auto_gamma | reference
-    # reference: chuẩn hóa theo mảng giấy trắng/xám mờ cố định trong ảnh (lấy ref_roi bằng pick_roi)
-
-Chỉ dùng nếu đo bằng image_quality thấy cần. Nếu dùng thì ảnh huấn luyện YOLO và ảnh lúc chạy
-phải đi qua đúng cùng chế độ và thông số này.
+ros2 run robot7dof_vision color_enhance --ros-args --params-file config/color_enhance_hd.yaml
+# Chỉnh nóng lúc đang chạy:
+ros2 param set /color_enhance gamma 1.25
+ros2 param set /color_enhance denoise_mode ycrcb
+ros2 param set /color_enhance denoise_luma_sigma 15.0
 """
+
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.qos import (
+    HistoryPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+    qos_profile_sensor_data,
+)
 from sensor_msgs.msg import Image
 
-from .preprocess import AutoGamma, ReferenceNormalizer, enhance_color
+from .preprocess import (
+    AutoGamma,
+    ReferenceNormalizer,
+    WHITE_CARD_SRGB,
+    denoise_color,
+    enhance_color,
+)
 from .ros_utils import array_to_msg, color_view
 
 
@@ -23,83 +33,220 @@ class ColorEnhance(Node):
         super().__init__("color_enhance")
         self.declare_parameter("input", "/camera/color/image_raw")
         self.declare_parameter("output", "/camera/color_enhanced/image_raw")
-        self.declare_parameter("mode", "none")
-        self.declare_parameter("gamma", 1.0)
+        self.declare_parameter("mode", "reference")
+        self.declare_parameter(
+            "gamma", 1.0
+        )  # > 1.0 nâng sáng vùng tối (gộp thẳng vào LUT)
         self.declare_parameter("clahe_clip", 2.0)
         self.declare_parameter("clahe_tile", 8)
-        self.declare_parameter("target", 110.0)        # auto_gamma: độ sáng trung bình mong muốn
+        self.declare_parameter("target", 110.0)  # auto_gamma
         self.declare_parameter("gamma_max", 2.2)
-        self.declare_parameter("measure_roi", [0, 0, 0, 0])   # auto_gamma: vùng đo sáng, 0 = cả ảnh
-        self.declare_parameter("ref_roi", [0, 0, 0, 0])       # reference: vùng mảng tham chiếu (pixel)
-        self.declare_parameter("ref_target", 200.0)           # reference: mức xám mong muốn của mảng
-        self.declare_parameter("ref_roi_size", [0, 0])        # ref_roi chọn trên ảnh W x H; [0,0] = không kiểm
-        mroi = self._roi("measure_roi")
-        self.auto = AutoGamma(float(self.get_parameter("target").value), 1.0,
-                              float(self.get_parameter("gamma_max").value), roi=mroi)
-        rroi = self._roi("ref_roi")
-        self.ref = ReferenceNormalizer(rroi, float(self.get_parameter("ref_target").value)) if rroi else None
-        if self.get_parameter("mode").value == "reference" and self.ref is None:
-            self.get_logger().error("mode reference cần ref_roi (chạy pick_roi để lấy); tạm để nguyên ảnh")
+        self.declare_parameter("measure_roi", [0, 0, 0, 0])
+        # Chuẩn hóa bằng thẻ Trắng lì
+        self.declare_parameter("ref_roi", [0, 0, 0, 0])
+        self.declare_parameter("ref_target", WHITE_CARD_SRGB)  # 185.0
+        self.declare_parameter("ref_roi_size", [0, 0])
+        self.declare_parameter("ref_alpha", 0.2)
+        self.declare_parameter("ref_k_min", 0.4)
+        self.declare_parameter("ref_k_max", 8.0)
+        self.declare_parameter("ref_sat_level", 250)
+        self.declare_parameter("ref_dark_level", 20.0)
+        self.declare_parameter("ref_wb_only", False)
+        self.declare_parameter("ref_max_std", 18.0)
+        self.declare_parameter("ref_max_chroma_ratio", 5.0)
+        self.declare_parameter("ref_scene_guard", True)
+        self.declare_parameter("ref_relock_frames", 90)
+        # Bộ lọc khử nhiễu không gian bảo toàn cạnh: none | ycrcb | bilateral | median
+        self.declare_parameter("denoise_mode", "none")
+        self.declare_parameter(
+            "denoise_chroma_ksize", 5
+        )  # kích thước Gaussian Cr/Cb (hoặc median)
+        self.declare_parameter(
+            "denoise_luma_sigma", 15.0
+        )  # độ mạnh bilateral trên kênh sáng Y (0 = chỉ lọc màu)
+        self.declare_parameter("denoise_d", 5)  # đường kính cửa sổ bilateral
+
+        self._sync_cache()
+        self.auto = AutoGamma(
+            self.target, 1.0, self.gamma_max, roi=self._roi("measure_roi")
+        )
+        self.ref = self._make_ref()
+        if self.mode == "reference" and self.ref is None:
+            self.get_logger().error(
+                "mode reference cần ref_roi (chạy pick_roi chọn thẻ Trắng lì); tạm để nguyên ảnh"
+            )
         self.n = 0
         self.size_ok = None
-        self.add_post_set_parameters_callback(self._after_set)   # đổi ref_roi... lúc chạy là có hiệu lực ngay
-        self.pub = self.create_publisher(Image, self.get_parameter("output").value, qos_profile_sensor_data)
-        latest = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
-        self.create_subscription(Image, self.get_parameter("input").value, self.on_img, latest)
+        self.add_post_set_parameters_callback(self._after_set)
+        self.pub = self.create_publisher(
+            Image, self.get_parameter("output").value, qos_profile_sensor_data
+        )
+        latest = QoSProfile(
+            depth=1,
+            history=HistoryPolicy.KEEP_LAST,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+        )
+        self.create_subscription(
+            Image, self.get_parameter("input").value, self.on_img, latest
+        )
+
+    def _sync_cache(self):
+        g = lambda k: self.get_parameter(k).value  # noqa: E731
+        self.mode = str(g("mode"))
+        self.gamma = float(g("gamma"))
+        self.clahe_clip = float(g("clahe_clip"))
+        self.clahe_tile = int(g("clahe_tile"))
+        self.target = float(g("target"))
+        self.gamma_max = float(g("gamma_max"))
+        self.ref_roi_size = [int(x) for x in g("ref_roi_size")]
+        self.denoise_mode = str(g("denoise_mode"))
+        self.denoise_chroma_ksize = int(g("denoise_chroma_ksize"))
+        self.denoise_luma_sigma = float(g("denoise_luma_sigma"))
+        self.denoise_d = int(g("denoise_d"))
+
+    def _make_ref(self):
+        rroi = self._roi("ref_roi")
+        if not rroi:
+            return None
+        g = lambda k: self.get_parameter(k).value  # noqa: E731
+        return ReferenceNormalizer(
+            rroi,
+            target=float(g("ref_target")),
+            alpha=float(g("ref_alpha")),
+            k_min=float(g("ref_k_min")),
+            k_max=float(g("ref_k_max")),
+            sat_level=int(g("ref_sat_level")),
+            dark_level=float(g("ref_dark_level")),
+            max_std=float(g("ref_max_std")),
+            wb_only=bool(g("ref_wb_only")),
+            max_chroma_ratio=float(g("ref_max_chroma_ratio")),
+            scene_guard=bool(g("ref_scene_guard")),
+            scene_relock_frames=int(g("ref_relock_frames")),
+            gamma=self.gamma,
+        )
 
     def _after_set(self, params):
+        self._sync_cache()
         names = {p.name for p in params}
-        if names & {"ref_roi", "ref_target", "ref_roi_size"}:
-            rroi = self._roi("ref_roi")
-            self.ref = ReferenceNormalizer(rroi, float(self.get_parameter("ref_target").value)) if rroi else None
+        if names & {
+            "ref_roi",
+            "ref_target",
+            "ref_roi_size",
+            "ref_alpha",
+            "ref_k_min",
+            "ref_k_max",
+            "ref_sat_level",
+            "ref_dark_level",
+            "ref_wb_only",
+            "ref_max_std",
+            "ref_max_chroma_ratio",
+            "ref_scene_guard",
+            "ref_relock_frames",
+        }:
+            self.ref = self._make_ref()
             self.size_ok = None
-            self.get_logger().info(f"reference: ref_roi = {rroi}, ref_roi_size = "
-                                   f"{list(self.get_parameter('ref_roi_size').value)}")
-        if names & {"measure_roi"}:
+            self.get_logger().info(
+                f"reference (thẻ Trắng lì): ref_roi={self._roi('ref_roi')}, "
+                f"ref_target={float(self.get_parameter('ref_target').value):.1f}, "
+                f"gamma={self.gamma:.2f}, denoise={self.denoise_mode}"
+            )
+        elif "gamma" in names and self.ref is not None:
+            # Cập nhật mượt tại chỗ không xóa trạng thái k đang ổn định
+            self.ref.gamma = float(min(max(self.gamma, 0.4), 3.0))
+            self.get_logger().info(f"reference: cập nhật gamma = {self.ref.gamma:.2f}")
+        if names & {
+            "denoise_mode",
+            "denoise_chroma_ksize",
+            "denoise_luma_sigma",
+            "denoise_d",
+        }:
+            self.get_logger().info(
+                f"khử nhiễu: mode={self.denoise_mode}, chroma_k={self.denoise_chroma_ksize}, "
+                f"luma_sigma={self.denoise_luma_sigma:.1f}, d={self.denoise_d}"
+            )
+        if names & {"measure_roi", "target", "gamma_max"}:
             self.auto.roi = self._roi("measure_roi")
+            self.auto.target = self.target
+            self.auto.g_max = self.gamma_max
 
     def _roi(self, name):
         v = [int(x) for x in self.get_parameter(name).value]
         return tuple(v) if len(v) == 4 and v[2] > v[0] and v[3] > v[1] else None
 
     def check_size(self, w, h):
-        rs = [int(x) for x in self.get_parameter("ref_roi_size").value]
+        rs = self.ref_roi_size
         ok = len(rs) != 2 or rs == [0, 0] or rs == [w, h]
         if not ok:
             self.get_logger().error(
-                f"ref_roi chọn trên ảnh {rs[0]}x{rs[1]} nhưng ảnh đang là {w}x{h} (khác tầm nhìn, không quy đổi được): "
-                "chạy pick_roi chọn lại mảng giấy rồi sửa ref_roi, ref_roi_size trong config/color_enhance_<profile>.yaml. "
-                "Tạm để nguyên ảnh.")
+                f"ref_roi chọn trên ảnh {rs[0]}x{rs[1]} nhưng ảnh đang là {w}x{h} (khác tầm nhìn): "
+                "chạy pick_roi chọn lại thẻ Trắng lì rồi cập nhật config/color_enhance_<profile>.yaml. "
+                "Tạm để nguyên ảnh."
+            )
         return ok
 
     def on_img(self, msg):
-        g = lambda k: self.get_parameter(k).value
-        img, enc = color_view(msg)                 # không sao chép; giữ thứ tự kênh của camera (rgb8)
-        mode = g("mode")
-        if mode == "reference":
+        has_sub = self.pub.get_subscription_count() > 0
+        if not has_sub and self.mode != "reference":
+            return
+
+        img, enc = color_view(msg)
+        if self.mode == "reference":
             if self.size_ok is None:
                 self.size_ok = self.check_size(msg.width, msg.height)
-            out = self.ref.apply(img) if (self.ref and self.size_ok) else img
-            self.n += 1
-            if self.ref and self.n % 300 == 0:
-                k = self.ref.k
-                if k is not None and enc == "rgb8":
-                    k = k[::-1]
-                self.get_logger().info(f"reference: trạng thái {self.ref.status}, hệ số B G R = "
-                                       f"{'chưa có' if k is None else ', '.join(f'{x:.2f}' for x in k)}")
-        elif mode == "auto_gamma":
-            self.auto.target = float(g("target"))
-            self.auto.g_max = float(g("gamma_max"))
+            if self.ref and self.size_ok:
+                self.ref.update(
+                    img
+                )  # luôn cập nhật k (< 0.1 ms) kể cả khi chưa có subscriber
+                self.n += 1
+                if self.n % 300 == 0:
+                    k = self.ref.k
+                    m = self.ref.last_mean
+                    if enc == "rgb8":
+                        k = None if k is None else k[::-1]
+                        m = None if m is None else m[::-1]
+                    k_s = "chưa có" if k is None else ", ".join(f"{x:.2f}" for x in k)
+                    m_s = (
+                        ""
+                        if m is None
+                        else f", thẻ gốc BGR=[{', '.join(f'{x:.0f}' for x in m)}]"
+                    )
+                    self.get_logger().info(
+                        f"reference (thẻ Trắng lì -> {self.ref.target:.0f}, γ={self.ref.gamma:.2f}, "
+                        f"lọc={self.denoise_mode}): trạng thái={self.ref.status}, hệ số BGR=[{k_s}]{m_s}"
+                    )
+                if not has_sub:
+                    return
+                out = self.ref.apply_lut(img)
+            else:
+                if not has_sub:
+                    return
+                out = img
+        elif self.mode == "auto_gamma":
             out = self.auto.apply(img)
             self.n += 1
             if self.n % 300 == 0:
                 self.get_logger().info(f"auto_gamma: γ = {self.auto.gamma:.2f}")
-        elif mode == "clahe":
+        elif self.mode == "clahe":
             bgr = img[:, :, ::-1] if enc == "rgb8" else img
-            out, enc = enhance_color(np.ascontiguousarray(bgr), "clahe", clahe_clip=float(g("clahe_clip")),
-                                     clahe_tile=int(g("clahe_tile"))), "bgr8"
+            out = enhance_color(
+                np.ascontiguousarray(bgr),
+                "clahe",
+                clahe_clip=self.clahe_clip,
+                clahe_tile=self.clahe_tile,
+            )
+            enc = "bgr8"
         else:
-            out = enhance_color(img, mode, float(g("gamma")))
+            out = enhance_color(img, self.mode, self.gamma)
+
+        if self.denoise_mode != "none":
+            out = denoise_color(
+                out,
+                self.denoise_mode,
+                self.denoise_chroma_ksize,
+                self.denoise_luma_sigma,
+                self.denoise_d,
+                enc=enc,
+            )
         self.pub.publish(array_to_msg(out, enc, msg.header))
 
 

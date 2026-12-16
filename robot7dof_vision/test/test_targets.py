@@ -129,3 +129,39 @@ def test_check_flags_bad_class(tmp_path):
     rep = dt.check_dataset(os.path.join(root, "raw"), ["a", "b"])
     msgs = " ".join(m for _, m in rep["problems"])
     assert "ngoài phạm vi" in msgs and "lỗi" in msgs
+
+def test_target_smoother_rejects_spike_and_holds(scene):
+    from robot7dof_vision.obstacles import plane_basis
+    from robot7dof_vision.targets import TargetSmoother
+    m = TargetMeasurer(K, D, scene["rays"], scene["bg"].plane)
+    tb = m.measure(1, "hop_vuong", 0.9, scene["pb"], scene["depth"])
+    sm = TargetSmoother(confirm_stable=3, hold=2, median_win=3)
+    sm.set_basis(plane_basis(scene["bg"].plane))
+
+    # Khung 1: phát ngay (cho obstacle_detector loại trừ), chưa stable
+    o1 = sm.update([tb])
+    assert len(o1) == 1 and not o1[0].stable
+    # Khung 2: bơm xung gai chiều cao +20 mm 1 khung
+    tb_spike = m.measure(1, "hop_vuong", 0.9, scene["pb"], scene["depth"])
+    tb_spike.size_mm = (tb.size_mm[0], tb.size_mm[1], tb.size_mm[2] + 20.0)
+    sm.update([tb_spike])
+    # Khung 3: trở về bình thường -> lọc trung vị loại sạch xung gai và bật stable=True
+    o3 = sm.update([tb])
+    assert len(o3) == 1 and o3[0].stable and abs(o3[0].size_mm[2] - tb.size_mm[2]) < 3.0
+    # Mất dấu 1–2 khung vẫn giữ; khung 3 xóa sạch
+    assert len(sm.update([])) == 1
+    assert len(sm.update([])) == 1
+    assert len(sm.update([])) == 0
+
+
+def test_target_in_world_transform(scene):
+    from robot7dof_vision.geometry import make_T, rot_x
+    from robot7dof_vision.yolo_detector import target_in_world
+    m = TargetMeasurer(K, D, scene["rays"], scene["bg"].plane)
+    tb = m.measure(1, "hop_vuong", 0.9, scene["pb"], scene["depth"])
+    # Camera treo ở z = 0.71 m nhìn thẳng xuống mặt ván z = 0
+    T_wo = make_T(rot_x(np.pi), [0.35, 0.25, 0.71])
+    w = target_in_world(tb, T_wo)
+    assert abs(w["top_center_world_mm"][2] - 50.0) < 4.0
+    assert -90.0 <= w["yaw_world_deg"] < 90.0
+    assert len(w["quat_world_xyzw"]) == 4

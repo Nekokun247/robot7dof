@@ -1,76 +1,408 @@
-"""Node phát hiện vật cản (E2–E4): ảnh độ sâu đã lọc + ảnh nền -> danh sách vật cản trong hệ camera.
+"""Node phát hiện và theo dõi vật cản (tĩnh, bán tĩnh và động): hệ camera + hệ world + vận tốc 3D.
 
     ros2 run robot7dof_vision obstacle_detector
     ros2 launch robot7dof_vision camera.launch.py obstacles:=true view:=true
 
-Cần ảnh nền chụp trước bằng capture_background (cùng độ phân giải). Phát:
-  /obstacles/json     std_msgs/String: {"stamp", "frame_id", "obstacles": [{id, size_mm, yaw_deg, center_cam_m, ...}]}
-                      mỗi vật cản là một khối hộp bao (dài, rộng, cao) xoay theo mặt ván, chứa trọn vật
-  /obstacles/markers  visualization_msgs/MarkerArray (khối hộp / trụ + nhãn) để xem trong RViz
-  /obstacles/mask     mono8: điểm ứng viên (chỉ phát khi có node nhận)
-Tất cả trong hệ quang học ảnh màu (frame_id của ảnh độ sâu). Sang hệ world: sau Phần B, dùng TF.
-Chỉ công bố vật thấy liên tục >= confirm khung; giữ thêm hold khung khi tạm mất.
-Robot phải ở tư thế đỗ như lúc chụp nền: tay robot đổi chỗ sẽ bị coi là vật cản (loại thân robot cần Phần B).
-Vật gắp: khi yolo_detector chạy, vùng các vật nó tìm thấy (/targets/json, mới hơn targets_max_age_s) được bỏ
-qua, nên vật gắp không bị coi là vật cản (exclude_targets:=false để tắt).
+Phát:
+  /obstacles/json        std_msgs/String: {"stamp", "frame_id", "world_frame", "predict_s",
+                                           "obstacles": [...], "robot_polys_px": [...]}
+  /obstacles/markers     visualization_msgs/MarkerArray (cập nhật tăng dần không nháy DELETEALL)
+  /obstacles/mask        mono8: điểm ứng viên vật cản (chỉ phát khi có node nhận)
+  /obstacles/robot_mask  mono8: mặt nạ loại trừ thân robot 7-DOF (chỉ phát khi có node nhận)
 """
 import json
+import math
 import os
 import time
 
 import cv2
 import numpy as np
 import rclpy
+from geometry_msgs.msg import Point
+from rclpy.duration import Duration
 from rclpy.node import Node
-from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.time import Time
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 
-from .geometry import R_to_quat
+from .geometry import R_to_quat, R_to_rpy_deg, tf_msg_to_T
 from .obstacles import Background, DetectParams, ObstacleDetector, Tracker
+from .robot_mask import DEFAULT_SKIP_LINKS, RobotMasker
 from .ros_utils import DATA_DIR, array_to_msg, depth16_view
 from .targets import exclusion_mask
 
 LATEST_ONLY = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
+LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+
+# Bảng ánh xạ tham số ROS -> thuộc tính của Tracker (tên_param: (tên_thuộc_tính, hàm_ép_kiểu))
+_TRACKER_MAP = {
+    "match_m": ("match", float),
+    "confirm": ("confirm", int),
+    "confirm_moving": ("confirm_moving", int),
+    "hold": ("hold", int),
+    "max_speed_mps": ("max_speed", float),
+    "q_acc": ("q2", lambda v: float(v) ** 2),
+    "r_pos": ("r_pos", float),
+    "v_deadband": ("v_deadband", float),
+    "k_vel_sig": ("k_vel_sig", float),
+    "move_disp_m": ("move_disp", float),
+    "h_median_win": ("h_median_win", lambda v: max(1, int(v))),
+    "h_deadband_mm": ("h_deadband_mm", lambda v: max(0.0, float(v))),
+    "h_alpha": ("h_alpha", lambda v: float(min(max(float(v), 0.05), 1.0))),
+}
+
+
+def obstacle_in_world(obs, T_wo, predict_s=0.15):
+    """Đổi tâm khối, hướng, vận tốc và vị trí dự đoán của vật cản từ hệ quang học sang hệ world."""
+    R_wo, t_wo = T_wo[:3, :3], T_wo[:3, 3]
+    center_w = R_wo @ obs.center_cam + t_wo
+    R_w = R_wo @ obs.R_cam
+
+    yaw_raw = math.degrees(math.atan2(R_w[1, 0], R_w[0, 0]))
+    if yaw_raw >= 90.0 or yaw_raw < -90.0:
+        R_w = R_w.copy()
+        R_w[:, 0] = -R_w[:, 0]
+        R_w[:, 1] = -R_w[:, 1]
+        yaw_w = (yaw_raw + 90.0) % 180.0 - 90.0
+    else:
+        yaw_w = yaw_raw
+
+    vel_w = R_wo @ np.asarray(obs.vel_cam, float) if obs.is_moving else np.zeros(3)
+    pred_w = center_w + vel_w * float(predict_s)
+    top_w = center_w + R_w[:, 2] * (float(obs.size_mm[2]) / 2000.0)
+    rpy_w = R_to_rpy_deg(R_w)
+    quat_w = R_to_quat(R_w)
+    motion = "entering" if (obs.is_moving and obs.touches_edge) else ("moving" if obs.is_moving else "static")
+    return {
+        "center_world_m": [round(float(v), 4) for v in center_w],
+        "center_world_mm": [round(float(v * 1000.0), 1) for v in center_w],
+        "top_center_world_m": [round(float(v), 4) for v in top_w],
+        "pred_center_world_m": [round(float(v), 4) for v in pred_w],
+        "pred_center_world_mm": [round(float(v * 1000.0), 1) for v in pred_w],
+        "vel_world_mps": [round(float(v), 4) for v in vel_w],
+        "yaw_world_deg": round(float(yaw_w), 1),
+        "rpy_world_deg": [round(float(v), 2) for v in rpy_w],
+        "quat_world_xyzw": [round(float(v), 5) for v in quat_w],
+        "motion": motion,
+    }
+
+
+def _del_marker(header, ns, mid):
+    m = Marker()
+    m.header, m.ns, m.id = header, ns, int(mid)
+    m.action = Marker.DELETE
+    return m
 
 
 class ObstacleDetectorNode(Node):
     def __init__(self):
         super().__init__("obstacle_detector")
-        cv2.setNumThreads(2)       # không giành hết 12 nhân với depth_filter (node đó mới cần nhiều luồng)
+        cv2.setNumThreads(2)
         self.declare_parameter("depth_topic", "/camera/depth_filtered/image_raw")
-        self.declare_parameter("background_file", "")      # trống = ~/.ros/robot7dof_vision/background_<w>x<h>.npz
-        self.declare_parameter("rate_hz", 10.0)
-        self.declare_parameter("workspace_roi", [0, 0, 0, 0])   # u0 v0 u1 v1 trên ảnh; 0 = cả vùng có độ sâu
+        self.declare_parameter("background_file", "")
+        self.declare_parameter("world_frame", "world")
+        self.declare_parameter("rate_hz", 25.0)
+        self.declare_parameter("workspace_roi", [0, 0, 0, 0])
+        # Tham số theo dõi, vật cản động (IAE CV-KF) & ổn định hình học
         self.declare_parameter("confirm", 3)
+        self.declare_parameter("confirm_moving", 2)
         self.declare_parameter("hold", 5)
+        self.declare_parameter("match_m", 0.03)
+        self.declare_parameter("max_speed_mps", 2.0)
+        self.declare_parameter("q_acc", 0.8)
+        self.declare_parameter("r_pos", 0.003)
+        self.declare_parameter("v_deadband", 0.03)
+        self.declare_parameter("k_vel_sig", 1.5)
+        self.declare_parameter("move_disp_m", 0.012)
+        self.declare_parameter("h_median_win", 3)
+        self.declare_parameter("h_deadband_mm", 2.5)
+        self.declare_parameter("h_alpha", 0.30)
+        self.declare_parameter("predict_s", 0.15)
+        # Loại trừ vật gắp từ YOLO
         self.declare_parameter("exclude_targets", True)
         self.declare_parameter("targets_max_age_s", 0.5)
         self.declare_parameter("exclude_dilate_px", 6)
-        for k, v in DetectParams().__dict__.items():
+        # Loại trừ thân cánh tay robot 7-DOF (bù trễ TF + tiên đoán cạnh dẫn + đệm gọn)
+        self.declare_parameter("exclude_robot", True)
+        self.declare_parameter("robot_description_topic", "/robot_description")
+        self.declare_parameter("robot_package", "robot7dof_description")
+        self.declare_parameter("robot_skip_links", sorted(DEFAULT_SKIP_LINKS))
+        self.declare_parameter("robot_pad_mm", 12.0)
+        self.declare_parameter("robot_dilate_px", 4)
+        self.declare_parameter("robot_front_clear", True)
+        self.declare_parameter("robot_z_front_margin_mm", 40.0)
+        self.declare_parameter("robot_mask_trail", 1)
+        self.declare_parameter("robot_tf_offset_s", 0.035)
+        self.declare_parameter("robot_lead_s", 0.04)
+        self.declare_parameter("robot_max_lead_mm", 35.0)
+        self.declare_parameter("robot_tf_max_age_s", 2.0)
+        self._det_defaults = DetectParams().__dict__
+        for k, v in self._det_defaults.items():
             self.declare_parameter(k, v)
+
+        p = lambda k: self.get_parameter(k).value  # noqa: E731
+        self.world_frame = str(p("world_frame")).lstrip("/")
+        self.rate_hz = float(p("rate_hz"))
+        self.predict_s = float(p("predict_s"))
+        self.targets_max_age_s = float(p("targets_max_age_s"))
+        self.exclude_dilate_px = int(p("exclude_dilate_px"))
+        self.exclude_robot = bool(p("exclude_robot"))
+        self.robot_package = str(p("robot_package"))
+        self.robot_skip_links = tuple(str(x) for x in p("robot_skip_links"))
+        self.robot_pad_m = float(p("robot_pad_mm")) / 1000.0
+        self.robot_dilate_px = int(p("robot_dilate_px"))
+        self.robot_front_clear = bool(p("robot_front_clear"))
+        self.robot_z_front_margin_m = float(p("robot_z_front_margin_mm")) / 1000.0
+        self.robot_mask_trail = int(p("robot_mask_trail"))
+        self.robot_tf_offset_s = float(p("robot_tf_offset_s"))
+        self.robot_lead_s = max(0.0, float(p("robot_lead_s")))
+        self.robot_max_lead_m = max(0.0, float(p("robot_max_lead_mm")) / 1000.0)
+        self.robot_tf_max_age_s = float(p("robot_tf_max_age_s"))
+        self.add_post_set_parameters_callback(self._after_set)
+
         self.pub_json = self.create_publisher(String, "/obstacles/json", 10)
         self.pub_mk = self.create_publisher(MarkerArray, "/obstacles/markers", 10)
         self.pub_mask = self.create_publisher(Image, "/obstacles/mask", qos_profile_sensor_data)
+        self.pub_robot_mask = self.create_publisher(Image, "/obstacles/robot_mask", qos_profile_sensor_data)
         self.det = None
-        self.tracker = Tracker(confirm=int(self.get_parameter("confirm").value),
-                               hold=int(self.get_parameter("hold").value))
+        self.robot_masker = None
+        self._urdf_xml = None
+        self._robot_source = ""
+        self._robot_tf_ok = 0
+        self._robot_polys = []
+
+        self.tracker = Tracker(
+            match_m=float(p("match_m")),
+            confirm=int(p("confirm")),
+            confirm_moving=int(p("confirm_moving")),
+            hold=int(p("hold")),
+            default_dt=1.0 / max(self.rate_hz, 1.0),
+            max_speed_mps=float(p("max_speed_mps")),
+            q_acc=float(p("q_acc")),
+            r_pos=float(p("r_pos")),
+            v_deadband=float(p("v_deadband")),
+            k_vel_sig=float(p("k_vel_sig")),
+            move_disp_m=float(p("move_disp_m")),
+            h_median_win=int(p("h_median_win")),
+            h_deadband_mm=float(p("h_deadband_mm")),
+            h_alpha=float(p("h_alpha")),
+        )
         self.t_last = 0.0
+        self._use_msg_stamp = None
         self.times = []
         self.n_pub = 0
+        self.n_mov = 0
         self.failed = False
-        self.create_subscription(Image, self.get_parameter("depth_topic").value, self.on_depth, LATEST_ONLY)
+        self._pub_mk_ids = set()
+        self._pub_vel_ids = set()
+
+        self.tf_buffer = None
+        self._T_wo = None
+        self._t_tf = 0.0
+        self._tf_src = ""
+        try:
+            import tf2_ros
+            self.tf_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=5.0))
+            self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+        except Exception:  # noqa: BLE001
+            self.get_logger().warn("không nạp được tf2_ros: chỉ phát tọa độ trong hệ camera và tắt lọc robot")
+
         self.target_polys, self.t_targets = [], 0.0
-        if bool(self.get_parameter("exclude_targets").value):
+        self._ex_key = None
+        self._ex_mask = None
+
+        self.create_subscription(Image, str(p("depth_topic")), self.on_depth, LATEST_ONLY)
+        if bool(p("exclude_targets")):
             self.create_subscription(String, "/targets/json", self.on_targets, 10)
+        self.create_subscription(String, str(p("robot_description_topic")), self.on_robot_description, LATCHED)
         self.create_timer(10.0, self.report)
+
+    def _after_set(self, params):
+        rebuild_edge = False
+        rebuild_robot = False
+        for prm in params:
+            nm, val = prm.name, prm.value
+            if nm == "rate_hz":
+                self.rate_hz = float(val)
+                self.tracker.default_dt = 1.0 / max(self.rate_hz, 1.0)
+            elif nm == "predict_s":
+                self.predict_s = float(val)
+            elif nm == "targets_max_age_s":
+                self.targets_max_age_s = float(val)
+            elif nm == "exclude_dilate_px":
+                self.exclude_dilate_px = int(val)
+                self._ex_key = None
+            elif nm == "world_frame":
+                self.world_frame = str(val).lstrip("/")
+                self._T_wo = None
+            elif nm == "exclude_robot":
+                self.exclude_robot = bool(val)
+                if not self.exclude_robot and self.robot_masker is not None:
+                    self.robot_masker.reset()
+                    self._robot_polys = []
+            elif nm == "robot_pad_mm":
+                self.robot_pad_m = max(0.0, float(val)) / 1000.0
+                if self.robot_masker is not None:
+                    self.robot_masker.set_pad(self.robot_pad_m)
+            elif nm == "robot_dilate_px":
+                self.robot_dilate_px = max(0, int(val))
+                if self.robot_masker is not None:
+                    self.robot_masker.dilate_px = self.robot_dilate_px
+            elif nm == "robot_front_clear":
+                self.robot_front_clear = bool(val)
+                if self.robot_masker is not None:
+                    self.robot_masker.front_clear = self.robot_front_clear
+            elif nm == "robot_z_front_margin_mm":
+                self.robot_z_front_margin_m = max(0.0, float(val)) / 1000.0
+                if self.robot_masker is not None:
+                    self.robot_masker.z_front_margin_m = self.robot_z_front_margin_m
+            elif nm == "robot_mask_trail":
+                self.robot_mask_trail = max(0, int(val))
+                if self.robot_masker is not None:
+                    self.robot_masker.set_trail(self.robot_mask_trail)
+            elif nm == "robot_tf_offset_s":
+                self.robot_tf_offset_s = float(val)
+            elif nm == "robot_lead_s":
+                self.robot_lead_s = max(0.0, float(val))
+                if self.robot_masker is not None:
+                    self.robot_masker.lead_s = self.robot_lead_s
+            elif nm == "robot_max_lead_mm":
+                self.robot_max_lead_m = max(0.0, float(val)) / 1000.0
+                if self.robot_masker is not None:
+                    self.robot_masker.max_lead_m = self.robot_max_lead_m
+            elif nm == "robot_tf_max_age_s":
+                self.robot_tf_max_age_s = max(0.1, float(val))
+            elif nm == "robot_skip_links":
+                self.robot_skip_links = tuple(str(x) for x in val)
+                rebuild_robot = True
+            elif nm in _TRACKER_MAP:
+                attr, cast = _TRACKER_MAP[nm]
+                setattr(self.tracker, attr, cast(val))
+            elif nm in self._det_defaults and self.det is not None:
+                setattr(self.det.p, nm, type(getattr(self.det.p, nm))(val))
+                if nm in ("edge_px", "edge_min_hole_px"):
+                    rebuild_edge = True
+        if rebuild_edge and self.det is not None:
+            self.det._build_edge_zone()
+        if rebuild_robot and self.det is not None:
+            self._init_robot_masker()
 
     def params(self):
         p = DetectParams()
         for k in p.__dict__:
             setattr(p, k, type(getattr(p, k))(self.get_parameter(k).value))
         return p
+
+    def on_robot_description(self, msg):
+        if msg.data and msg.data != self._urdf_xml:
+            self._urdf_xml = msg.data
+            if self.det is not None:
+                self._init_robot_masker()
+
+    def _init_robot_masker(self):
+        """Khởi tạo bộ chiếu mặt nạ thân robot từ /robot_description (ưu tiên) hoặc từ gói robot7dof_description."""
+        if self.det is None:
+            return
+        kw = dict(
+            pad_m=self.robot_pad_m,
+            dilate_px=self.robot_dilate_px,
+            front_clear=self.robot_front_clear,
+            z_front_margin_m=self.robot_z_front_margin_m,
+            trail_frames=self.robot_mask_trail,
+            lead_s=self.robot_lead_s,
+            max_lead_m=self.robot_max_lead_m,
+        )
+        rm = None
+        src = ""
+        if self._urdf_xml:
+            try:
+                rm = RobotMasker.from_urdf(
+                    self._urdf_xml, self.det.bg.K, self.det.bg.D,
+                    skip_links=self.robot_skip_links, **kw,
+                )
+                src = "/robot_description"
+            except Exception as e:  # noqa: BLE001
+                self.get_logger().warn(f"không phân tích được /robot_description ({e}); chuyển sang nạp STL trực tiếp")
+        if rm is None or not rm.geometries:
+            rm = RobotMasker.from_package(
+                self.det.bg.K, self.det.bg.D, package=self.robot_package, **kw,
+            )
+            src = f"package://{self.robot_package}/meshes/collision"
+
+        if rm.geometries:
+            self.robot_masker = rm
+            self._robot_source = src
+            n_parts = sum(len(g.part_spans) if g.part_spans else 1 for g in rm.geometries)
+            self.get_logger().info(
+                f"lọc thân robot: nạp {len(rm.geometries)} khối ({len(rm.link_names)} khâu, {n_parts} bao lồi con) "
+                f"từ {src} [đệm 3D {self.robot_pad_m * 1000:.0f} mm, nở {self.robot_dilate_px} px, "
+                f"vết {self.robot_mask_trail} khung, bù TF {self.robot_tf_offset_s * 1000:.0f} ms, "
+                f"tiên đoán {self.robot_lead_s * 1000:.0f} ms]"
+            )
+        else:
+            self.robot_masker = None
+            self.get_logger().warn(
+                f"không tìm thấy lưới STL collision của robot ({self.robot_package}): tạm chưa lọc thân robot"
+            )
+
+    def _lookup_robot_transforms(self, header):
+        """Tra cứu T_{cam <- link} đồng nhất mốc thời gian, có bù trễ TF (robot_tf_offset_s)."""
+        if self.tf_buffer is None or self.robot_masker is None:
+            return {}, None
+        cam_frame = (header.frame_id or "").lstrip("/")
+        links = self.robot_masker.link_names
+        if not cam_frame or not links:
+            return {}, None
+
+        msg_ns = header.stamp.sec * 1_000_000_000 + header.stamp.nanosec
+        msg_stamp = msg_ns * 1e-9
+        # Dùng khâu cổ tay (link6) làm chuẩn dò TF động để không bị ảnh hưởng nếu khớp tay kẹp tạm đứng yên
+        probe_link = "link6" if "link6" in links else links[-1]
+
+        query_t = Time()
+        if msg_ns > 0:
+            off_ns = int(round(self.robot_tf_offset_s * 1e9))
+            target_ns = max(1, msg_ns + off_ns)
+            t_target = Time(nanoseconds=target_ns)
+            if self.tf_buffer.can_transform(cam_frame, probe_link, t_target):
+                query_t = t_target
+
+        out = {}
+        tf_stamp_used = None
+        for link in links:
+            try:
+                tf = self.tf_buffer.lookup_transform(cam_frame, link, query_t)
+            except Exception:  # noqa: BLE001
+                continue
+            tf_stamp = tf.header.stamp.sec + tf.header.stamp.nanosec * 1e-9
+            if tf_stamp > 0.0 and msg_stamp > 0.0 and (msg_stamp - tf_stamp) > self.robot_tf_max_age_s:
+                continue
+            out[link] = tf_msg_to_T(tf.transform)
+            if link == probe_link and tf_stamp > 0.0:
+                tf_stamp_used = tf_stamp
+        return out, tf_stamp_used
+
+    def lookup_world_T(self, source_frame):
+        src = (source_frame or "").lstrip("/")
+        if self.tf_buffer is None or not self.world_frame or not src:
+            return None
+        now = time.monotonic()
+        if self._T_wo is not None and self._tf_src == src and (now - self._t_tf) < 2.0:
+            return self._T_wo
+        try:
+            tf = self.tf_buffer.lookup_transform(self.world_frame, src, Time())
+            self._T_wo = tf_msg_to_T(tf.transform)
+            self._tf_src = src
+            self._t_tf = now
+        except Exception:  # noqa: BLE001
+            if self._T_wo is None:
+                self.get_logger().warn(
+                    f"chưa có TF {self.world_frame} <- {src} (chạy camera_tf.launch.py): "
+                    "tạm phát chỉ hệ camera", throttle_duration_sec=5.0,
+                )
+        return self._T_wo
 
     def setup(self, w, h):
         path = self.get_parameter("background_file").value or os.path.join(DATA_DIR, f"background_{w}x{h}.npz")
@@ -86,17 +418,21 @@ class ObstacleDetectorNode(Node):
             return
         roi = [int(v) for v in self.get_parameter("workspace_roi").value]
         if not (len(roi) == 4 and roi[2] > roi[0] and roi[3] > roi[1]) and bg.meta.get("workspace_roi"):
-            roi = [int(v) for v in bg.meta["workspace_roi"]]          # vùng khoanh bằng pick_workspace
+            roi = [int(v) for v in bg.meta["workspace_roi"]]
         ws = None
         if len(roi) == 4 and roi[2] > roi[0] and roi[3] > roi[1]:
             ws = np.zeros((h, w), bool)
             ws[roi[1]:roi[3], roi[0]:roi[2]] = True
         self.det = ObstacleDetector(bg, self.params(), ws)
+        self.tracker.set_camera(bg.K, bg.D, (self.det.e1, self.det.e2, self.det.n))
         refit = " (khớp lại theo cách mới)" if bg.meta.get("plane_refit") else ""
         refit += f"; vùng làm việc {roi}" if ws is not None else "; chưa khoanh vùng làm việc (pick_workspace)"
-        self.get_logger().info(f"ảnh nền {path} ({bg.meta.get('time', '?')}); mặt ván cách camera "
-                               f"{abs(bg.plane[3]) * 1000:.1f} mm{refit}; ngưỡng cao {self.det.p.min_height_mm} mm, "
-                               f"diện tích {self.det.p.min_area_mm2} mm²")
+        self.get_logger().info(
+            f"ảnh nền {path} ({bg.meta.get('time', '?')}); mặt ván cách camera "
+            f"{abs(bg.plane[3]) * 1000:.1f} mm{refit}; ngưỡng cao {self.det.p.min_height_mm} mm, "
+            f"diện tích {self.det.p.min_area_mm2} mm², rộng tối thiểu {self.det.p.min_width_mm} mm"
+        )
+        self._init_robot_masker()
 
     def on_targets(self, msg):
         try:
@@ -106,67 +442,185 @@ class ObstacleDetectorNode(Node):
         self.target_polys = [t["poly_px"] for t in d.get("targets", []) if len(t.get("poly_px", [])) >= 3]
         self.t_targets = time.monotonic()
 
-    def exclude(self, shape):
-        if not self.target_polys or time.monotonic() - self.t_targets > float(
-                self.get_parameter("targets_max_age_s").value):
+    def exclude_targets_mask(self, shape):
+        if not self.target_polys or time.monotonic() - self.t_targets > self.targets_max_age_s:
+            self._ex_key = None
+            self._ex_mask = None
             return None
-        return exclusion_mask(self.target_polys, shape, int(self.get_parameter("exclude_dilate_px").value))
+        key = (self.t_targets, shape, self.exclude_dilate_px)
+        if self._ex_key != key:
+            self._ex_mask = exclusion_mask(self.target_polys, shape, self.exclude_dilate_px)
+            self._ex_key = key
+        return self._ex_mask
+
+    def exclude_robot_mask(self, header, depth16, fallback_stamp):
+        if not self.exclude_robot or self.robot_masker is None:
+            self._robot_tf_ok = 0
+            self._robot_polys = []
+            return None
+        tfs, tf_stamp = self._lookup_robot_transforms(header)
+        self._robot_tf_ok = len(tfs)
+        if not tfs:
+            self.robot_masker.reset()
+            self._robot_polys = []
+            self.get_logger().info(
+                "chưa có TF các khâu robot (chạy robot.launch.py để kích hoạt tự động lọc thân robot)",
+                throttle_duration_sec=10.0,
+            )
+            return None
+        stamp_use = tf_stamp if tf_stamp is not None else fallback_stamp
+        mask, polys = self.robot_masker.mask(depth16.shape, tfs, depth16=depth16, stamp=stamp_use)
+        self._robot_polys = polys
+        return mask
 
     def on_depth(self, msg):
         now = time.monotonic()
-        if self.failed or now - self.t_last < 1.0 / float(self.get_parameter("rate_hz").value):
+        if self.failed or (self.rate_hz > 0.0 and self.t_last > 0.0 and (now - self.t_last) < (0.85 / self.rate_hz)):
             return
+        msg_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if self._use_msg_stamp is None:
+            self._use_msg_stamp = msg_stamp > 0.0
+        elif not self._use_msg_stamp and msg_stamp > 0.0 and not self.tracker.tracks:
+            self._use_msg_stamp = True
+            self.tracker._last_t = None
+
+        if self._use_msg_stamp:
+            if msg_stamp <= 0.0:
+                return
+            t_track = msg_stamp
+        else:
+            t_track = now
+
         self.t_last = now
         if self.det is None:
             self.setup(msg.width, msg.height)
             if self.det is None:
                 return
+
         t0 = time.perf_counter()
-        obs = self.det.detect(depth16_view(msg), self.exclude((msg.height, msg.width)))
-        tracked = self.tracker.update(obs)
-        self.times.append((time.perf_counter() - t0) * 1000)
+        d16 = depth16_view(msg)
+        ex_tgt = self.exclude_targets_mask((msg.height, msg.width))
+        ex_rob = self.exclude_robot_mask(msg.header, d16, t_track)
+        if self.pub_robot_mask.get_subscription_count():
+            rm_u8 = (
+                ex_rob.view(np.uint8) * np.uint8(255)
+                if ex_rob is not None else np.zeros((msg.height, msg.width), np.uint8)
+            )
+            self.pub_robot_mask.publish(array_to_msg(rm_u8, "mono8", msg.header))
+
+        if ex_tgt is not None and ex_rob is not None:
+            ex = np.logical_or(ex_rob, ex_tgt, out=ex_rob)
+        else:
+            ex = ex_rob if ex_rob is not None else ex_tgt
+
+        obs = self.det.detect(d16, ex, project=False)
+        tracked = self.tracker.update(obs, stamp=t_track)
+        self.times.append((time.perf_counter() - t0) * 1000.0)
         self.publish(msg.header, tracked)
         if self.pub_mask.get_subscription_count() and self.det.last_mask is not None:
             self.pub_mask.publish(array_to_msg(self.det.last_mask, "mono8", msg.header))
 
-    def publish(self, header, tracked):
-        out = {"stamp": header.stamp.sec + header.stamp.nanosec * 1e-9, "frame_id": header.frame_id,
-               "obstacles": [dict(id=i, **o.to_dict()) for i, o in tracked]}
-        self.pub_json.publish(String(data=json.dumps(out, ensure_ascii=False)))
+    def _publish_markers(self, header, tracked):
         ma = MarkerArray()
-        clr = Marker()
-        clr.header = header
-        clr.action = Marker.DELETEALL
-        ma.markers.append(clr)
+        cur_ids, cur_vel_ids = set(), set()
         for i, o in tracked:
+            cur_ids.add(i)
             m = Marker()
             m.header, m.ns, m.id = header, "obstacles", i
-            m.type = Marker.CUBE
-            m.action = Marker.ADD
+            m.type, m.action = Marker.CUBE, Marker.ADD
             m.pose.position.x, m.pose.position.y, m.pose.position.z = (float(v) for v in o.center_cam)
             qx, qy, qz, qw = R_to_quat(o.R_cam)
             m.pose.orientation.x, m.pose.orientation.y, m.pose.orientation.z, m.pose.orientation.w = (
-                float(qx), float(qy), float(qz), float(qw))
+                float(qx), float(qy), float(qz), float(qw),
+            )
             m.scale.x, m.scale.y, m.scale.z = (max(float(v) / 1000.0, 0.001) for v in o.size_mm)
-            r, g, b = (0.9, 0.2, 0.2) if o.touches_edge else (0.95, 0.55, 0.1)
+            r, g, b = (0.95, 0.15, 0.55) if o.is_moving else ((0.9, 0.2, 0.2) if o.touches_edge else (0.95, 0.55, 0.1))
             m.color.r, m.color.g, m.color.b, m.color.a = r, g, b, 0.6
             ma.markers.append(m)
+
+            spd = float(np.linalg.norm(o.vel_cam)) if o.is_moving else 0.0
             t = Marker()
             t.header, t.ns, t.id = header, "labels", i
             t.type, t.action = Marker.TEXT_VIEW_FACING, Marker.ADD
-            t.pose.position.x, t.pose.position.y, t.pose.position.z = (float(v) for v in
-                                                                        o.top_center_cam - 0.02 * o.R_cam[:, 2])
+            top_c = o.center_cam + o.R_cam[:, 2] * (float(o.size_mm[2]) / 2000.0 + 0.025)
+            t.pose.position.x, t.pose.position.y, t.pose.position.z = (float(v) for v in top_c)
             t.scale.z = 0.02
             t.color.r = t.color.g = t.color.b = t.color.a = 1.0
-            t.text = f"{i} " + "x".join(f"{v:.0f}" for v in o.size_mm)
+            v_txt = f" {spd:.2f}m/s" if o.is_moving else ""
+            t.text = f"{i} " + "x".join(f"{v:.0f}" for v in o.size_mm) + v_txt
             ma.markers.append(t)
-        self.pub_mk.publish(ma)
+
+            if o.is_moving and spd > 0.01:
+                cur_vel_ids.add(i)
+                arr = Marker()
+                arr.header, arr.ns, arr.id = header, "velocities", i
+                arr.type, arr.action = Marker.ARROW, Marker.ADD
+                p0 = o.top_center_cam + 0.01 * o.R_cam[:, 2]
+                p1 = p0 + np.asarray(o.vel_cam, float) * 0.3
+                arr.points = [
+                    Point(x=float(p0[0]), y=float(p0[1]), z=float(p0[2])),
+                    Point(x=float(p1[0]), y=float(p1[1]), z=float(p1[2])),
+                ]
+                arr.scale.x, arr.scale.y, arr.scale.z = 0.008, 0.016, 0.02
+                arr.color.r, arr.color.g, arr.color.b, arr.color.a = 0.1, 0.9, 1.0, 0.95
+                ma.markers.append(arr)
+
+        for gone_id in (self._pub_mk_ids - cur_ids):
+            ma.markers.append(_del_marker(header, "obstacles", gone_id))
+            ma.markers.append(_del_marker(header, "labels", gone_id))
+        for gone_vid in (self._pub_vel_ids - cur_vel_ids):
+            ma.markers.append(_del_marker(header, "velocities", gone_vid))
+        if ma.markers:
+            self.pub_mk.publish(ma)
+        self._pub_mk_ids = cur_ids
+        self._pub_vel_ids = cur_vel_ids
+
+    def publish(self, header, tracked):
+        T_wo = self.lookup_world_T(header.frame_id)
+        items = []
+        n_mov = 0
+        for i, o in tracked:
+            if o.is_moving:
+                n_mov += 1
+            d = dict(id=i, **o.to_dict())
+            if T_wo is not None:
+                d.update(obstacle_in_world(o, T_wo, self.predict_s))
+            items.append(d)
+        out = {
+            "stamp": header.stamp.sec + header.stamp.nanosec * 1e-9,
+            "frame_id": header.frame_id,
+            "world_frame": self.world_frame if T_wo is not None else "",
+            "predict_s": self.predict_s,
+            "obstacles": items,
+            "robot_polys_px": self._robot_polys,
+        }
+        self.pub_json.publish(String(data=json.dumps(out, ensure_ascii=False, separators=(",", ":"))))
+
+        if self.pub_mk.get_subscription_count():
+            self._publish_markers(header, tracked)
+        else:
+            self._pub_mk_ids.clear()
+            self._pub_vel_ids.clear()
+
         self.n_pub = len(tracked)
+        self.n_mov = n_mov
 
     def report(self):
         if self.times:
-            self.get_logger().info(f"{len(self.times)} lần / 10 s, {np.mean(self.times):.1f} ms TB; "
-                                   f"đang có {self.n_pub} vật cản")
+            tf_state = f"TF {self.world_frame} OK" if self._T_wo is not None else "chưa có TF world"
+            if not self.exclude_robot:
+                rob_state = "lọc robot: TẮT"
+            elif self.robot_masker is None:
+                rob_state = "lọc robot: thiếu STL"
+            elif self._robot_tf_ok:
+                rob_state = f"lọc robot: {self._robot_tf_ok}/{len(self.robot_masker.link_names)} khâu"
+            else:
+                rob_state = "lọc robot: chờ TF"
+            mov = f", {self.n_mov} đang chuyển động" if self.n_mov else ""
+            self.get_logger().info(
+                f"{len(self.times)} lần / 10 s, {np.mean(self.times):.1f} ms TB; "
+                f"đang có {self.n_pub} vật cản{mov} ({tf_state}; {rob_state})"
+            )
             self.times.clear()
 
 

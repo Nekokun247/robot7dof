@@ -25,7 +25,7 @@ import numpy as np
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 
@@ -37,25 +37,44 @@ PANELS = [("color", "Mau goc"), ("enhanced", "Mau da chuan hoa"),
           ("depth", "Do sau goc"), ("filtered", "Do sau da loc")]
 HEIGHT_RANGE_MM = 150.0
 BAR = 30          # thanh trạng thái dưới cùng (px)
+HELP_TEXT = "q:thoat | s:chup | d:do sau | p:dung | g:luoi | o:vat can | h:an/hien"
+
+LATEST_RELIABLE = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.RELIABLE)
+
+# Tính sẵn thanh màu legend và ô trống 1 lần duy nhất thay vì cấp phát lặp mỗi khung
+_LEGEND_BAR = cv2.resize(
+    cv2.applyColorMap(np.linspace(255, 0, 200).astype(np.uint8).reshape(-1, 1), cv2.COLORMAP_TURBO),
+    (14, 200),
+)
+_NO_IMG_TILE = np.full((H, W, 3), 40, np.uint8)
+cv2.putText(_NO_IMG_TILE, "chua co anh", (230, 245), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (200, 200, 200), 2)
+_HELP_X = 2 * W - cv2.getTextSize(HELP_TEXT, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)[0][0] - 12
 
 
 # ----------------------------------------------------------------------------- vẽ (không cần ROS)
 def board_depth_m(d):
-    """Độ sâu mặt ván: trung vị vùng giữa ảnh (mặt ván chiếm đa số)."""
+    """Độ sâu mặt ván: trung vị nhanh O(N) vùng giữa ảnh (lấy mẫu bước 2 để giảm 4x tải CPU)."""
     h, w = d.shape
-    c = d[h // 4:3 * h // 4, w // 4:3 * w // 4]
+    c = d[h // 4:3 * h // 4:2, w // 4:3 * w // 4:2]
     v = c[c > 0]
-    return float(np.median(v)) if v.size else float("nan")
+    n = v.size
+    if n == 0:
+        return float("nan")
+    mid = n >> 1
+    if n & 1:
+        return float(np.partition(v, mid)[mid])
+    part = np.partition(v, (mid - 1, mid))
+    return 0.5 * (float(part[mid - 1]) + float(part[mid]))
 
 
 def colorize_depth(d, mode="height", board_m=None, rng=(0.45, 0.80)):
     """height: tô theo chiều cao so với mặt ván 0–150 mm (xanh = mặt ván, đỏ = cao); range: theo khoảng cách."""
     v = d > 0
     if mode == "height" and board_m and np.isfinite(board_m):
-        x = (board_m - d) * 1000.0 / HEIGHT_RANGE_MM
+        x = (board_m - d) * np.float32(1000.0 / HEIGHT_RANGE_MM)
     else:
-        x = (rng[1] - d) / (rng[1] - rng[0])
-    g = np.clip(x * 255.0, 0, 255).astype(np.uint8)
+        x = (np.float32(rng[1]) - d) * np.float32(1.0 / (rng[1] - rng[0]))
+    g = np.clip(x * np.float32(255.0), 0.0, 255.0).astype(np.uint8)
     out = cv2.applyColorMap(g, cv2.COLORMAP_TURBO)
     out[~v] = 0
     return out
@@ -64,9 +83,7 @@ def colorize_depth(d, mode="height", board_m=None, rng=(0.45, 0.80)):
 def fit(img):
     """Đưa ảnh về đúng ô 640x480 (ảnh 1280x720, ảnh độ sâu chưa căn 640x400 ...)."""
     if img is None:
-        out = np.full((H, W, 3), 40, np.uint8)
-        cv2.putText(out, "chua co anh", (230, 245), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (200, 200, 200), 2)
-        return out, 1.0, 1.0
+        return _NO_IMG_TILE, 1.0, 1.0
     h, w = img.shape[:2]
     if (w, h) == (W, H):
         return img, 1.0, 1.0
@@ -80,8 +97,7 @@ def label(img, text, org, scale=0.5, color=(255, 255, 255)):
 
 def height_legend(img, mode, board_m):
     x0, y0, w, h = W - 30, 40, 14, 200
-    bar = cv2.applyColorMap(np.linspace(255, 0, h).astype(np.uint8).reshape(-1, 1), cv2.COLORMAP_TURBO)
-    img[y0:y0 + h, x0:x0 + w] = cv2.resize(bar, (w, h))
+    img[y0:y0 + h, x0:x0 + w] = _LEGEND_BAR
     if mode == "height" and board_m and np.isfinite(board_m):
         top, bot = f"{HEIGHT_RANGE_MM:.0f}mm", "0 (van)"
     else:
@@ -90,23 +106,31 @@ def height_legend(img, mode, board_m):
     label(img, bot, (x0 - 58, y0 + h), 0.4)
 
 
-def compose(frames, mode="height", grid=False, ref_roi=None, help_on=True, sizes=None):
+def compose(frames, mode="height", grid=False, ref_roi=None, help_on=True, sizes=None, canvas=None):
     """frames: dict tên -> ảnh gốc (màu BGR uint8 hoặc độ sâu m, cỡ bất kỳ). Mỗi ô 640x480.
-    Trả về (ảnh ghép, độ sâu mặt ván)."""
-    small = {k: fit(v)[0] if v is not None else None for k, v in frames.items()}   # thu nhỏ trước: nhanh
+    Trả về (ảnh ghép, độ sâu mặt ván). Tái sử dụng `canvas` nếu truyền vào để giảm cấp phát RAM."""
+    small = {k: fit(v)[0] if v is not None else None for k, v in frames.items()}
     base = small.get("filtered")
     if base is None:
         base = small.get("depth")
     board = board_depth_m(base) if base is not None else float("nan")
-    tiles = []
-    for key, title in PANELS:
+
+    out = canvas if (canvas is not None and canvas.shape == (2 * H + BAR, 2 * W, 3)) else np.empty(
+        (2 * H + BAR, 2 * W, 3), dtype=np.uint8
+    )
+    offsets = ((0, 0), (W, 0), (0, H), (W, H))
+    for (key, title), (ox, oy) in zip(PANELS, offsets):
+        tile = out[oy:oy + H, ox:ox + W]
         img = small.get(key)
-        if img is not None and img.ndim == 2:
-            img = colorize_depth(img, mode, board)
-        tile = fit(img)[0].copy()
+        if img is None:
+            np.copyto(tile, _NO_IMG_TILE)
+        elif img.ndim == 2:
+            np.copyto(tile, colorize_depth(img, mode, board))
+        else:
+            np.copyto(tile, img)
         if grid:
-            tile[::50, :] = (tile[::50, :] * 0.5 + 60).astype(np.uint8)
-            tile[:, ::50] = (tile[:, ::50] * 0.5 + 60).astype(np.uint8)
+            tile[::50, :] = (tile[::50, :] >> 1) + 60
+            tile[:, ::50] = (tile[:, ::50] >> 1) + 60
         src = frames.get(key)
         sz = (sizes or {}).get(key) or (None if src is None else (src.shape[1], src.shape[0]))
         if ref_roi and key in ("color", "enhanced") and sz is not None:
@@ -118,46 +142,63 @@ def compose(frames, mode="height", grid=False, ref_roi=None, help_on=True, sizes
         if sz is not None:
             title += f"  {sz[0]}x{sz[1]}"
         label(tile, title, (10, 22), 0.6)
-        tiles.append(tile)
-    bar = np.full((BAR, 2 * W, 3), 30, np.uint8)
+
+    bar = out[2 * H:, :]
+    bar.fill(30)
     if help_on:
-        cv2.putText(bar, "q thoat | s chup | d kieu do sau | p dung | g luoi | o vat can+vat gap | h huong dan", (2 * W - 640, 20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (180, 255, 180), 1, cv2.LINE_AA)
-    out = np.vstack([np.hstack(tiles[:2]), np.hstack(tiles[2:]), bar])
+        cv2.putText(bar, HELP_TEXT, (_HELP_X, 20),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.44, (180, 255, 180), 1, cv2.LINE_AA)
     return out, board
 
 
-
-
 def draw_obstacles(img, data, sizes):
-    """Vẽ vật cản (đa giác mặt trên + nhãn) lên ô ảnh màu, ảnh màu đã chuẩn hóa và ảnh độ sâu đã lọc."""
+    """Vẽ vật cản và đường bao lõm mặt nạ thân robot (xanh lam), cắt gọn trong từng ô 640x480."""
     if not data:
         return
+    rpolys = data.get("robot_polys_px") or []
     for key, (ox, oy) in (("color", (0, 0)), ("enhanced", (W, 0)), ("filtered", (W, H))):
         sz = sizes.get(key)
         if not sz:
             continue
+        tile = img[oy:oy + H, ox:ox + W]
         sx, sy = W / sz[0], H / sz[1]
+        scale = np.array([sx, sy], dtype=np.float32)
+        if key in ("enhanced", "filtered") and rpolys:
+            for rp in rpolys:
+                if len(rp) >= 3:
+                    pts_r = np.clip(
+                        np.rint(np.asarray(rp, dtype=np.float32) * scale),
+                        -16384.0, 16384.0,
+                    ).astype(np.int32)
+                    cv2.polylines(tile, [pts_r], True, (255, 220, 0), 1, cv2.LINE_AA)
         for o in data.get("obstacles", []):
-            pts = np.array([[ox + u * sx, oy + v * sy] for u, v in o["poly_px"]], np.int32)
+            poly = o.get("poly_px") or []
+            if len(poly) < 3:
+                continue
+            pts = np.clip(
+                np.rint(np.asarray(poly, dtype=np.float32) * scale),
+                -16384.0, 16384.0,
+            ).astype(np.int32)
             c = (60, 60, 255) if o.get("touches_edge") else (0, 160, 255)
             foot = o.get("foot_px") or []
             if len(foot) == 4:
-                # đáy (trên mặt ván) nét đậm, mặt trên nét mảnh + 4 cạnh đứng: vật cao trông "lệch" so với vết
-                # trên ván là do phối cảnh của mặt trên, khối 3D vẫn đúng chỗ
-                fp = np.array([[ox + u * sx, oy + v * sy] for u, v in foot], np.int32)
-                cv2.polylines(img, [fp], True, c, 2, cv2.LINE_AA)
-                cv2.polylines(img, [pts], True, c, 1, cv2.LINE_AA)
+                fp = np.clip(
+                    np.rint(np.asarray(foot, dtype=np.float32) * scale),
+                    -16384.0, 16384.0,
+                ).astype(np.int32)
+                cv2.polylines(tile, [fp], True, c, 2, cv2.LINE_AA)
+                cv2.polylines(tile, [pts], True, c, 1, cv2.LINE_AA)
                 for a_, b_ in zip(fp, pts):
-                    cv2.line(img, tuple(int(t) for t in a_), tuple(int(t) for t in b_), c, 1, cv2.LINE_AA)
+                    cv2.line(tile, (int(a_[0]), int(a_[1])), (int(b_[0]), int(b_[1])), c, 1, cv2.LINE_AA)
             else:
-                cv2.polylines(img, [pts], True, c, 2, cv2.LINE_AA)
+                cv2.polylines(tile, [pts], True, c, 2, cv2.LINE_AA)
             s = o["size_mm"]
             txt = f"{o['id']} {s[0]:.0f}x{s[1]:.0f}x{s[2]:.0f} {o['yaw_deg']:+.0f}d"
             if o.get("touches_edge"):
                 txt += " (mep)"
-            x0, y0 = pts[:, 0].min(), max(pts[:, 1].min() - 6, oy + 14)
-            label(img, txt, (int(x0), int(y0)), 0.45, c)
+            x0 = min(max(0, int(pts[:, 0].min())), W - 40)
+            y0 = min(max(int(pts[:, 1].min()) - 6, 14), H - 6)
+            label(tile, txt, (x0, y0), 0.45, c)
 
 
 def draw_targets_view(img, data, sizes):
@@ -171,8 +212,8 @@ def draw_targets_view(img, data, sizes):
 
 
 def status_text(img, text):
-    """Dòng trạng thái ở thanh dưới cùng."""
-    cv2.putText(img, text, (10, 2 * H + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 160), 1, cv2.LINE_AA)
+    """Dòng trạng thái ở thanh dưới cùng (cỡ chữ gọn tránh đè lên dòng hướng dẫn bên phải)."""
+    cv2.putText(img, text, (10, 2 * H + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 160), 1, cv2.LINE_AA)
 
 
 def src_px(size, ut, vt):
@@ -254,7 +295,6 @@ class CameraView(Node):
         self.declare_parameter("depth_topic", "/camera/depth/image_raw")
         self.declare_parameter("filtered_topic", "/camera/depth_filtered/image_raw")
         self.declare_parameter("info_topic", "/camera/color/camera_info")
-        # khung mảng giấy: đọc thẳng tham số ref_roi, ref_roi_size của node color_enhance đang chạy
         self.declare_parameter("enhance_node", "/color_enhance")
         self.declare_parameter("scale", 1.0)
         self.declare_parameter("world_frame", "world")
@@ -263,17 +303,17 @@ class CameraView(Node):
         self.stamps = {k: [] for k, _ in PANELS}
         self.K = self.D = None
         self.optical_frame = None
-        self.cache = {}
-        self.ref_roi = None            # (u0, v0, u1, v1, w, h) theo color_enhance
+        self.cache = {}          # key -> (msg, small, (w, h), full_raw, is_rgb)
+        self.ref_roi = None      # (u0, v0, u1, v1, w, h) theo color_enhance
         from rcl_interfaces.srv import GetParameters
         self._GetParameters = GetParameters
         self.param_cli = self.create_client(GetParameters,
                                             self.get_parameter("enhance_node").value.rstrip("/") + "/get_parameters")
         self.create_timer(2.0, self.poll_ref_roi)
-        self.obstacles = None          # (thời điểm nhận, dict) từ /obstacles/json
-        self.create_subscription(String, "/obstacles/json", self.on_obstacles, 10)
-        self.targets = None            # (thời điểm nhận, dict) từ /targets/json
-        self.create_subscription(String, "/targets/json", self.on_targets, 10)
+        self.obstacles = None    # (thời điểm nhận, dict) từ /obstacles/json
+        self.targets = None      # (thời điểm nhận, dict) từ /targets/json
+        self.create_subscription(String, "/obstacles/json", self.on_obstacles, LATEST_RELIABLE)
+        self.create_subscription(String, "/targets/json", self.on_targets, LATEST_RELIABLE)
         for key, _ in PANELS:
             self.create_subscription(Image, self.get_parameter(f"{key}_topic").value,
                                      lambda m, k=key: self.on_img(k, m), qos_profile_sensor_data)
@@ -289,15 +329,23 @@ class CameraView(Node):
 
     def on_targets(self, msg):
         try:
-            self.targets = (time.monotonic(), json.loads(msg.data))
+            rec = (time.monotonic(), json.loads(msg.data))
         except ValueError:
-            pass
+            return
+        with self.lock:
+            self.targets = rec
 
     def on_obstacles(self, msg):
         try:
-            self.obstacles = (time.monotonic(), json.loads(msg.data))
+            rec = (time.monotonic(), json.loads(msg.data))
         except ValueError:
-            pass
+            return
+        with self.lock:
+            self.obstacles = rec
+
+    def get_overlays(self):
+        with self.lock:
+            return self.obstacles, self.targets
 
     def poll_ref_roi(self):
         if not self.param_cli.service_is_ready():
@@ -333,39 +381,51 @@ class CameraView(Node):
             self.optical_frame = msg.header.frame_id or "camera_color_optical_frame"
 
     def snapshot(self):
-        """Ảnh mới nhất của từng luồng. Chỉ giải mã khung mới, và thu về cỡ ô 640x480 ngay khi đọc
-        (ảnh 1280x720 giải mã đầy đủ ở 30 Hz cho 4 ô sẽ chiếm cả một nhân CPU)."""
+        """Ảnh mới nhất từng luồng: thu về 640x480 TRƯỚC khi đảo kênh RGB->BGR (tránh sao chép 2.76 MB)."""
         with self.lock:
             msgs = dict(self.msgs)
         for key, m in msgs.items():
             if self.cache.get(key, (None,))[0] is m:
                 continue
             try:
+                is_rgb = False
                 if key in ("depth", "filtered"):
                     full = depth16_view(m)
                 else:
                     full, enc = color_view(m)
-                    if enc == "rgb8":
-                        full = full[:, :, ::-1]
+                    is_rgb = (enc == "rgb8")
                 h, w = full.shape[:2]
-                small = full if (w, h) == (W, H) else cv2.resize(np.ascontiguousarray(full), (W, H),
-                                                                  interpolation=cv2.INTER_NEAREST)
+                if (w, h) == (W, H):
+                    small = cv2.cvtColor(full, cv2.COLOR_RGB2BGR) if is_rgb else full
+                else:
+                    small = cv2.resize(full, (W, H), interpolation=cv2.INTER_NEAREST)
+                    if is_rgb:
+                        small = cv2.cvtColor(small, cv2.COLOR_RGB2BGR)
                 if small.ndim == 2:
-                    small = small.astype(np.float32) / 1000.0
-                self.cache[key] = (m, small, (w, h), full)
+                    small = small.astype(np.float32) * np.float32(0.001)
+                self.cache[key] = (m, small, (w, h), full, is_rgb)
             except Exception:  # noqa: BLE001 - định dạng lạ: bỏ ô đó
                 pass
         return {k: v[1] for k, v in self.cache.items()}, {k: v[2] for k, v in self.cache.items()}
 
     def full_value(self, key, u, v):
-        """Giá trị trên ảnh gốc tại (u, v) (đọc thẳng bộ đệm msg, không giải mã cả ảnh)."""
+        """Giá trị BGR hoặc độ sâu trên ảnh gốc tại (u, v) (đọc thẳng bộ đệm msg, không sao chép cả ảnh)."""
         c = self.cache.get(key)
         if c is None:
             return None
-        full = c[3]
+        full, is_rgb = c[3], c[4]
         if 0 <= v < full.shape[0] and 0 <= u < full.shape[1]:
-            return full[v, u]
+            val = full[v, u]
+            return val[::-1] if is_rgb else val
         return None
+
+    def full_frames_bgr(self):
+        """Trả dict ảnh gốc đủ độ phân giải ở hệ BGR (chỉ chuyển đổi khi nhấn phím s để chụp)."""
+        out = {}
+        for k, c in self.cache.items():
+            full, is_rgb = c[3], c[4]
+            out[k] = cv2.cvtColor(full, cv2.COLOR_RGB2BGR) if is_rgb else full
+        return out
 
     def fps(self, key):
         with self.lock:
@@ -418,30 +478,33 @@ def main(args=None):
     cv2.setMouseCallback(win, on_mouse)
     mode, grid, paused, help_on, show_obs = "height", False, False, True, True
     frames, sizes, T_w, t_tf = {}, {}, None, 0.0
+    canvas = np.empty((2 * H + BAR, 2 * W, 3), dtype=np.uint8)
     print(__doc__.split("Phím:")[0].strip().splitlines()[0])
     try:
         while rclpy.ok():
+            t_loop = time.perf_counter()
             if not paused:
                 frames, sizes = node.snapshot()
             if time.time() - t_tf > 1.0:
                 T_w, t_tf = node.world_T(), time.time()
             rr = node.ref_roi
             csz = sizes.get("color") or sizes.get("enhanced")
-            # chỉ vẽ khi ref_roi chọn đúng trên ảnh cỡ đang chạy (ref_roi_size [0,0] = không ghi cỡ)
             ref_roi = rr[:4] if rr and (rr[4:] in ((0, 0), tuple(csz or ()))) else None
-            img, board = compose(frames, mode, grid, ref_roi, help_on, sizes)
-            if show_obs and node.obstacles and time.monotonic() - node.obstacles[0] < 2.0:
-                draw_obstacles(img, node.obstacles[1], sizes)
-            if show_obs and node.targets and time.monotonic() - node.targets[0] < 1.0:
-                draw_targets_view(img, node.targets[1], sizes)
+            img, board = compose(frames, mode, grid, ref_roi, help_on, sizes, canvas=canvas)
+            obs_rec, tgt_rec = node.get_overlays()
+            now_m = time.monotonic()
+            if show_obs and obs_rec and now_m - obs_rec[0] < 2.0:
+                draw_obstacles(img, obs_rec[1], sizes)
+            if show_obs and tgt_rec and now_m - tgt_rec[0] < 1.0:
+                draw_targets_view(img, tgt_rec[1], sizes)
             if rr and ref_roi is None:
                 label(img, f"ref_roi cua color_enhance chon tren anh {rr[4]}x{rr[5]}: chay pick_roi chon lai",
                       (W + 10, 50), 0.5, (0, 200, 255))
             elif rr is None and "enhanced" in frames:
                 label(img, "color_enhance chua co ref_roi (anh chua chuan hoa)", (W + 10, 50), 0.5, (0, 200, 255))
             status = "  ".join(f"{k} {node.fps(k):4.1f}fps" for k, _ in PANELS)
-            status += f"   mat van {board * 1000:.0f} mm" if np.isfinite(board) else ""
-            status += "   [DUNG HINH]" if paused else ""
+            status += f"  van:{board * 1000:.0f}mm" if np.isfinite(board) else ""
+            status += "  [DUNG]" if paused else ""
             status_text(img, status)
             x, y = mouse["x"], mouse["y"]
             if 0 <= x < 2 * W and 0 <= y < 2 * H:
@@ -452,12 +515,14 @@ def main(args=None):
                 draw_probe(img, probe(frames, u, v, node.K, node.D, board, T_w, sizes,
                                       lambda k, uu, vv: node.full_value(k, uu, vv)), x, y)
             cv2.imshow(win, img)
-            k = cv2.waitKey(30) & 0xFF
+            # Định nhịp thích nghi (~40 Hz) thay vì ngủ cứng 30 ms gây trễ hiển thị
+            elapsed_ms = (time.perf_counter() - t_loop) * 1000.0
+            wait_ms = max(1, int(25.0 - elapsed_ms))
+            k = cv2.waitKey(wait_ms) & 0xFF
             if k in (ord("q"), 27) or cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
                 break
             if k == ord("s") and frames:
-                full = {k: c[3] for k, c in node.cache.items()}
-                print(f"đã lưu: {save_snapshot(full, img)}")
+                print(f"đã lưu: {save_snapshot(node.full_frames_bgr(), img)}")
             elif k == ord("d"):
                 mode = "range" if mode == "height" else "height"
             elif k == ord("p"):

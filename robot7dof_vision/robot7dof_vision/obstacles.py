@@ -1,23 +1,54 @@
-"""Phát hiện vật cản từ ảnh độ sâu (hệ camera): ảnh nền, tách vật, ước lượng hình dạng và kích thước.
+"""Phát hiện và theo dõi vật cản từ ảnh độ sâu (hệ camera): ảnh nền, tách vật, khối bao và ước lượng vận tốc.
 
 Phần lõi không phụ thuộc ROS (để kiểm thử). Node ROS: obstacle_detector.py; chụp ảnh nền: capture_background.py.
 
-Ý tưởng
-  1. Ảnh nền: độ sâu của mặt ván trống (trung vị nhiều khung) + độ nhiễu từng điểm. Mọi thứ cố định lúc chụp
-     (cột gá, đế robot ở tư thế đỗ, dây điện) thuộc về nền nên tự bị loại; chỗ ván cong vênh cũng vậy.
-  2. Ứng viên: điểm cao hơn nền tại đúng vị trí đó quá ngưỡng max(min_height_mm, k_sigma * nhiễu).
-     Lọc hình thái (mở rồi đóng) bỏ nhiễu lẻ, rồi gom thành các cụm liền nhau.
-  3. Loại: cụm có diện tích chân nhỏ hơn min_area_mm2, cụm thấp hơn min_height_mm; cụm chạm mép vùng có độ
-     sâu được đánh dấu "chạm mép" (chỉ thấy một phần).
-  4. Khối bao: vật cản là mọi thứ không phải vật gắp và không có trong ảnh nền, nên không cần biết nó là gì.
-     Mỗi cụm thành một khối hộp xoay theo mặt ván: đáy = khung chữ nhật nhỏ nhất bao MỌI điểm của cụm chiếu
-     xuống ván, cao = phân vị 98 độ cao. Vật hình gì (hộp, trụ, bàn tay nghiêng) cũng nằm gọn trong khối.
-  Độ cao đo so với mặt ván ngay dưới từng điểm (từ ảnh nền), nên ván cong vài mm không ảnh hưởng.
+Tối ưu & thuật toán:
+  1. Cắt mọi phép toán theo khung base_valid có đệm biên; tính sẵn _bg_h0, _re1, _re2, _bg_s0 để tính
+     chiều cao bằng 1 phép trừ vector và chỉ chạy cv2.minAreaRect trên đường viền cụm.
+  2. Ổn định hình học (L, W, H, yaw): cắt thành đứng nhiễu (smooth_mm=12), gọt viền giữ mép vùng làm việc,
+     loại đảo nhiễu thành bên (< 15% diện tích chính, vẫn giữ phần nhô cao hơn > 10 mm để an toàn va chạm),
+     lọc trung vị 3 khung + vùng chết + EMA đối xứng.
+  3. IAE CV-KF 3D trên tâm đáy (base): tách nhiễu H khỏi vận tốc 3D, dựng lại R_cam đồng bộ góc yaw đã lọc,
+     ngắt đà nhanh (cả v và size_vel) khi vật dừng hẳn.
 """
+from collections import deque
 from dataclasses import dataclass, field
+import math
 
 import cv2
 import numpy as np
+
+_K3 = np.ones((3, 3), np.uint8)
+_K5 = np.ones((5, 5), np.uint8)
+_KER_CACHE = {3: _K3, 5: _K5}
+
+
+def _rect_kernel(k):
+    ker = _KER_CACHE.get(k)
+    if ker is None:
+        ker = np.ones((k, k), np.uint8)
+        _KER_CACHE[k] = ker
+    return ker
+
+
+def _fast_median(a):
+    """Trung vị chính xác với độ phức tạp O(N) bằng np.partition (không làm biến đổi mảng gốc)."""
+    n = a.size
+    if n == 0:
+        return 0.0
+    mid = n >> 1
+    if n & 1:
+        return float(np.partition(a, mid)[mid])
+    part = np.partition(a, (mid - 1, mid))
+    return 0.5 * (float(part[mid - 1]) + float(part[mid]))
+
+
+def _small_median(seq):
+    """Trung vị nhanh cho chuỗi ngắn (1..7 phần tử)."""
+    s = sorted(seq)
+    n = len(s)
+    mid = n >> 1
+    return float(s[mid]) if (n & 1) else 0.5 * float(s[mid - 1] + s[mid])
 
 
 # ----------------------------------------------------------------------------- ảnh nền
@@ -31,9 +62,11 @@ class Background:
     meta: dict = field(default_factory=dict)
 
     def save(self, path):
-        np.savez_compressed(path, depth=self.depth, sigma=self.sigma.astype(np.float16), K=self.K, D=self.D,
-                            plane=self.plane if self.plane is not None else np.zeros(4),
-                            meta=np.array([repr(self.meta)]))
+        np.savez_compressed(
+            path, depth=self.depth, sigma=self.sigma.astype(np.float16), K=self.K, D=self.D,
+            plane=self.plane if self.plane is not None else np.zeros(4),
+            meta=np.array([repr(self.meta)]),
+        )
 
     @staticmethod
     def load(path):
@@ -42,7 +75,7 @@ class Background:
         meta = ast.literal_eval(str(z["meta"][0])) if "meta" in z else {}
         pl = z["plane"]
         bg = Background(z["depth"], z["sigma"].astype(np.float32), z["K"], z["D"], pl if np.any(pl) else None, meta)
-        if meta.get("plane_version", 1) < PLANE_VERSION:      # ảnh nền cũ: khớp lại mặt ván theo cách mới
+        if meta.get("plane_version", 1) < PLANE_VERSION:
             bg.plane = fit_plane(bg.depth, bg.K, bg.D)
             bg.meta["plane_version"] = PLANE_VERSION
             bg.meta["plane_refit"] = True
@@ -64,28 +97,31 @@ def background_from_frames(frames, K, D, max_sigma_mm=6.0):
     sigma = np.where(ok, np.maximum(1.4826 * np.nan_to_num(mad), 0.5), max_sigma_mm).astype(np.float32)
     bg = Background(depth, sigma, np.asarray(K, float), np.asarray(D, float))
     bg.plane = fit_plane(depth, bg.K, bg.D)
-    bg.meta = {"plane_version": PLANE_VERSION, "frames": len(frames), "valid_pct": float(100 * ok.mean()),
-               "sigma_median_mm": float(np.median(sigma[ok])) if ok.any() else None}
+    bg.meta = {
+        "plane_version": PLANE_VERSION, "frames": len(frames),
+        "valid_pct": float(100 * ok.mean()),
+        "sigma_median_mm": float(np.median(sigma[ok])) if ok.any() else None,
+    }
     return bg
 
 
 # ----------------------------------------------------------------------------- hình học
 def pixel_rays(shape, K, D):
-    """Tia (x_n, y_n) đã khử méo cho mọi pixel."""
+    """Tia (x_n, y_n) đã khử méo cho mọi pixel (float32)."""
     h, w = shape
     vv, uu = np.mgrid[0:h, 0:w].astype(np.float32)
     n = cv2.undistortPoints(np.stack([uu.ravel(), vv.ravel()], 1).reshape(-1, 1, 2), K, D).reshape(h, w, 2)
     return n[..., 0], n[..., 1]
 
 
-PLANE_VERSION = 2      # 2: chọn mặt phẳng lớn GẦN camera nhất (ván), không lấy mặt chiếm nhiều điểm nhất (có thể là sàn)
+PLANE_VERSION = 2
 
 
 def _svd_plane(P):
     c = P.mean(0)
     _, _, vt = np.linalg.svd(P - c, full_matrices=False)
     n = vt[2]
-    if n @ (-c) < 0:                       # hướng về camera (gốc tọa độ)
+    if n @ (-c) < 0:
         n = -n
     return n, c
 
@@ -100,7 +136,7 @@ def _ransac_plane(P, thr, iters, rng):
         if ln < 1e-9:
             continue
         nrm /= ln
-        if abs(nrm[2]) < 0.8:              # mặt ván/sàn gần vuông góc trục camera
+        if abs(nrm[2]) < 0.8:
             continue
         inl = np.abs((P - q[0]) @ nrm) < thr
         k = int(inl.sum())
@@ -110,8 +146,7 @@ def _ransac_plane(P, thr, iters, rng):
 
 
 def plane_layers(depth16, K, D, step=4, band_mm=2.0, min_frac=0.12, max_layers=3, seed=0):
-    """Các mặt phẳng lớn trong ảnh nền (ván, sàn quanh ván ...), tìm lần lượt bằng RANSAC, sắp từ gần camera ra xa.
-    Trả về (n của lớp đầu, [(khoảng cách tới camera theo pháp tuyến m, tỉ lệ điểm, mặt nạ điểm)], P)."""
+    """Các mặt phẳng lớn trong ảnh nền (ván, sàn quanh ván ...), tìm lần lượt bằng RANSAC, sắp từ gần ra xa."""
     d = depth16[::step, ::step].astype(np.float64) / 1000.0
     h, w = depth16.shape
     vv, uu = np.mgrid[0:h:step, 0:w:step]
@@ -134,7 +169,7 @@ def plane_layers(depth16, K, D, step=4, band_mm=2.0, min_frac=0.12, max_layers=3
             break
         sel = np.zeros(len(P), bool)
         sel[idx[inl]] = True
-        for _ in range(2):                 # tinh chỉnh bằng SVD trên các điểm thuộc mặt
+        for _ in range(2):
             n, c = _svd_plane(P[sel])
             sel = left & (np.abs((P - c) @ n) < thr)
         n, c = _svd_plane(P[sel])
@@ -147,12 +182,8 @@ def plane_layers(depth16, K, D, step=4, band_mm=2.0, min_frac=0.12, max_layers=3
 
 
 def fit_plane(depth16, K, D, step=4, outlier_mm=15.0):
-    """Mặt phẳng ván từ ảnh nền. Trả về [nx, ny, nz, d] (m), n hướng về camera.
-
-    Ván thường đặt trên sàn hoặc bàn rộng hơn nó, nên trong ảnh có hai mặt phẳng song song cách nhau đúng
-    bề dày ván. Tìm lần lượt các mặt lớn bằng RANSAC (ngưỡng ±2 mm: rộng hơn thì một mặt nghiêng có thể ăn nửa ván nửa sàn), lấy mặt GẦN camera nhất mà còn chiếm
-    >= 12 % số điểm (cột gá, đế robot nhỏ hơn thế)."""
-    n, layers, P = plane_layers(depth16, K, D, step)
+    """Mặt phẳng ván từ ảnh nền. Trả về [nx, ny, nz, d] (m), n hướng về camera."""
+    _, layers, P = plane_layers(depth16, K, D, step)
     if not layers:
         return None
     nn, c = _svd_plane(P[layers[0][2]])
@@ -160,7 +191,7 @@ def fit_plane(depth16, K, D, step=4, outlier_mm=15.0):
 
 
 def plane_basis(plane):
-    """Hệ trục trên mặt ván: e1 theo hướng x của ảnh (chiếu lên mặt ván), e2 = n × e1, n hướng lên camera."""
+    """Hệ trục trên mặt ván: e1 theo hướng x ảnh chiếu lên mặt ván, e2 = n × e1, n hướng về camera."""
     n = plane[:3] / np.linalg.norm(plane[:3])
     e1 = np.array([1.0, 0.0, 0.0]) - n[0] * n
     e1 /= np.linalg.norm(e1)
@@ -169,9 +200,7 @@ def plane_basis(plane):
 
 
 def local_height(P, z_m, bg_mm, n, d0):
-    """Chiều cao (mm) từng điểm so với mặt ván NGAY DƯỚI nó, lấy từ ảnh nền: điểm ván cùng tia nhìn ở độ sâu zb
-    nên cao = (zb − z)·(−n·r), r = P/z. Ván cong vài mm hay mặt phẳng toàn cục lệch vài mm không ảnh hưởng.
-    Điểm mà ảnh nền không có độ sâu: dùng mặt phẳng toàn cục."""
+    """Chiều cao (mm) từng điểm so với mặt ván NGAY DƯỚI nó (giữ tương thích cho targets.py)."""
     zb = np.asarray(bg_mm, np.float64) / 1000.0
     r = P / np.asarray(z_m, np.float64)[:, None]
     h = (zb - z_m) * (-(r @ n)) * 1000.0
@@ -180,34 +209,29 @@ def local_height(P, z_m, bg_mm, n, d0):
 
 
 def smooth_points(grid_mask, hgt, max_spread_mm, k=5):
-    """Điểm nằm trên bề mặt liền: trong lân cận k x k (chỉ tính các điểm của vật), cao nhất − thấp nhất <
-    max_spread_mm. Mặt trên phẳng, mặt nghiêng trơn (cánh tay) đạt; điểm lẫn ở mép (độ sâu lửng lơ giữa mặt trên
-    và ván, khi chiếu xuống ván lệch ra xa vật tới Δh·tan(góc nhìn)) và thành đứng thì không."""
+    """Điểm nằm trên bề mặt liền: trong lân cận k x k, cao nhất - thấp nhất < max_spread_mm."""
     hi = np.full(grid_mask.shape, -1e6, np.float32)
     lo = np.full(grid_mask.shape, 1e6, np.float32)
     hi[grid_mask] = hgt
     lo[grid_mask] = hgt
-    ker = np.ones((k, k), np.uint8)
+    ker = _K5 if k == 5 else _rect_kernel(k)
     spread = cv2.dilate(hi, ker) - cv2.erode(lo, ker)
     return spread[grid_mask] < max_spread_mm
 
 
 def trim_edge(grid_mask, sel, px=1):
-    """Co cụm mặt trên px điểm ảnh trên lưới ảnh (bỏ lớp viền: điểm lẫn ở mép có độ sâu trùng mặt trên thì
-    không ngưỡng chiều cao nào loại được). Người gọi bù lại px điểm ảnh vào kích thước. Cụm quá nhỏ: giữ nguyên."""
+    """Co cụm px điểm ảnh trên lưới ảnh với borderValue=0."""
     if px <= 0:
         return sel
     img = np.zeros(grid_mask.shape, np.uint8)
     img[grid_mask] = sel.astype(np.uint8)
-    er = cv2.erode(img, np.ones((2 * px + 1,) * 2, np.uint8))
+    er = cv2.erode(img, _rect_kernel(2 * px + 1), borderType=cv2.BORDER_CONSTANT, borderValue=0)
     out = er[grid_mask].astype(bool) & sel
-    return out if out.sum() >= 0.5 * sel.sum() else sel
+    return out if int(out.sum()) >= 0.5 * int(sel.sum()) else sel
 
 
 def largest_blob(grid_mask, sel):
-    """sel: chọn trên các điểm True của grid_mask (theo thứ tự quét). Giữ lại cụm liền lớn nhất của các điểm được
-    chọn, tính trên lưới ảnh: điểm lẻ ở thành bên tối/xiên (độ sâu nhiễu, trông như cao bằng mặt trên) bị bỏ,
-    không kéo khung chữ nhật phình ra."""
+    """Giữ lại cụm liền lớn nhất của các điểm được chọn trên lưới ảnh."""
     img = np.zeros(grid_mask.shape, np.uint8)
     img[grid_mask] = sel.astype(np.uint8)
     n, lab, stats, _ = cv2.connectedComponentsWithStats(img, connectivity=8)
@@ -217,48 +241,117 @@ def largest_blob(grid_mask, sel):
     return (lab[grid_mask] == big) & sel
 
 
+def _keep_main_parts(mask_u8, n_sel, h_grid=None, min_frac=0.15, keep_tall_px=40):
+    """Loại bỏ đảo nhiễu tách rời nhỏ (< min_frac diện tích cụm chính) sau khi lọc bề mặt và gọt viền.
+
+    Bảo toàn an toàn va chạm: luôn giữ các mảng tách rời có diện tích >= keep_tall_px và cao hơn bề mặt
+    chính > 10 mm (vật nhiều tầng như nắp chai, hộp chồng, phần nhô cao) để không đo thiếu chiều cao H.
+    """
+    n_cc, lab, stats, _ = cv2.connectedComponentsWithStats(mask_u8, connectivity=8)
+    if n_cc <= 2:
+        return mask_u8, n_sel
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    main_idx = int(np.argmax(areas))
+    min_a = max(20, int(min_frac * int(areas[main_idx])))
+
+    keep_ids = []
+    main_h = None
+    for cid in range(1, n_cc):
+        a = int(areas[cid - 1])
+        if a >= min_a:
+            keep_ids.append(cid)
+        elif h_grid is not None and a >= keep_tall_px:
+            if main_h is None:
+                main_h = _fast_median(h_grid[lab == (main_idx + 1)])
+            if _fast_median(h_grid[lab == cid]) > main_h + 10.0:
+                keep_ids.append(cid)
+
+    if len(keep_ids) == (n_cc - 1) or not keep_ids:
+        return mask_u8, n_sel
+    out = (lab == keep_ids[0]).astype(np.uint8) if len(keep_ids) == 1 else np.isin(lab, keep_ids).astype(np.uint8)
+    n_out = int(cv2.countNonZero(out))
+    return (out, n_out) if n_out >= 20 else (mask_u8, n_sel)
+
+
+def _project_box_px(center_cam, R_cam, size_mm, K, D):
+    """Chiếu 4 góc mặt trên + 4 góc mặt đáy của khối hộp 3D lên ảnh màu."""
+    L, W, H = (float(v) for v in size_mm)
+    dl, ds, n = R_cam[:, 0], R_cam[:, 1], R_cam[:, 2]
+    top_c = center_cam + n * (H / 2000.0)
+    base = center_cam - n * (H / 2000.0)
+    corners = [
+        sx * (L / 2000.0) * dl + sy * (W / 2000.0) * ds
+        for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1))
+    ]
+    pts3 = np.array([top_c + c for c in corners] + [base + c for c in corners], dtype=np.float64)
+    pix, _ = cv2.projectPoints(pts3.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), K, D)
+    pix = pix.reshape(-1, 2).tolist()
+    return pix[:4], pix[4:]
+
+
 # ----------------------------------------------------------------------------- phát hiện
 @dataclass
 class DetectParams:
-    min_height_mm: float = 8.0       # thấp hơn thì không coi là vật cản
-    k_sigma: float = 5.0             # ngưỡng theo độ nhiễu từng điểm
-    min_area_mm2: float = 150.0      # diện tích mặt trên nhỏ nhất (≈ 12 x 12 mm)
+    min_height_mm: float = 8.0
+    k_sigma: float = 5.0
+    min_area_mm2: float = 150.0
+    min_width_mm: float = 10.0
     open_px: int = 3
     close_px: int = 7
-    top_tol_mm: float = 4.0          # mặt trên: điểm cao hơn (đỉnh − top_tol)
-    top_tol_rel: float = 0.05        # ... hoặc (1 − 5 %) chiều cao, lấy cái lớn hơn
-    top_tol_max_mm: float = 6.0      # ... nhưng không quá 6 mm: điểm lẫn ở mép (độ sâu nằm giữa mặt trên và
-                                     # mặt ván) lệch ngang Δh·tan(góc nhìn) ~ 0.37Δh ở mép ảnh, làm vật phình ra
-    top_support: float = 0.005       # chiều cao = mức mà ít nhất 0.5 % số điểm (và >= top_min_px điểm) cao hơn hoặc bằng:
-    top_min_px: int = 40             # một mảng nhỏ điểm cao bất thường (độ sâu cũ còn sót, nhiễu) không kéo được lên
-    smooth_mm: float = 15.0          # điểm "liền": độ cao chênh với lân cận 5x5 không quá số này (bỏ điểm lẫn ở mép)
-    edge_px: int = 4                 # cụm cách vùng không có độ sâu ít hơn số này: "chạm mép"
-    trim_px: int = 1                 # co mặt trên 1 điểm ảnh rồi bù lại (bỏ điểm lẫn ở mép)
-    edge_min_hole_px: int = 1500     # lỗ không có độ sâu nhỏ hơn số điểm này (chấm trên ván) không tính là "mép"
+    top_tol_mm: float = 4.0
+    top_tol_rel: float = 0.05
+    top_tol_max_mm: float = 6.0
+    top_support: float = 0.005
+    top_min_px: int = 40
+    smooth_mm: float = 12.0
+    edge_px: int = 4
+    trim_px: int = 1
+    edge_min_hole_px: int = 1500
 
 
 @dataclass
 class Obstacle:
-    """Vật cản không cần biết là gì: một khối hộp bao xoay theo mặt ván, chứa trọn vật (an toàn khi tránh va chạm)."""
-    center_cam: np.ndarray            # tâm khối (giữa đáy và đỉnh), hệ quang học ảnh màu, m
-    top_center_cam: np.ndarray        # tâm mặt trên của khối, m
-    size_mm: tuple                    # (dài, rộng, cao) của khối bao
-    yaw_rad: float                    # góc cạnh dài so với trục e1 của mặt ván
-    R_cam: np.ndarray                 # cột: cạnh dài, cạnh ngắn, pháp tuyến ván (hướng lên)
+    """Vật cản: khối hộp bao xoay theo mặt ván + vận tốc 3D và tốc độ nở cạnh (hệ quang học ảnh màu)."""
+    center_cam: np.ndarray        # tâm khối (giữa đáy và đỉnh), hệ quang học ảnh màu, m
+    top_center_cam: np.ndarray    # tâm mặt trên của khối, m
+    size_mm: tuple                # (dài, rộng, cao) của khối bao
+    yaw_rad: float                # góc cạnh dài so với trục e1 của mặt ván
+    R_cam: np.ndarray             # cột: cạnh dài, cạnh ngắn, pháp tuyến ván (hướng lên)
     area_px: int
-    touches_edge: bool                # chạm mép vùng có độ sâu: có thể chỉ thấy một phần vật
-    poly_px: list                     # 4 góc mặt trên của khối, chiếu lên ảnh màu
-    foot_px: list = None              # 4 góc mặt đáy (trên mặt ván), chiếu lên ảnh màu
+    touches_edge: bool            # chạm mép vùng có độ sâu: có thể chỉ thấy một phần vật
+    poly_px: list                 # 4 góc mặt trên của khối, chiếu lên ảnh màu
+    foot_px: list = None          # 4 góc mặt đáy (trên mặt ván), chiếu lên ảnh màu
     kind: str = "vat_can"
+    vel_cam: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=float))       # m/s, hệ camera
+    vel_std_mps: float = 0.0      # độ lệch chuẩn vận tốc ước lượng từ CV-KF (m/s)
+    size_vel_mps: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=float))  # d(L,W,H)/dt (m/s)
+    omega_rad_s: float = 0.0      # vận tốc góc xoay quanh pháp tuyến (rad/s)
+    is_moving: bool = False
+    age_s: float = 0.0
 
     def to_dict(self):
-        return {"kind": self.kind, "center_cam_m": [round(float(v), 4) for v in self.center_cam],
-                "top_center_cam_m": [round(float(v), 4) for v in self.top_center_cam],
-                "size_mm": [round(float(v), 1) for v in self.size_mm], "yaw_deg": round(float(np.degrees(self.yaw_rad)), 1),
-                "R_cam": [[round(float(v), 5) for v in r] for r in self.R_cam],
-                "area_px": self.area_px, "touches_edge": self.touches_edge,
-                "poly_px": [[int(round(u)), int(round(v))] for u, v in self.poly_px],
-                "foot_px": [[int(round(u)), int(round(v))] for u, v in (self.foot_px or [])]}
+        v = np.asarray(self.vel_cam, float)
+        sv = np.asarray(self.size_vel_mps, float)
+        spd = float(np.linalg.norm(v))
+        return {
+            "kind": self.kind,
+            "center_cam_m": [round(float(x), 4) for x in self.center_cam],
+            "top_center_cam_m": [round(float(x), 4) for x in self.top_center_cam],
+            "size_mm": [round(float(x), 1) for x in self.size_mm],
+            "yaw_deg": round(float(np.degrees(self.yaw_rad)), 1),
+            "R_cam": [[round(float(x), 5) for x in r] for r in self.R_cam],
+            "area_px": self.area_px,
+            "touches_edge": self.touches_edge,
+            "poly_px": [[int(round(u)), int(round(v_))] for u, v_ in (self.poly_px or [])],
+            "foot_px": [[int(round(u)), int(round(v_))] for u, v_ in (self.foot_px or [])],
+            "vel_cam_mps": [round(float(x), 4) for x in v],
+            "speed_mps": round(spd, 4),
+            "vel_std_mps": round(float(self.vel_std_mps), 4),
+            "size_vel_mps": [round(float(x), 4) for x in sv],
+            "omega_deg_s": round(float(np.degrees(self.omega_rad_s)), 1),
+            "is_moving": bool(self.is_moving),
+            "age_s": round(float(self.age_s), 2),
+        }
 
 
 class ObstacleDetector:
@@ -270,130 +363,640 @@ class ObstacleDetector:
             raise ValueError("ảnh nền chưa có mặt phẳng ván")
         self.e1, self.e2, self.n = plane_basis(bg.plane)
         self.d0 = float(bg.plane[3])
-        bgv = bg.depth > 0
-        self.base_valid = bgv if workspace_mask is None else (bgv & workspace_mask)
-        # vùng "mép": cạnh vùng có độ sâu của nền
-        inv = (~self.base_valid).astype(np.uint8)
-        n_h, lab_h, st_h, _ = cv2.connectedComponentsWithStats(inv, connectivity=8)
-        small = np.nonzero(st_h[:, cv2.CC_STAT_AREA] < self.p.edge_min_hole_px)[0]
-        small = small[small > 0]
-        if len(small):
-            inv[np.isin(lab_h, small)] = 0                       # chấm nhỏ trên ván: không phải mép vùng nhìn thấy
-        inv[0, :] = inv[-1, :] = inv[:, 0] = inv[:, -1] = 1          # khung ảnh: vật chạm khung chỉ thấy một phần
-        self.edge_zone = cv2.dilate(inv, np.ones((2 * self.p.edge_px + 1,) * 2, np.uint8)).astype(bool)
+        d0_mm = np.float32(self.d0 * 1000.0)
+        n_32 = self.n.astype(np.float32)
+        e1_32 = self.e1.astype(np.float32)
+        e2_32 = self.e2.astype(np.float32)
+
+        # Tính sẵn các bản đồ chiếu tĩnh 1 lần duy nhất (không ép kiểu ảnh nền hay nhân 3D mỗi khung)
+        self._neg_rn = (-(self.rx * n_32[0] + self.ry * n_32[1] + n_32[2])).astype(np.float32)
+        self._re1 = (self.rx * e1_32[0] + self.ry * e1_32[1] + e1_32[2]).astype(np.float32)
+        self._re2 = (self.rx * e2_32[0] + self.ry * e2_32[1] + e2_32[2]).astype(np.float32)
+        bg_pos = bg.depth > 0
+        self._bg_h0 = np.where(bg_pos, bg.depth.astype(np.float32) * self._neg_rn, d0_mm).astype(np.float32)
+        self._bg_s0 = np.where(bg_pos, (-0.001) * self._bg_h0, np.float32(-self.d0)).astype(np.float32)
+
+        self.base_valid = bg_pos if workspace_mask is None else (bg_pos & workspace_mask)
+        ys, xs = np.nonzero(self.base_valid)
+        self._valid_bounds = (int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1) if ys.size else None
+
+        self.edge_zone = None
+        self._build_edge_zone()
+
+        self._full_mask = np.zeros(bg.depth.shape, np.uint8)
+        self._roi = None
+        self._roi_pad = 0
+        self._bg_thresh_roi = None
+        self._thresh_key = None
+        self._setup_roi(max(int(self.p.open_px), int(self.p.close_px), 11))
         self.last_mask = None
 
-    def candidates(self, depth16, exclude=None):
-        bg = self.bg.depth.astype(np.int32)
-        d = depth16.astype(np.int32)
-        h = (bg - d).astype(np.float32)                          # mm, dương = cao hơn nền
-        thr = np.maximum(self.p.min_height_mm, self.p.k_sigma * self.bg.sigma)
-        cand = (d > 0) & self.base_valid & (h > thr)
-        if exclude is not None:                                  # vùng vật gắp (YOLO): không phải vật cản
-            cand &= ~exclude
-        m = cand.astype(np.uint8) * 255
-        if self.p.open_px > 1:
-            m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((self.p.open_px,) * 2, np.uint8))
-        if self.p.close_px > 1:
-            m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((self.p.close_px,) * 2, np.uint8))
-        return m, h
+    def _build_edge_zone(self):
+        """Dựng vùng rìa tiếp giáp miền mất độ sâu (gọi lại khi đổi edge_px / edge_min_hole_px)."""
+        inv = (~self.base_valid).astype(np.uint8)
+        _, lab_h, st_h, _ = cv2.connectedComponentsWithStats(inv, connectivity=8)
+        small = np.nonzero(st_h[:, cv2.CC_STAT_AREA] < int(self.p.edge_min_hole_px))[0]
+        small = small[small > 0]
+        if len(small):
+            inv[np.isin(lab_h, small)] = 0
+        inv[0, :] = inv[-1, :] = inv[:, 0] = inv[:, -1] = 1
+        ep = max(1, int(self.p.edge_px))
+        self.edge_zone = cv2.dilate(inv, _rect_kernel(2 * ep + 1)).astype(bool)
 
-    def detect(self, depth16, exclude=None):
-        """exclude: mặt nạ bool (cùng cỡ) các vùng bỏ qua, ví dụ vật gắp do YOLO tìm (targets.exclusion_mask)."""
+    def _setup_roi(self, pad):
+        """Tính khung cắt có đệm biên >= pad để morphologyEx khớp từng bit với xử lý toàn khung."""
+        self._full_mask.fill(0)
+        self._roi_pad = int(pad)
+        if self._valid_bounds is None:
+            self._roi = None
+        else:
+            h_img, w_img = self.bg.depth.shape
+            by0, by1, bx0, bx1 = self._valid_bounds
+            self._roi = (max(0, by0 - pad), min(h_img, by1 + pad), max(0, bx0 - pad), min(w_img, bx1 + pad))
+        self._thresh_key = None
+        self._build_thresh()
+
+    def _build_thresh(self):
+        """Với bg, d là uint16: (bg - d > thr) <=> (d < ceil(bg - thr)) trên vùng base_valid."""
+        if self._roi is None:
+            self._bg_thresh_roi = np.zeros((0, 0), np.uint16)
+            self._thresh_key = (self.p.min_height_mm, self.p.k_sigma)
+            return
+        y0, y1, x0, x1 = self._roi
+        sl = (slice(y0, y1), slice(x0, x1))
+        thr = np.maximum(self.p.min_height_mm, self.p.k_sigma * self.bg.sigma[sl])
+        lim = np.ceil(self.bg.depth[sl].astype(np.float32) - thr)
+        lim = np.where(self.base_valid[sl] & (lim > 0.0), np.clip(lim, 0.0, 65535.0), 0.0)
+        self._bg_thresh_roi = np.ascontiguousarray(lim, dtype=np.uint16)
+        self._thresh_key = (self.p.min_height_mm, self.p.k_sigma)
+
+    def _candidate_mask_roi(self, depth16, exclude=None):
+        """Tính mặt nạ ứng viên trên ROI đã đệm biên bằng OpenCV uint16/uint8 SIMD."""
+        if depth16.shape != self.bg.depth.shape:
+            raise ValueError(f"cỡ ảnh độ sâu {depth16.shape} khác ảnh nền {self.bg.depth.shape}")
+        need_pad = max(int(self.p.open_px), int(self.p.close_px))
+        if need_pad > self._roi_pad:
+            self._setup_roi(need_pad)
+        if self._roi is None:
+            return None
+        if (self.p.min_height_mm, self.p.k_sigma) != self._thresh_key:
+            self._build_thresh()
+        y0, y1, x0, x1 = self._roi
+        d_roi = depth16[y0:y1, x0:x1]
+        if d_roi.dtype != np.uint16:
+            d_roi = d_roi.astype(np.uint16, copy=False)
+        valid = cv2.compare(d_roi, 0, cv2.CMP_GT)
+        higher = cv2.compare(d_roi, self._bg_thresh_roi, cv2.CMP_LT)
+        m = cv2.bitwise_and(valid, higher)
+        if exclude is not None:
+            ex_roi = exclude[y0:y1, x0:x1]
+            ex_u8 = ex_roi.view(np.uint8) if ex_roi.dtype == bool else ex_roi.astype(np.uint8, copy=False)
+            m = cv2.bitwise_and(m, cv2.compare(ex_u8, 0, cv2.CMP_EQ))
+        if self.p.open_px > 1:
+            m = cv2.morphologyEx(m, cv2.MORPH_OPEN, _rect_kernel(int(self.p.open_px)))
+        if self.p.close_px > 1:
+            m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, _rect_kernel(int(self.p.close_px)))
+        return m
+
+    def candidates(self, depth16, exclude=None):
+        """Giữ tương thích ngược cho mã ngoài cần mặt nạ đầy đủ và bản đồ chiều cao thô h."""
         depth16 = np.asarray(depth16, np.uint16)
-        mask, hmap = self.candidates(depth16, exclude)
-        self.last_mask = mask
-        n_lab, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        m_roi = self._candidate_mask_roi(depth16, exclude)
+        full = np.zeros(depth16.shape, np.uint8)
+        if m_roi is not None:
+            y0, y1, x0, x1 = self._roi
+            full[y0:y1, x0:x1] = m_roi
+        h = (self.bg.depth.astype(np.int32) - depth16.astype(np.int32)).astype(np.float32)
+        return full, h
+
+    def detect(self, depth16, exclude=None, project=True):
+        """exclude: mặt nạ bool/uint8 các vùng bỏ qua (vật gắp YOLO, thân robot).
+        project=False bỏ qua bước chiếu 2D khi Tracker phía sau sẽ tự chiếu lại sau khi lọc.
+        """
+        depth16 = np.asarray(depth16, np.uint16)
+        m_roi = self._candidate_mask_roi(depth16, exclude)
+        if m_roi is None:
+            self._full_mask.fill(0)
+            self.last_mask = self._full_mask
+            return []
+        y0, y1, x0, x1 = self._roi
+        self._full_mask[y0:y1, x0:x1] = m_roi
+        self.last_mask = self._full_mask
+        if not cv2.countNonZero(m_roi):
+            return []
+
+        n_lab, lab, stats, _ = cv2.connectedComponentsWithStats(m_roi, connectivity=8)
         out = []
-        z_all = depth16.astype(np.float32) / 1000.0
+        fx = float(self.bg.K[0, 0])
+        min_h_keep = max(self.p.min_height_mm * 0.5, 3.0)
+        trim_px = int(self.p.trim_px)
+        trim_ker = _rect_kernel(2 * trim_px + 1) if trim_px > 0 else None
+        by0, by1, bx0, bx1 = self._valid_bounds
+
         for i in range(1, n_lab):
-            x, y, w, hh, area = stats[i]
+            rx, ry, w, hh, area = stats[i]
             if area < 30:
                 continue
-            sl = (slice(y, y + hh), slice(x, x + w))
-            comp = lab[sl] == i
-            z = z_all[sl]
-            ok = comp & (z > 0)
-            if ok.sum() < 30:
+            gx, gy = rx + x0, ry + y0
+            sl = (slice(gy, gy + hh), slice(gx, gx + w))
+            comp = lab[ry:ry + hh, rx:rx + w] == i
+            d_roi = depth16[sl]
+            ok = comp & (d_roi > 0)
+            n_ok = int(np.count_nonzero(ok))
+            if n_ok < 30:
                 continue
-            P = np.stack([self.rx[sl][ok] * z[ok], self.ry[sl][ok] * z[ok], z[ok]], 1).astype(np.float64)
-            hgt = local_height(P, z[ok], self.bg.depth[sl][ok], self.n, self.d0)
-            if float(np.percentile(hgt, 90)) < self.p.min_height_mm:
+
+            # 1 phép tính vector ra thẳng chiều cao cục bộ trên khung cắt (tự động xử lý cả điểm bg == 0)
+            d_f = d_roi.astype(np.float32)
+            h_grid = self._bg_h0[sl] - d_f * self._neg_rn[sl]
+
+            h_ok = h_grid[ok]
+            k90 = max(0, min(n_ok - 1, int(0.9 * (n_ok - 1))))
+            if float(np.partition(h_ok, k90)[k90]) < self.p.min_height_mm:
                 continue
-            # đáy khối = MỌI điểm của vật chiếu xuống mặt ván (không chỉ mặt trên): vật hình gì cũng nằm gọn trong
-            # khối, kể cả vật nghiêng như bàn tay, cánh tay. Bỏ điểm thấp sát ván, điểm không nằm trên bề mặt liền
-            # (điểm lẫn ở mép, thành đứng: đỉnh thành đứng trùng mép mặt trên nên đáy không hụt) và lớp viền 1 px.
-            keep = (hgt > max(self.p.min_height_mm * 0.5, 3.0)) & smooth_points(ok, hgt, self.p.smooth_mm)
-            if keep.sum() < 20:
+
+            # Lọc bề mặt liền trên lưới 2D (loại biên nhảy bậc và thành đứng quá dốc)
+            hi = h_grid.copy()
+            lo = h_grid.copy()
+            not_ok = ~ok
+            hi[not_ok] = -1e6
+            lo[not_ok] = 1e6
+            spread = cv2.dilate(hi, _K5) - cv2.erode(lo, _K5)
+            keep_mask = ok & (h_grid > min_h_keep) & (spread < self.p.smooth_mm)
+            n_keep = int(np.count_nonzero(keep_mask))
+            if n_keep < 20:
                 continue
-            # cao = gần điểm cao nhất của bề mặt liền. Vật nghiêng như cánh tay có ít điểm ở phần cao nhất, nên lấy
-            # mức mà 0.5 % số điểm (>= 40 điểm) cao hơn, rồi trung vị dải trên cùng (mặt trên phẳng: không cộng nhiễu).
-            hk = np.sort(hgt[keep])[::-1]
-            Hmax = float(hk[min(len(hk) - 1, max(self.p.top_min_px, int(self.p.top_support * len(hk))))])
-            band = keep & (hgt > Hmax - max(self.p.top_tol_mm, min(self.p.top_tol_rel * Hmax, self.p.top_tol_max_mm)))
-            H = float(np.median(hgt[band])) if band.sum() >= 10 else Hmax   # mặt trên phẳng: không cộng nhiễu
-            sel = trim_edge(ok, keep, self.p.trim_px)
+
+            # Gọt viền tiếp giáp nền (giữ nguyên các cạnh chạm mép vùng làm việc/khung ảnh)
+            keep_u8 = keep_mask.view(np.uint8)
+            trimmed = False
+            if trim_ker is not None:
+                p = trim_px
+                pad_u8 = np.zeros((hh + 2 * p, w + 2 * p), dtype=np.uint8)
+                pad_u8[p:p + hh, p:p + w] = keep_u8
+                if gx <= bx0:
+                    pad_u8[p:p + hh, :p] = keep_u8[:, 0:1]
+                if gx + w >= bx1:
+                    pad_u8[p:p + hh, p + w:] = keep_u8[:, -1:]
+                if gy <= by0:
+                    pad_u8[:p, :] = pad_u8[p:p + 1, :]
+                if gy + hh >= by1:
+                    pad_u8[p + hh:, :] = pad_u8[p + hh - 1:p + hh, :]
+                er_u8 = cv2.erode(pad_u8, trim_ker)[p:p + hh, p:p + w]
+                n_er = int(cv2.countNonZero(er_u8))
+                if n_er >= 0.5 * n_keep and n_er >= 20:
+                    sel_u8, n_sel, trimmed = er_u8, n_er, True
+                else:
+                    sel_u8, n_sel = keep_u8, n_keep
+            else:
+                sel_u8, n_sel = keep_u8, n_keep
+
+            # Xóa đảo nhiễu tách rời nhỏ bên cạnh bề mặt chính (vẫn giữ tầng/phần nhô cao hơn > 10 mm)
+            sel_u8, n_sel = _keep_main_parts(sel_u8, n_sel, h_grid=h_grid, keep_tall_px=int(self.p.top_min_px))
+            sel_mask = sel_u8.view(bool)
+
+            # Ước lượng chiều cao H trên vùng lõi sạch
+            hv = h_grid[sel_mask]
+            rank_top = min(
+                max(1, int(0.20 * n_sel)),
+                max(int(self.p.top_min_px), int(self.p.top_support * n_sel)),
+            )
+            kth = max(0, n_sel - 1 - rank_top)
+            hv.partition(kth)
+            Hmax = float(hv[kth])
+            tol_top = max(self.p.top_tol_mm, min(self.p.top_tol_rel * Hmax, self.p.top_tol_max_mm))
+            band = hv[hv > (Hmax - tol_top)]
+            H = _fast_median(band) if band.size >= 10 else Hmax
+
+            # Lấy mẫu đều để tính s0 và độ sâu trung vị (sai số < 0.05 mm)
+            step_s = max(1, n_sel // 512)
             pad = 0.0
-            if sel.sum() < keep.sum():
-                pad = 2.0 * self.p.trim_px * float(np.median(P[sel, 2])) / self.bg.K[0, 0] * 1000.0
-            uv = (np.column_stack([P[sel] @ self.e1, P[sel] @ self.e2]) * 1000.0).astype(np.float32)
+            if trimmed:
+                z_med_m = _fast_median(d_roi[sel_mask][::step_s]) * 0.001
+                pad = 2.0 * trim_px * z_med_m / fx * 1000.0
+
+            # Chỉ chiếu đường viền cụm sang mặt ván cho cv2.minAreaRect (~10-20x ít điểm hơn)
+            if n_sel > 256:
+                inner = cv2.erode(sel_u8, _K3, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+                iy, ix = np.nonzero(cv2.subtract(sel_u8, inner))
+                if iy.size < 16:
+                    iy, ix = np.nonzero(sel_mask)
+            else:
+                iy, ix = np.nonzero(sel_mask)
+
+            d_bdr = d_f[iy, ix]
+            uv = np.empty((iy.size, 2), dtype=np.float32)
+            uv[:, 0] = d_bdr * self._re1[sl][iy, ix]
+            uv[:, 1] = d_bdr * self._re2[sl][iy, ix]
             (cx, cy), (a, b), ang = cv2.minAreaRect(uv)
             L, W = (a, b) if a >= b else (b, a)
-            L, W = L + pad, W + pad
-            if L * W < self.p.min_area_mm2:
+            L, W = float(L + pad), float(W + pad)
+            if W < self.p.min_width_mm or L * W < self.p.min_area_mm2:
                 continue
-            yaw = np.radians(ang if a >= b else ang + 90.0)
-            yaw = (yaw + np.pi / 2) % np.pi - np.pi / 2          # cạnh dài: góc trong [-90°, 90°)
-            dl = np.cos(yaw) * self.e1 + np.sin(yaw) * self.e2
+            if not trimmed and H > 120.0 and W < 2.0 * self.p.min_width_mm:
+                continue
+
+            yaw = math.radians(ang if a >= b else ang + 90.0)
+            yaw = (yaw + math.pi / 2.0) % math.pi - math.pi / 2.0
+            dl = math.cos(yaw) * self.e1 + math.sin(yaw) * self.e2
             ds = np.cross(self.n, dl)
-            # mức mặt ván ngay dưới vật (theo pháp tuyến) = mức từng điểm trừ độ cao của nó
-            s0 = float(np.median(P[sel] @ self.n - hgt[sel] / 1000.0))
-            base = cx / 1000.0 * self.e1 + cy / 1000.0 * self.e2 + s0 * self.n
+            s0 = _fast_median(self._bg_s0[sl][sel_mask][::step_s])
+            base = (cx * 0.001) * self.e1 + (cy * 0.001) * self.e2 + s0 * self.n
             center = base + self.n * (H / 2000.0)
             top_c = base + self.n * (H / 1000.0)
-            corners = [sx * (L / 2000.0) * dl + sy * (W / 2000.0) * ds for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1))]
-            pts3 = np.array([top_c + c for c in corners] + [base + c for c in corners])
-            pix, _ = cv2.projectPoints(pts3.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), self.bg.K, self.bg.D)
-            pix = pix.reshape(-1, 2).tolist()
+            R_cam = np.column_stack([dl, ds, self.n])
+            if project:
+                poly_px, foot_px = _project_box_px(center, R_cam, (L, W, H), self.bg.K, self.bg.D)
+            else:
+                poly_px, foot_px = None, None
             touches = bool(self.edge_zone[sl][comp].any())
-            out.append(Obstacle(center, top_c, (float(L), float(W), H), float(yaw), np.column_stack([dl, ds, self.n]),
-                                int(area), touches, pix[:4], pix[4:]))
+            out.append(Obstacle(center, top_c, (L, W, H), yaw, R_cam, int(area), touches, poly_px, foot_px))
         out.sort(key=lambda o: -o.area_px)
         return out
 
 
-# ----------------------------------------------------------------------------- ổn định theo thời gian
-class Tracker:
-    """Ghép vật giữa các khung theo tâm (m); chỉ công bố vật thấy liên tục >= confirm khung, giữ thêm
-    hold khung khi tạm mất (bị tay che, nhiễu). Kích thước làm mượt trung bình trượt."""
+# ----------------------------------------------------------------------------- theo dõi & ước lượng vận tốc (IAE CV-KF)
+def _wrap_half_pi(ang):
+    """Đưa hiệu góc của hình hộp đối xứng 180° về [-pi/2, pi/2)."""
+    return (ang + math.pi / 2.0) % math.pi - math.pi / 2.0
 
-    def __init__(self, match_m=0.03, confirm=3, hold=5, alpha=0.3):
-        self.match, self.confirm, self.hold, self.alpha = match_m, confirm, hold, alpha
+
+def _rot_around_n(R_cam, d_rad):
+    """Xoay cột 0, 1 của R_cam quanh cột 2 (pháp tuyến n) một góc d_rad."""
+    c, s = math.cos(d_rad), math.sin(d_rad)
+    dl = c * R_cam[:, 0] + s * R_cam[:, 1]
+    ds = -s * R_cam[:, 0] + c * R_cam[:, 1]
+    return np.column_stack([dl, ds, R_cam[:, 2]])
+
+
+class Tracker:
+    """Theo dõi đa vật cản bằng CV-KF 3D thích nghi trên tâm đáy (base) + ổn định đồng bộ L, W, H, yaw.
+
+    - CV-KF theo dõi tâm đáy (base = center - n*H/2) để nhiễu chiều cao không rò vào vận tốc 3D.
+    - L, W, H qua lọc trung vị trượt (h_median_win) + vùng chết + EMA đối xứng; tốc độ nở cạnh size_vel_mps
+      tính từ bộ trung vị đã lọc (không tạo xung giả từ 1 khung nhiễu).
+    - Dựng lại R_cam đồng bộ với yaw đã lọc (kèm vùng chết góc < 1.5° khi đứng yên) và hoán đổi nguyên tử L >= W.
+    - Ngắt đà nhanh (dập cả v, p01 và sv) sau 2 khung đứng yên liên tiếp.
+    """
+
+    def __init__(self, match_m=0.03, confirm=3, hold=5, alpha=0.3,
+                 default_dt=0.1, max_speed_mps=2.0, q_acc=0.8, r_pos=0.003,
+                 v_deadband=0.03, k_vel_sig=1.5, move_disp_m=0.012,
+                 confirm_moving=None, miss_vel_decay=0.85, r_edge_mult=1.5,
+                 K=None, D=None, basis=None,
+                 h_median_win=3, h_deadband_mm=2.5, h_alpha=0.30):
+        self.match = float(match_m)
+        self.confirm = int(confirm)
+        self.confirm_moving = int(confirm_moving) if confirm_moving is not None else int(confirm)
+        self.hold = int(hold)
+        self.alpha = float(alpha)
+        self.default_dt = float(default_dt)
+        self.max_speed = float(max_speed_mps)
+        self.q2 = float(q_acc) ** 2
+        self.r_pos = float(r_pos)
+        self.v_deadband = float(v_deadband)
+        self.k_vel_sig = float(k_vel_sig)
+        self.move_disp = float(move_disp_m)
+        self.miss_vel_decay = float(miss_vel_decay)
+        self.r_edge_mult = float(r_edge_mult)
+        self.h_median_win = max(1, int(h_median_win))
+        self.h_deadband_mm = max(0.0, float(h_deadband_mm))
+        self.h_alpha = float(min(max(h_alpha, 0.05), 1.0))
+        self.K = None if K is None else np.asarray(K, float)
+        self.D = None if D is None else np.asarray(D, float)
+        self.basis = basis
         self.tracks = []
         self.next_id = 1
+        self._clock = 0.0
+        self._last_t = None
 
-    def update(self, obs):
-        used = set()
+    def set_camera(self, K, D, basis=None):
+        """Cung cấp K, D và hệ mặt ván (e1, e2, n) để dựng lại R_cam + chiếu poly_px chính xác."""
+        self.K = np.asarray(K, float)
+        self.D = np.asarray(D, float)
+        if basis is not None:
+            self.basis = tuple(np.asarray(v, float) for v in basis)
+
+    @staticmethod
+    def _obs_base(o):
+        return o.center_cam - o.R_cam[:, 2] * (float(o.size_mm[2]) / 2000.0)
+
+    def _predict(self, tr, dt):
+        """Dự đoán trạng thái CV-KF qua bước thời gian dt (s)."""
+        if dt <= 0.0:
+            return tr["p"].copy(), tr["p00"], tr["p01"], tr["p11"]
+        p_pred = tr["p"] + tr["v"] * dt
+        dt2 = dt * dt
+        dt3 = dt2 * dt
+        dt4 = dt2 * dt2
+        p00 = tr["p00"] + 2.0 * dt * tr["p01"] + dt2 * tr["p11"] + 0.25 * self.q2 * dt4
+        p01 = tr["p01"] + dt * tr["p11"] + 0.5 * self.q2 * dt3
+        p11 = tr["p11"] + self.q2 * dt2
+        return p_pred, p00, p01, p11
+
+    def _smooth_dim(self, med_v, prev_v, fast_init=False, fast_grow=False):
+        dv = med_v - prev_v
+        adv = abs(dv)
+        if fast_init or (fast_grow and dv > self.h_deadband_mm):
+            a = 0.65
+        elif adv <= self.h_deadband_mm:
+            a = 0.08
+        elif adv > 15.0:
+            a = 0.55
+        else:
+            a = self.h_alpha
+        return float(a * med_v + (1.0 - a) * prev_v)
+
+    def _published(self):
+        out = []
+        for t in self.tracks:
+            if t["seen"] >= (self.confirm_moving if t["moving"] else self.confirm):
+                o = t["obs"]
+                if o.poly_px is None and self.K is not None and self.D is not None:
+                    o.poly_px, o.foot_px = _project_box_px(o.center_cam, o.R_cam, o.size_mm, self.K, self.D)
+                out.append((t["id"], o))
+        return out
+
+    def update(self, obs, stamp=None):
+        if stamp is None:
+            self._clock += self.default_dt
+            t_now = self._clock
+        else:
+            t_now = float(stamp)
+            if self._last_t is not None:
+                if t_now < self._last_t - 1.0:
+                    self.tracks.clear()
+                elif t_now <= self._last_t + 1e-4:
+                    return self._published()
+        self._last_t = t_now
+
+        if not self.tracks and not obs:
+            return []
+
+        # 1. Dự đoán vị trí tâm đáy của tất cả track tới thời điểm t_now
+        preds = []
         for tr in self.tracks:
-            best, bd = None, self.match
-            for j, o in enumerate(obs):
-                if j in used:
-                    continue
-                dd = np.linalg.norm(o.center_cam - tr["obs"].center_cam)
-                if dd < bd:
-                    best, bd = j, dd
-            if best is None:
-                tr["miss"] += 1
+            dt = max(1e-3, min(t_now - tr["t"], 0.5))
+            preds.append((dt, *self._predict(tr, dt)))
+
+        # 2. Ghép cặp toàn cục theo khoảng cách tâm đáy dự đoán + tương đồng kích thước
+        obs_bases = [self._obs_base(o) for o in obs]
+        pairs = []
+        for ti, tr in enumerate(self.tracks):
+            dt, p_pred, p00_p, _, _ = preds[ti]
+            v_est = float(np.linalg.norm(tr["v"]))
+            dyn_margin = min(self.max_speed * dt, 2.5 * math.sqrt(p00_p) + 0.5 * v_est * dt)
+            gate = self.match + dyn_margin
+            sz_tr = np.asarray(tr["obs"].size_mm, float)
+            for oi, o in enumerate(obs):
+                dd = float(np.linalg.norm(obs_bases[oi] - p_pred))
+                if dd < gate:
+                    sz_o = np.asarray(o.size_mm, float)
+                    dsz = min(
+                        float(np.linalg.norm(sz_o - sz_tr)),
+                        float(np.linalg.norm(sz_o[[1, 0, 2]] - sz_tr)),
+                    ) * 0.001
+                    pairs.append((dd + 0.25 * dsz, ti, oi))
+        pairs.sort(key=lambda x: x[0])
+
+        matched_tr = {}
+        used_obs = set()
+        for _, ti, oi in pairs:
+            if ti in matched_tr or oi in used_obs:
                 continue
-            used.add(best)
-            o, a = obs[best], self.alpha
+            matched_tr[ti] = oi
+            used_obs.add(oi)
+
+        # 3. Cập nhật track khớp và track tạm mất
+        for ti, tr in enumerate(self.tracks):
+            dt, p_pred, p00_p, p01_p, p11_p = preds[ti]
+            if ti not in matched_tr:
+                tr["miss"] += 1
+                tr["t"] = t_now
+                tr["move_streak"] = 0
+                tr["stop_streak"] = 0
+                d = self.miss_vel_decay ** (dt / max(self.default_dt, 1e-3))
+                tr["v"] = tr["v"] * d
+                tr["p00"], tr["p01"], tr["p11"] = p00_p, p01_p * d, p11_p
+                if tr["moving"]:
+                    tr["p"] = tr["p"] + tr["v"] * dt
+                    tr["sv"] = tr["sv"] * d
+                else:
+                    tr["sv"] = np.zeros(3)
+                if float(np.linalg.norm(tr["v"])) < 0.6 * self.v_deadband:
+                    tr["moving"] = False
+
+                prev = tr["obs"]
+                n_vec = prev.R_cam[:, 2]
+                c_cam = tr["p"] + n_vec * (prev.size_mm[2] / 2000.0)
+                t_cam = tr["p"] + n_vec * (prev.size_mm[2] / 1000.0)
+                poly_px = None if tr["moving"] else prev.poly_px
+                foot_px = None if tr["moving"] else prev.foot_px
+                tr["obs"] = Obstacle(
+                    c_cam, t_cam, prev.size_mm, prev.yaw_rad, prev.R_cam, prev.area_px, prev.touches_edge,
+                    poly_px, foot_px, prev.kind,
+                    tr["v"].copy() if tr["moving"] else np.zeros(3),
+                    math.sqrt(max(tr["p11"], 1e-8)),
+                    tr["sv"].copy() if tr["moving"] else np.zeros(3),
+                    prev.omega_rad_s if tr["moving"] else 0.0,
+                    tr["moving"], max(0.0, t_now - tr["t0"]),
+                )
+                continue
+
+            oi = matched_tr[ti]
+            raw = obs[oi]
+            base_o = obs_bases[oi]
             prev = tr["obs"]
-            o.size_mm = tuple(a * np.array(o.size_mm) + (1 - a) * np.array(prev.size_mm))
-            o.center_cam = a * o.center_cam + (1 - a) * prev.center_cam
-            tr["obs"], tr["seen"], tr["miss"] = o, tr["seen"] + 1, 0
-        for j, o in enumerate(obs):
-            if j not in used:
-                self.tracks.append({"id": self.next_id, "obs": o, "seen": 1, "miss": 0})
+            dt_obs = max(1e-3, min(t_now - tr["t_obs"], 1.0))
+
+            # Cập nhật CV-KF thích nghi trên tâm đáy (bơm nhiễu bước nhảy vận tốc khi NIS > 16.0)
+            r_eff = self.r_pos * (self.r_edge_mult if raw.touches_edge else 1.0)
+            r2 = r_eff * r_eff
+            y = base_o - p_pred
+            y2 = float(np.dot(y, y))
+            S = p00_p + r2
+            if y2 / S > 16.0:
+                dv = min(math.sqrt(y2) / dt, self.max_speed)
+                dv2 = dv * dv
+                p00_p += dv2 * (dt * dt)
+                p01_p += dv2 * dt
+                p11_p += dv2
+                S = p00_p + r2
+
+            K0 = p00_p / S
+            K1 = p01_p / S
+            p_new = p_pred + K0 * y
+            v_new = tr["v"] + K1 * y
+            spd = float(np.linalg.norm(v_new))
+            if spd > self.max_speed:
+                v_new = v_new * (self.max_speed / spd)
+                spd = self.max_speed
+
+            p00_new = (r2 * p00_p) / S
+            p01_new = (r2 * p01_p) / S
+            det_p = max(p00_p * p11_p - p01_p * p01_p, 0.0)
+            p11_new = max((det_p + r2 * p11_p) / S, 1e-8)
+
+            sv_prev = tr["sv"]
+            # Ngắt đà nhanh (dập cả v, p01 và sv) nếu vật đứng yên 2 khung liên tiếp
+            raw_disp = float(np.linalg.norm(base_o - tr["p_raw"]))
+            if tr["moving"] and raw_disp < 0.0025 and (raw_disp / dt_obs) < 0.5 * self.v_deadband:
+                stop_streak = tr["stop_streak"] + 1
+                if stop_streak >= 2:
+                    v_new = v_new * 0.15
+                    spd = float(np.linalg.norm(v_new))
+                    p_new = 0.5 * base_o + 0.5 * p_new
+                    p01_new *= 0.15
+                    sv_prev = sv_prev * 0.15
+            else:
+                stop_streak = 0
+            vel_std = math.sqrt(p11_new)
+
+            # Mở góc 90° liên tục cho vật gần vuông + vùng chết góc < 1.5° khi đứng yên
+            sz_prev = prev.size_mm
+            sz_raw = np.asarray(raw.size_mm, float)
+            dyaw = _wrap_half_pi(raw.yaw_rad - prev.yaw_rad)
+            ratio_raw = max(sz_raw[0], sz_raw[1]) / max(min(sz_raw[0], sz_raw[1]), 1.0)
+            ratio_prev = max(sz_prev[0], sz_prev[1]) / max(min(sz_prev[0], sz_prev[1]), 1.0)
+            swap_fit = (
+                abs(sz_raw[1] - sz_prev[0]) + abs(sz_raw[0] - sz_prev[1])
+                < abs(sz_raw[0] - sz_prev[0]) + abs(sz_raw[1] - sz_prev[1]) + 2.0
+            )
+            swapped_90 = abs(dyaw) > math.pi / 4.0 and (min(ratio_raw, ratio_prev) < 1.35 or swap_fit)
+            if swapped_90:
+                sz_raw = sz_raw[[1, 0, 2]]
+                dyaw = _wrap_half_pi(_wrap_half_pi(raw.yaw_rad + math.pi / 2.0) - prev.yaw_rad)
+
+            if not tr["moving"] and abs(dyaw) < 0.026:
+                a_yaw = 0.12
+            elif not swapped_90 and ratio_raw >= 1.25:
+                a_yaw = 0.45
+            else:
+                a_yaw = 0.30
+            step_yaw = a_yaw * dyaw
+            yaw_new = _wrap_half_pi(prev.yaw_rad + step_yaw)
+            if not swapped_90 and ratio_raw >= 1.25:
+                tr["omega"] = 0.35 * (dyaw / dt_obs) + 0.65 * tr["omega"]
+            else:
+                tr["omega"] *= 0.7
+
+            # Lọc trung vị trượt đồng bộ cho L, W, H + vùng chết + EMA đối xứng
+            for key, raw_v in (("l_hist", sz_raw[0]), ("w_hist", sz_raw[1]), ("h_hist", sz_raw[2])):
+                dq = tr[key]
+                if dq.maxlen != self.h_median_win:
+                    dq = deque(dq, maxlen=self.h_median_win)
+                    tr[key] = dq
+                dq.append(float(raw_v))
+
+            l_med = _small_median(tr["l_hist"])
+            w_med = _small_median(tr["w_hist"])
+            h_med = _small_median(tr["h_hist"])
+            seen = tr["seen"] + 1
+
+            if self.alpha >= 0.99:
+                l_new, w_new, h_new = l_med, w_med, h_med
+            else:
+                fast_init = seen <= self.h_median_win
+                l_new = self._smooth_dim(l_med, sz_prev[0], fast_init=fast_init, fast_grow=raw.touches_edge)
+                w_new = self._smooth_dim(w_med, sz_prev[1], fast_init=fast_init, fast_grow=raw.touches_edge)
+                h_new = self._smooth_dim(h_med, sz_prev[2], fast_init=fast_init)
+
+            # Chuẩn hóa nguyên tử về L >= W (đồng bộ lịch sử, trung vị trước, vận tốc nở và góc yaw)
+            l_med_prev, w_med_prev, h_med_prev = tr["l_med"], tr["w_med"], tr["h_med"]
+            if w_new > l_new + 4.0:
+                l_new, w_new = w_new, l_new
+                l_med, w_med = w_med, l_med
+                l_med_prev, w_med_prev = w_med_prev, l_med_prev
+                tr["l_hist"], tr["w_hist"] = tr["w_hist"], tr["l_hist"]
+                sv_prev = sv_prev[[1, 0, 2]]
+                yaw_new = _wrap_half_pi(yaw_new + math.pi / 2.0)
+                step_yaw += math.pi / 2.0
+            sz_new = (l_new, w_new, h_new)
+
+            # Dựng lại R_cam khớp tuyệt đối với yaw_new đã lọc
+            if self.basis is not None:
+                e1, e2, n = self.basis
+                dl = math.cos(yaw_new) * e1 + math.sin(yaw_new) * e2
+                ds = np.cross(n, dl)
+                R_new = np.column_stack([dl, ds, n])
+            else:
+                R_new = _rot_around_n(prev.R_cam, step_yaw)
+
+            # Tốc độ nở cạnh tính từ chuỗi trung vị đã lọc (không bị xung nhiễu 1 khung)
+            dt_xy = (0.5 * dt_obs) if (len(tr["l_hist"]) == 2 and raw.touches_edge) else dt_obs
+            ds_mps = np.array([
+                (l_med - l_med_prev) / (1000.0 * dt_xy),
+                (w_med - w_med_prev) / (1000.0 * dt_xy),
+                (h_med - h_med_prev) / (1000.0 * dt_obs),
+            ], dtype=float)
+            sv_new = np.clip(0.45 * ds_mps + 0.55 * sv_prev, -self.max_speed, self.max_speed)
+            edge_grow = max(0.0, float(max(sv_new[0], sv_new[1])) * 0.5) if raw.touches_edge else 0.0
+            eff_spd = spd + edge_grow
+
+            disp = float(np.linalg.norm(p_new - tr["p_anchor"]))
+            # Cổng trạng thái động 2 nhánh + chống báo giả 1 khung trên vật đang tĩnh
+            if tr["moving"]:
+                moving = eff_spd >= 0.6 * self.v_deadband
+                move_streak = 2 if moving else 0
+            else:
+                fast_ok = (eff_spd >= max(self.v_deadband, self.k_vel_sig * vel_std)) and (
+                    disp >= self.move_disp or (raw.touches_edge and edge_grow >= self.v_deadband)
+                )
+                slow_ok = (eff_spd >= self.v_deadband) and (disp >= 2.0 * self.move_disp)
+                cand_mov = fast_ok or slow_ok
+                move_streak = (tr["move_streak"] + 1) if cand_mov else 0
+                moving = (seen == 2 and cand_mov) or (seen > 2 and move_streak >= 2)
+                if not moving and spd < 0.5 * self.v_deadband and move_streak == 0:
+                    tr["p_anchor"] = 0.1 * p_new + 0.9 * tr["p_anchor"]
+            if moving:
+                tr["p_anchor"] = p_new.copy()
+
+            n_vec = R_new[:, 2]
+            c_cam = p_new + n_vec * (h_new / 2000.0)
+            t_cam = p_new + n_vec * (h_new / 1000.0)
+            o_new = Obstacle(
+                c_cam, t_cam, sz_new, yaw_new, R_new, raw.area_px, raw.touches_edge,
+                None if (self.K is not None and self.D is not None) else raw.poly_px,
+                None if (self.K is not None and self.D is not None) else raw.foot_px,
+                raw.kind,
+                v_new.copy() if moving else np.zeros(3),
+                vel_std,
+                sv_new.copy() if moving else np.zeros(3),
+                tr["omega"] if moving else 0.0,
+                moving, max(0.0, t_now - tr["t0"]),
+            )
+            tr.update({
+                "obs": o_new, "p": p_new, "p_raw": base_o.copy(), "v": v_new, "sv": sv_new,
+                "l_med": l_med, "w_med": w_med, "h_med": h_med,
+                "p00": p00_new, "p01": p01_new, "p11": p11_new,
+                "t": t_now, "t_obs": t_now, "seen": seen, "miss": 0,
+                "moving": moving, "move_streak": move_streak, "stop_streak": stop_streak,
+            })
+
+        # 4. Tạo track mới cho phát hiện chưa khớp
+        for oi, raw in enumerate(obs):
+            if oi not in used_obs:
+                base0 = obs_bases[oi]
+                l0, w0, h0 = (float(v) for v in raw.size_mm)
+                oc = Obstacle(
+                    raw.center_cam.copy(), raw.top_center_cam.copy(), (l0, w0, h0), float(raw.yaw_rad),
+                    raw.R_cam.copy(), int(raw.area_px), bool(raw.touches_edge),
+                    raw.poly_px, raw.foot_px, raw.kind,
+                    np.zeros(3), 0.4, np.zeros(3), 0.0, False, 0.0,
+                )
+                self.tracks.append({
+                    "id": self.next_id, "obs": oc,
+                    "p": base0.copy(), "p_anchor": base0.copy(), "p_raw": base0.copy(),
+                    "v": np.zeros(3), "sv": np.zeros(3),
+                    "l_hist": deque([l0], maxlen=self.h_median_win),
+                    "w_hist": deque([w0], maxlen=self.h_median_win),
+                    "h_hist": deque([h0], maxlen=self.h_median_win),
+                    "l_med": l0, "w_med": w0, "h_med": h0,
+                    "p00": self.r_pos ** 2, "p01": 0.0, "p11": 0.16,
+                    "t": t_now, "t_obs": t_now, "t0": t_now, "seen": 1, "miss": 0,
+                    "moving": False, "move_streak": 0, "stop_streak": 0, "omega": 0.0,
+                })
                 self.next_id += 1
+
         self.tracks = [t for t in self.tracks if t["miss"] <= self.hold]
-        return [(t["id"], t["obs"]) for t in self.tracks if t["seen"] >= self.confirm]
+        return self._published()

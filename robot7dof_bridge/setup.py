@@ -30,6 +30,7 @@ setup(
             "ik_bench = robot7dof_bridge.ik_bench:main",
             "measure_tau = robot7dof_bridge.measure_tau:main",
             "stop_test = robot7dof_bridge.stop_test:main",
+            "vision_scene_sync = robot7dof_bridge.vision_scene_sync:main",
         ],
     },
 )

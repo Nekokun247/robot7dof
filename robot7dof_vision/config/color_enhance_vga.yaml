@@ -1,11 +1,18 @@
-# Tham số node color_enhance cho profile:=vga (ảnh màu 640x480). Cấu hình chốt ngày 12/12:
-# camera tự phơi sáng (trần 330) + tự cân bằng trắng, rồi chuẩn hóa theo mảng giấy trắng cố định.
-# ref_roi lấy bằng: ros2 run robot7dof_vision pick_roi  (đổi chỗ tờ giấy thì chọn lại)
+# robot7dof_vision/config/color_enhance_vga.yaml — thẻ Trắng lì (profile vga 640x480)
 color_enhance:
   ros__parameters:
-    input: /camera/color/image_raw
-    output: /camera/color_enhanced/image_raw
     mode: reference
-    ref_roi: [182, 356, 202, 377]   # u0 v0 u1 v1 (pixel) của mảng giấy trắng
-    ref_roi_size: [640, 480]        # ref_roi chọn trên ảnh cỡ này
-    ref_target: 200.0               # mức xám mong muốn của mảng giấy
+    ref_roi: [0, 0, 0, 0]         # chạy `ros2 run robot7dof_vision pick_roi` khi chạy profile:=vga
+    ref_roi_size: [640, 480]
+    ref_target: 195.0
+    ref_alpha: 0.2
+    ref_k_min: 0.4
+    ref_k_max: 6.0
+    ref_sat_level: 248
+    ref_dark_level: 35.0
+    ref_wb_only: false
+    ref_max_std: 15.0
+    ref_max_chroma_ratio: 4.0
+    ref_highlight_knee: 0.75
+    ref_scene_guard: true
+    ref_relock_frames: 90

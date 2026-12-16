@@ -1,13 +1,22 @@
-# Tham số node color_enhance cho profile:=hd (ảnh màu 1280x720), chạy mặc định trong camera.launch.py.
-# Camera tự phơi sáng (trần 330) + tự cân bằng trắng, rồi chuẩn hóa theo mảng giấy trắng cố định.
-# Ảnh 1280x720 có tầm nhìn khác ảnh 640x480 (16:9, cắt bớt chiều dọc) nên ref_roi không quy đổi được:
-# chọn lại bằng  ros2 run robot7dof_vision pick_roi  rồi chép hai dòng nó in ra vào đây.
-# Khi ref_roi còn là [0, 0, 0, 0], node để nguyên ảnh và báo lỗi nhắc chọn vùng.
+# robot7dof_vision/config/color_enhance_hd.yaml — thẻ Trắng lì (1280x720)
 color_enhance:
   ros__parameters:
-    input: /camera/color/image_raw
-    output: /camera/color_enhanced/image_raw
     mode: reference
-    ref_roi: [360, 598, 400, 638]           # u0 v0 u1 v1 (pixel) của mảng giấy trắng trên ảnh 1280x720
+    ref_roi: [368, 593, 435, 637]
     ref_roi_size: [1280, 720]
-    ref_target: 200.0
+    ref_target: 170.0
+    gamma: 1.30                 # nâng sáng vùng tối/trung gian, giữ nguyên thẻ ở 185.0 và bảo vệ vùng đèn
+    ref_alpha: 0.2
+    ref_k_min: 0.4
+    ref_k_max: 8.0
+    ref_sat_level: 250
+    ref_dark_level: 20.0
+    ref_wb_only: false
+    ref_max_std: 18.0
+    ref_max_chroma_ratio: 5.0
+    ref_scene_guard: true
+    ref_relock_frames: 90
+    denoise_mode: ycrcb         # none | ycrcb | bilateral | median
+    denoise_chroma_ksize: 5     # khử khối màu MJPG trên Cr, Cb (không làm mờ biên cạnh)
+    denoise_luma_sigma: 15.0    # làm dịu hạt bảo toàn cạnh trên Y (đặt 0.0 nếu muốn giữ nguyên 100% độ nét gốc)
+    denoise_d: 5

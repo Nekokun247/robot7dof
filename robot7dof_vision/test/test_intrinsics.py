@@ -28,7 +28,9 @@ def test_recovers_scale_and_crop():
     assert abs(Kh[0, 0] - 907.6) < 5 and abs(Kh[0, 2] - 646.3) < 3 and abs(Kh[1, 2] - 366.9) < 3
 
 
-def test_fallback_intrinsics_file():
-    from robot7dof_vision.ros_utils import load_intrinsics
-    r = load_intrinsics(1280, 720)
+def test_fallback_intrinsics_file(monkeypatch, tmp_path):
+    from robot7dof_vision import ros_utils
+    monkeypatch.setattr(ros_utils, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(ros_utils, "_INTR_CACHE", {})
+    r = ros_utils.load_intrinsics(1280, 720)
     assert r is not None and abs(r[0][0, 0] - 907.6) < 1e-6
