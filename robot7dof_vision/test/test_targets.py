@@ -9,8 +9,16 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 from test_obstacles import D, K, add_box, add_cyl, board_depth, frames  # noqa: E402
 from robot7dof_vision.obstacles import ObstacleDetector, background_from_frames, pixel_rays  # noqa: E402
-from robot7dof_vision.targets import (TargetMeasurer, exclusion_mask, read_yolo_seg,  # noqa: E402
-                                      simplify_poly, write_yolo_seg)
+from robot7dof_vision.targets import (  # noqa: E402
+    Target,
+    TargetMeasurer,
+    TargetParams,
+    TargetSmoother,
+    exclusion_mask,
+    read_yolo_seg,
+    simplify_poly,
+    write_yolo_seg,
+)
 from robot7dof_vision import dataset_tools as dt  # noqa: E402
 
 
@@ -40,9 +48,8 @@ def test_measure_box_and_cylinder(scene, use_bg):
     assert tb.ok, tb.reason
     L, W, h = tb.size_mm
     assert abs(L - 40) < 3 and abs(W - 25) < 3 and abs(h - 50) < 2.5, tb.size_mm
-    assert abs(np.degrees(tb.yaw_rad) + 30) < 4            # cùng quy ước dấu với obstacles (e2 ngược trục y ảnh)
+    assert abs(np.degrees(tb.yaw_rad) + 30) < 4
     assert tb.graspable and not tb.round
-    # tâm mặt trên: hộp đặt tại (-60, 30) mm theo X, Y camera trên mặt trên
     assert abs(tb.top_center_cam[0] * 1000 + 60) < 3 and abs(tb.top_center_cam[1] * 1000 - 30) < 3
     tc = m.measure(0, "tru_tron", 0.8, scene["pc"], scene["depth"])
     assert tc.ok and tc.round and abs(tc.size_mm[0] - 30) < 3 and abs(tc.size_mm[2] - 60) < 2.5, tc.size_mm
@@ -72,7 +79,7 @@ def test_obstacle_detector_skips_targets(scene):
     assert len(det.detect(scene["depth"])) == 2
     ex = exclusion_mask([scene["pb"]], scene["depth"].shape)
     obs = det.detect(scene["depth"], ex)
-    assert len(obs) == 1 and obs[0].size_mm[0] < 40         # chỉ còn trụ Ø30
+    assert len(obs) == 1 and obs[0].size_mm[0] < 40
 
 
 def test_yolo_seg_roundtrip(tmp_path):
@@ -95,9 +102,9 @@ def _make_raw(root, sessions, n=3):
             img = os.path.join(d, f"{s}_{i:04d}.png")
             cv2.imwrite(img, rng.integers(0, 255, (72, 128, 3), np.uint8))
             if i == n - 1:
-                continue                                    # ảnh cuối: chưa gán nhãn
+                continue
             poly = np.array([[10, 10], [40, 10], [40, 30], [10, 30]], float)
-            write_yolo_seg(img[:-4] + ".txt", [(i % 2, poly)] if i else [], 128, 72)   # ảnh đầu: ảnh nền
+            write_yolo_seg(img[:-4] + ".txt", [(i % 2, poly)] if i else [], 128, 72)
 
 
 def test_check_and_split(tmp_path):
@@ -113,7 +120,6 @@ def test_check_and_split(tmp_path):
     assert (n["train"], n["val"], n["test"], n["skipped"]) == (2, 2, 2, 3)
     assert len(os.listdir(os.path.join(root, "images", "val"))) == 2
     assert dt.read_names(os.path.join(root, "data.yaml")) == ["a", "b"]
-    # _preview không bị coi là phiên, chạy lại không lỗi
     dt.split_dataset(root, ["s02"], ["s03"], ["a", "b"])
     with pytest.raises(ValueError):
         dt.split_dataset(root, ["s02"], ["s02"], ["a", "b"])
@@ -130,25 +136,21 @@ def test_check_flags_bad_class(tmp_path):
     msgs = " ".join(m for _, m in rep["problems"])
     assert "ngoài phạm vi" in msgs and "lỗi" in msgs
 
+
 def test_target_smoother_rejects_spike_and_holds(scene):
     from robot7dof_vision.obstacles import plane_basis
-    from robot7dof_vision.targets import TargetSmoother
     m = TargetMeasurer(K, D, scene["rays"], scene["bg"].plane)
     tb = m.measure(1, "hop_vuong", 0.9, scene["pb"], scene["depth"])
     sm = TargetSmoother(confirm_stable=3, hold=2, median_win=3)
     sm.set_basis(plane_basis(scene["bg"].plane))
 
-    # Khung 1: phát ngay (cho obstacle_detector loại trừ), chưa stable
     o1 = sm.update([tb])
     assert len(o1) == 1 and not o1[0].stable
-    # Khung 2: bơm xung gai chiều cao +20 mm 1 khung
     tb_spike = m.measure(1, "hop_vuong", 0.9, scene["pb"], scene["depth"])
     tb_spike.size_mm = (tb.size_mm[0], tb.size_mm[1], tb.size_mm[2] + 20.0)
     sm.update([tb_spike])
-    # Khung 3: trở về bình thường -> lọc trung vị loại sạch xung gai và bật stable=True
     o3 = sm.update([tb])
     assert len(o3) == 1 and o3[0].stable and abs(o3[0].size_mm[2] - tb.size_mm[2]) < 3.0
-    # Mất dấu 1–2 khung vẫn giữ; khung 3 xóa sạch
     assert len(sm.update([])) == 1
     assert len(sm.update([])) == 1
     assert len(sm.update([])) == 0
@@ -159,9 +161,42 @@ def test_target_in_world_transform(scene):
     from robot7dof_vision.yolo_detector import target_in_world
     m = TargetMeasurer(K, D, scene["rays"], scene["bg"].plane)
     tb = m.measure(1, "hop_vuong", 0.9, scene["pb"], scene["depth"])
-    # Camera treo ở z = 0.71 m nhìn thẳng xuống mặt ván z = 0
     T_wo = make_T(rot_x(np.pi), [0.35, 0.25, 0.71])
     w = target_in_world(tb, T_wo)
     assert abs(w["top_center_world_mm"][2] - 50.0) < 4.0
     assert -90.0 <= w["yaw_world_deg"] < 90.0
     assert len(w["quat_world_xyzw"]) == 4
+
+
+def test_square_box_keeps_yaw_when_round_disabled(scene):
+    rng = np.random.default_rng(7)
+    z0, x, y = board_depth()
+    zb = add_box(z0, x, y, 0, 0, 28, 28, 92, 35)
+    m = TargetMeasurer(K, D, scene["rays"], scene["bg"].plane, params=TargetParams(round_circ=1.0))
+    t = m.measure(0, "hop_colorkey", 0.95, mask_poly(z0, zb), frames(zb, 1, rng)[0])
+    assert t.ok and t.graspable and not t.round
+    err = abs((np.degrees(t.yaw_rad) + 35.0 + 45.0) % 90.0 - 45.0)
+    assert err < 5.0, (np.degrees(t.yaw_rad), t.size_mm)
+
+
+def test_smoother_no_duplicate_on_single_depth_drop(scene):
+    from robot7dof_vision.obstacles import plane_basis
+    m = TargetMeasurer(K, D, scene["rays"], scene["bg"].plane)
+    tb = m.measure(1, "hop_vuong", 0.9, scene["pb"], scene["depth"])
+    sm = TargetSmoother(confirm_stable=2, hold=2, median_win=3)
+    sm.set_basis(plane_basis(scene["bg"].plane))
+    sm.update([tb])
+    sm.update([tb])
+    bad = Target(1, "hop_vuong", 0.9, False, "thiếu độ sâu", poly_px=tb.poly_px)
+    out = sm.update([bad])
+    assert len(out) == 1 and out[0].ok
+
+
+def test_erode_falls_back_when_core_has_depth_holes(scene):
+    d = scene["depth"].copy()
+    poly = scene["pb"]
+    cx, cy = int(poly[:, 0].mean()), int(poly[:, 1].mean())
+    d[cy - 4:cy + 5, cx - 4:cx + 5] = 0
+    m = TargetMeasurer(K, D, scene["rays"], scene["bg"].plane, params=TargetParams(erode_px=3, min_points=130))
+    t = m.measure(1, "hop_vuong", 0.9, poly, d)
+    assert t.ok, t.reason

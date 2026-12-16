@@ -2,18 +2,12 @@
 
 Phần lõi không phụ thuộc ROS và ultralytics (để kiểm thử). Node ROS: yolo_detector.py.
 
-Ý tưởng
-  1. Mặt nạ YOLO (vẽ ở độ phân giải ảnh màu, cùng lưới với ảnh độ sâu đã căn) được co lại vài điểm ảnh để tính
-     chiều cao (ở mép, độ sâu lẫn giữa mặt vật và mặt ván); kích thước thì lấy trên mặt nạ đầy đủ.
-  2. Mặt phẳng ván: lấy từ ảnh nền (capture_background) nếu có; nếu không, khớp tại chỗ trên một vành
-     quanh vật (bỏ những điểm cao bất thường như vật bên cạnh).
-  3. Chiều cao từng điểm = khoảng cách tới mặt ván. Chiều cao vật = phân vị 90. Mặt trên = điểm cao gần
-     bằng đỉnh (như obstacles.py).
-  4. Chiếu mặt trên xuống mặt ván -> khung chữ nhật nhỏ nhất: dài, rộng, góc cạnh dài. Tay kẹp khép theo
-     cạnh ngắn, nên bề rộng chỗ kẹp = cạnh ngắn; góc kẹp = góc cạnh dài (hai ngón song song cạnh dài).
-     Vật gần tròn (độ tròn cao, hai cạnh gần bằng nhau): góc xoay không có nghĩa, đặt 0.
-  5. TargetSmoother: lọc trung vị 3 khung + vùng chết + EMA cho tâm gắp, kích thước và góc xoay; giữ ngắn
-     khi rớt 1–2 khung và gắn cờ `stable` sau khi đủ số khung khóa để pick_place đọc tư thế đã ổn định.
+Cải tiến v4:
+  1. Đo trên ROI cục bộ quanh đa giác (nhanh hơn ~5–10x), cache sẵn plane_basis và kernel OpenCV.
+  2. Xói mòn lùi bậc (_erode_core) xét giao với mặt nạ có độ sâu (z > 0), tránh lỗi rỗng khi có lỗ độ sâu.
+  3. Bảo vệ sau trim_edge() (n_trim >= 5) và trước cv2.minAreaRect() (len(Pm) >= 3) cho hộp hẹp 28x28 mm.
+  4. Tắt kiểm tra tròn khi round_circ >= 1.0 (giữ nguyên góc yaw cho hộp vuông 28x28x92 mm).
+  5. TargetSmoother: luôn tính grasp_width theo min(L, W) và không phát trùng mục ok=False tại track đang giữ.
 """
 from collections import deque
 from dataclasses import dataclass, field
@@ -44,19 +38,28 @@ def _rot_around_n(R_cam, d_rad):
     return np.column_stack([dl, ds, R_cam[:, 2]])
 
 
+def _poly_centroid(poly):
+    """Tâm hình học (u, v) của đa giác trên ảnh màu; trả về None nếu rỗng."""
+    if poly is None or len(poly) == 0:
+        return None
+    arr = np.asarray(poly, np.float32).reshape(-1, 2)
+    return arr.mean(axis=0) if len(arr) else None
+
+
 @dataclass
 class TargetParams:
-    erode_px: int = 3           # co mặt nạ trước khi lấy độ sâu (bỏ mép lẫn)
-    min_points: int = 40        # ít điểm có độ sâu hơn thì không đo
-    top_tol_mm: float = 4.0     # mặt trên: điểm cao hơn (đỉnh − top_tol) ...
-    top_tol_rel: float = 0.05   # ... hoặc (1 − 5 %) chiều cao, lấy cái lớn hơn
-    top_tol_max_mm: float = 6.0 # ... nhưng không quá 6 mm (điểm lẫn ở mép làm vật phình ra)
-    trim_px: int = 1            # co mặt trên 1 điểm ảnh rồi bù lại (bỏ điểm lẫn ở mép)
-    round_circ: float = 0.80    # độ tròn từ đây trở lên + hai cạnh gần bằng: coi là tròn
-    ring_in_px: int = 8         # vành khớp mặt ván tại chỗ (khi không có ảnh nền)
+    erode_px: int = 3             # co mặt nạ trước khi lấy độ sâu (lùi bậc 3 -> 1 -> 0 nếu vật nhỏ)
+    min_points: int = 40          # ít điểm có độ sâu hơn thì không đo
+    top_percentile: float = 92.0  # phân vị đỉnh: giữ trên mặt phẳng đỉnh ngay cả khi hộp cao ở mép ảnh
+    top_tol_mm: float = 4.0       # mặt trên: điểm cao hơn (đỉnh − top_tol) ...
+    top_tol_rel: float = 0.05     # ... hoặc (1 − 5 %) chiều cao, lấy cái lớn hơn
+    top_tol_max_mm: float = 6.0   # ... nhưng không quá 6 mm
+    trim_px: int = 1              # co mặt trên 1 điểm ảnh rồi bù lại (bỏ điểm lẫn ở mép)
+    round_circ: float = 0.80      # >= 1.0: tắt nhận dạng trụ tròn (giữ nguyên yaw cho hộp vuông 28x28)
+    ring_in_px: int = 8           # vành khớp mặt ván tại chỗ (khi không có ảnh nền)
     ring_out_px: int = 30
-    max_grip_mm: float = 50.0   # bề rộng chỗ kẹp tối đa (tay kẹp mở 60, chừa 10)
-    min_grip_mm: float = 12.0   # tay kẹp khép tối thiểu 10, chừa 2
+    max_grip_mm: float = 50.0     # bề rộng chỗ kẹp tối đa (tay kẹp mở 60, chừa 10)
+    min_grip_mm: float = 12.0     # tay kẹp khép tối thiểu 10, chừa 2
 
 
 @dataclass
@@ -95,7 +98,7 @@ class Target:
                 "top_center_cam_m": [round(float(v), 4) for v in self.top_center_cam],
                 "center_cam_m": [round(float(v), 4) for v in self.center_cam],
                 "size_mm": [round(float(v), 1) for v in self.size_mm],
-                "grasp_width_mm": round(float(self.size_mm[1]), 1),
+                "grasp_width_mm": round(float(min(self.size_mm[0], self.size_mm[1])), 1),
                 "yaw_deg": round(float(np.degrees(self.yaw_rad)), 1),
                 "R_cam": [[round(float(v), 5) for v in r] for r in self.R_cam],
                 "round": self.round,
@@ -134,118 +137,160 @@ def _robust_plane(P, iters=3, thr_m=0.004):
 
 
 class TargetMeasurer:
-    """Đo vật gắp từ mặt nạ. rx, ry: tia đã khử méo của mọi điểm ảnh (obstacles.pixel_rays)."""
+    """Đo vật gắp từ mặt nạ YOLO-seg (v4: ROI cục bộ, cache basis, xói mòn xét độ sâu)."""
 
     def __init__(self, K, D, rays, plane=None, params: TargetParams = None, bg_depth=None):
-        """bg_depth: độ sâu ảnh nền (uint16 mm) để đo chiều cao so với ván ngay dưới vật; None = dùng mặt phẳng."""
         self.bg_depth = bg_depth
         self.K = np.asarray(K, float)
         self.D = np.asarray(D, float)
         self.rx, self.ry = rays
         self.plane = None if plane is None else np.asarray(plane, float)
+        self._basis = plane_basis(self.plane) if self.plane is not None else None
         self.p = params or TargetParams()
+        self._ker_cache = {}
 
-    def _points(self, mask, z):
+    def _get_ker(self, key, fn):
+        k = self._ker_cache.get(key)
+        if k is None:
+            k = fn()
+            self._ker_cache[key] = k
+        return k
+
+    @staticmethod
+    def _points(mask, z, rx, ry):
         ok = mask & (z > 0)
-        return np.stack([self.rx[ok] * z[ok], self.ry[ok] * z[ok], z[ok]], 1).astype(np.float64), ok
+        zk = z[ok]
+        return np.stack([rx[ok] * zk, ry[ok] * zk, zk], 1).astype(np.float64), ok
 
-    def _height(self, P, ok, z, bgz, n, d0):
+    @staticmethod
+    def _height(P, ok, z, bgz, n, d0):
         if bgz is None:
             return (P @ n + d0) * 1000.0
         return local_height(P, z[ok], bgz[ok], n, d0)
 
-    def local_plane(self, mask, z):
-        """Mặt ván khớp trên vành quanh vật (khi không có ảnh nền)."""
+    def _erode_core(self, m_u8, m_bool, z_valid):
+        """Xói mòn lùi bậc (erode_px -> 1 -> 0) kiểm tra trên số điểm THỰC SỰ CÓ ĐỘ SÂU."""
         p = self.p
-        m8 = mask.astype(np.uint8)
-        outer = cv2.dilate(m8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * p.ring_out_px + 1,) * 2))
-        inner = cv2.dilate(m8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * p.ring_in_px + 1,) * 2))
-        ring = (outer > 0) & (inner == 0)
-        P, _ = self._points(ring, z)
-        if len(P) < 100:
-            return None
-        return _robust_plane(P)
+        if p.erode_px <= 0:
+            return m_bool
+        steps = [p.erode_px] if p.erode_px == 1 else [p.erode_px, 1]
+        for r in steps:
+            ke = self._get_ker(("rect", r), lambda r_=r: np.ones((2 * r + 1,) * 2, np.uint8))
+            er = cv2.erode(m_u8, ke) > 0
+            if int(np.count_nonzero(er & z_valid)) >= p.min_points:
+                return er
+        return m_bool
+
+    def local_plane(self, mask_u8, z, rx, ry):
+        p = self.p
+        ko = self._get_ker(
+            ("ell", p.ring_out_px),
+            lambda: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * p.ring_out_px + 1,) * 2),
+        )
+        ki = self._get_ker(
+            ("ell", p.ring_in_px),
+            lambda: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * p.ring_in_px + 1,) * 2),
+        )
+        ring = (cv2.dilate(mask_u8, ko) > 0) & (cv2.dilate(mask_u8, ki) == 0)
+        P, _ = self._points(ring, z, rx, ry)
+        return None if len(P) < 100 else _robust_plane(P)
 
     def measure(self, cls, name, conf, poly_px, depth16, other_masks=None):
         p = self.p
         z_all = np.asarray(depth16, np.uint16)
-        shape = z_all.shape
-        mask = rasterize(poly_px, shape)
-        t = Target(
-            int(cls), str(name), float(conf), False,
-            poly_px=[list(map(float, q)) for q in np.asarray(poly_px).reshape(-1, 2)],
-            area_px=int(mask.sum()),
-        )
+        H, W = z_all.shape
+        poly = np.asarray(poly_px, np.float32).reshape(-1, 2)
+        t = Target(int(cls), str(name), float(conf), False, poly_px=poly.tolist(), area_px=0)
+        if len(poly) < 3 or not np.all(np.isfinite(poly)):
+            t.reason = "mặt nạ rỗng"
+            return t
+
+        pad = (p.ring_out_px + 2) if self.plane is None else (p.erode_px + 4)
+        x0 = max(int(math.floor(float(poly[:, 0].min()))) - pad, 0)
+        y0 = max(int(math.floor(float(poly[:, 1].min()))) - pad, 0)
+        x1 = min(int(math.ceil(float(poly[:, 0].max()))) + pad + 1, W)
+        y1 = min(int(math.ceil(float(poly[:, 1].max()))) + pad + 1, H)
+        if x1 <= x0 or y1 <= y0:
+            t.reason = "mặt nạ ngoài khung hình"
+            return t
+
+        m_u8 = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        cv2.fillPoly(m_u8, [np.rint(poly - np.array([x0, y0], np.float32)).astype(np.int32)], 1)
+        t.area_px = int(cv2.countNonZero(m_u8))
         if t.area_px == 0:
             t.reason = "mặt nạ rỗng"
             return t
 
-        ys, xs = np.nonzero(mask)
-        pad = p.ring_out_px + 2
-        y0, y1 = max(ys.min() - pad, 0), min(ys.max() + pad + 1, shape[0])
-        x0, x1 = max(xs.min() - pad, 0), min(xs.max() + pad + 1, shape[1])
         sl = (slice(y0, y1), slice(x0, x1))
-        m = mask[sl]
-        z = z_all[sl].astype(np.float32) / 1000.0
+        m = m_u8.astype(bool)
+        z = z_all[sl].astype(np.float32) * 0.001
         rx, ry = self.rx[sl], self.ry[sl]
         bgz = None if (self.bg_depth is None or self.plane is None) else self.bg_depth[sl]
-        saved = self.rx, self.ry
-        self.rx, self.ry = rx, ry
-        try:
-            core = m
-            if p.erode_px > 0:
-                er = cv2.erode(m.astype(np.uint8), np.ones((2 * p.erode_px + 1,) * 2, np.uint8)) > 0
-                if er.sum() >= p.min_points:
-                    core = er
-            P, ok = self._points(core, z)
-            t.valid_pct = 100.0 * ok.sum() / max(core.sum(), 1)
-            if len(P) < p.min_points:
-                t.reason = f"ít điểm có độ sâu ({len(P)})"
-                return t
-            plane = self.plane
-            if plane is None:
-                zz = z.copy()
-                if other_masks is not None:
-                    zz[other_masks[sl]] = 0
-                plane = self.local_plane(m, zz)
-                if plane is None:
-                    t.reason = "không có mặt ván (thiếu ảnh nền và vành quanh vật thiếu độ sâu)"
-                    return t
-            e1, e2, n = plane_basis(plane)
-            d0 = float(plane[3])
-            hgt = self._height(P, ok, z, bgz, n, d0)
-            top = float(np.percentile(hgt, 90))
-            if top < 3.0:
-                t.reason = f"không cao hơn mặt ván ({top:.1f} mm)"
-                return t
 
-            tol = max(p.top_tol_mm, min(p.top_tol_rel * top, p.top_tol_max_mm))
-            Pf, okf = self._points(m, z)
-            hf = self._height(Pf, okf, z, bgz, n, d0)
-            sel = largest_blob(okf, (hf > top - tol) & (hf < top + tol))
-            pad_mm = 0.0
-            if sel.sum() >= 15:
-                sel_t = trim_edge(okf, sel, p.trim_px)
-                if sel_t.sum() < sel.sum():
+        core = self._erode_core(m_u8, m, z > 0)
+        P, ok = self._points(core, z, rx, ry)
+        t.valid_pct = 100.0 * int(np.count_nonzero(ok)) / max(int(np.count_nonzero(core)), 1)
+        if len(P) < p.min_points:
+            t.reason = f"ít điểm có độ sâu ({len(P)})"
+            return t
+
+        plane = self.plane
+        if plane is None:
+            zz = z.copy()
+            if other_masks is not None:
+                zz[other_masks[sl]] = 0
+            plane = self.local_plane(m_u8, zz, rx, ry)
+            if plane is None:
+                t.reason = "không có mặt ván (thiếu ảnh nền và vành quanh vật thiếu độ sâu)"
+                return t
+            e1, e2, n = plane_basis(plane)
+        else:
+            e1, e2, n = self._basis
+        d0 = float(plane[3])
+
+        hgt = self._height(P, ok, z, bgz, n, d0)
+        top = float(np.percentile(hgt, float(p.top_percentile) if len(P) >= 60 else 90.0))
+        if top < 3.0:
+            t.reason = f"không cao hơn mặt ván ({top:.1f} mm)"
+            return t
+
+        tol = max(p.top_tol_mm, min(p.top_tol_rel * top, p.top_tol_max_mm))
+        Pf, okf = self._points(m, z, rx, ry)
+        hf = self._height(Pf, okf, z, bgz, n, d0)
+        sel = largest_blob(okf, (hf > top - tol) & (hf < top + tol))
+        pad_mm = 0.0
+        n_sel = int(np.count_nonzero(sel))
+        if n_sel >= 15:
+            sel_t = trim_edge(okf, sel, p.trim_px)
+            n_trim = int(np.count_nonzero(sel_t))
+            if n_trim >= 5:
+                if n_trim < n_sel:
                     pad_mm = 2.0 * p.trim_px * float(np.median(Pf[sel, 2])) / self.K[0, 0] * 1000.0
                 Pm = Pf[sel_t]
                 top = float(np.median(hf[sel_t]))
             else:
-                cand = P[hgt > top - tol]
-                Pm = cand if len(cand) >= 5 else P
+                Pm = Pf[sel]
+                top = float(np.median(hf[sel]))
+        else:
+            cand = P[hgt > top - tol]
+            Pm = cand if len(cand) >= 5 else P
 
-            if top < 3.0:
-                t.reason = f"không cao hơn mặt ván ({top:.1f} mm)"
-                return t
+        if top < 3.0 or len(Pm) < 3:
+            t.reason = f"mặt trên không đủ điểm ({len(Pm)}, h={top:.1f} mm)"
+            return t
 
-            uv = (np.column_stack([Pm @ e1, Pm @ e2]) * 1000.0).astype(np.float32)
-            (cx, cy), (a, b), ang = cv2.minAreaRect(uv)
+        uv = (np.column_stack([Pm @ e1, Pm @ e2]) * 1000.0).astype(np.float32)
+        (cx, cy), (a, b), ang = cv2.minAreaRect(uv)
+        L, W = (a, b) if a >= b else (b, a)
+        yaw = _wrap_half_pi(math.radians(ang if a >= b else ang + 90.0))
+
+        if p.round_circ >= 1.0:
+            t.round = False
+            L, W = L + pad_mm, W + pad_mm
+        else:
             hull = cv2.convexHull(uv)
             hull_area = float(cv2.contourArea(hull))
             (_, _), r = cv2.minEnclosingCircle(uv)
-            L, W = (a, b) if a >= b else (b, a)
-            yaw = math.radians(ang if a >= b else ang + 90.0)
-            yaw = _wrap_half_pi(yaw)
             circ = hull_area / max(math.pi * r * r, 1e-6)
             t.round = bool(circ >= p.round_circ and (L - W) / max(L, 1e-6) < 0.15)
             if t.round:
@@ -253,23 +298,22 @@ class TargetMeasurer:
                 yaw = 0.0
             else:
                 L, W = L + pad_mm, W + pad_mm
-            dl = math.cos(yaw) * e1 + math.sin(yaw) * e2
-            ds = np.cross(n, dl)
-            t.top_center_cam = cx / 1000.0 * e1 + cy / 1000.0 * e2 + float(np.median(Pm @ n)) * n
-            t.center_cam = t.top_center_cam - n * (top / 2000.0)
-            t.size_mm = (float(L), float(W), float(top))
-            t.yaw_rad = float(yaw)
-            t.R_cam = np.column_stack([dl, ds, n])
-            t.ok = True
-            if W > p.max_grip_mm:
-                t.reason = f"rộng {W:.0f} mm > {p.max_grip_mm:.0f} mm, tay kẹp không ôm được"
-            elif W < p.min_grip_mm:
-                t.reason = f"rộng {W:.0f} mm < {p.min_grip_mm:.0f} mm, tay kẹp không kẹp chặt được"
-            else:
-                t.graspable = True
-            return t
-        finally:
-            self.rx, self.ry = saved
+
+        dl = math.cos(yaw) * e1 + math.sin(yaw) * e2
+        ds = np.cross(n, dl)
+        t.top_center_cam = cx / 1000.0 * e1 + cy / 1000.0 * e2 + float(np.median(Pm @ n)) * n
+        t.center_cam = t.top_center_cam - n * (top / 2000.0)
+        t.size_mm = (float(L), float(W), float(top))
+        t.yaw_rad = float(yaw)
+        t.R_cam = np.column_stack([dl, ds, n])
+        t.ok = True
+        if W > p.max_grip_mm:
+            t.reason = f"rộng {W:.0f} mm > {p.max_grip_mm:.0f} mm, tay kẹp không ôm được"
+        elif W < p.min_grip_mm:
+            t.reason = f"rộng {W:.0f} mm < {p.min_grip_mm:.0f} mm, tay kẹp không kẹp chặt được"
+        else:
+            t.graspable = True
+        return t
 
 
 class TargetSmoother:
@@ -278,7 +322,7 @@ class TargetSmoother:
     - Ghép theo cùng lớp (`cls`) và khoảng cách tâm mặt trên (< match_m), không tạo ID đếm số lượng.
     - Phát ngay ở khung đầu tiên để obstacle_detector loại trừ vật gắp tức thì; gắn cờ `stable=True`
       khi đã quan sát liên tục >= `confirm_stable` khung.
-    - Giữ ngắn `hold` khung khi YOLO rớt thoáng qua 1–2 khung để tránh bật ngược vật cản giả.
+    - Giữ ngắn `hold` khung khi YOLO rớt thoáng qua và không phát trùng bản ghi ok=False tại cùng vị trí.
     """
 
     def __init__(self, match_m=0.025, hold=3, confirm_stable=3, median_win=3,
@@ -362,12 +406,10 @@ class TargetSmoother:
             prev = tr["t"]
             seen = tr["seen"] + 1
 
-            # 1. Làm mượt tâm mặt trên (bám nhanh khi vật vừa xê dịch > 10 mm, ghìm rung khi đứng yên)
             dp = float(np.linalg.norm(raw.top_center_cam - tr["top"]))
             ap = 0.12 if dp <= self.pos_deadband_m else (0.75 if dp > 0.010 else self.alpha_pos)
             top_new = ap * raw.top_center_cam + (1.0 - ap) * tr["top"]
 
-            # 2. Mở góc xoay 90° liên tục cho vật gần vuông, bỏ qua góc với vật tròn
             sz_raw = [float(v) for v in raw.size_mm]
             sz_prev = prev.size_mm
             is_round = bool(raw.round)
@@ -385,7 +427,6 @@ class TargetSmoother:
                 step_yaw = ay * dyaw
                 yaw_new = _wrap_half_pi(prev.yaw_rad + step_yaw)
 
-            # 3. Lọc trung vị trượt + vùng chết cho L, W, H
             for key, rv in (("l_hist", sz_raw[0]), ("w_hist", sz_raw[1]), ("h_hist", sz_raw[2])):
                 dq = tr[key]
                 if dq.maxlen != self.median_win:
@@ -404,7 +445,6 @@ class TargetSmoother:
             elif is_round:
                 l_new = w_new = 0.5 * (l_new + w_new)
 
-            # 4. Dựng lại R_cam và center_cam đồng bộ với yaw_new & h_new
             if self.basis is not None:
                 e1, e2, n = self.basis
                 dl = math.cos(yaw_new) * e1 + math.sin(yaw_new) * e2
@@ -414,7 +454,7 @@ class TargetSmoother:
                 R_new = _rot_around_n(prev.R_cam, step_yaw)
             n_vec = R_new[:, 2]
             center_new = top_new - n_vec * (h_new / 2000.0)
-            graspable, reason = self._eval_graspable(w_new)
+            graspable, reason = self._eval_graspable(min(l_new, w_new))
 
             t_out = Target(
                 cls=raw.cls,
@@ -455,7 +495,24 @@ class TargetSmoother:
                 })
 
         self.tracks = [tr for tr in self.tracks if tr["miss"] <= self.hold]
-        out = [tr["t"] for tr in self.tracks] + bad_list
+
+        tr_anchors = [
+            (tr["t"].cls, c)
+            for tr in self.tracks
+            for c in (_poly_centroid(tr["t"].poly_px),)
+            if c is not None
+        ]
+        filtered_bad = []
+        for b in bad_list:
+            bc = _poly_centroid(b.poly_px)
+            if bc is not None and any(
+                b.cls == cls_t and float(np.linalg.norm(bc - tc)) < 25.0
+                for cls_t, tc in tr_anchors
+            ):
+                continue
+            filtered_bad.append(b)
+
+        out = [tr["t"] for tr in self.tracks] + filtered_bad
         out.sort(key=lambda t: (not t.graspable, not t.stable, -t.conf))
         return out
 
