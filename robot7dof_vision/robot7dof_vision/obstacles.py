@@ -273,6 +273,27 @@ def _keep_main_parts(mask_u8, n_sel, h_grid=None, min_frac=0.15, keep_tall_px=40
     return (out, n_out) if n_out >= 20 else (mask_u8, n_sel)
 
 
+def _drop_guard_residue(sel_u8, n_sel, h_grid, guard, tol_mm, min_out_frac=0.3):
+    """Bỏ điểm trong vùng sát robot (guard) có chiều cao lệch khỏi dải [p2, p98] của phần nằm ngoài vùng quá tol_mm.
+    Chỉ áp dụng khi phần ngoài vùng đủ lớn (>= min_out_frac); cụm gần như nằm hết trong vùng thì để nguyên (bộ lọc
+    phần sót của Tracker xử lý)."""
+    sel = sel_u8.view(bool)
+    nz = sel & guard
+    if not nz.any():
+        return sel_u8, n_sel
+    out_m = sel & ~guard
+    n_out = int(np.count_nonzero(out_m))
+    if n_out < max(20, int(min_out_frac * n_sel)):
+        return sel_u8, n_sel
+    lo_h, hi_h = np.percentile(h_grid[out_m], (2.0, 98.0))
+    hz = h_grid
+    bad = nz & ((hz > hi_h + tol_mm) | (hz < lo_h - tol_mm))
+    if not bad.any():
+        return sel_u8, n_sel
+    keep = (sel & ~bad).astype(np.uint8)
+    return keep, int(cv2.countNonZero(keep))
+
+
 def _project_box_px(center_cam, R_cam, size_mm, K, D):
     """Chiếu 4 góc mặt trên + 4 góc mặt đáy của khối hộp 3D lên ảnh màu."""
     L, W, H = (float(v) for v in size_mm)
@@ -307,6 +328,10 @@ class DetectParams:
     edge_px: int = 4
     trim_px: int = 1
     edge_min_hole_px: int = 1500
+    # Vùng sát mặt nạ loại trừ (thân robot / vật gắp), nới guard_px: điểm ở đó mà cao/thấp hơn dải chiều cao phần
+    # vật nằm ngoài vùng quá guard_mm là phần sót của thân robot dính vào vật -> bỏ (không làm vật cao/rộng ra).
+    guard_px: int = 40
+    guard_mm: float = 10.0
 
 
 @dataclass
@@ -489,6 +514,11 @@ class ObstacleDetector:
 
         n_lab, lab, stats, _ = cv2.connectedComponentsWithStats(m_roi, connectivity=8)
         out = []
+        guard = None
+        if exclude is not None and int(self.p.guard_px) > 0:
+            ex_u8 = np.asarray(exclude).astype(np.uint8, copy=False)
+            if cv2.countNonZero(ex_u8):
+                guard = cv2.dilate(ex_u8, _rect_kernel(2 * int(self.p.guard_px) + 1)).view(bool)  # tách trục, nhanh
         fx = float(self.bg.K[0, 0])
         min_h_keep = max(self.p.min_height_mm * 0.5, 3.0)
         trim_px = int(self.p.trim_px)
@@ -556,6 +586,9 @@ class ObstacleDetector:
             # Xóa đảo nhiễu tách rời nhỏ bên cạnh bề mặt chính (vẫn giữ tầng/phần nhô cao hơn > 10 mm)
             sel_u8, n_sel = _keep_main_parts(sel_u8, n_sel, h_grid=h_grid, keep_tall_px=int(self.p.top_min_px))
             sel_mask = sel_u8.view(bool)
+            if guard is not None:
+                sel_u8, n_sel = _drop_guard_residue(sel_u8, n_sel, h_grid, guard[sl], float(self.p.guard_mm))
+                sel_mask = sel_u8.view(bool)
 
             # Ước lượng chiều cao H trên vùng lõi sạch
             hv = h_grid[sel_mask]

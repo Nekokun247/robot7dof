@@ -400,3 +400,20 @@ def test_robot_stuck_to_obstacle_does_not_inflate_it():
 def test_real_growth_without_robot_nearby_is_accepted():
     pub = _contaminated_pass(False)
     assert len(pub) == 1 and pub[0][1].size_mm[2] > 200, [(i, o.size_mm) for i, o in pub]
+
+
+@pytest.mark.parametrize("lag", [10, 30])
+def test_robot_residue_merged_into_obstacle_is_cut(lag):
+    """Kẹp robot lơ lửng sát/đè mép vật cao 240 mm (đỉnh kẹp 265 mm), mặt nạ robot trễ lag px: dải thân robot lộ ra
+    dính liền mặt trên vật. Vật không được cao vọt theo robot, không phình bề rộng."""
+    rng = np.random.default_rng(3)
+    z0, x, y = board_depth()
+    det = ObstacleDetector(background_from_frames(frames(z0, 12, rng), K, D))
+    box = add_box(z0, x, y, 40, 20, 200, 60, 240, 0)
+    rob = add_box(z0, x, y, 40, 80, 120, 60, 265, 0)
+    ex = np.roll((z0 - rob) > 1, lag, axis=0)
+    f = frames(np.minimum(box, rob), 1, rng)[0]
+    f[ex] = 0
+    obs = det.detect(f, ex)
+    big = max(obs, key=lambda o: o.size_mm[0] * o.size_mm[1])
+    assert abs(big.size_mm[2] - 240) < 6 and big.size_mm[1] < 66, [o.size_mm for o in obs]
