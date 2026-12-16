@@ -44,7 +44,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import rclpy                                                         # noqa: E402
 from rclpy.action import ActionServer, CancelResponse, GoalResponse  # noqa: E402
-from rclpy.callback_groups import ReentrantCallbackGroup             # noqa: E402
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup  # noqa: E402
 from rclpy.executors import MultiThreadedExecutor                    # noqa: E402
 from rclpy.node import Node                                          # noqa: E402
 
@@ -180,7 +180,12 @@ class RobotBridgeNode(Node):
                                 a_brake=float(p("ssm_a_brake")), enable=bool(p("ssm_enable")))
         self._guard_lock = threading.Lock()
         self.pub_servo = self.create_publisher(String, "robot/servo_state", 10)
-        self.create_subscription(JointState, "robot/servo_cmd", self._servo_cmd, 10, callback_group=self.cb)
+        # điểm đặt phải xử lý ĐÚNG THỨ TỰ: nhóm loại trừ (một luồng) + bỏ điểm cũ theo số thứ tự. Trước đây nhóm
+        # Reentrant + 4 luồng: khi máy chậm, tin đến dồn cục và bị xử lý đảo thứ tự -> điểm nhảy lùi/tiến 2 bước,
+        # MCU từ chối "nhảy quá xa", robot giật.
+        self.create_subscription(JointState, "robot/servo_cmd", self._servo_cmd, 50,
+                                 callback_group=MutuallyExclusiveCallbackGroup())
+        self._last_seq = None
         self.create_subscription(String, str(p("obstacles_topic")), self._obstacles, 10, callback_group=self.cb)
         self._servo_err_t = 0.0
         self._warned_no_tlm = False
@@ -254,9 +259,18 @@ class RobotBridgeNode(Node):
             q = np.array([msg.position[i] for i in idx], float)
         except (ValueError, IndexError):
             return
+        try:
+            seq = int(msg.header.frame_id)
+        except ValueError:
+            seq = None
         t = self._now()
         with self._guard_lock:
-            if not self.br.online_active():
+            new_session = not self.br.online_active()
+            if seq is not None and self._last_seq is not None and not new_session \
+                    and 0 < self._last_seq - seq < 1_000_000:
+                return                                             # điểm cũ đến muộn: bỏ
+            self._last_seq = seq
+            if new_session:
                 self.guard.reset(q)                                # phiên mới: tầng giám sát bắt đầu từ điểm đầu
             try:
                 q_out, info = self.guard.filter(q, t)

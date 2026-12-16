@@ -357,3 +357,13 @@ def test_static_constraints_win_over_dynamic_ones():
     assert info["slack_static"] < 1e-6
     assert info["slack"] > 0.05
     assert a_s @ qd >= -p.cbf.alpha_eff * 0.002 - 1e-6
+
+
+def test_guard_never_sends_step_above_mcu_limit():
+    """Lệnh nhảy xa (vd. điểm đến đảo thứ tự) bị co về ≤ 1.4 × vmax × dt: MCU không bao giờ từ chối 'nhảy quá xa'."""
+    from robot7dof_bridge.servo_guard import ServoGuard
+    from robot7dof_bridge.trajectory import DEFAULT_VMAX
+    g = ServoGuard(sf.SSMConfig(), dt=0.01)
+    g.reset(Q_A)
+    q_out, _ = g.filter(Q_A + np.radians(2.0), 0.0)
+    assert np.all(np.abs(q_out - Q_A) <= np.radians(DEFAULT_VMAX) * 0.01 * 1.4 + 1e-12)

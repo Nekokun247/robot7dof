@@ -33,7 +33,9 @@ class ServoGuard:
         self.dt, self.a_brake, self.range_m, self.enable = dt, a_brake, range_m, enable
         self.q = None
         self.qd = np.zeros(kin.N)
-        self.n_scaled = self.n_braked = 0
+        self.n_scaled = self.n_braked = self.n_clamped = 0
+        from robot7dof_bridge.trajectory import DEFAULT_VMAX
+        self.max_step = np.radians(DEFAULT_VMAX) * dt * 1.4
         self.d_min = math.inf
         self.last = {}
 
@@ -44,6 +46,8 @@ class ServoGuard:
     def _items(self, q, t):
         """[(d, v_h, C, human, n_all (m×3), d_all (m))] cho từng vật cản động trong tầm."""
         obs, _ = self.store.snapshot()
+        if not self.enable:                                   # tắt SSM: chỉ còn giới hạn bước nhảy
+            obs = []
         F = kin.fk_frames(q)
         C, r, ks = robot_spheres(F)
         Rb, tb = self.T[:3, :3], self.T[:3, 3]
@@ -76,12 +80,12 @@ class ServoGuard:
     def filter(self, q_cmd, t):
         """Trả về (q gửi xuống MCU, info)."""
         q_cmd = np.asarray(q_cmd, float)
-        if self.q is None or not self.enable:
+        if self.q is None:
             self.reset(q_cmd)
             self.last = {"mode": FULL, "scale": 1.0, "v_allow": None, "d_min": None, "override": False}
             return q_cmd, self.last
         items, C0 = self._items(self.q, t)
-        stale = self.store.stale(t) and any(o.moving for o in self.store.snapshot()[0])
+        stale = self.enable and self.store.stale(t) and any(o.moving for o in self.store.snapshot()[0])
         mode, scale, v_allow = self.mon.step([(d, vh, c) for d, vh, c, _, _, _ in items], t)
         if stale:
             v_allow = min(v_allow, self.cfg.v_reduced)
@@ -117,6 +121,11 @@ class ServoGuard:
             override = True
             self.n_braked += 1
         q_out = np.clip(q_out, kin.Q_MIN, kin.Q_MAX)
+        # không bao giờ gửi bước nhảy quá giới hạn kiểm tra của MCU (1.5 × vmax × dt): co lại, robot chậm đi một nhịp
+        step = np.clip(q_out - self.q, -self.max_step, self.max_step)
+        if np.any(step != q_out - self.q):
+            self.n_clamped += 1
+            q_out = self.q + step
         self.qd = (q_out - self.q) / self.dt
         self.q = q_out.copy()
         self.last = {"mode": mode, "scale": scale, "v_allow": v_allow, "v_dir": v_dir, "stale": bool(stale),

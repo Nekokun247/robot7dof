@@ -24,14 +24,16 @@ from moveit_msgs.msg import MoveItErrorCodes
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 
+from rclpy import ok as rclpy_ok
+
 from robot7dof_bridge import kin
 from robot7dof_bridge.dyn_obstacles import ObstacleStore, dyn_proximities, parse_obstacles_json
 from robot7dof_bridge.online_cbf import OnlineParams, OnlineTracker
 
 CLEAR_WAIT_S = 6.0         # kẹt vì vật cản động: giữ an toàn tại chỗ tối đa ngần này giây chờ nó rời đi
-# số điểm muốn có sẵn trong bộ đệm MCU (5 × 10 ms): chịu được Python / WSL khựng ~50 ms. Robot hay hụt điểm (TRAJ_STATUS
+# số điểm muốn có sẵn trong bộ đệm MCU (8 × 10 ms): chịu được Python / WSL khựng ~50 ms. Robot hay hụt điểm (TRAJ_STATUS
 # underruns tăng) thì tăng lên (ROBOT7DOF_ONLINE_LEAD=8), đổi lại trễ phản ứng tăng thêm 10 ms mỗi điểm.
-LEAD_TARGET = int(os.environ.get("ROBOT7DOF_ONLINE_LEAD", "5"))
+LEAD_TARGET = int(os.environ.get("ROBOT7DOF_ONLINE_LEAD", "8"))
 
 
 class OnlineExec:
@@ -49,6 +51,8 @@ class OnlineExec:
         self._state = None
         self.runs = []                    # thống kê mỗi lần chạy (cho thực nghiệm)
         self._refresh_stop = threading.Event()
+        import atexit
+        atexit.register(self._refresh_stop.set)              # luồng nền dừng trước khi rclpy giải phóng node
         threading.Thread(target=self._refresher, daemon=True).start()
 
     # ---------------- ROS
@@ -78,6 +82,8 @@ class OnlineExec:
     def _refresher(self):
         """Đọc lại Planning Scene (vật cản bán tĩnh mới) ngoài vòng điều khiển, tối đa 10 lần / s."""
         while not self._refresh_stop.is_set():
+            if not rclpy_ok():
+                return
             try:
                 if self.node.geom_mode == "inproc" and self.node._mirror is not None:
                     self.node._mirror.refresh()
