@@ -186,6 +186,7 @@ class ObstacleDetectorNode(Node):
         self._urdf_xml = None
         self._robot_source = ""
         self._robot_tf_ok = 0
+        self._robot_complete = False   # TF đủ MỌI khâu có hình: mới dùng mặt nạ để xác nhận/giữ vật bị che
         self._robot_polys = []
 
         self.tracker = Tracker(
@@ -480,12 +481,14 @@ class ObstacleDetectorNode(Node):
         if not self.exclude_robot or self.robot_masker is None:
             self._robot_tf_ok = 0
             self._robot_polys = []
+            self._set_complete(False)
             return None
         tfs, tf_stamp = self._lookup_robot_transforms(header)
         self._robot_tf_ok = len(tfs)
         if not tfs:
             self.robot_masker.reset()
             self._robot_polys = []
+            self._set_complete(False)
             self.get_logger().info(
                 "chưa có TF các khâu robot (chạy robot.launch.py để kích hoạt tự động lọc thân robot)",
                 throttle_duration_sec=10.0,
@@ -494,7 +497,19 @@ class ObstacleDetectorNode(Node):
         stamp_use = tf_stamp if tf_stamp is not None else fallback_stamp
         mask, polys = self.robot_masker.mask(depth16.shape, tfs, depth16=depth16, stamp=stamp_use)
         self._robot_polys = polys
+        self._set_complete(len(tfs) >= len(self.robot_masker.link_names))
         return mask
+
+    def _set_complete(self, complete):
+        """Mặt nạ chỉ đủ tin để xác nhận/giữ vật bị che khi có TF của mọi khâu. Lúc chuyển thiếu -> đủ (thường là
+        khi MoveIt/robot_state_publisher có joint_states), hủy các xác nhận cũ đã làm với mặt nạ thiếu."""
+        if complete and not self._robot_complete:
+            self.tracker.reset_free()
+            self.get_logger().info("mặt nạ robot đủ khâu: bắt đầu giữ vật cản bị robot che (hủy xác nhận cũ)")
+        elif not complete and self._robot_complete:
+            self.get_logger().warn("mặt nạ robot thiếu khâu: tạm ngừng giữ vật cản bị robot che",
+                                   throttle_duration_sec=5.0)
+        self._robot_complete = complete
 
     def on_depth(self, msg):
         now = time.monotonic()
@@ -537,7 +552,8 @@ class ObstacleDetectorNode(Node):
             ex = ex_rob if ex_rob is not None else ex_tgt
 
         obs = self.det.detect(d16, ex, project=False)
-        tracked = self.tracker.update(obs, stamp=t_track, occlusion=ex_rob)
+        # mặt nạ thiếu khâu vẫn dùng để loại điểm, nhưng KHÔNG dùng để xác nhận/giữ vật bị che
+        tracked = self.tracker.update(obs, stamp=t_track, occlusion=ex_rob if self._robot_complete else None)
         self.times.append((time.perf_counter() - t0) * 1000.0)
         self.publish(msg.header, tracked)
         if self.pub_mask.get_subscription_count() and self.det.last_mask is not None:

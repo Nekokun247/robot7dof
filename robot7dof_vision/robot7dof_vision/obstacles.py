@@ -733,6 +733,13 @@ class Tracker:
         return (abs(float(d @ o.R_cam[:, 0])) <= float(o.size_mm[0]) / 2000.0 + margin_m
                 and abs(float(d @ o.R_cam[:, 1])) <= float(o.size_mm[1]) / 2000.0 + margin_m)
 
+    def reset_free(self):
+        """Hủy mọi xác nhận tự do (gọi khi mặt nạ robot vừa đủ khâu/đổi hẳn: các xác nhận trước đó làm với mặt nạ
+        sai, vd. chỉ có TF khâu cố định khi MoveIt chưa chạy, nên bóng ma của thân robot có thể đã được xác nhận)."""
+        for tr in self.tracks:
+            tr["free"] = 0
+            tr["obs"].occluded = False
+
     def _freeze_occluded(self, tr, t_now):
         """Giữ nguyên track bị che: không tăng miss, không đổi hình, đứng yên."""
         tr["miss"] = 0
