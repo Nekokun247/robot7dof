@@ -17,6 +17,7 @@ xử lý trung bình của từng bước.
 import threading
 import time
 
+import cv2
 import numpy as np
 import rclpy
 from rcl_interfaces.msg import SetParametersResult
@@ -34,6 +35,11 @@ from .ros_utils import array_to_msg, camera_info_KD, depth16_view, fixed_camera_
 class DepthFilterNode(Node):
     def __init__(self):
         super().__init__("depth_filter")
+        # Số luồng OpenCV của node này (song song đã do `threads` dải đảm nhận, mỗi dải chỉ cần 1 luồng OpenCV). Mặc định OpenCV dùng mọi nhân ở MỖI node, các node cùng giành
+        # 12 nhân làm từng bước chậm đi 3–4 lần khi chạy chung (log 16/12). 0 = để OpenCV tự chọn.
+        self.declare_parameter("cv_threads", 1)
+        if int(self.get_parameter("cv_threads").value) > 0:
+            cv2.setNumThreads(int(self.get_parameter("cv_threads").value))
         self.declare_parameter("input", "/camera/depth/image_raw")
         self.declare_parameter("input_info", "/camera/depth/camera_info")
         self.declare_parameter("output", "/camera/depth_filtered/image_raw")

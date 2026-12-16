@@ -7,6 +7,7 @@ ros2 param set /color_enhance denoise_mode ycrcb
 ros2 param set /color_enhance denoise_luma_sigma 15.0
 """
 
+import cv2
 import numpy as np
 import rclpy
 from rclpy.node import Node
@@ -31,6 +32,11 @@ from .ros_utils import array_to_msg, color_view
 class ColorEnhance(Node):
     def __init__(self):
         super().__init__("color_enhance")
+        # Số luồng OpenCV của node này (chuẩn hóa màu + khử nhiễu ~5–7 ms/khung). Mặc định OpenCV dùng mọi nhân ở MỖI node, các node cùng giành
+        # 12 nhân làm từng bước chậm đi 3–4 lần khi chạy chung (log 16/12). 0 = để OpenCV tự chọn.
+        self.declare_parameter("cv_threads", 2)
+        if int(self.get_parameter("cv_threads").value) > 0:
+            cv2.setNumThreads(int(self.get_parameter("cv_threads").value))
         self.declare_parameter("input", "/camera/color/image_raw")
         self.declare_parameter("output", "/camera/color_enhanced/image_raw")
         self.declare_parameter("mode", "reference")

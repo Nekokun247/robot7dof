@@ -290,6 +290,11 @@ def draw_probe(img, lines, x, y):
 class CameraView(Node):
     def __init__(self):
         super().__init__("camera_view")
+        # Số luồng OpenCV của node này (chỉ vẽ, không cần nhiều luồng). Mặc định OpenCV dùng mọi nhân ở MỖI node, các node cùng giành
+        # 12 nhân làm từng bước chậm đi 3–4 lần khi chạy chung (log 16/12). 0 = để OpenCV tự chọn.
+        self.declare_parameter("cv_threads", 1)
+        if int(self.get_parameter("cv_threads").value) > 0:
+            cv2.setNumThreads(int(self.get_parameter("cv_threads").value))
         self.declare_parameter("color_topic", "/camera/color/image_raw")
         self.declare_parameter("enhanced_topic", "/camera/color_enhanced/image_raw")
         self.declare_parameter("depth_topic", "/camera/depth/image_raw")
