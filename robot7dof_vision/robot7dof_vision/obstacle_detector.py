@@ -51,6 +51,9 @@ _TRACKER_MAP = {
     "h_median_win": ("h_median_win", lambda v: max(1, int(v))),
     "h_deadband_mm": ("h_deadband_mm", lambda v: max(0.0, float(v))),
     "h_alpha": ("h_alpha", lambda v: float(min(max(float(v), 0.05), 1.0))),
+    "occ_frac": ("occ_frac", float),
+    "occ_hold_s": ("occ_hold_s", float),
+    "occ_grow_mm": ("occ_grow_mm", float),
 }
 
 
@@ -120,6 +123,10 @@ class ObstacleDetectorNode(Node):
         self.declare_parameter("h_deadband_mm", 2.5)
         self.declare_parameter("h_alpha", 0.30)
         self.declare_parameter("predict_s", 0.15)
+        # Vật cản bị thân robot che: giữ lại (không coi là đã biến mất)
+        self.declare_parameter("occ_frac", 0.25)
+        self.declare_parameter("occ_hold_s", 60.0)
+        self.declare_parameter("occ_grow_mm", 15.0)
         # Loại trừ vật gắp từ YOLO
         self.declare_parameter("exclude_targets", True)
         self.declare_parameter("targets_max_age_s", 0.5)
@@ -188,12 +195,16 @@ class ObstacleDetectorNode(Node):
             h_median_win=int(p("h_median_win")),
             h_deadband_mm=float(p("h_deadband_mm")),
             h_alpha=float(p("h_alpha")),
+            occ_frac=float(p("occ_frac")),
+            occ_hold_s=float(p("occ_hold_s")),
+            occ_grow_mm=float(p("occ_grow_mm")),
         )
         self.t_last = 0.0
         self._use_msg_stamp = None
         self.times = []
         self.n_pub = 0
         self.n_mov = 0
+        self.n_occ = 0
         self.failed = False
         self._pub_mk_ids = set()
         self._pub_vel_ids = set()
@@ -509,12 +520,12 @@ class ObstacleDetectorNode(Node):
             self.pub_robot_mask.publish(array_to_msg(rm_u8, "mono8", msg.header))
 
         if ex_tgt is not None and ex_rob is not None:
-            ex = np.logical_or(ex_rob, ex_tgt, out=ex_rob)
+            ex = np.logical_or(ex_rob, ex_tgt)          # KHÔNG ghi đè ex_rob: tracker cần riêng mặt nạ robot
         else:
             ex = ex_rob if ex_rob is not None else ex_tgt
 
         obs = self.det.detect(d16, ex, project=False)
-        tracked = self.tracker.update(obs, stamp=t_track)
+        tracked = self.tracker.update(obs, stamp=t_track, occlusion=ex_rob)
         self.times.append((time.perf_counter() - t0) * 1000.0)
         self.publish(msg.header, tracked)
         if self.pub_mask.get_subscription_count() and self.det.last_mask is not None:
@@ -578,10 +589,12 @@ class ObstacleDetectorNode(Node):
     def publish(self, header, tracked):
         T_wo = self.lookup_world_T(header.frame_id)
         items = []
-        n_mov = 0
+        n_mov = n_occ = 0
         for i, o in tracked:
             if o.is_moving:
                 n_mov += 1
+            if o.occluded:
+                n_occ += 1
             d = dict(id=i, **o.to_dict())
             if T_wo is not None:
                 d.update(obstacle_in_world(o, T_wo, self.predict_s))
@@ -604,6 +617,7 @@ class ObstacleDetectorNode(Node):
 
         self.n_pub = len(tracked)
         self.n_mov = n_mov
+        self.n_occ = n_occ
 
     def report(self):
         if self.times:
@@ -617,6 +631,8 @@ class ObstacleDetectorNode(Node):
             else:
                 rob_state = "lọc robot: chờ TF"
             mov = f", {self.n_mov} đang chuyển động" if self.n_mov else ""
+            if self.n_occ:
+                mov += f", {self.n_occ} bị robot che (đang giữ)"
             self.get_logger().info(
                 f"{len(self.times)} lần / 10 s, {np.mean(self.times):.1f} ms TB; "
                 f"đang có {self.n_pub} vật cản{mov} ({tf_state}; {rob_state})"

@@ -8,6 +8,10 @@ Bảo đảm an toàn & tối ưu:
   - Vùng chết vận tốc đứng |vz| < 0.03 m/s + không cộng trùng pad_z_up; chặn trần bất định unc_mm.
   - Bù trễ theo đồng hồ ROS (tương thích cả sim_time và thực tế), không mất tín hiệu đánh thức worker.
   - Tự động hoãn _recheck_once() khi đang có vật cản động và cập nhật lại ngay khi đổi tham số lúc chạy.
+  - /vision_scene_sync/status (std_msgs/String JSON, ~5 Hz, latched): {"ok", "age_s", "scene_ok", "n_obj",
+    "n_moving", "n_occluded"}. ok = luồng vật cản còn tươi (age_s <= fresh_s) VÀ lần cập nhật Planning Scene
+    gần nhất thành công. Nơi ra lệnh chuyển động nên chặn khi ok = false: khi mất luồng, scene giữ nguyên vật
+    cản cũ (an toàn cho vật đã biết) nhưng không còn thấy vật cản MỚI.
 """
 import json
 import math
@@ -20,6 +24,7 @@ from moveit_msgs.msg import CollisionObject, PlanningScene, PlanningSceneCompone
 from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import String
 
@@ -49,6 +54,7 @@ _PARAM_SPECS = (
     ("check_s", "check_s", 2.0, float),
     ("srv_timeout_s", "srv_timeout", 2.0, float),
     ("clear_on_exit", "clear_on_exit", True, bool),
+    ("fresh_s", "fresh_s", 0.5, float),
 )
 
 
@@ -210,7 +216,13 @@ class VisionSceneSync(Node):
         self._last_lat = 0.0
         self.t_msg = 0.0
         self.has_moving = False
+        self.n_occluded = 0
         self.dirty = False
+        self.scene_ok = False          # lần áp dụng Planning Scene gần nhất thành công (hoặc không có gì đổi)
+        self._t_status = 0.0
+        self.pub_status = self.create_publisher(
+            String, "~/status",
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE))
 
         self.wake = threading.Event()
         self.stop_ev = threading.Event()
@@ -326,6 +338,7 @@ class VisionSceneSync(Node):
         raw_obs = data.get("obstacles", [])
         now = time.monotonic()
         any_mov = False
+        n_occ = sum(1 for o in raw_obs if o.get("occluded"))
         parsed = []
         for o in raw_obs:
             if skip_edge and o.get("touches_edge"):
@@ -343,6 +356,7 @@ class VisionSceneSync(Node):
             self._last_lat = lat_s
             self.t_msg = now
             self.has_moving = any_mov
+            self.n_occluded = n_occ
             self.dirty = True
             for oid, sz, pos, yaw, mov in parsed:
                 self.seen[oid] = (sz, pos, yaw, mov, now)
@@ -376,12 +390,34 @@ class VisionSceneSync(Node):
                 self._recheck_once()
                 t_last_check = time.monotonic()
 
+            if time.monotonic() - self._t_status >= 0.2:
+                self._publish_status()
+
             if sync_due or check_due:
                 continue
 
             rem_sync = (min_dt if dirty else idle_dt) - (now - t_last_sync)
             rem_check = eff_check_s - (now - t_last_check)
-            self.wake.wait(timeout=max(0.005, min(rem_sync, rem_check)))
+            rem_status = 0.2 - (time.monotonic() - self._t_status)
+            self.wake.wait(timeout=max(0.005, min(rem_sync, rem_check, rem_status)))
+
+    def status(self, now=None):
+        """Trạng thái cho nơi ra lệnh chuyển động (xem docstring module)."""
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            t_msg, fresh_s = self.t_msg, self.fresh_s
+            n_obj = len(self.seen)
+            n_mov = sum(1 for v in self.seen.values() if v[3])
+            n_occ = self.n_occluded
+        age = (now - t_msg) if t_msg > 0.0 else float("inf")
+        ok = bool(t_msg > 0.0 and age <= fresh_s and self.scene_ok)
+        return {"ok": ok, "age_s": round(age, 3) if math.isfinite(age) else -1.0, "scene_ok": bool(self.scene_ok),
+                "n_obj": n_obj, "n_moving": n_mov, "n_occluded": n_occ}
+
+    def _publish_status(self):
+        self._t_status = time.monotonic()
+        st = self.status(self._t_status)
+        self.pub_status.publish(String(data=json.dumps(st, ensure_ascii=False)))
 
     def _sync_once(self, now):
         with self.lock:
@@ -426,16 +462,20 @@ class VisionSceneSync(Node):
             del next_sent[oid]
 
         if not ops:
+            self.scene_ok = self.apply_cli.service_is_ready() or self.scene_ok
             return
         try:
             ok = self._apply_ops(ops)
             if ok is None:
+                self.scene_ok = False
                 self.get_logger().info("đang chờ move_group (apply_planning_scene)...", throttle_duration_sec=5.0)
                 return
             self.sent = next_sent
+            self.scene_ok = True
             for s in log:
                 self.get_logger().info(s)
         except Exception as e:  # noqa: BLE001
+            self.scene_ok = False
             self.get_logger().warn(f"chưa cập nhật được Planning Scene: {e}", throttle_duration_sec=5.0)
             self.sent.clear()
 

@@ -328,6 +328,7 @@ class Obstacle:
     omega_rad_s: float = 0.0      # vận tốc góc xoay quanh pháp tuyến (rad/s)
     is_moving: bool = False
     age_s: float = 0.0
+    occluded: bool = False        # đang bị thân robot che: giữ nguyên khối bao cuối cùng nhìn thấy rõ
 
     def to_dict(self):
         v = np.asarray(self.vel_cam, float)
@@ -351,6 +352,7 @@ class Obstacle:
             "omega_deg_s": round(float(np.degrees(self.omega_rad_s)), 1),
             "is_moving": bool(self.is_moving),
             "age_s": round(float(self.age_s), 2),
+            "occluded": bool(self.occluded),
         }
 
 
@@ -644,8 +646,15 @@ class Tracker:
                  v_deadband=0.03, k_vel_sig=1.5, move_disp_m=0.012,
                  confirm_moving=None, miss_vel_decay=0.85, r_edge_mult=1.5,
                  K=None, D=None, basis=None,
-                 h_median_win=3, h_deadband_mm=2.5, h_alpha=0.30):
+                 h_median_win=3, h_deadband_mm=2.5, h_alpha=0.30,
+                 occ_frac=0.25, occ_hold_s=60.0, occ_grow_mm=15.0):
         self.match = float(match_m)
+        # Che khuất bởi thân robot: robot che vật cản KHÔNG có nghĩa vật cản biến mất. Track tĩnh có >= occ_frac
+        # khối bao (chiếu lên ảnh) nằm trong mặt nạ robot thì được giữ nguyên tối đa occ_hold_s (không tính miss,
+        # không co lại theo phần thấy dở dang), trừ khi phát hiện mới to hơn rõ rệt (occ_grow_mm).
+        self.occ_frac = float(occ_frac)
+        self.occ_hold_s = float(occ_hold_s)
+        self.occ_grow_mm = float(occ_grow_mm)
         self.confirm = int(confirm)
         self.confirm_moving = int(confirm_moving) if confirm_moving is not None else int(confirm)
         self.hold = int(hold)
@@ -676,6 +685,44 @@ class Tracker:
         self.D = np.asarray(D, float)
         if basis is not None:
             self.basis = tuple(np.asarray(v, float) for v in basis)
+
+    def occluded_fraction(self, o, occ_mask):
+        """Tỷ lệ diện tích khối bao (bao lồi của mặt đáy + mặt trên chiếu lên ảnh) nằm trong occ_mask."""
+        if occ_mask is None:
+            return 0.0
+        poly, foot = o.poly_px, o.foot_px
+        if (poly is None or foot is None) and self.K is not None and self.D is not None:
+            poly, foot = _project_box_px(o.center_cam, o.R_cam, o.size_mm, self.K, self.D)
+        pts = [q for q in (poly or []) + (foot or [])]
+        if len(pts) < 3:
+            return 0.0
+        h, w = occ_mask.shape
+        hull = cv2.convexHull(np.asarray(pts, np.float32)).reshape(-1, 2)
+        x0, y0 = np.floor(hull.min(0)).astype(int)
+        x1, y1 = np.ceil(hull.max(0)).astype(int) + 1
+        x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, w), min(y1, h)
+        if x1 <= x0 or y1 <= y0:
+            return 0.0
+        patch = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        cv2.fillConvexPoly(patch, np.rint(hull - [x0, y0]).astype(np.int32), 1)
+        area = int(cv2.countNonZero(patch))
+        if area == 0:
+            return 0.0
+        inside = int(np.count_nonzero(occ_mask[y0:y1, x0:x1] & (patch > 0)))
+        return inside / area
+
+    def _freeze_occluded(self, tr, t_now):
+        """Giữ nguyên track bị che: không tăng miss, không đổi hình, đứng yên."""
+        tr["miss"] = 0
+        tr["t"] = t_now
+        tr["v"] = np.zeros(3)
+        tr["sv"] = np.zeros(3)
+        tr["moving"] = False
+        tr["move_streak"] = 0
+        tr["obs"].occluded = True
+        tr["obs"].is_moving = False
+        tr["obs"].vel_cam = np.zeros(3)
+        tr["obs"].size_vel_mps = np.zeros(3)
 
     @staticmethod
     def _obs_base(o):
@@ -717,7 +764,8 @@ class Tracker:
                 out.append((t["id"], o))
         return out
 
-    def update(self, obs, stamp=None):
+    def update(self, obs, stamp=None, occlusion=None):
+        """occlusion: mặt nạ bool (cỡ ảnh) các điểm bị thân robot che, hoặc None."""
         if stamp is None:
             self._clock += self.default_dt
             t_now = self._clock
@@ -732,6 +780,17 @@ class Tracker:
 
         if not self.tracks and not obs:
             return []
+
+        # 0. Track tĩnh nào đang bị thân robot che (đủ nhiều và chưa quá occ_hold_s kể từ lần thấy rõ cuối)
+        occ = set()
+        if occlusion is not None and self.occ_frac > 0.0:
+            for ti, tr in enumerate(self.tracks):
+                if tr["moving"] or tr["seen"] < self.confirm:
+                    continue
+                if (t_now - tr.get("t_vis", tr["t"])) > self.occ_hold_s:
+                    continue
+                if self.occluded_fraction(tr["obs"], occlusion) >= self.occ_frac:
+                    occ.add(ti)
 
         # 1. Dự đoán vị trí tâm đáy của tất cả track tới thời điểm t_now
         preds = []
@@ -770,6 +829,17 @@ class Tracker:
         # 3. Cập nhật track khớp và track tạm mất
         for ti, tr in enumerate(self.tracks):
             dt, p_pred, p00_p, p01_p, p11_p = preds[ti]
+            if ti in occ:
+                # bị che: chỉ cập nhật khi phát hiện (dở dang) lại TO HƠN rõ rệt khối đang giữ; ngược lại giữ nguyên
+                grow = False
+                if ti in matched_tr:
+                    sz_r = np.asarray(obs[matched_tr[ti]].size_mm, float)
+                    sz_p = np.asarray(tr["obs"].size_mm, float)
+                    grow = bool(np.any(sz_r - sz_p > self.occ_grow_mm)) and bool(
+                        np.any(sz_r[[1, 0, 2]] - sz_p > self.occ_grow_mm))
+                if not grow:
+                    self._freeze_occluded(tr, t_now)
+                    continue
             if ti not in matched_tr:
                 tr["miss"] += 1
                 tr["t"] = t_now
@@ -969,7 +1039,7 @@ class Tracker:
                 "obs": o_new, "p": p_new, "p_raw": base_o.copy(), "v": v_new, "sv": sv_new,
                 "l_med": l_med, "w_med": w_med, "h_med": h_med,
                 "p00": p00_new, "p01": p01_new, "p11": p11_new,
-                "t": t_now, "t_obs": t_now, "seen": seen, "miss": 0,
+                "t": t_now, "t_obs": t_now, "seen": seen, "miss": 0, "t_vis": t_now,
                 "moving": moving, "move_streak": move_streak, "stop_streak": stop_streak,
             })
 
@@ -993,7 +1063,7 @@ class Tracker:
                     "h_hist": deque([h0], maxlen=self.h_median_win),
                     "l_med": l0, "w_med": w0, "h_med": h0,
                     "p00": self.r_pos ** 2, "p01": 0.0, "p11": 0.16,
-                    "t": t_now, "t_obs": t_now, "t0": t_now, "seen": 1, "miss": 0,
+                    "t": t_now, "t_obs": t_now, "t0": t_now, "t_vis": t_now, "seen": 1, "miss": 0,
                     "moving": False, "move_streak": 0, "stop_streak": 0, "omega": 0.0,
                 })
                 self.next_id += 1
