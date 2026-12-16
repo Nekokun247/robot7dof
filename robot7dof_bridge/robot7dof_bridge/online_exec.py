@@ -51,10 +51,35 @@ class OnlineExec:
         self._st_lock = threading.Lock()
         self._state = None
         self.runs = []                    # thống kê mỗi lần chạy (cho thực nghiệm)
+        self._apply_bridge_params()
+        self.qlog = os.environ.get("ROBOT7DOF_ONLINE_QLOG")      # CSV điểm đặt: giờ PHÁT trên MCU (số điểm × dt), q1..q7
+        self._qt = 0.0
         self._refresh_stop = threading.Event()
         import atexit
         atexit.register(self._refresh_stop.set)              # luồng nền dừng trước khi rclpy giải phóng node
         threading.Thread(target=self._refresher, daemon=True).start()
+
+    def _apply_bridge_params(self):
+        """Lấy online_dt_ms, online_f1_vel_pct của bridge: chu kỳ bộ điều khiển phải bằng chu kỳ phát của MCU, và vận
+        tốc khớp không vượt trần F1 / 1.3 (như chế độ cũ đặt F1 = 1.3 × đỉnh vận tốc)."""
+        try:
+            from rcl_interfaces.srv import GetParameters
+            cli = self.node.create_client(GetParameters, "/robot_bridge/get_parameters")
+            if not cli.wait_for_service(timeout_sec=2.0):
+                raise RuntimeError("không thấy /robot_bridge")
+            rq = GetParameters.Request()
+            rq.names = ["online_dt_ms", "online_f1_vel_pct"]
+            r = self.node.wait(cli.call_async(rq), timeout=3.0)
+            dt_ms = r.values[0].integer_value or 10
+            f1 = r.values[1].double_value or 100.0
+            self.node.destroy_client(cli)
+        except Exception as e:                                   # noqa: BLE001
+            self.log(f"  (không đọc được tham số bridge: {e}; dùng 10 ms, F1 100 %)")
+            dt_ms, f1 = 10, 100.0
+        self.p.dt = dt_ms / 1000.0
+        self.p.cbf.qd_scale = min(self.p.cbf.qd_scale, f1 / 100.0 / 1.3)
+        self.log(f"  (trực tuyến: chu kỳ {dt_ms} ms, F1 {f1:.0f} % vmax -> vận tốc khớp ≤ "
+                 f"{100 * self.p.cbf.qd_scale:.0f} % vmax)")
 
     # ---------------- ROS
     def now(self):
@@ -151,6 +176,7 @@ class OnlineExec:
         t_clear = t_free = None
         rep_seq, rep_t, lead_min = None, time.perf_counter(), 99
         t_loop0 = time.perf_counter()
+        qf = open(self.qlog, "a", encoding="utf-8") if self.qlog else None
         t_state = time.perf_counter()
         with self._st_lock:
             self._state = None
@@ -212,6 +238,8 @@ class OnlineExec:
                 seq += 1
                 sent[seq] = q_cmd.copy()
                 self._publish(q_cmd, seq)
+                if qf is not None:
+                    qf.write(f"{self._qt + (seq - seq0) * dt:.4f}," + ",".join(f"{v:.6f}" for v in q_cmd) + "\n")
                 if tr.state == "done" and t_clear is None:
                     stop = True
                     break
@@ -240,6 +268,9 @@ class OnlineExec:
                 time.sleep(rem)
             elif rem < -0.2:
                 t_loop = time.perf_counter()
+        if qf is not None:
+            qf.close()
+            self._qt += (seq - seq0) * dt + 1.0               # giờ phát trên MCU, các đoạn nối tiếp nhau
         # chờ MCU phát hết các điểm đã gửi và robot đứng yên
         q_last = tr.q.copy()
         if code == MoveItErrorCodes.SUCCESS:

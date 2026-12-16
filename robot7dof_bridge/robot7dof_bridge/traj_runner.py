@@ -306,7 +306,7 @@ class OnlineRunner(threading.Thread):
 
     def __init__(self, link, vmax_dps, amax_dps2, dt_ms: int = SERVO_DT_MS, prefill: int = SERVO_PREFILL,
                  idle_s: float = SERVO_IDLE_S, mode: Optional[int] = MODE_DEFAULT,
-                 on_done: Optional[Callable[[bool, str], None]] = None):
+                 on_done: Optional[Callable[[bool, str], None]] = None, acc_factor: Optional[float] = None):
         super().__init__(daemon=True)
         self.link = link
         self.dt_ms = max(10, min(100, int(dt_ms)))
@@ -314,6 +314,7 @@ class OnlineRunner(threading.Thread):
         self.prefill, self.idle_s, self.mode = int(prefill), float(idle_s), mode
         self.vmax, self.amax = np.asarray(vmax_dps, float), np.asarray(amax_dps2, float)
         self.on_done = on_done
+        self.acc_factor = DRIVER_ACC_FACTOR if acc_factor is None else float(acc_factor)
         self._q = []                         # điểm chờ gửi: (q°, gripper_us)
         self._cv = threading.Condition()
         self._stop_evt = threading.Event()
@@ -368,7 +369,7 @@ class OnlineRunner(threading.Thread):
         L = self.link
         try:
             if self.mode == 3:                                  # F1: tốc độ / gia tốc tối đa của driver cho mọi điểm
-                st = L.stream_setup(list(self.vmax[:6]), list(self.amax[:6] * DRIVER_ACC_FACTOR))[0]
+                st = L.stream_setup(list(self.vmax[:6]), list(self.amax[:6] * self.acc_factor))[0]
                 if st != "OK":
                     return self._finish(False, f"STREAM_SETUP bị từ chối: {st}")
             st, info = L.traj_begin(self.dt_ms, self.prefill, 0, self.mode, 0, FB_PCT_DEFAULT)

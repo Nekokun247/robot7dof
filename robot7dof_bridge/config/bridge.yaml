@@ -48,6 +48,14 @@ robot_bridge:
     online_dt_ms: 10
     online_prefill: 2
     online_idle_s: 0.25
+    # Tốc độ trần F1 của driver ZDT (chế độ 3, % vmax từng khớp) cho mọi lệnh FC trong phiên trực tuyến. Chế độ cũ đặt
+    # 1.3 × đỉnh vận tốc của quỹ đạo; trực tuyến không biết trước đỉnh. Trần cao hơn nhiều so với tốc độ thật -> driver
+    # tới đích từng điểm sớm rồi hãm, robot tăng/hãm tốc mỗi nhịp (giật). Bộ điều khiển tự giới hạn vận tốc khớp
+    # ≤ online_f1_vel_pct / 1.3 để robot không tụt sau lệnh. Thử 40–60 nếu giật; online_dt_ms: 20 nếu vẫn giật.
+    online_f1_vel_pct: 100.0
+    # Gia tốc F1 (× gia tốc bảng khớp) trong phiên trực tuyến. Thấp hơn -> driver không kịp hãm hẳn giữa hai lệnh FC
+    # 10 ms, chuyển động liền hơn; quá thấp -> robot tụt sau lệnh. Thử 1.5 nếu vẫn tăng/hãm từng nhịp.
+    online_f1_acc_factor: 3.0
     # SSM theo ISO 10218-2:2025 (đã gộp ISO/TS 15066): S_p = v_h(T_r + T_s) + v_r T_r + S_s + C + Z_d + Z_r.
     # Camera / PC / firmware KHÔNG phải thiết bị an toàn được chứng nhận: đây là kiểm chứng thuật toán, không thay
     # nút dừng khẩn cứng và đánh giá rủi ro theo ISO 12100 khi có người làm việc cạnh robot.
