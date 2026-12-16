@@ -54,8 +54,10 @@ _TRACKER_MAP = {
     "occ_frac": ("occ_frac", float),
     "occ_hold_s": ("occ_hold_s", float),
     "occ_grow_mm": ("occ_grow_mm", float),
-    "occ_depth_mm": ("occ_depth_mm", float),
     "occ_absorb_mm": ("occ_absorb_mm", float),
+    "free_frac": ("free_frac", float),
+    "resid_px": ("resid_px", int),
+    "resid_frac": ("resid_frac", float),
 }
 
 
@@ -126,11 +128,13 @@ class ObstacleDetectorNode(Node):
         self.declare_parameter("h_alpha", 0.30)
         self.declare_parameter("predict_s", 0.15)
         # Vật cản bị thân robot che: giữ lại (không coi là đã biến mất)
-        self.declare_parameter("occ_frac", 0.25)
+        self.declare_parameter("occ_frac", 0.03)
         self.declare_parameter("occ_hold_s", 60.0)
         self.declare_parameter("occ_grow_mm", 15.0)
-        self.declare_parameter("occ_depth_mm", 20.0)
         self.declare_parameter("occ_absorb_mm", 20.0)
+        self.declare_parameter("free_frac", 0.01)
+        self.declare_parameter("resid_px", 25)
+        self.declare_parameter("resid_frac", 0.6)
         # Loại trừ vật gắp từ YOLO
         self.declare_parameter("exclude_targets", True)
         self.declare_parameter("targets_max_age_s", 0.5)
@@ -202,8 +206,10 @@ class ObstacleDetectorNode(Node):
             occ_frac=float(p("occ_frac")),
             occ_hold_s=float(p("occ_hold_s")),
             occ_grow_mm=float(p("occ_grow_mm")),
-            occ_depth_mm=float(p("occ_depth_mm")),
             occ_absorb_mm=float(p("occ_absorb_mm")),
+            free_frac=float(p("free_frac")),
+            resid_px=int(p("resid_px")),
+            resid_frac=float(p("resid_frac")),
         )
         self.t_last = 0.0
         self._use_msg_stamp = None
@@ -531,7 +537,7 @@ class ObstacleDetectorNode(Node):
             ex = ex_rob if ex_rob is not None else ex_tgt
 
         obs = self.det.detect(d16, ex, project=False)
-        tracked = self.tracker.update(obs, stamp=t_track, occlusion=ex_rob, depth16=d16)
+        tracked = self.tracker.update(obs, stamp=t_track, occlusion=ex_rob)
         self.times.append((time.perf_counter() - t0) * 1000.0)
         self.publish(msg.header, tracked)
         if self.pub_mask.get_subscription_count() and self.det.last_mask is not None:

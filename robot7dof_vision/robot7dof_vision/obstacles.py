@@ -647,21 +647,27 @@ class Tracker:
                  confirm_moving=None, miss_vel_decay=0.85, r_edge_mult=1.5,
                  K=None, D=None, basis=None,
                  h_median_win=3, h_deadband_mm=2.5, h_alpha=0.30,
-                 occ_frac=0.25, occ_hold_s=60.0, occ_grow_mm=15.0, occ_depth_mm=20.0, occ_absorb_mm=20.0):
+                 occ_frac=0.03, occ_hold_s=60.0, occ_grow_mm=15.0, occ_absorb_mm=20.0,
+                 free_frac=0.01, resid_px=25, resid_frac=0.6):
         self.match = float(match_m)
-        # Che khuất bởi thân robot: robot che vật cản KHÔNG có nghĩa vật cản biến mất. Track tĩnh có >= occ_frac
-        # khối bao (chiếu lên ảnh) nằm trong mặt nạ robot thì được giữ nguyên tối đa occ_hold_s (không tính miss,
-        # không co lại theo phần thấy dở dang), trừ khi phát hiện mới to hơn rõ rệt (occ_grow_mm).
+        # Che khuất bởi thân robot (cần mặt nạ robot):
+        #  - Track chỉ được GIỮ khi bị che nếu đã "xác nhận tự do": từng được thấy với mặt nạ robot có mặt mà khối
+        #    bao chạm mặt nạ < free_frac, đủ `confirm` khung. Bóng ma của chính robot (camera chạy trước MoveIt,
+        #    mặt nạ trễ khi robot chạy) luôn dính vào robot nên không bao giờ đạt -> hết hạn bình thường.
+        #    (Không dùng độ sâu đo được: thân robot đen, ở gần camera nên phần lớn không có độ sâu.)
+        #  - Track đã xác nhận mà khối bao chạm mặt nạ >= occ_frac: KHÓA kích thước/vị trí (phần thấy dở dang
+        #    không làm co dần), không tính miss, tối đa occ_hold_s từ lần thấy rõ cuối; chỉ cập nhật nếu phát hiện
+        #    to hơn rõ rệt (occ_grow_mm).
+        #  - Phát hiện mà >= resid_frac MẶT TRÊN nằm trong mặt nạ nở resid_px: là phần sót của thân robot
+        #    (mép thân lệch mặt nạ do TF/hiệu chuẩn) -> bỏ.
+        #  - Mảnh vụn của vật đang bị che (đáy trong khối đang giữ + occ_absorb_mm) -> gộp, không sinh track mới.
         self.occ_frac = float(occ_frac)
         self.occ_hold_s = float(occ_hold_s)
         self.occ_grow_mm = float(occ_grow_mm)
-        # Phân biệt CHE THẬT với BÓNG MA của chính robot (robot bị nhận nhầm là vật cản khi mặt nạ chưa có/trễ):
-        # điểm che thật = trong mặt nạ robot và độ sâu đo được GẦN camera hơn mặt trên vật >= occ_depth_mm (có
-        # robot chắn phía trước) hoặc không có độ sâu. Bóng ma có độ sâu đo được ~ mặt trên "vật" (chính là robot).
-        self.occ_depth_mm = float(occ_depth_mm)
-        # Mảnh vụn của vật đang bị che (phần còn thấy bị tách rời) nằm trong đáy khối đang giữ + occ_absorb_mm
-        # thì gộp vào vật đó, không sinh vật cản mới.
         self.occ_absorb_mm = float(occ_absorb_mm)
+        self.free_frac = float(free_frac)
+        self.resid_px = int(resid_px)
+        self.resid_frac = float(resid_frac)
         self.confirm = int(confirm)
         self.confirm_moving = int(confirm_moving) if confirm_moving is not None else int(confirm)
         self.hold = int(hold)
@@ -693,23 +699,22 @@ class Tracker:
         if basis is not None:
             self.basis = tuple(np.asarray(v, float) for v in basis)
 
-    def occluded_fraction(self, o, occ_mask, depth16=None):
-        """Tỷ lệ diện tích khối bao (bao lồi mặt đáy + mặt trên chiếu lên ảnh) bị thân robot CHE THẬT.
-
-        Không có depth16: mọi điểm trong occ_mask đều tính là che. Có depth16: chỉ tính điểm trong occ_mask mà độ
-        sâu đo được = 0 hoặc gần camera hơn mặt trên của vật >= occ_depth_mm."""
+    def occluded_fraction(self, o, occ_mask, top_only=False):
+        """Tỷ lệ diện tích khối bao (bao lồi mặt đáy + mặt trên chiếu lên ảnh; top_only: chỉ mặt trên) nằm trong
+        occ_mask."""
         if occ_mask is None:
             return 0.0
         poly, foot = o.poly_px, o.foot_px
         if (poly is None or foot is None) and self.K is not None and self.D is not None:
             poly, foot = _project_box_px(o.center_cam, o.R_cam, o.size_mm, self.K, self.D)
-        pts = [q for q in (poly or []) + (foot or [])]
+        pts = list(poly or []) if top_only else [q for q in (poly or []) + (foot or [])]
         if len(pts) < 3:
             return 0.0
         h, w = occ_mask.shape
         hull = cv2.convexHull(np.asarray(pts, np.float32)).reshape(-1, 2)
         x0, y0 = np.floor(hull.min(0)).astype(int)
         x1, y1 = np.ceil(hull.max(0)).astype(int) + 1
+        # phần khối bao nằm ngoài khung ảnh: không biết, không tính vào mẫu số
         x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, w), min(y1, h)
         if x1 <= x0 or y1 <= y0:
             return 0.0
@@ -718,12 +723,7 @@ class Tracker:
         area = int(cv2.countNonZero(patch))
         if area == 0:
             return 0.0
-        sel = occ_mask[y0:y1, x0:x1] & (patch > 0)
-        if depth16 is not None:
-            d = np.asarray(depth16)[y0:y1, x0:x1].astype(np.int32)
-            top_mm = float(o.top_center_cam[2]) * 1000.0
-            sel &= (d == 0) | (d < top_mm - self.occ_depth_mm)
-        return int(np.count_nonzero(sel)) / area
+        return int(np.count_nonzero(occ_mask[y0:y1, x0:x1] & (patch > 0))) / area
 
     @staticmethod
     def _inside_footprint(o, base_pt, margin_m):
@@ -786,9 +786,8 @@ class Tracker:
                 out.append((t["id"], o))
         return out
 
-    def update(self, obs, stamp=None, occlusion=None, depth16=None):
-        """occlusion: mặt nạ bool (cỡ ảnh) thân robot, hoặc None. depth16: ảnh độ sâu (mm) cùng khung, dùng để
-        phân biệt vật bị robot che thật với bóng ma của chính robot (xem occ_depth_mm)."""
+    def update(self, obs, stamp=None, occlusion=None):
+        """occlusion: mặt nạ bool (cỡ ảnh) thân robot, hoặc None (không có mặt nạ: không giữ/không xác nhận)."""
         if stamp is None:
             self._clock += self.default_dt
             t_now = self._clock
@@ -804,15 +803,18 @@ class Tracker:
         if not self.tracks and not obs:
             return []
 
-        # 0. Track tĩnh nào đang bị thân robot che (đủ nhiều và chưa quá occ_hold_s kể từ lần thấy rõ cuối)
+        # 0. Che khuất bởi thân robot (xem __init__): bỏ phần sót của thân robot, tìm track đã xác nhận đang bị che
         occ = set()
-        if occlusion is not None and self.occ_frac > 0.0:
+        cover = {}
+        if occlusion is not None:
+            if obs and self.resid_frac < 1.0:
+                ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * self.resid_px + 1,) * 2)
+                near = cv2.dilate(occlusion.view(np.uint8), ker) > 0
+                obs = [o for o in obs if self.occluded_fraction(o, near, top_only=True) < self.resid_frac]
             for ti, tr in enumerate(self.tracks):
-                if tr["moving"] or tr["seen"] < self.confirm:
-                    continue
-                if (t_now - tr.get("t_vis", tr["t"])) > self.occ_hold_s:
-                    continue
-                if self.occluded_fraction(tr["obs"], occlusion, depth16) >= self.occ_frac:
+                cover[ti] = self.occluded_fraction(tr["obs"], occlusion)
+                if (tr.get("free", 0) >= self.confirm and not tr["moving"] and cover[ti] >= self.occ_frac
+                        and (t_now - tr.get("t_vis", tr["t"])) <= self.occ_hold_s):
                     occ.add(ti)
 
         # 1. Dự đoán vị trí tâm đáy của tất cả track tới thời điểm t_now
@@ -1062,9 +1064,17 @@ class Tracker:
                 "obs": o_new, "p": p_new, "p_raw": base_o.copy(), "v": v_new, "sv": sv_new,
                 "l_med": l_med, "w_med": w_med, "h_med": h_med,
                 "p00": p00_new, "p01": p01_new, "p11": p11_new,
-                "t": t_now, "t_obs": t_now, "seen": seen, "miss": 0, "t_vis": t_now,
+                "t": t_now, "t_obs": t_now, "seen": seen, "miss": 0,
                 "moving": moving, "move_streak": move_streak, "stop_streak": stop_streak,
             })
+
+        # 3b. Xác nhận tự do: thấy rõ (khớp phát hiện), có mặt nạ robot và khối bao gần như không chạm mặt nạ
+        if occlusion is not None:
+            for ti, tr in enumerate(self.tracks):
+                if ti in matched_tr and ti not in occ and cover.get(ti, 1.0) < self.free_frac:
+                    tr["free"] = tr.get("free", 0) + 1
+                    tr["t_vis"] = t_now
+                    tr["obs"].occluded = False
 
         # 4. Tạo track mới cho phát hiện chưa khớp (trừ mảnh vụn của vật đang bị che: gộp vào vật đó)
         held = [self.tracks[ti]["obs"] for ti in occ if ti < len(self.tracks) and self.tracks[ti]["obs"].occluded]
@@ -1091,7 +1101,7 @@ class Tracker:
                     "h_hist": deque([h0], maxlen=self.h_median_win),
                     "l_med": l0, "w_med": w0, "h_med": h0,
                     "p00": self.r_pos ** 2, "p01": 0.0, "p11": 0.16,
-                    "t": t_now, "t_obs": t_now, "t0": t_now, "t_vis": t_now, "seen": 1, "miss": 0,
+                    "t": t_now, "t_obs": t_now, "t0": t_now, "t_vis": t_now, "free": 0, "seen": 1, "miss": 0,
                     "moving": False, "move_streak": 0, "stop_streak": 0, "omega": 0.0,
                 })
                 self.next_id += 1
