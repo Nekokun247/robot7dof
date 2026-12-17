@@ -74,7 +74,7 @@ def test_collision_meshes_are_convex(robot):
         assert b.shape is b.hull, b.name
 
 
-def test_acm_default_entry_wins():
+def test_acm_pair_entry_before_default():
     acm = geom.ACM({("a", "b"): False}, {})
     assert acm.allowed("a", "b") is False and acm.allowed("b", "a") is False
     assert acm.allowed("a", "c") is None
@@ -84,6 +84,29 @@ def test_acm_default_entry_wins():
     assert acm3.allowed("d", "c") is True and acm3.allowed("c", "x") is None
     both = geom.ACM({}, {"x": True, "y": False})     # cả hai có mục mặc định: chỉ cho phép khi cả hai cho phép
     assert both.allowed("x", "y") is False
+    # như MoveIt: <disable_default_collisions cam_frame> + <enable_collisions cam_frame link6>
+    fr = geom.ACM({("cam_frame", "link6"): False}, {"cam_frame": True})
+    assert fr.allowed("cam_frame", "link6") is False          # mục cặp trước mục mặc định
+    assert fr.allowed("cam_frame", "wall") is True            # khung đứng yên – vật cản: bỏ
+    assert fr.with_ignore(["link6"]).allowed("cam_frame", "link6") is True   # ignore "id" bỏ hẳn
+
+
+def test_srdf_camera_frame_vs_scene_objects(robot, srdf_acm):
+    """Vật cản chồng lên chân khung camera không làm mọi tư thế thành va chạm; khâu chuyển động và vật đang cầm vẫn
+    kiểm với khung."""
+    acm = srdf_acm
+    assert acm.allowed("cam_frame", "wall") is True
+    for lk in ("link6", "left_link", "right_link", "tool_link"):
+        assert acm.allowed("cam_frame", lk) is False
+    assert acm.allowed("cam_frame", "base_link") is True
+    sg = geom.SceneGeom(robot)
+    sg.acm = acm
+    fr = geom.Body.__new__(geom.Body)
+    fr.name, fr.owner, fr.kind = "cam_frame", "cam_frame", "link"
+    cube = geom.Body.__new__(geom.Body)
+    cube.name, cube.owner, cube.kind = "cube", "tool_link", "attached"
+    assert not sg._allowed(acm, cube, fr)                     # vật đang cầm vẫn kiểm với khung
+    assert sg._allowed(acm.with_ignore(["cube"]), cube, fr)
 
 
 def test_distance_to_box(robot):

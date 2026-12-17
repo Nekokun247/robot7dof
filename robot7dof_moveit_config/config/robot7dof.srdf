@@ -50,10 +50,22 @@
     <end_effector name="gripper" parent_link="link7" group="gripper" parent_group="arm"/>
     <!--DISABLE COLLISIONS: By default it is assumed that any link of the robot could potentially come into collision with any other link in the robot. This tag disables collision checking between a specified pair of links. -->
     <disable_collisions link1="base_link" link2="link0" reason="Adjacent"/>
-    <!-- khung camera (camera_frame.xacro) gắn cứng vào world như base_link / link0: không bao giờ chuyển động
-         tương đối -> tắt; mọi khâu chuyển động còn lại (link1..tool_link, ngón kẹp, vật đang cầm) VẪN kiểm với khung -->
-    <disable_collisions link1="base_link" link2="cam_frame" reason="Adjacent"/>
-    <disable_collisions link1="cam_frame" link2="link0" reason="Never"/>
+    <!-- khung camera (camera_frame.xacro) gắn cứng vào world, KHÔNG bao giờ chuyển động: va chạm khung–vật cản trong cảnh
+         (tường đặt sát chân khung, vật camera thấy cạnh cột) hay khung–base_link/link0 không phải va chạm của robot,
+         nhưng nếu tính thì MỌI trạng thái đều "va chạm" -> tắt mặc định mọi cặp với cam_frame, rồi bật lại đúng các
+         khâu chuyển động (link1..link7, ngón kẹp, tool). Vật đang cầm: kiểm với khung trong geom.py (CBF-QP). -->
+    <disable_default_collisions link="cam_frame"/>
+    <enable_collisions link1="cam_frame" link2="link1"/>
+    <enable_collisions link1="cam_frame" link2="link2"/>
+    <enable_collisions link1="cam_frame" link2="link3"/>
+    <enable_collisions link1="cam_frame" link2="link3_den"/>
+    <enable_collisions link1="cam_frame" link2="link4"/>
+    <enable_collisions link1="cam_frame" link2="link5"/>
+    <enable_collisions link1="cam_frame" link2="link6"/>
+    <enable_collisions link1="cam_frame" link2="link7"/>
+    <enable_collisions link1="cam_frame" link2="left_link"/>
+    <enable_collisions link1="cam_frame" link2="right_link"/>
+    <enable_collisions link1="cam_frame" link2="tool_link"/>
     <disable_collisions link1="base_link" link2="link1" reason="Never"/>
     <disable_collisions link1="base_link" link2="link2" reason="Never"/>
     <disable_collisions link1="left_link" link2="link4" reason="Never"/>

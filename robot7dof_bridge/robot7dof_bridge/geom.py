@@ -320,11 +320,14 @@ class RobotModel:
 
 # ------------------------------------------------------------------ ma trận va chạm cho phép
 class ACM:
-    """Giống collision_detection::AllowedCollisionMatrix: mục mặc định (default entry) được ưu tiên hơn mục cặp."""
+    """Như collision_detection::AllowedCollisionMatrix của MoveIt (đã kiểm trên move_group Jazzy): MỤC CẶP được xét trước,
+    không có mục cặp mới dùng mục mặc định (SRDF <disable_default_collisions> + <enable_collisions>). Riêng danh sách
+    bỏ qua của truy vấn (ignore "id") là bỏ HẲN mọi cặp dính tới id, bất kể mục cặp."""
 
-    def __init__(self, entries=None, defaults=None):
+    def __init__(self, entries=None, defaults=None, forced=None):
         self.e = dict(entries or {})
         self.d = dict(defaults or {})
+        self.f = set(forced or ())
 
     @classmethod
     def from_msg(cls, m):
@@ -337,24 +340,36 @@ class ACM:
 
     @classmethod
     def from_srdf(cls, srdf_xml):
-        """Các cặp <disable_collisions> của SRDF (ACM mà MoveIt dựng lúc khởi động, khi cảnh chưa có vật)."""
-        e = {}
-        for d in ET.fromstring(srdf_xml).findall("disable_collisions"):
-            a, b = d.get("link1"), d.get("link2")
-            e[(a, b)] = e[(b, a)] = True
-        return cls(e, {})
+        """ACM mà MoveIt dựng từ SRDF lúc khởi động (cảnh chưa có vật): mặc định -> bật lại cặp -> tắt cặp."""
+        r = ET.fromstring(srdf_xml)
+        e, d = {}, {}
+        for x in r.findall("disable_default_collisions"):
+            d[x.get("link")] = True
+        for tag, val in (("enable_collisions", False), ("disable_collisions", True)):
+            for x in r.findall(tag):
+                a, b = x.get("link1"), x.get("link2")
+                e[(a, b)] = e[(b, a)] = val
+        return cls(e, d)
 
     def copy(self):
-        return ACM(self.e, self.d)
+        return ACM(self.e, self.d, self.f)
+
+    def entry(self, a, b):
+        return self.e.get((a, b), self.e.get((b, a)))
 
     def allowed(self, a, b):
-        """True: cho phép (bỏ qua cặp). None: không có mục."""
+        """True: cho phép (bỏ qua cặp). False: phải kiểm. None: không có mục nào."""
+        if a in self.f or b in self.f:
+            return True
+        en = self.entry(a, b)
+        if en is not None:
+            return en
         da, db = self.d.get(a), self.d.get(b)
         if da is not None or db is not None:
             if da is not None and db is not None:      # MoveIt: cả hai có mục mặc định -> chỉ cho phép khi cả hai cho phép
                 return bool(da) and bool(db)
             return bool(da if da is not None else db)
-        return self.e.get((a, b), self.e.get((b, a)))
+        return None
 
     def with_ignore(self, ignore):
         if not ignore:
@@ -365,7 +380,7 @@ class ACM:
                 a, b = s.split(":", 1)
                 acm.e[(a, b)] = acm.e[(b, a)] = True
             else:
-                acm.d[s] = True
+                acm.f.add(s)
         return acm
 
 
@@ -454,6 +469,13 @@ class SceneGeom:
     def _allowed(self, acm, a, b):
         """Cặp (Body a phía robot, Body b) có được bỏ qua không."""
         al = acm.allowed(a.name, b.name)
+        if al and (a.kind == "attached") != (b.kind == "attached"):
+            # vật đang cầm – khâu đứng yên chỉ "tắt mặc định" (khung camera): vẫn kiểm (MoveIt bỏ cặp này vì vật cầm
+            # không có mục cặp với khung) — trừ khi truy vấn bỏ hẳn hoặc có mục cặp tắt rõ ràng
+            att, lk = (a, b) if a.kind == "attached" else (b, a)
+            if (lk.kind == "link" and acm.d.get(lk.name) and acm.entry(att.name, lk.name) is None
+                    and att.name not in acm.f and lk.name not in acm.f):
+                al = None
         if al:
             return True
         if al is None:                       # không có mục ACM: vật đang cầm được chạm touch_links
