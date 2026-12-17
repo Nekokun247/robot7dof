@@ -49,6 +49,11 @@
                                            flags bit0 = END: coi như TRAJ_END sau các điểm giữ lại (dừng êm dọc
                                            đường). -> [u8 state, u32 next_index, u32 played, u16 số điểm giữ,
                                            7 x i32 điểm cuối giữ lại, 7 x i32 điểm trước đó] (0.01°) */
+#define PC_CMD_TRAJ_SCALE       0x2A    /* v0.23: [u16 permille, u16 ramp_ms] (4 B, hoặc 0 B = chỉ đọc) hệ số thời gian phát
+                                           lại quỹ đạo đang đệm: 1000 = bình thường, 0 = dừng TRÊN đường (bộ đệm giữ
+                                           nguyên, gửi lại 1000 để chạy tiếp); r tiến về đích theo dốc ramp_ms cho cả
+                                           quãng 0 <-> 1000 (0 = tức thì). -> [u8 state, u16 r hiện tại ‰, u16 đích ‰,
+                                           u32 played, u8 fill]. Chỉ khi quỹ đạo TRAJ đang chạy; BEGIN đặt lại 1000. */
 #define PC_CMD_MOVE_SYNC        0x24    /* mask, 7 x i32 pos, u8 speed_pct, u16 min_time_ms -> trả u32 T_ms */
 #define PC_CMD_BOOTLOADER       0x30    /* "BOOT" (4 byte) -> trả OK, dừng motor, nhảy vào bootloader ROM
                                            (nạp lại firmware qua USART1 bằng tools/flash_uart.py) */
@@ -64,7 +69,7 @@
 /* Mã trả lời = CMD | 0x80 phải nằm trong 0x80..0xBF (0xC0.. là sự kiện): mọi lệnh phải < 0x40.
  * (v0.14 đầu tiên dùng 0x40..0x43 -> trả lời 0xC0..0xC3 trùng mã sự kiện, PC không nhận được.) */
 _Static_assert(PC_CMD_TRAJ_STATUS < 0x40 && PC_CMD_GET_TASKS < 0x40 && PC_CMD_GRIPPER < 0x40 &&
-               PC_CMD_SERVO_CFG < 0x40 && PC_CMD_SERVO_LOG < 0x40 && PC_CMD_SAFETY_CFG < 0x40 && PC_CMD_TRAJ_TRIM < 0x40,
+               PC_CMD_SERVO_CFG < 0x40 && PC_CMD_SERVO_LOG < 0x40 && PC_CMD_SAFETY_CFG < 0x40 && PC_CMD_TRAJ_TRIM < 0x40 && PC_CMD_TRAJ_SCALE < 0x40,
                "ma lenh PC phai < 0x40");
 
 #define PC_EVT_TELEMETRY        0xC0

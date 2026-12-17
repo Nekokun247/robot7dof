@@ -67,6 +67,8 @@ robot_bridge:
     # handoff_keep_s rồi mở phiên trực tuyến mới. traj_mode: 1 (FB nhìn trước) -> NỐI TIẾP, robot không dừng.
     traj_mode: 3
     handoff_keep_s: 0.1      # s quỹ đạo MCU còn giữ lúc chuyển giao: ngắn = phản ứng sớm; quá ngắn -> MCU hết điểm trước điểm trực tuyến đầu (đứng yên chốc lát)
+    scale_ramp_ms: 250       # v0.23 TRAJ_SCALE: dốc 1000 <-> 0 ‰ của vùng chậm (vật cản động tới gần); 0 = tắt hệ số thời gian
+    scale_stop_ms: 100       # dốc khi chuyển giao kiểu dừng êm: dừng TRÊN đường ngay (gia tốc thật còn bị trần F1 của driver)
     handoff_seamless_mode3: false   # true: nối tiếp cả ở chế độ 3 (CBF-QP bị trần F1 của quỹ đạo cũ giới hạn)
     # SSM theo ISO 10218-2:2025 (đã gộp ISO/TS 15066): S_p = v_h(T_r + T_s) + v_r T_r + S_s + C + Z_d + Z_r.
     # Camera / PC / firmware KHÔNG phải thiết bị an toàn được chứng nhận: đây là kiểm chứng thuật toán, không thay

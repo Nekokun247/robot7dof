@@ -102,6 +102,8 @@ class RobotBridgeNode(Node):
         dp("online_idle_s", 0.25)
         dp("traj_mode", 3)                # chế độ phát của quỹ đạo nạp trước: 3 = F1/FC (mặc định), 1 = FB nhìn trước
         dp("handoff_keep_s", 0.1)         # chế độ lai (v0.22): giữ lại bao nhiêu giây quỹ đạo khi chuyển sang trực tuyến
+        dp("scale_ramp_ms", 250)          # v0.23 TRAJ_SCALE: dốc 1000 <-> 0 ‰ của vùng chậm (0 = tắt hệ số thời gian)
+        dp("scale_stop_ms", 100)          # v0.23: dốc khi chuyển giao kiểu dừng êm (gia tốc thật còn bị trần F1 của driver)
         dp("handoff_seamless_mode3", False)   # chế độ 3: F1 của phiên = 1.3 x đỉnh quỹ đạo -> mặc định dừng êm thay vì nối
         dp("online_mode", 3)              # chế độ phát của firmware cho phiên trực tuyến: 3 = F1/FC, 1 = FB nhìn trước
         dp("online_f1_acc_factor", 3.0)   # gia tốc F1 = hệ số × gia tốc bảng khớp (chỉ phiên trực tuyến)
@@ -156,6 +158,7 @@ class RobotBridgeNode(Node):
         self.br.traj_mode = int(p("traj_mode"))
         self.ho_keep = float(p("handoff_keep_s"))
         self.ho_seam3 = bool(p("handoff_seamless_mode3"))
+        self.scale_ramp_ms = int(p("scale_ramp_ms"))
         self.br.fir_width_s = int(p("fir_width_ms")) / 1000.0
         self.br.fir_max_dev_deg = float(p("fir_max_dev_deg"))
         self.cb = ReentrantCallbackGroup()
@@ -168,6 +171,8 @@ class RobotBridgeNode(Node):
         self.create_service(Trigger, "robot/park", self._srv_park, callback_group=self.cb)
         self.create_service(Trigger, "robot/stop", self._srv_stop, callback_group=self.cb)
         self.create_service(Trigger, "robot/handoff", self._srv_handoff, callback_group=self.cb)
+        # v0.23: chậm lại / dừng NGAY trên quỹ đạo nạp trước đang chạy (đường đi giữ nguyên) - JSON {"permille", "ramp_ms"}
+        self.create_subscription(String, "robot/traj_scale", self._traj_scale, 10, callback_group=self.cb)
         self.arm_as = ActionServer(
             self, FollowJointTrajectory, "arm_controller/follow_joint_trajectory",
             execute_callback=self._execute, goal_callback=self._goal,
@@ -337,15 +342,33 @@ class RobotBridgeNode(Node):
         res.success, res.message = st == "OK", f"về 0: {st}"
         return res
 
+    def _traj_scale(self, msg):
+        try:
+            d = json.loads(msg.data)
+            pm = int(min(max(int(d.get("permille", 1000)), 0), 1000))
+            ramp = int(d.get("ramp_ms", self.scale_ramp_ms))
+        except (ValueError, TypeError, AttributeError):
+            return
+        st, info = self.br.traj_scale(pm, ramp)
+        if st == "ERR_UNKNOWN" and not getattr(self, "_scale_warned", False):
+            self._scale_warned = True
+            self.get_logger().warn("firmware chưa có TRAJ_SCALE (cần v0.23): bỏ qua lệnh chậm lại")
+        elif st == "OK":
+            self.get_logger().info(f"hệ số thời gian quỹ đạo -> {pm} ‰ (dốc {ramp} ms), đang {info.get('rate')} ‰",
+                                   throttle_duration_sec=0.5)
+
     def _srv_handoff(self, _req, res):
         """Chế độ lai: chuyển quỹ đạo nạp trước đang chạy sang điều khiển trực tuyến (TRAJ_TRIM, firmware ≥ v0.22).
         message = JSON {seamless, dt_ms, kept, next_index, q_last°, q_prev°}."""
         seamless = self.br.traj_mode != 3 or self.ho_seam3
-        ok, why, info = self.br.handoff(self.ho_keep, seamless)
+        ramp = (int(self.get_parameter("scale_stop_ms").value)     # đọc lại mỗi lần (đổi được lúc chạy; 0 = tắt)
+                if int(self.get_parameter("scale_ramp_ms").value) > 0 else 0)
+        ok, why, info = self.br.handoff(self.ho_keep, seamless, ramp)
         res.success = bool(ok)
         if ok:
             res.message = json.dumps(dict(seamless=seamless, dt_ms=info["dt_ms"], kept=info["kept"],
-                                          next_index=info["next_index"], q_last=info["q_last"], q_prev=info["q_prev"]))
+                                          next_index=info["next_index"], q_last=info["q_last"], q_prev=info["q_prev"],
+                                          rate=info.get("rate", 1000)))
             self.get_logger().info(f"chuyển giao trực tuyến: giữ {info['kept']} điểm, "
                                    f"{'nối tiếp' if seamless else 'dừng êm'}")
         else:

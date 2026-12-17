@@ -40,8 +40,14 @@ class WorkerHandle:
 
     def wait_ready(self, timeout=READY_TIMEOUT_S):
         t_end = time.time() + timeout
-        while not self.ready and time.time() < t_end and self.proc.is_alive():
-            if self.conn.poll(0.1):
+        # KHÔNG dùng proc.is_alive(): trong tiến trình pick_place có thành phần thu dọn tiến trình con (waitpid) nên
+        # is_alive() báo "đã thoát, mã 0" dù con vẫn chạy (gặp 17/12). Con chết thật -> đầu pipe đóng -> EOFError.
+        while not self.ready and time.time() < t_end:
+            try:
+                has = self.conn.poll(0.1)
+            except (EOFError, OSError):
+                break
+            if has:
                 try:
                     kind, val = self.conn.recv()
                 except (EOFError, OSError):
@@ -54,8 +60,7 @@ class WorkerHandle:
                 elif kind == "log":
                     self.log(val)
         if not self.ready:
-            self.log(f"  (tiến trình điều khiển riêng chưa sẵn sàng: còn chạy {self.proc.is_alive()}, "
-                     f"mã thoát {self.proc.exitcode})")
+            self.log("  (tiến trình điều khiển riêng chưa sẵn sàng)")
         return self.ready
 
     def run(self, job):
@@ -68,10 +73,11 @@ class WorkerHandle:
             except (BrokenPipeError, OSError):
                 return None
             while True:
-                if not self.proc.is_alive() and not self.conn.poll(0):
+                try:
+                    if not self.conn.poll(0.2):
+                        continue
+                except (EOFError, OSError):
                     return _failed(job, "tiến trình điều khiển riêng dừng giữa chừng")
-                if not self.conn.poll(0.2):
-                    continue
                 try:
                     kind, val = self.conn.recv()
                 except (EOFError, OSError):
@@ -169,7 +175,9 @@ class _Runtime:
         self.node.js = msg
 
     def _on_scene(self, msg):
-        self.mir.on_scene_msg(msg)
+        m = getattr(self, "mir", None)                  # tin có thể tới khi SceneMirror còn đang dựng (executor quay
+        if m is not None:                               # trong lúc chờ dịch vụ): bỏ qua, lần đọc đầu lấy cảnh mới nhất
+            m.on_scene_msg(msg)
 
     def joint_values(self):
         js = self.js
@@ -254,8 +262,17 @@ def _main(conn, cfg):
         node = Node("online_ctrl", parameter_overrides=[Parameter("use_sim_time", value=cfg.get("use_sim_time", False))])
         ex = SingleThreadedExecutor()
         ex.add_node(node)
-        rt = _Runtime(node, ex)
-        rt.refresh_now(timeout=10.0)
+        rt = None
+        for k in range(3):                              # move_group có thể đang bận (máy tải nặng lúc pick_place khởi động)
+            try:
+                if rt is None:
+                    rt = _Runtime(node, ex)
+                rt.refresh_now(timeout=10.0)
+                break
+            except TimeoutError:
+                if k == 2:
+                    raise
+                time.sleep(1.0)
         conn.send(("ready", {"pid": os.getpid(), "n_bodies": len(rt.mir.geom.bodies)
                              if hasattr(rt.mir.geom, "bodies") else None}))
     except Exception as e:                                      # noqa: BLE001
@@ -266,12 +283,15 @@ def _main(conn, cfg):
         return
     from robot7dof_bridge.online_exec import control_loop
     ppid = os.getppid()
+    why = "rclpy dừng"
     while rclpy.ok():
         if os.getppid() != ppid:                            # cha đã chết
+            why = "tiến trình cha đã thoát"
             break
         try:
             has = conn.poll(0)
-        except (EOFError, OSError):
+        except (EOFError, OSError) as e:
+            why = f"pipe đóng ({type(e).__name__})"
             break
         if not has:
             rt.idle(0.02)                                   # vẫn nhận tin: vật cản, trạng thái MCU, cảnh
@@ -281,6 +301,7 @@ def _main(conn, cfg):
         except (EOFError, OSError):
             break
         if kind == "quit":
+            why = "cha yêu cầu dừng"
             break
         if kind != "run":
             continue
@@ -296,6 +317,8 @@ def _main(conn, cfg):
                 conn.send(("error", f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=4)}"))
             except (BrokenPipeError, OSError):
                 break
+    import sys
+    print(f"[online_ctrl] thoát: {why}", file=sys.stderr, flush=True)
     try:
         node.destroy_node()
         rclpy.shutdown()

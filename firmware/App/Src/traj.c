@@ -48,6 +48,17 @@ static volatile uint8_t  s_halt_reason;
 static int32_t           s_sent_q[NUM_JOINTS];     /* điểm đã gửi gần nhất (SLS) */
 static bool              s_have_sent;
 
+/* v0.23 TRAJ_SCALE: hệ số thời gian r (Q16, 0..1) — mỗi nhịp chỉ số nguồn tăng r, điểm ra nội suy giữa điểm vừa lấy
+ * (s_cur) và điểm kế tiếp trong bộ đệm. r tiến về s_rate_target tối đa s_rate_step mỗi nhịp (giới hạn gia tốc dọc đường).
+ * r = 1: y hệt v0.22 (mỗi nhịp lấy và phát đúng 1 điểm). r = 0: đứng yên TRÊN đường, bộ đệm giữ nguyên. */
+#define RATE_ONE  65536u
+static volatile uint32_t s_rate_target = RATE_ONE, s_rate_step = RATE_ONE;     /* pcRx ghi, traj đọc */
+static volatile uint32_t s_rate = RATE_ONE;                                     /* chỉ task traj ghi */
+static uint32_t          s_frac;                                                /* Q16, chỉ task traj */
+static TrajPt            s_cur;
+static bool              s_have_cur;
+static inline bool r_is_zero(void) { return s_rate == 0u && s_rate_target == 0u; }
+
 /* ------------------------------ tiện ích -------------------------------- */
 static int32_t rd32le(const uint8_t *p)
 {
@@ -106,6 +117,8 @@ RbStatus Traj_Begin(uint16_t dt_ms, uint8_t prefill, uint16_t vel_gain_x100,
     s_wd_ms = 0;                           /* v0.21: mỗi quỹ đạo mới bắt đầu với an toàn trực tuyến TẮT */
     s_vlim_pct = 100;
     s_safe_flags = 0;
+    s_rate_target = RATE_ONE;              /* v0.23: mỗi quỹ đạo mới bắt đầu ở tốc độ đầy đủ */
+    s_rate_step = RATE_ONE;
     s_state = TRAJ_FILL;
     taskEXIT_CRITICAL();
     wake_task();
@@ -226,6 +239,34 @@ RbStatus Traj_Trim(uint16_t keep, uint8_t flags, TrajTrim *o)
     return st;
 }
 
+/* v0.23 TRAJ_SCALE: đặt đích hệ số thời gian (‰) và thời gian dốc cho cả quãng 0 <-> 1000 ‰ (0 = tức thì). Gọi từ pcRx. */
+RbStatus Traj_SetScale(uint16_t permille, uint16_t ramp_ms, TrajScaleInfo *o)
+{
+    RbStatus st = RB_OK;
+    if (permille > 1000 || ramp_ms > TRAJ_SCALE_RAMP_MAX_MS) st = RB_ERR_PARAM;
+    else if (!Traj_Active()) st = RB_ERR_PARAM;
+    else {
+        uint32_t dt = s_dt_ms ? s_dt_ms : 20u;
+        uint32_t step = (ramp_ms == 0) ? RATE_ONE : (uint32_t)(((uint64_t)RATE_ONE * dt) / ramp_ms);
+        if (step < 1u) step = 1u;
+        taskENTER_CRITICAL();
+        s_rate_step = step;
+        s_rate_target = (uint32_t)(((uint64_t)RATE_ONE * permille + 500u) / 1000u);
+        taskEXIT_CRITICAL();
+    }
+    Traj_GetScale(o);
+    return st;
+}
+
+void Traj_GetScale(TrajScaleInfo *o)
+{
+    o->state = s_state;
+    o->rate_permille = (uint16_t)(((uint64_t)s_rate * 1000u + RATE_ONE / 2u) / RATE_ONE);
+    o->target_permille = (uint16_t)(((uint64_t)s_rate_target * 1000u + RATE_ONE / 2u) / RATE_ONE);
+    o->played = s_played;
+    o->fill = (uint8_t)(s_head - s_tail);
+}
+
 void Traj_GetSafety(TrajSafety *o)
 {
     o->wd_ms = s_wd_ms;
@@ -303,6 +344,19 @@ static bool pop(uint32_t gen, TrajPt *out)
     return got;
 }
 
+/* Điểm kế tiếp trong bộ đệm (không lấy ra) */
+static bool peek(uint32_t gen, TrajPt *out)
+{
+    bool got = false;
+    taskENTER_CRITICAL();
+    if (s_gen == gen && s_head != s_tail) {
+        *out = s_buf[s_tail % TRAJ_BUF_LEN];
+        got = true;
+    }
+    taskEXIT_CRITICAL();
+    return got;
+}
+
 /* Cửa sổ nhìn trước: min/max từng khớp bước của pt và (look - 1) điểm kế tiếp đang chờ trong bộ đệm.
  * Chỉ đọc (không lấy ra); s_head chỉ tăng nên các ô đọc được không bị ghi đè trong lúc đọc. */
 static void window(uint32_t gen, const TrajPt *pt, int32_t wmin[NUM_STEPPERS], int32_t wmax[NUM_STEPPERS])
@@ -339,8 +393,9 @@ static void j7_ahead(uint32_t gen, const TrajPt *pt)
     uint32_t tms = c->t_ms ? c->t_ms : c->lead_ms;
     int32_t  v = pt->q[J7_INDEX];
     uint32_t k = 0;
+    bool scaled = (s_rate < RATE_ONE) || (s_rate_target < RATE_ONE);   /* v0.23: đang chậm / dừng -> J7 không đi trước */
     taskENTER_CRITICAL();
-    if (s_gen == gen) {
+    if (s_gen == gen && !scaled) {
         uint32_t avail = s_head - s_tail;
         k = (lead < avail) ? lead : avail;
         if (k) v = s_buf[(s_tail + k - 1) % TRAJ_BUF_LEN].q[J7_INDEX];
@@ -387,6 +442,9 @@ static void TrajTask(void *arg)
         const TickType_t period = pdMS_TO_TICKS(s_dt_ms);
         TickType_t wake = xTaskGetTickCount();
         bool first = true;
+        s_have_cur = false;
+        s_frac = 0;
+        s_rate = s_rate_target;
         while (s_gen == gen && (s_state == TRAJ_RUN || s_state == TRAJ_STARVED)) {
             if (!first) {
                 vTaskDelayUntil(&wake, period);
@@ -403,8 +461,30 @@ static void TrajTask(void *arg)
                     halt_from_task(gen, TRAJ_HALT_LINK_LOST);
             }
 
-            TrajPt pt;
-            if (!pop(gen, &pt)) {
+            /* v0.23: hệ số thời gian tiến về đích theo dốc */
+            {
+                uint32_t tgt = s_rate_target, stp = s_rate_step, r = s_rate;
+                if (r < tgt)      r = (tgt - r > stp) ? r + stp : tgt;
+                else if (r > tgt) r = (r - tgt > stp) ? r - stp : tgt;
+                s_rate = r;
+            }
+            if (s_end && r_is_zero()) {                   /* END + đã dừng hẳn trên đường (TRAJ_SCALE 0): xong */
+                set_state_if(gen, TRAJ_DONE);
+                Robot_TrajFinish();
+                break;
+            }
+            bool popped = false;
+            if (!s_have_cur) {
+                if (pop(gen, &s_cur)) { s_have_cur = true; s_frac = 0; popped = true; }
+            } else {
+                s_frac += s_rate;
+                if (s_frac >= RATE_ONE) {                 /* r ≤ 1: tối đa 1 điểm mỗi nhịp */
+                    TrajPt b;
+                    if (pop(gen, &b)) { s_cur = b; s_frac -= RATE_ONE; popped = true; }
+                }
+            }
+            if (!s_have_cur || s_frac >= RATE_ONE) {      /* không còn điểm để tiến tới */
+                if (s_have_cur) s_frac = RATE_ONE;
                 if (s_gen != gen) break;
                 if (s_end) {                              /* phát xong */
                     set_state_if(gen, TRAJ_DONE);
@@ -417,15 +497,31 @@ static void TrajTask(void *arg)
                 }
                 continue;
             }
+            TrajPt pt = s_cur;
+            if (s_frac != 0) {                            /* nội suy tới điểm kế tiếp (chỉ khi r < 1) */
+                TrajPt b;
+                if (!peek(gen, &b)) {                     /* điểm kế tiếp vừa bị cắt (TRIM) / chưa tới */
+                    if (s_gen != gen) break;
+                    if (!popped) continue;                /* giữ nguyên (không lùi về s_cur), chờ điểm */
+                    b = s_cur;                            /* vừa lấy s_cur (ở PHÍA TRƯỚC điểm ra trước): phát nó */
+                }
+                for (uint8_t j = 0; j < NUM_JOINTS; j++)
+                    pt.q[j] = s_cur.q[j] + (int32_t)(((int64_t)(b.q[j] - s_cur.q[j]) * (int64_t)s_frac) >> 16);
+            }
+            if (!popped) pt.grip = 0;                     /* lệnh gripper chỉ phát 1 lần, lúc lấy điểm ra */
             if (s_state == TRAJ_STARVED) set_state_if(gen, TRAJ_RUN);
             int32_t wmin[NUM_STEPPERS], wmax[NUM_STEPPERS];
-            window(gen, &pt, wmin, wmax);
+            if (s_rate < RATE_ONE || s_rate_target < RATE_ONE) {   /* đang chậm / dừng: đích FB = chính điểm ra */
+                for (uint8_t j = 0; j < NUM_STEPPERS; j++) wmin[j] = wmax[j] = pt.q[j];
+            } else {
+                window(gen, &pt, wmin, wmax);
+            }
             sls_clamp(&pt);
             j7_ahead(gen, &pt);
             if (!Robot_TrajSendPoint(pt.q, wmin, wmax, pt.grip)) break;   /* bị huỷ */
             memcpy(s_sent_q, pt.q, sizeof s_sent_q);
             s_have_sent = true;
-            s_played++;
+            if (popped) s_played++;                       /* v0.23: đếm điểm LẤY khỏi bộ đệm (như v0.22 khi r = 1) */
         }
     }
 }

@@ -56,6 +56,7 @@ from rclpy.node import Node
 from rclpy.time import Time
 from robot7dof_scene_tools.srv import CheckStates, ComputeDistances
 from sensor_msgs.msg import JointState
+from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 from trajectory_msgs.msg import JointTrajectoryPoint
@@ -232,6 +233,7 @@ class MovePose(Node):
         self.plan_cli = self.create_client(GetMotionPlan, "plan_kinematic_path")
         self.ps_cli = self.create_client(GetPlanningScene, "get_planning_scene")
         self.handoff_cli = self.create_client(Trigger, "/robot/handoff")   # chế độ lai (firmware ≥ v0.22)
+        self.scale_pub = self.create_publisher(String, "/robot/traj_scale", 10)   # v0.23: chậm lại / dừng trên đường
         self.stop_cli = self.create_client(Trigger, "/robot/stop")   # dừng ngay qua bridge (huỷ goal của MoveIt
                                                                       # ExecuteTrajectory không dừng được robot)
         self.monitor_events = []        # các lần giám sát phát hiện vật cản mới chắn đường và dừng robot
@@ -774,18 +776,34 @@ class MovePose(Node):
             print(f"  (chạy {monitor.get('what', '')} có giám sát: {time.strftime('%H:%M:%S')}"
                   f".{int(t0 * 1000) % 1000:03d}, dài {float(duration):.1f} s)")
             self.scene_evt.clear()
+            sc = dict(t_wall=t0, t_path=0.0, rate=1.0, tgt=1.0, n_slow=0)     # hệ số thời gian đã ra lệnh (v0.23)
             while not fut.done() and time.time() < t_end:
                 # hai nguồn báo cảnh đổi: (1) tin trên /monitored_planning_scene (sự kiện, trễ vài ms); (2) dự phòng:
                 # hỏi chữ ký cảnh qua dịch vụ get_planning_scene mỗi 0.5 s (khi topic không có / mất tin)
                 in_window = time.time() - t_change < RECHECK_S
                 if monitor.get("dyn_watch"):
-                    t_el = time.time() - t0
-                    ahead = [(h, np.array([np.interp(t_el + h, ts_m, qs_m[:, j]) for j in range(7)]))
+                    now = time.time()
+                    # thời gian TRÊN QUỸ ĐẠO (v0.23): MCU có thể đang phát chậm lại; mô hình dốc giống firmware
+                    dt_w, sc["t_wall"] = now - sc["t_wall"], now
+                    stp = dt_w / max(self.online.scale_ramp_s, 1e-3)
+                    sc["rate"] = (min(sc["tgt"], sc["rate"] + stp) if sc["rate"] < sc["tgt"]
+                                  else max(sc["tgt"], sc["rate"] - stp))
+                    sc["t_path"] += dt_w * sc["rate"]
+                    t_el = sc["t_path"]
+                    ahead = [(h, np.array([np.interp(t_el + h * sc["rate"], ts_m, qs_m[:, j]) for j in range(7)]))
                              for h in (0.0, 0.3, 0.6, 1.0)]
                     ahead[0] = (0.0, self.arm_q())
-                    if self.online.threat(ahead) or (FORCE_HANDOFF_S and self.online.n_handoff == 0
-                                                     and t_el > FORCE_HANDOFF_S):
-                        return self._handoff_online(gh, fut, monitor, qs_m, ts_m, t0)
+                    forced = FORCE_HANDOFF_S and self.online.n_handoff == 0 and now - t0 > FORCE_HANDOFF_S
+                    if self.online.threat(ahead) or forced:
+                        if self.online.use_scale:               # dừng TRÊN đường ngay (1 khung UART), rồi mới chuyển giao
+                            self._traj_scale(0, self.online.scale_stop_ms)
+                        return self._handoff_online(gh, fut, monitor, qs_m, ts_m, t0, t_path=t_el)
+                    if self.online.use_scale:                   # vùng chậm
+                        tgt = self.online.slow_scale(self.online.clearance(ahead))
+                        if abs(tgt - sc["tgt"]) >= 0.05 or (tgt == 1.0 and sc["tgt"] < 1.0):
+                            sc["tgt"] = tgt
+                            sc["n_slow"] += int(tgt < 1.0)
+                            self._traj_scale(tgt)
                 got = self.scene_evt.wait(timeout=MONITOR_FAST_S if (in_window or monitor.get("dyn_watch")) else 0.1)
                 if got:
                     self.scene_evt.clear()
@@ -852,7 +870,13 @@ class MovePose(Node):
                 self.wait_reached([end[j] for j in ARM_JOINTS])
         return code
 
-    def _handoff_online(self, gh, fut, monitor, qs_m, ts_m, t0):
+    def _traj_scale(self, r, ramp_ms=None):
+        d = {"permille": int(round(1000 * min(max(r, 0.0), 1.0)))}
+        if ramp_ms is not None:
+            d["ramp_ms"] = int(ramp_ms)
+        self.scale_pub.publish(String(data=json.dumps(d)))
+
+    def _handoff_online(self, gh, fut, monitor, qs_m, ts_m, t0, t_path=None):
         """Chế độ lai: vật cản động tới gần khi đang chạy quỹ đạo nạp trước -> chuyển sang CBF-QP trực tuyến.
         Firmware ≥ v0.22 (/robot/handoff, TRAJ_TRIM): MCU chỉ giữ ~0.2 s quỹ đạo phía trước, CBF-QP nối tiếp từ điểm
         cuối đó với vận tốc đang có — robot KHÔNG dừng (chế độ phát FB), hoặc dừng êm dọc đường (chế độ 3 F1/FC).
@@ -869,7 +893,8 @@ class MovePose(Node):
                 if info["seamless"]:
                     dts = info["dt_ms"] / 1000.0
                     ql, qp = np.radians(info["q_last"]), np.radians(info["q_prev"])
-                    start = dict(q=ql, qd=(ql - qp) / dts, dt=dts, kept=info["kept"], mode=1)
+                    rate = float(info.get("rate", 1000)) / 1000.0           # v0.23: đang bị TRAJ_SCALE làm chậm
+                    start = dict(q=ql, qd=(ql - qp) / dts * rate, dt=dts, kept=info["kept"], mode=1)
                     how = f"nối tiếp (MCU giữ {info['kept']} điểm)"
                 else:
                     how = f"dừng êm dọc đường sau {info['kept']} điểm"
@@ -882,11 +907,12 @@ class MovePose(Node):
             self.wait(fut, timeout=10.0)
         except (RuntimeError, TimeoutError):
             pass
+        tp = (t_det - t0) if t_path is None else t_path          # thời gian trên quỹ đạo (đã trừ phần phát chậm)
         if start is None:
             self.wait_reached(None, timeout=3.0, quiet=0.1)
-            q_from, t_from = self.arm_q(), time.time() - t0
+            q_from, t_from = self.arm_q(), tp
         else:
-            q_from, t_from = start["q"], t_det - t0 + start["kept"] * start["dt"]
+            q_from, t_from = start["q"], tp + start["kept"] * start["dt"]
         k, rem = remaining_path(qs_m, ts_m, q_from, t_from)
         self.online.n_handoff += 1
         print(f"  >> vật cản động tới gần ở giây {t_det - t0:.1f} của đoạn ({100 * k / max(len(qs_m) - 1, 1):.0f} % đường): "

@@ -441,3 +441,59 @@ def test_online_runner_adopts_trimmed_session_without_new_begin():
         assert L.tj_under == 0 or L.tj_under <= 2
     finally:
         L.close()
+
+
+def test_sim_mcu_scale_stops_on_path_and_resumes():
+    """v0.23 TRAJ_SCALE: 1000 ‰ phát như cũ; về 0 theo dốc thì robot dừng TRÊN đường (điểm ra nằm trên đoạn giữa hai điểm
+    đệm, played và bộ đệm đứng yên); về lại 1000 ‰ thì chạy tiếp tới đúng điểm cuối."""
+    import time
+    L = _sim()
+    try:
+        q0 = np.r_[L.q[:6], 0.0]
+        step = np.r_[0.3, 0.15, 0, 0, 0, 0, 0]
+        assert L.traj_begin(10, 2, 0, 3)[0] == "OK"
+        pts = [(q0 + step * k, 0) for k in range(1, 61)]
+        for i in range(0, 60, 3):
+            assert L.traj_points(i, pts[i:i + 3])[0] == "OK"
+        time.sleep(0.1)
+        st, d = L.traj_scale(0, 200)
+        assert st == "OK" and d["target"] == 0
+        time.sleep(0.4)                                          # dốc 200 ms -> đã dừng
+        st, d1 = L.traj_scale()
+        assert d1["rate"] == 0
+        p1, s1 = L.tj_sent.copy(), L.traj_status()[1]
+        time.sleep(0.2)
+        p2, s2 = L.tj_sent.copy(), L.traj_status()[1]
+        assert np.allclose(p1, p2) and s1["played"] == s2["played"] and s1["fill"] == s2["fill"]
+        k = (p1[0] - q0[0]) / step[0]                            # chỉ số nguồn thực: điểm ra nằm đúng trên đường
+        assert np.allclose(p1, q0 + step * k, atol=1e-6) and 1 < k < 59
+        # quãng dừng ~ nửa dốc (r giảm tuyến tính 1 -> 0 trong 20 nhịp): tiến thêm ~10 điểm sau lệnh, không phải 0 hay 40
+        assert L.traj_scale(1000, 100)[0] == "OK"
+        L.traj_end()
+        time.sleep(0.8)
+        s = L.traj_status()[1]
+        assert s["state"] == 4 and s["played"] == 60
+        assert np.allclose(L.tj_sent, pts[-1][0])
+    finally:
+        L.close()
+
+
+def test_sim_mcu_scale_zero_with_end_finishes_session():
+    """END + hệ số 0 (chuyển giao kiểu dừng êm sau khi đã ra lệnh dừng trên đường): MCU kết thúc phiên, không treo."""
+    import time
+    L = _sim()
+    try:
+        q0 = np.r_[L.q[:6], 0.0]
+        assert L.traj_begin(10, 2, 0, 3)[0] == "OK"
+        pts = [(q0 + np.r_[0.2, 0, 0, 0, 0, 0, 0] * k, 0) for k in range(1, 61)]
+        for i in range(0, 60, 3):
+            L.traj_points(i, pts[i:i + 3])
+        time.sleep(0.05)
+        L.traj_scale(0, 300)
+        st, d = L.traj_trim(5, end=True)
+        assert st == "OK"
+        time.sleep(0.6)
+        s = L.traj_status()[1]
+        assert s["state"] == 4 and s["played"] < 60
+    finally:
+        L.close()

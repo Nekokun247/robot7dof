@@ -38,6 +38,11 @@ CLEAR_WAIT_S = 6.0         # kẹt vì vật cản động: giữ an toàn tại
 ENGAGE_M = 0.15            # chế độ lai: vật cản động sẽ cách robot < 15 cm trong 0.6 s tới -> chuyển sang trực tuyến
 ENGAGE_HUMAN_M = 0.40      # vật đi vào từ mép ảnh (có thể là người)
 T_TTC = float(os.environ.get("ROBOT7DOF_HYBRID_TTC", "1.0"))   # còn < T_TTC giây tới ngưỡng -> chuyển sang trực tuyến
+# v0.23 vùng CHẬM (như trường cảnh báo của robot tự hành): vật cản động dự đoán cách robot < ngưỡng chuyển giao + SLOW_M
+# -> MCU phát quỹ đạo chậm lại (TRAJ_SCALE) tỉ lệ theo khoảng cách, thấp nhất SLOW_MIN (thời lượng ≤ 1/SLOW_MIN lần,
+# trong giới hạn allowed_execution_duration_scaling 2.0 của MoveIt kể cả phần bridge kéo giãn ~20 %)
+SLOW_M = float(os.environ.get("ROBOT7DOF_SLOW_M", "0.30"))
+SLOW_MIN = float(os.environ.get("ROBOT7DOF_SLOW_MIN", "0.7"))
 KEEPALIVE_S = 0.1          # lâu hơn mức này không có /robot/servo_state mới -> vẫn tính và gửi 1 điểm
 LEAD_TARGET = int(os.environ.get("ROBOT7DOF_ONLINE_LEAD", "8"))
 
@@ -57,6 +62,9 @@ class OnlineExec:
         self._state = None
         self.runs = []                    # thống kê mỗi lần chạy (cho thực nghiệm)
         self.qd_scale_fb = self.p.cbf.qd_scale
+        self.use_scale = False            # v0.23: vùng chậm / dừng trên đường khi chuyển giao kiểu dừng êm
+        self.scale_ramp_s = 0.25
+        self.scale_stop_ms = 100
         self.auto = True                  # chế độ lai (mặc định): chỉ trực tuyến khi có vật cản động ở gần
         self.n_handoff = 0
         self._T = None
@@ -90,7 +98,8 @@ class OnlineExec:
             if not cli.wait_for_service(timeout_sec=2.0):
                 raise RuntimeError("không thấy /robot_bridge")
             rq = GetParameters.Request()
-            rq.names = ["online_dt_ms", "online_f1_vel_pct", "online_mode"]
+            rq.names = ["online_dt_ms", "online_f1_vel_pct", "online_mode", "traj_mode", "handoff_seamless_mode3",
+                        "scale_ramp_ms", "scale_stop_ms"]
             r = self.node.wait(cli.call_async(rq), timeout=3.0)
             def num(v, default):                                  # tham số có thể là số nguyên hoặc số thực
                 x = v.double_value if v.type == 3 else (v.integer_value if v.type == 2 else 0)
@@ -98,6 +107,15 @@ class OnlineExec:
             dt_ms = int(round(num(r.values[0], 10)))
             f1 = float(num(r.values[1], 100.0))
             mode = int(round(num(r.values[2], 3))) if len(r.values) > 2 else 3
+            if len(r.values) > 5 and r.values[3].type == 2:
+                # chuyển giao kiểu dừng êm (chế độ 3, mặc định) mới dùng vùng chậm + lệnh dừng trên đường (TRAJ_SCALE);
+                # nối tiếp (FB): CBF-QP giả định mỗi điểm phát đúng dt nên không được phát chậm hơn
+                seam = r.values[3].integer_value != 3 or bool(r.values[4].bool_value)
+                ramp = r.values[5].integer_value if r.values[5].type == 2 else 250     # 0 = tắt (bridge.yaml)
+                self.use_scale = not seam and ramp > 0 and os.environ.get("ROBOT7DOF_TRAJ_SCALE", "1") != "0"
+                self.scale_ramp_s = max(ramp, 1) / 1000.0
+                if len(r.values) > 6 and r.values[6].type == 2:
+                    self.scale_stop_ms = int(r.values[6].integer_value)
             if mode != 3:
                 f1 = 130.0                                      # FB: tốc độ tính theo từng điểm, không có trần F1
             self.node.destroy_client(cli)
@@ -147,6 +165,32 @@ class OnlineExec:
                     if closing > 1e-3 and (d0 - lim) / closing < T_TTC:
                         return True
         return False
+
+    def clearance(self, poses):
+        """Khoảng cách dự đoán nhỏ nhất (m) từ robot (mô hình cầu) tới vật cản động, TRỪ ngưỡng chuyển giao của từng
+        vật — âm: đã trong vùng chuyển giao. None: không có vật cản động."""
+        obs, _ = self.store.snapshot()
+        t = self.now()
+        if not obs or self.store.stale(t):
+            return None
+        if self._T is None:
+            mir = self.node.mirror
+            self._T = self.node.T_base(mir.geom.robot.root)
+        Rb, tb = self._T[:3, :3], self._T[:3, 3]
+        best = math.inf
+        for ob in obs:
+            lim = ENGAGE_HUMAN_M if ob.motion in ("entering", "human") else ENGAGE_M
+            for h, q in poses:
+                C, r, _ = robot_spheres(kin.fk_frames(q))
+                d, _ = box_distance(C, Rb @ ob.center_at(t + h) + tb, ob.size / 2.0, Rb @ ob.R())
+                best = min(best, float(np.min(d - r)) - lim)
+        return best
+
+    def slow_scale(self, clear):
+        """Hệ số thời gian của vùng chậm theo clearance(): 1 khi xa hơn SLOW_M, giảm tuyến tính tới SLOW_MIN."""
+        if clear is None or clear >= SLOW_M:
+            return 1.0
+        return SLOW_MIN + (1.0 - SLOW_MIN) * max(0.0, clear) / SLOW_M
 
     # ---------------- ROS
     def now(self):

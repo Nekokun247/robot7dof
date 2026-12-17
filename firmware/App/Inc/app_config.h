@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define FW_VERSION_MAJOR        0
-#define FW_VERSION_MINOR        22
+#define FW_VERSION_MINOR        23
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */
@@ -96,6 +96,7 @@
  *    điểm nhanh hơn bị kéo chậm lại (robot tụt sau quỹ đạo, không nhảy). Dùng khi tầng SSM giảm tốc.            */
 #define TRAJ_WD_MIN_MS          50      /* watchdog ngắn nhất cho phép (> 4 x chu kỳ 10 ms + dao động USB) */
 #define TRAJ_WD_MAX_MS          2000
+#define TRAJ_SCALE_RAMP_MAX_MS  10000   /* v0.23 TRAJ_SCALE: dốc dài nhất cho cả quãng 0 <-> 1000 ‰ */
 #define TRAJ_VLIM_MIN_PCT       5
 
 /* ============================== Servo bus ================================ */

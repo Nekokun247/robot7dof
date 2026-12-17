@@ -90,4 +90,17 @@ typedef struct {
 } TrajTrim;
 RbStatus Traj_Trim(uint16_t keep, uint8_t flags, TrajTrim *o);           /* phiên trực tuyến đang chạy: PollTask đọc vị trí dày hơn */
 
+/* v0.23: hệ số thời gian phát lại (TRAJ_SCALE) - chậm lại / dừng NGAY trên quỹ đạo đang đệm, đường đi giữ nguyên.
+ * permille 0..1000 (1000 = bình thường), ramp_ms: thời gian đổi cả quãng 0 <-> 1000 ‰ (0 = tức thì, tối đa
+ * TRAJ_SCALE_RAMP_MAX_MS). Mỗi quỹ đạo mới (BEGIN) bắt đầu ở 1000 ‰. */
+typedef struct {
+    uint8_t  state;
+    uint16_t rate_permille;                  /* hệ số đang áp dụng */
+    uint16_t target_permille;
+    uint32_t played;
+    uint8_t  fill;
+} TrajScaleInfo;
+RbStatus Traj_SetScale(uint16_t permille, uint16_t ramp_ms, TrajScaleInfo *o);
+void     Traj_GetScale(TrajScaleInfo *o);
+
 #endif /* TRAJ_H */

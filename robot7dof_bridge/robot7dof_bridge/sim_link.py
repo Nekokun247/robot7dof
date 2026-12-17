@@ -245,6 +245,7 @@ class SimLink:
             self.tj_state, self.tj_buf, self.tj_next, self.tj_played = 1, [], 0, 0
             self.tj_end, self.tj_dt, self.tj_prefill, self.tj_last = False, dt_ms / 1000.0, prefill, None
             self.tj_wd, self.tj_vlim, self.tj_flags, self.tj_sent = 0, 100, 0, None
+            self.tj_rate = self.tj_rate_tgt = self.tj_rate_step = 1.0       # v0.23: BEGIN đặt lại 1000 ‰
             gen = self.tj_gen
         threading.Thread(target=self._tj_play, args=(gen,), daemon=True).start()
         return "OK", dict(capacity=64, per_frame=3)
@@ -323,6 +324,22 @@ class SimLink:
             d.update(kept=k, q_last=[float(v) for v in last], q_prev=[float(v) for v in prev])
             return "OK", d
 
+    def traj_scale(self, permille=None, ramp_ms=0, timeout=0.5):
+        """Giả lập v0.23 TRAJ_SCALE (xem pc_tool.traj_scale)."""
+        self.t_rx = time.time()
+        with self.tj_lock:
+            st = "OK"
+            if permille is not None:
+                if not 0 <= int(permille) <= 1000 or not 0 <= int(ramp_ms) <= 10000 or self.tj_state not in (1, 2, 3):
+                    st = "ERR_PARAM"
+                else:
+                    dt = getattr(self, "tj_dt", 0.02)
+                    self.tj_rate_step = 1.0 if int(ramp_ms) == 0 else max(dt / (int(ramp_ms) / 1000.0), 1e-6)
+                    self.tj_rate_tgt = int(permille) / 1000.0
+            d = self._tj_short()
+            d.update(rate=round(getattr(self, "tj_rate", 1.0) * 1000), target=round(getattr(self, "tj_rate_tgt", 1.0) * 1000))
+            return st, d
+
     def traj_end(self, timeout=0.5):
         self.t_rx = time.time()                              # v0.21: mốc khung cuối từ PC (watchdog)
         with self.tj_lock:
@@ -362,6 +379,7 @@ class SimLink:
         bucket = np.zeros(6)
         last_fb = time.perf_counter()
         last_q = None
+        cur, frac = None, 0.0
         emax, ej, nfb = 0.0, 0, 0
         while True:                                          # RUN: phát đúng nhịp dt
             with self.tj_lock:
@@ -371,11 +389,39 @@ class SimLink:
                 if wd and not self.tj_end and time.time() - getattr(self, "t_rx", time.time()) > wd / 1000.0:
                     self.tj_buf, self.tj_end = [], True
                     self.tj_halts, self.tj_halt_reason = getattr(self, "tj_halts", 0) + 1, 1
-                if self.tj_buf:
-                    q, g = self.tj_buf.pop(0)
-                    win = [p for p, _ in self.tj_buf[:look - 1]]
-                    self.tj_state = 2
-                    self.tj_played += 1
+                # v0.23 TRAJ_SCALE: hệ số thời gian r tiến về đích theo dốc; chỉ số nguồn tăng r mỗi nhịp, điểm ra nội
+                # suy giữa điểm vừa lấy (cur) và điểm kế tiếp. r = 1: y hệt v0.22.
+                r, tgt, stp = self.tj_rate, self.tj_rate_tgt, self.tj_rate_step
+                r = min(tgt, r + stp) if r < tgt else max(tgt, r - stp)
+                self.tj_rate = r
+                if self.tj_end and r == 0.0 and tgt == 0.0:          # END + đã dừng hẳn trên đường: xong
+                    self.tj_state = 4
+                    return
+                popped, q = False, None
+                if cur is None:
+                    if self.tj_buf:
+                        cur, frac, popped = self.tj_buf.pop(0), 0.0, True
+                else:
+                    frac += r
+                    if frac >= 1.0 - 1e-12 and self.tj_buf:
+                        cur, frac, popped = self.tj_buf.pop(0), max(0.0, frac - 1.0), True
+                progress = cur is not None and frac < 1.0 - 1e-12
+                if progress:
+                    q, g = cur[0].copy(), (cur[1] if popped else 0)
+                    if frac > 1e-12:
+                        if self.tj_buf:
+                            q = q + (self.tj_buf[0][0] - cur[0]) * frac
+                        elif not popped:
+                            q = None                             # điểm kế tiếp chưa có / vừa bị cắt: giữ
+                    scaled = r < 1.0 or tgt < 1.0
+                    win = [] if scaled else [p for p, _ in self.tj_buf[:look - 1]]
+                    if q is not None:
+                        self.tj_state = 2
+                    self.tj_played += int(popped)
+                elif cur is not None:
+                    frac = 1.0
+                if progress:
+                    pass
                 elif self.tj_end:
                     if mode in (1, 2) and last_q is not None:     # chốt đúng điểm cuối (Robot_TrajFinish)
                         with self._lock:

@@ -27,7 +27,7 @@ CMD = dict(PING=0x01, GET_STATE=0x02, SET_TELEMETRY=0x03, ENABLE=0x10, MOVE_JOIN
            SERVO_RAW=0x21, SET_FORWARD=0x22, HOME_SEQ=0x23, MOVE_SYNC=0x24, BOOTLOADER=0x30,
            GET_DIAG=0x31, GET_TASKS=0x32,
            TRAJ_BEGIN=0x34, TRAJ_POINTS=0x35, TRAJ_END=0x36, TRAJ_STATUS=0x37,
-           SAFETY_CFG=0x28, TRAJ_TRIM=0x29)
+           SAFETY_CFG=0x28, TRAJ_TRIM=0x29, TRAJ_SCALE=0x2A)
 # trả lời = CMD | 0x80 phải nằm trong 0x80..0xBF, nếu không sẽ bị hiểu nhầm là sự kiện (0xC0..)
 assert all(v < 0x40 for v in CMD.values()), "mã lệnh PC phải < 0x40"
 TRAJ_STATE = ["IDLE", "FILL", "RUN", "STARVED", "DONE", "ABORTED"]
@@ -266,6 +266,17 @@ class RobotLink:
             qp = struct.unpack_from("<7i", p, 39)
             return st, dict(state=s_, next_index=nxt, played=played, kept=kept,
                             q_last=[v / 100.0 for v in ql], q_prev=[v / 100.0 for v in qp])
+        return st, None
+
+    def traj_scale(self, permille=None, ramp_ms=0, timeout=0.5):
+        """v0.23: hệ số thời gian phát lại quỹ đạo đang đệm (1000 = bình thường, 0 = dừng TRÊN đường; đường đi giữ
+        nguyên), r tiến về đích theo dốc ramp_ms cho cả quãng 0 <-> 1000. permille=None: chỉ đọc. Trả về (trạng thái,
+        dict: state, rate ‰, target ‰, played, fill). Firmware cũ: ERR_UNKNOWN."""
+        pl = b"" if permille is None else struct.pack("<HH", int(permille), int(ramp_ms))
+        st, p = self.request("TRAJ_SCALE", pl, timeout=timeout)
+        if len(p) >= 10:
+            s_, rate, tgt, played, fill = struct.unpack_from("<BHHIB", p, 0)
+            return st, dict(state=s_, rate=rate, target=tgt, played=played, fill=fill)
         return st, None
 
     def traj_end(self, timeout=0.5):

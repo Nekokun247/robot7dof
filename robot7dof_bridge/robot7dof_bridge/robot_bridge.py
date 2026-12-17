@@ -377,7 +377,18 @@ class RobotBridge:
             r.start()
         return r.push(q_deg), ""
 
-    def handoff(self, keep_s: float = 0.2, seamless: bool = True):
+    def traj_scale(self, permille: int, ramp_ms: int):
+        """v0.23 TRAJ_SCALE cho quỹ đạo nạp trước đang chạy. Trả về (trạng thái, dict)."""
+        r = self._runner
+        if r is None or not r.is_alive() or not hasattr(self.link, "traj_scale"):
+            return "NO_TRAJ", {}
+        try:
+            st, d = self.link.traj_scale(permille, ramp_ms, timeout=0.3)
+        except TimeoutError:
+            return "TIMEOUT", {}
+        return st, d or {}
+
+    def handoff(self, keep_s: float = 0.2, seamless: bool = True, ramp_ms: int = 400):
         """Chế độ lai (v0.22): quỹ đạo nạp trước đang chạy -> cắt bộ đệm MCU còn keep_s giây (TRAJ_TRIM).
         seamless=True: phiên vẫn mở, điểm trực tuyến đầu tiên (servo_push) gửi nối tiếp - robot không dừng.
         seamless=False: robot dừng êm dọc đường sau keep_s, rồi phiên trực tuyến mở phiên mới.
@@ -386,9 +397,38 @@ class RobotBridge:
         if r is None or not r.is_alive() or not hasattr(r, "handoff"):
             return False, "không có quỹ đạo nạp trước đang chạy", None
         keep = int(round(keep_s / r.dt))
+        # v0.23: robot đang bị TRAJ_SCALE làm chậm (giám sát lai phản ứng trước): nối tiếp -> báo hệ số để CBF-QP nhận
+        # đúng vận tốc, rồi tăng lại 1000 ‰ theo dốc cho điểm trực tuyến; dừng êm -> bỏ hết điểm, dừng ngay tại chỗ.
+        rate, scaled = 1000, False
+        if hasattr(self.link, "traj_scale"):
+            try:
+                st, d = self.link.traj_scale(None, timeout=0.3)
+                if st == "OK" and d:
+                    rate = int(d.get("rate", 1000))                       # hệ số đang áp dụng
+                    scaled = rate < 1000 or int(d.get("target", 1000)) < 1000
+            except TimeoutError:
+                pass
+        if not seamless and ramp_ms > 0 and hasattr(self.link, "traj_scale"):     # scale_ramp_ms 0: tắt
+            # dừng êm: dừng TRÊN đường theo dốc ngay (v0.23), không chạy nốt keep_s ở tốc độ cũ rồi mới phanh
+            try:
+                st, d = self.link.traj_scale(0, ramp_ms, timeout=0.3)
+                if st == "OK":
+                    scaled = True
+            except TimeoutError:
+                pass
+        if scaled and not seamless:
+            # đang dốc về 0 (TRAJ_SCALE): chỉ giữ số điểm robot còn đi trong phần dốc còn lại (~ r·T_dốc/2), END +
+            # hệ số 0 thì MCU tự kết thúc phiên (v0.23) -> dừng êm dọc đường, không chạy nốt keep_s ở tốc độ cũ
+            keep = int(math.ceil(rate / 1000.0 * ramp_ms / 1000.0 / r.dt / 2.0)) + 1
         info = r.handoff(keep, end=not seamless)
         if info is None:
             return False, "MCU không thực hiện TRAJ_TRIM (firmware < v0.22?)", None
+        info["rate"] = rate
+        if scaled and seamless:
+            try:
+                self.link.traj_scale(1000, ramp_ms, timeout=0.3)
+            except TimeoutError:
+                pass
         if seamless:
             self._adopt = dict(info, t=time.time())
         r.join(4.0)

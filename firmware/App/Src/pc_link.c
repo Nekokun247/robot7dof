@@ -221,6 +221,20 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         reply(cmd, seq, (uint8_t)st, o, (uint8_t)(q - o));
         return;
     }
+    case PC_CMD_TRAJ_SCALE: {           /* v0.23: [u16 permille, u16 ramp_ms] hoặc rỗng = chỉ đọc */
+        TrajScaleInfo si;
+        if (len == 4)      st = Traj_SetScale(rd16(p), rd16(&p[2]), &si);
+        else if (len == 0) { Traj_GetScale(&si); st = RB_OK; }
+        else               { st = RB_ERR_LEN; Traj_GetScale(&si); }
+        uint8_t o[1 + 2 + 2 + 4 + 1], *q = o;
+        *q++ = si.state;
+        *q++ = (uint8_t)si.rate_permille;   *q++ = (uint8_t)(si.rate_permille >> 8);
+        *q++ = (uint8_t)si.target_permille; *q++ = (uint8_t)(si.target_permille >> 8);
+        q = wr32(q, si.played);
+        *q++ = si.fill;
+        reply(cmd, seq, (uint8_t)st, o, (uint8_t)(q - o));
+        return;
+    }
     case PC_CMD_TRAJ_END: {
         uint8_t o[10];
         st = Traj_End();
