@@ -11,7 +11,15 @@
      xacro workcell.urdf.xacro sim_mode:=none > workcell.urdf -->
 <robot name="robot7dof_workcell" xmlns:xacro="http://www.ros.org/wiki/xacro">
   <xacro:arg name="sim_mode" default="none"/>
-  <xacro:include filename="$(find robot7dof_description)/urdf/robot.urdf.xacro"/>
+  <!-- robot:=false: CHỈ khung + camera (gắn vào world), cho robot_state_publisher thứ hai của robot.launch.py
+       (robot7dof_bridge) - MoveIt và robot_state_publisher chính vẫn giữ mô tả robot như cũ -->
+  <xacro:arg name="robot" default="true"/>
+  <xacro:if value="$(arg robot)">
+    <xacro:include filename="$(find robot7dof_description)/urdf/robot.urdf.xacro"/>
+  </xacro:if>
+  <xacro:unless value="$(arg robot)">
+    <link name="world"/>
+  </xacro:unless>
 
   <xacro:property name="CAM_X" value="0.39313"/>
   <xacro:property name="CAM_Y" value="0.25"/>
