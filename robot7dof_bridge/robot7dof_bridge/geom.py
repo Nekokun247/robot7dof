@@ -15,6 +15,9 @@ Quy tắc giống scene_tools.cpp:
   - ignore: "id" bỏ mọi cặp dính tới id; "a:b" chỉ bỏ cặp a–b.
 Tăng tốc: lọc cặp bằng mặt cầu bao (numpy), rồi bằng khoảng cách hai bao lồi (GJK, ~3 µs, luôn <= khoảng cách thật
 vì bao lồi chứa mesh); chỉ tính mesh–mesh chính xác cho cặp có bao lồi nằm trong ngưỡng.
+Lõi C++ (gói robot7dof_geom_cpp, 17/12): nếu có, mọi truy vấn (distances, clear_of, valid, check, khoảng cách tới vật
+cản động) chạy trong C++ và nhả GIL; Python chỉ còn dựng mô hình / danh sách cặp (một lần mỗi phiên bản cảnh) và FK.
+ROBOT7DOF_GEOM_CPP=0 dùng bản Python (cùng quy tắc, dùng làm chuẩn kiểm chéo: test/test_geom.py).
 """
 import math
 import os
@@ -31,6 +34,15 @@ try:
 except ImportError:          # pragma: no cover - báo ở MovePose, quay về dịch vụ scene_tools
     coal = None
     HAVE_COAL = False
+
+try:                         # lõi C++ (robot7dof_geom_cpp); import coal TRƯỚC để libcoal.so đã nạp
+    from robot7dof_geom_cpp import Kernel as _CoreKernel
+except ImportError:          # pragma: no cover - chưa build gói C++: chạy bản Python
+    _CoreKernel = None
+
+
+def cpp_enabled():
+    return _CoreKernel is not None and os.environ.get("ROBOT7DOF_GEOM_CPP", "1") != "0"
 
 # giống tham số mặc định self_pairs của scene_tools.cpp
 SELF_PAIRS = [
@@ -91,10 +103,11 @@ def resolve(uri):
 # ------------------------------------------------------------------ hình học một vật thể
 class Body:
     """Một hình va chạm: hình chính xác (shape) + bao lồi (hull) + mặt cầu bao (c, r trong hệ của hình)."""
-    __slots__ = ("shape", "hull", "c", "r", "T", "owner", "name", "kind")
+    __slots__ = ("shape", "hull", "c", "r", "T", "owner", "name", "kind", "spec")
 
-    def __init__(self, shape, T_local, owner, name, kind, hull=None):
+    def __init__(self, shape, T_local, owner, name, kind, hull=None, spec=None):
         self.shape, self.T, self.owner, self.name, self.kind = shape, T_local, owner, name, kind
+        self.spec = spec             # mô tả để dựng lại hình trong lõi C++: ("box", [x,y,z]) / ("mesh_file", path, scale) ...
         self.hull = hull if hull is not None else shape
         shape.computeLocalAABB()
         self.c = np.array(shape.aabb_center, float)
@@ -135,6 +148,17 @@ def mesh_from_msg(msh):
     return _as_convex_if_possible(m)
 
 
+def primitive_spec(kind, dims):
+    """SolidPrimitive -> mô tả cho lõi C++ (cùng tham số như primitive_shape)."""
+    if kind == 1:
+        return ("box", [float(d) for d in dims[:3]])
+    if kind == 2:
+        return ("sphere", [float(dims[0])])
+    if kind in (3, 4):
+        return ("cylinder" if kind == 3 else "cone", [float(dims[1]), float(dims[0])])
+    return None
+
+
 def primitive_shape(kind, dims):
     """SolidPrimitive -> hình coal. BOX=1 [x,y,z], SPHERE=2 [r], CYLINDER=3 [h,r], CONE=4 [h,r]."""
     if kind == 1:
@@ -157,11 +181,13 @@ def object_bodies(co, owner, kind):
         if s is None:
             continue
         Tp = pose_T(co.primitive_poses[i]) if i < len(co.primitive_poses) else np.eye(4)
-        out.append(Body(s, T_obj @ Tp, owner, co.id, kind))
+        out.append(Body(s, T_obj @ Tp, owner, co.id, kind, spec=primitive_spec(pr.type, pr.dimensions)))
     for i, msh in enumerate(co.meshes):
         m, h = mesh_from_msg(msh)
         Tp = pose_T(co.mesh_poses[i]) if i < len(co.mesh_poses) else np.eye(4)
-        out.append(Body(m, T_obj @ Tp, owner, co.id, kind, hull=h))
+        V = np.array([[p.x, p.y, p.z] for p in msh.vertices], float).reshape(-1, 3)
+        F = np.array([list(tr.vertex_indices) for tr in msh.triangles], np.int64).reshape(-1, 3)
+        out.append(Body(m, T_obj @ Tp, owner, co.id, kind, hull=h, spec=("mesh", V, F)))
     return out
 
 
@@ -221,20 +247,25 @@ class RobotModel:
                 rpy = [float(v) for v in (o.get("rpy", "0 0 0").split() if o is not None else [0, 0, 0])]
                 T = T_of(rpy_mat(*rpy), xyz)
                 g = col.find("geometry")
-                s = hull = None
+                s = hull = spec = None
                 if g.find("mesh") is not None:
                     m = g.find("mesh")
                     sc = [float(v) for v in m.get("scale", "1 1 1").split()]
-                    s, hull = mesh_shape(resolver(m.get("filename")), sc)
+                    path = resolver(m.get("filename"))
+                    s, hull = mesh_shape(path, sc)
+                    spec = ("mesh_file", path, sc)
                 elif g.find("box") is not None:
-                    s = coal.Box(*[float(v) for v in g.find("box").get("size").split()])
+                    dims = [float(v) for v in g.find("box").get("size").split()]
+                    s, spec = coal.Box(*dims), ("box", dims)
                 elif g.find("cylinder") is not None:
                     c = g.find("cylinder")
-                    s = coal.Cylinder(float(c.get("radius")), float(c.get("length")))
+                    rl = [float(c.get("radius")), float(c.get("length"))]
+                    s, spec = coal.Cylinder(*rl), ("cylinder", rl)
                 elif g.find("sphere") is not None:
-                    s = coal.Sphere(float(g.find("sphere").get("radius")))
+                    r = float(g.find("sphere").get("radius"))
+                    s, spec = coal.Sphere(r), ("sphere", [r])
                 if s is not None:
-                    self.bodies.append(Body(s, T, name, name, "link", hull=hull))
+                    self.bodies.append(Body(s, T, name, name, "link", hull=hull, spec=spec))
 
     def use_dh(self, fk_frames, base):
         """Tăng tốc FK: khâu do khớp arm thứ i dẫn được gắn cứng với hệ DH {i} của fk_frames(q) (kin.fk_frames, hệ
@@ -406,6 +437,88 @@ class SceneGeom:
         self.creq.security_margin = -1e-6        # hai mặt chỉ chạm nhau (vật đặt trên ván) không tính là va chạm, như FCL
         geo_links = {b.owner for b in robot.bodies}
         self.self_pairs = [(a, b) for a, b in self.self_pairs if a in geo_links and b in geo_links]
+        self._st0 = None             # (phiên bản, trạng thái không phụ thuộc q: bodies, k, n_moving) cho _pairs
+        self.core = None
+        if cpp_enabled():
+            try:
+                self._core_init()
+            except Exception as e:                          # noqa: BLE001 - hình không dựng được: dùng bản Python
+                print(f"[geom] không dùng được lõi C++ ({type(e).__name__}: {e}); chạy bản Python", flush=True)
+                self.core = None
+
+    # ---------------- lõi C++
+    @staticmethod
+    def _add_geom(core, spec):
+        kind = spec[0]
+        if kind == "mesh_file":
+            return core.add_mesh_file(spec[1], [float(v) for v in spec[2]])
+        if kind == "mesh":
+            return core.add_mesh(np.ascontiguousarray(spec[1], float), np.ascontiguousarray(spec[2], np.int64))
+        return core.add_primitive(kind, [float(v) for v in spec[1]])
+
+    def _core_init(self):
+        core = _CoreKernel()
+        if any(b.spec is None for b in self.robot.bodies):
+            raise ValueError("thân robot thiếu mô tả hình")
+        self._robot_gid = [self._add_geom(core, b.spec) for b in self.robot.bodies]
+        for b, g in zip(self.robot.bodies, self._robot_gid):   # cầu bao phải trùng bản Python (cùng coal)
+            c, r, _ = core.geom_info(g)
+            if abs(r - b.r) > 1e-9 or np.abs(np.asarray(c) - b.c).max() > 1e-9:
+                raise ValueError(f"cầu bao của {b.name} lệch giữa C++ và Python")
+        self._n_robot_geoms = core.n_geoms()
+        X = self.robot.link_poses(np.zeros(len(self.robot.arm)), self.other)
+        self._link_order = list(X.keys())
+        self._link_idx = {n: i for i, n in enumerate(self._link_order)}
+        self.core = core
+        self._core_ver = None
+
+    def _core_sync(self):
+        """Đưa thân của cảnh hiện tại (theo thứ tự place: khâu + vật cầm, rồi vật cản) vào lõi C++ khi cảnh đổi."""
+        if self._core_ver == self.version:
+            return
+        core = self.core
+        core.truncate_geoms(self._n_robot_geoms)
+        moving = self.robot.bodies + self.attached
+        gid = list(self._robot_gid) + [self._add_geom(core, b.spec) for b in self.attached]
+        gid += [self._add_geom(core, b.spec) for b in self.world]
+        Ts = [np.ascontiguousarray(b.T, float) for b in moving] + [np.ascontiguousarray(b.T, float) for b in self.world]
+        links = [self._link_idx[b.owner] for b in moving] + [-1] * len(self.world)
+        core.set_bodies(gid, Ts, links)
+        self._core_ver = self.version
+
+    def _L(self, q):
+        X = self.robot.link_poses(np.asarray(q, float), self.other)
+        return np.stack([X[n] for n in self._link_order])
+
+    def _static_st(self):
+        """Phần của place() không phụ thuộc q (cho _pairs và tên thân)."""
+        if self._st0 is None or self._st0[0] != self.version:
+            moving = self.robot.bodies + self.attached
+            bodies = moving + self.world
+            ks = [self.robot.chain.get(b.owner, 0) for b in moving] + [-1] * len(self.world)
+            self._st0 = (self.version, SimpleNamespace(bodies=bodies, k=ks, n_moving=len(moving)))
+        return self._st0[1]
+
+    def _xcheck(self, what, fn_cpp, fn_py, same):
+        """ROBOT7DOF_GEOM_XCHECK=1: chạy cả hai bản, ghi lệch (chẩn đoán trên hệ đang chạy thật)."""
+        a = fn_cpp()
+        if os.environ.get("ROBOT7DOF_GEOM_XCHECK") == "1":
+            core, self.core = self.core, None
+            try:
+                b = fn_py()
+            finally:
+                self.core = core
+            if not same(a, b):
+                print(f"[geom XCHECK] {what} LỆCH: C++ {a!r:.300} | Python {b!r:.300}", flush=True)
+        return a
+
+    def _core_ready(self):
+        if self.core is None:
+            return False
+        if any(b.spec is None for b in self.attached) or any(b.spec is None for b in self.world):
+            return False                                    # vật dựng tay không qua object_bodies: bản Python
+        self._core_sync()
+        return True
 
     # ---------------- nạp cảnh từ moveit_msgs/PlanningScene (đầy đủ, không phải diff)
     def load_scene(self, sc):
@@ -553,6 +666,27 @@ class SceneGeom:
     # ---------------- như ~/compute_distances
     def distances(self, q, max_distance=BIG, include_self=True, ignore=()):
         """[(d, body, link, chain, other, other_chain, p, p_other, n)] trong hệ world; n từ other sang body."""
+        if self.core is not None and os.environ.get("ROBOT7DOF_GEOM_XCHECK") == "1" and self._core_ready():
+            def key(r):
+                return sorted((x[1], x[4], round(x[0], 7)) for x in r)
+            return self._xcheck("distances", lambda: self._distances(q, max_distance, include_self, ignore),
+                                lambda: self._distances(q, max_distance, include_self, ignore),
+                                lambda a, b: key(a) == key(b))
+        return self._distances(q, max_distance, include_self, ignore)
+
+    def _distances(self, q, max_distance=BIG, include_self=True, ignore=()):
+        if self._core_ready():
+            st = self._static_st()
+            ia, ib = self._pairs(st, ignore, True, True, include_self)
+            thr = max_distance if max_distance and max_distance > 0 else BIG
+            idx, d, P, PO, N = self.core.distances(self._L(q), ia, ib, float(thr))
+            out = []
+            for k, dd, p, po, n in zip(idx, d, P, PO, N):
+                i, j = ia[k], ib[k]
+                a, b = st.bodies[i], st.bodies[j]
+                out.append((float(dd), a.name, a.owner if a.kind != "world" else a.name, st.k[i], b.name,
+                            st.k[j] if b.kind != "world" else -1, p, po, n))
+            return out
         st = self.place(q)
         ia, ib = self._pairs(st, ignore, True, True, include_self)
         thr = max_distance if max_distance and max_distance > 0 else BIG
@@ -585,6 +719,13 @@ class SceneGeom:
     def clear_of(self, q, d_world, d_self, ignore=()):
         """True nếu ở q: không cặp khâu–vật cản nào gần hơn d_world và không cặp khâu–khâu nào gần hơn d_self
         (va chạm = khoảng cách ≤ 0 cũng bị loại). Chỉ xét các khâu do nhóm arm làm chuyển động (như distances)."""
+        if self._core_ready():
+            st = self._static_st()
+            ia, ib = self._pairs(st, ignore, True, True, True)
+            if len(ia) == 0:
+                return True
+            thr = np.where(np.array(st.k)[ib] < 0, d_world, d_self).astype(float)
+            return bool(self.core.clear_of(self._L(q), ia, ib, thr))
         st = self.place(q)
         ia, ib = self._pairs(st, ignore, True, True, True)
         if len(ia) == 0:
@@ -602,9 +743,18 @@ class SceneGeom:
 
     def valid(self, q, ignore=()):
         """Hợp lệ như check_states (một tư thế): trong giới hạn khớp và không va chạm (mọi khâu, vật cản + tự va chạm)."""
+        if self.core is not None and os.environ.get("ROBOT7DOF_GEOM_XCHECK") == "1" and self._core_ready():
+            return self._xcheck("valid", lambda: self._valid(q, ignore), lambda: self._valid(q, ignore),
+                                lambda a, b: a == b)
+        return self._valid(q, ignore)
+
+    def _valid(self, q, ignore=()):
         q = np.asarray(q, float)
         if np.any(q < self.robot.lo) or np.any(q > self.robot.hi):
             return False
+        if self._core_ready():
+            ia, ib = self._pairs(self._static_st(), ignore, False, True, True)
+            return self.core.first_collision(self._L(q), ia, ib) < 0
         st = self.place(q)
         ia, ib = self._pairs(st, ignore, False, True, True)
         lb = self._lb(st, ia, ib)
@@ -650,6 +800,14 @@ class SceneGeom:
         return best, name
 
     def check(self, qs, ignore=(), stop_at_first=True, compute_distance=False):
+        if self._core_ready():
+            if os.environ.get("ROBOT7DOF_GEOM_XCHECK") == "1":
+                qs = list(qs)
+                return self._xcheck("check", lambda: self._check_core(qs, ignore, stop_at_first, compute_distance),
+                                    lambda: self.check(qs, ignore, stop_at_first, compute_distance),
+                                    lambda a, b: a.valid == b.valid and np.allclose(a.min_distance, b.min_distance,
+                                                                                  atol=1e-7))
+            return self._check_core(qs, ignore, stop_at_first, compute_distance)
         lo, hi = self.robot.lo, self.robot.hi
         rs = SimpleNamespace(valid=[], contact=[], first_invalid=-1, min_distance=[], min_pair=[],
                              min_self_distance=[], min_self_pair=[])
@@ -679,6 +837,44 @@ class SceneGeom:
                 rs.min_pair.append(p1)
                 rs.min_self_distance.append(d2)
                 rs.min_self_pair.append(p2)
+            if why and stop_at_first:
+                break
+        return rs
+
+
+    def _check_core(self, qs, ignore, stop_at_first, compute_distance):
+        lo, hi = self.robot.lo, self.robot.hi
+        st = self._static_st()
+        P_all = self._pairs(st, ignore, False, True, True)
+        P_w = self._pairs(st, ignore, True, True, False) if compute_distance else None
+        P_s = self._pairs(st, ignore, True, False, True) if compute_distance else None
+        rs = SimpleNamespace(valid=[], contact=[], first_invalid=-1, min_distance=[], min_pair=[],
+                             min_self_distance=[], min_self_pair=[])
+        core = self.core
+
+        def pair_name(P, k):
+            return "" if k < 0 else f"{st.bodies[P[0][k]].name}–{st.bodies[P[1][k]].name}"
+        for n_q, q in enumerate(qs):
+            q = np.asarray(q, float)
+            why = ""
+            L = self._L(q)
+            if np.any(q < lo) or np.any(q > hi):
+                why = "vượt giới hạn khớp"
+            else:
+                k = core.first_collision(L, *P_all)
+                if k >= 0:
+                    why = f"{st.bodies[P_all[0][k]].name} chạm {st.bodies[P_all[1][k]].name}"
+            rs.valid.append(not why)
+            rs.contact.append(why)
+            if why and rs.first_invalid < 0:
+                rs.first_invalid = n_q
+            if compute_distance:
+                d1, k1 = core.min_dist(L, *P_w)
+                d2, k2 = core.min_dist(L, *P_s)
+                rs.min_distance.append(d1)
+                rs.min_pair.append(pair_name(P_w, k1))
+                rs.min_self_distance.append(d2)
+                rs.min_self_pair.append(pair_name(P_s, k2))
             if why and stop_at_first:
                 break
         return rs

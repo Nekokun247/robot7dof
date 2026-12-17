@@ -497,3 +497,43 @@ def test_sim_mcu_scale_zero_with_end_finishes_session():
         assert s["state"] == 4 and s["played"] < 60
     finally:
         L.close()
+
+
+def test_online_session_boundary_gap_does_not_drop_points():
+    """Hai đoạn trực tuyến nối nhau với khe nghỉ SÁT idle_s (bridge tự đóng phiên khi rảnh idle_s): mọi điểm đẩy vào
+    phải tới MCU, không lần đẩy nào thất bại (trước 17/12: điểm rơi vào phiên đang đóng bị mất -> robot dừng thiếu
+    đích / MCU từ chối ERR_PARAM). Đếm số điểm MCU thật sự nhận qua mọi phiên."""
+    import os
+    import sys
+    import time
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "robot7dof_bridge"))
+    from robot_bridge import RobotBridge
+    br = RobotBridge(sim=True)
+    L = br.link
+    got = [0]
+    orig = L.traj_points
+
+    def counting(first_index, points, timeout=0.5):
+        before = L.tj_next
+        r = orig(first_index, points, timeout)
+        got[0] += max(0, L.tj_next - before)
+        return r
+    L.traj_points = counting
+    try:
+        q = np.r_[L.q[:6], 0.0].astype(float)
+        idle = 0.06
+        n_push = n_fail = 0
+        rng = np.random.default_rng(3)
+        for seg in range(40):
+            for k in range(4):
+                q = q + np.r_[0.02, 0, 0, 0, 0, 0, 0] * (1 if seg % 2 == 0 else -1)
+                ok, _ = br.servo_push(q, dt_ms=10, prefill=1, idle_s=idle)
+                n_push += 1
+                n_fail += not ok
+                time.sleep(0.01)
+            time.sleep(idle + rng.uniform(-0.015, 0.015))       # khe nghỉ quét quanh idle_s
+        time.sleep(0.5)
+        assert n_fail == 0
+        assert got[0] == n_push, (got[0], n_push)
+    finally:
+        L.close()

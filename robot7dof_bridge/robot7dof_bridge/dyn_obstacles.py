@@ -132,8 +132,26 @@ def dyn_proximities(sg, q, obstacles, t_eval, T_base_world, max_distance=0.15, z
     Trả về [DynProximity] trong hệ base_link (cùng quy ước kin.Proximity: n từ vật cản sang thân)."""
     if not obstacles:
         return []
-    st = sg.place(q)
     Rb, tb = T_base_world[:3, :3], T_base_world[:3, 3]
+    if sg._core_ready():                                      # lõi C++ (robot7dof_geom_cpp)
+        st = sg._static_st()
+        idx = np.array([i for i in range(st.n_moving) if st.k[i] > 0], np.int64)
+        L = sg._L(q)
+        out = []
+        for ob in obstacles:
+            if ob.oid in exclude:
+                continue
+            half = ob.size / 2.0 + ob.pad_at(t_eval, z_d, k_std, horizon)
+            Tb = np.eye(4)
+            Tb[:3, :3], Tb[:3, 3] = ob.R(), ob.center_at(t_eval, horizon)
+            v_b = Rb @ ob.vel
+            ii, d, P, PO, N = sg.core.box_distances(L, idx, np.asarray(half, float), Tb, float(max_distance))
+            for i, dd, p, po, n in zip(ii, d, P, PO, N):
+                out.append(DynProximity(float(dd), int(st.k[i]), Rb @ p + tb, Rb @ n, -1, Rb @ po + tb,
+                                        st.bodies[i].name, f"dyn_{ob.oid}", v_o=v_b, v_std=ob.vel_std,
+                                        motion=ob.motion, oid=ob.oid, moving=ob.moving))
+        return out
+    st = sg.place(q)
     out = []
     req = coal.DistanceRequest()
     req.enable_signed_distance = True

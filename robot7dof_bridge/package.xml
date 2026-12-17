@@ -15,6 +15,7 @@
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>moveit_msgs</exec_depend>
   <exec_depend>robot7dof_scene_tools</exec_depend>
+  <exec_depend>robot7dof_geom_cpp</exec_depend>      <!-- lõi C++ của geom.py (không có thì chạy bản Python) -->
   <exec_depend>tf2_ros</exec_depend>
   <exec_depend>shape_msgs</exec_depend>
   <exec_depend>visualization_msgs</exec_depend>

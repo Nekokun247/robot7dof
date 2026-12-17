@@ -417,6 +417,9 @@ class OnlineRunner(threading.Thread):
             self._st["alive"] = False
             self._st["err"] = "" if ok else msg
             self.ending = True
+            left = len(self._q)
+        print(f"[online] phiên đóng ({'ok' if ok else 'LỖI'}): {msg}; đã gửi {self._st.get('sent')} điểm, "
+              f"còn {left} điểm chưa gửi, MCU {self._st.get('state')}", flush=True)
         if self.on_done:
             self.on_done(ok, msg)
 
@@ -486,6 +489,11 @@ class OnlineRunner(threading.Thread):
                 now = time.perf_counter()
                 if idle > self.idle_s:                          # hết điểm: kết thúc phiên
                     with self._cv:
+                        # kiểm lại TRONG khoá rồi mới đặt cờ: điểm của đoạn kế tiếp có thể vừa tới sau lần đọc ở đầu
+                        # vòng (khe nghỉ giữa hai đoạn ~ idle_s). Trước đây điểm đó lọt vào phiên đang đóng và bị mất
+                        # (robot dừng thiếu đích / MCU từ chối ERR_PARAM) — gặp khi bỏ chờ đứng yên giữa các đoạn, 17/12
+                        if self._q or time.perf_counter() - self._t_last_push <= self.idle_s:
+                            continue
                         self.ending = True
                     L.traj_end(timeout=COMM_TIMEOUT_S)
                     t_end = time.perf_counter() + 2.0

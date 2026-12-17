@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>robot7dof_geom_cpp</name>
+  <version>0.1.0</version>
+  <description>Lõi C++ (coal + pybind11) cho robot7dof_bridge/geom.py: khoảng cách và kiểm tra va chạm theo danh sách
+    cặp, nhả GIL khi tính. geom.py tự dùng nếu có, không thì chạy bản Python.</description>
+  <maintainer email="huydq@example.com">huydq</maintainer>
+  <license>MIT</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+  <build_depend>pybind11_vendor</build_depend>
+  <test_depend>python3-pytest</test_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

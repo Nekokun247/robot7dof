@@ -375,6 +375,17 @@ class RobotBridge:
             r = self._online = OnlineRunner(self.link, vel, lim.amax, dt_ms, prefill, idle_s, mode=mode,
                                             acc_factor=f1_acc_factor)
             r.start()
+        if r.push(q_deg):
+            return True, ""
+        # phiên vừa chuyển sang kết thúc giữa lúc kiểm ở trên và lúc đẩy: chờ nó đóng xong, mở phiên mới, KHÔNG bỏ điểm
+        r.join(2.0)
+        if r.is_alive():
+            return False, "phiên trực tuyến cũ chưa đóng"
+        lim = JointLimits.default()
+        vel = lim.vmax * max(5.0, min(100.0, f1_vel_pct)) / 100.0
+        r = self._online = OnlineRunner(self.link, vel, lim.amax, dt_ms, prefill, idle_s, mode=mode,
+                                        acc_factor=f1_acc_factor)
+        r.start()
         return r.push(q_deg), ""
 
     def traj_scale(self, permille: int, ramp_ms: int):
