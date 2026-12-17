@@ -128,6 +128,30 @@ def fixed_camera_info(info):
     return out
 
 
+def scale_camera_info(info, k):
+    """CameraInfo cho ảnh giảm mẫu k lần (khối k×k -> 1 điểm): fx, fy chia k; tâm (c + 0.5)/k − 0.5; D giữ nguyên."""
+    import copy
+    if k <= 1:
+        return info
+    out = fixed_camera_info(info)
+    K = scale_K(np.array(out.k, float).reshape(3, 3), k)
+    out.width, out.height = info.width // k, info.height // k
+    out.k = [float(x) for x in K.ravel()]
+    out.p = [float(K[0, 0]), 0.0, float(K[0, 2]), 0.0, 0.0, float(K[1, 1]), float(K[1, 2]), 0.0, 0.0, 0.0, 1.0, 0.0]
+    out.roi = copy.deepcopy(info.roi)
+    return out
+
+
+def scale_K(K, k):
+    K = np.array(K, float).copy()
+    if k > 1:
+        K[0, 0] /= k
+        K[1, 1] /= k
+        K[0, 2] = (K[0, 2] + 0.5) / k - 0.5
+        K[1, 2] = (K[1, 2] + 0.5) / k - 0.5
+    return K
+
+
 def stamp_s(msg):
     return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
 

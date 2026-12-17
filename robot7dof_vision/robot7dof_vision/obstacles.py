@@ -1173,3 +1173,45 @@ class Tracker:
 
         self.tracks = [t for t in self.tracks if t["miss"] <= self.hold]
         return self._published()
+
+
+# ----------------------------------------------------------------------------- làn nhanh (ảnh giảm mẫu)
+PX_LEN = ("open_px", "close_px", "edge_px", "trim_px", "guard_px", "resid_px")
+PX_AREA = ("top_min_px", "edge_min_hole_px")
+PX_KERNEL = ("open_px", "close_px")             # cỡ nhân (không phải bán kính 2·px + 1 như edge/trim/guard)
+
+
+def scale_px(name, v, k):
+    """Tham số tính bằng pixel HD -> pixel của ảnh giảm mẫu k lần (độ dài chia k, diện tích chia k²; ≥ 1 nếu ≥ 1)."""
+    if k <= 1 or name not in PX_LEN + PX_AREA:
+        return v
+    if name in PX_KERNEL:            # cỡ nhân hình thái: phải LẺ (nhân chẵn lệch tâm làm co mặt nạ ~7 %, thử 17/12)
+        return max(1, 2 * int(round((int(v) / k - 1) / 2)) + 1) if int(v) >= 1 else 0
+    d = k * k if name in PX_AREA else k
+    return max(1, int(round(int(v) / d))) if int(v) >= 1 else 0
+
+
+def scale_detect_params(p, k):
+    import copy
+    q = copy.copy(p)
+    for name in PX_LEN + PX_AREA:
+        if hasattr(q, name):
+            setattr(q, name, scale_px(name, getattr(q, name), k))
+    return q
+
+
+def background_decimated(bg, k):
+    """Ảnh nền HD -> ảnh nền cho ảnh vào giảm mẫu k lần (cùng hệ ảnh màu): như depth_filter decimate (điểm gần nhất
+    trong khối k×k), độ nhiễu lớn nhất trong khối, K co k lần, vùng làm việc co k lần."""
+    import copy
+
+    from .preprocess import decimate_min
+    from .ros_utils import scale_K
+    depth = decimate_min(bg.depth, k)
+    h, w = depth.shape
+    sig = bg.sigma[:h * k, :w * k].reshape(h, k, w, k).max(axis=(1, 3)).astype(np.float32)
+    meta = copy.deepcopy(bg.meta)
+    if meta.get("workspace_roi"):
+        meta["workspace_roi"] = [int(v) // k for v in meta["workspace_roi"]]
+    meta["decimated_from"] = list(bg.depth.shape[::-1])
+    return Background(depth, sig, scale_K(bg.K, k), np.asarray(bg.D, float), bg.plane, meta)

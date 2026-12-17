@@ -161,7 +161,8 @@ def draw_obstacles(img, data, sizes):
         if not sz:
             continue
         tile = img[oy:oy + H, ox:ox + W]
-        sx, sy = W / sz[0], H / sz[1]
+        k = float(data.get("px_scale", 1) or 1)       # làn nhanh: pixel của ảnh giảm mẫu k lần -> pixel HD
+        sx, sy = k * W / sz[0], k * H / sz[1]
         scale = np.array([sx, sy], dtype=np.float32)
         if key in ("enhanced", "filtered") and rpolys:
             for rp in rpolys:

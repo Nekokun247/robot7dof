@@ -1,5 +1,5 @@
 # Tham số bộ lọc độ sâu (node depth_filter). Đơn vị m.
-depth_filter:
+/**:                     # depth_filter và depth_filter_fast (làn nhanh vật cản, camera.launch.py)
   ros__parameters:
     input: /camera/depth/image_raw
     input_info: /camera/depth/camera_info

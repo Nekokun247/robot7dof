@@ -19,7 +19,10 @@ Các phần khác:
                  (config/color_enhance_<profile>.yaml; ref_roi chọn riêng cho từng profile bằng pick_roi)
   camera_tf      TF world -> camera_link (khi đã hiệu chuẩn ở Phần B)
 Tắt từng phần: filter:=false enhance:=false tf:=false. Mở giao diện xem: view:=true.
-Phát hiện vật cản (cần ảnh nền từ capture_background): obstacles:=true.
+Phát hiện vật cản (cần ảnh nền từ capture_background): obstacles:=true. Mặc định chạy LÀN NHANH: node thứ hai
+depth_filter_fast giảm mẫu ảnh độ sâu gốc fast_decimate lần (mặc định 2: HD 1280x800 -> 640x400, ~1.5 mm/px ở 70 cm)
+rồi căn + lọc -> /camera/depth_fast/image_raw; obstacle_detector đọc luồng này ở 30 Hz (ảnh nền HD tự suy ra).
+Luồng HD (/camera/depth_filtered) vẫn phục vụ YOLO / đo vật gắp. fast_decimate:=1 = cách cũ (vật cản đọc luồng HD).
 Nhận dạng vật gắp bằng YOLO-seg: yolo:=true (yolo_model:=<đường dẫn>; trống = ~/.ros/robot7dof_vision/yolo/
 best.engine hoặc best.pt). Chạy cùng obstacles:=true thì vật gắp không bị coi là vật cản.
 Mọi tham số trong PASS (độ phân giải, phơi sáng...) vẫn đổi được từ dòng lệnh và thắng profile.
@@ -125,7 +128,18 @@ def setup(context):
 
     # ---- phát hiện vật cản (cần ảnh nền: capture_background)
     if lc("obstacles") == "true":
-        actions.append(Node(package="robot7dof_vision", executable="obstacle_detector", name="obstacle_detector"))
+        k = int(lc("fast_decimate") or "2")
+        od = {}
+        if k > 1:
+            over = {"register": align == "sw", "decimate": k, "threads": 2,
+                    "inv_offset": float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
+                    "output": "/camera/depth_fast/image_raw", "output_info": "/camera/depth_fast/camera_info",
+                    "aligned_output": "/camera/depth_fast_aligned/image_raw"}
+            actions.append(Node(package="robot7dof_vision", executable="depth_filter", name="depth_filter_fast",
+                                parameters=[lc("filter_params"), over]))
+            od = {"depth_topic": "/camera/depth_fast/image_raw", "rate_hz": 30.0}
+        actions.append(Node(package="robot7dof_vision", executable="obstacle_detector", name="obstacle_detector",
+                            parameters=[od]))
 
     # ---- nhận dạng vật gắp (YOLO-seg + độ sâu)
     if lc("yolo") == "true":
@@ -152,6 +166,8 @@ def generate_launch_description():
          DeclareLaunchArgument("enhance", default_value="true"),
          DeclareLaunchArgument("view", default_value="false"),
          DeclareLaunchArgument("obstacles", default_value="false"),
+         DeclareLaunchArgument("fast_decimate", default_value="2",
+                               description="làn nhanh cho vật cản: giảm mẫu độ sâu k lần (1 = đọc luồng HD như cũ)"),
          DeclareLaunchArgument("yolo", default_value="false"),
          DeclareLaunchArgument("yolo_model", default_value="", description="trống = yolo/best.engine|best.pt"),
          DeclareLaunchArgument("inv_offset", default_value="",

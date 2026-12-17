@@ -9,6 +9,15 @@ Phát:
   /obstacles/markers     visualization_msgs/MarkerArray (cập nhật tăng dần không nháy DELETEALL)
   /obstacles/mask        mono8: điểm ứng viên vật cản (chỉ phát khi có node nhận)
   /obstacles/robot_mask  mono8: mặt nạ loại trừ thân robot 7-DOF (chỉ phát khi có node nhận)
+
+Làn nhanh (camera.launch.py, mặc định khi obstacles:=true): đọc /camera/depth_fast/image_raw = ảnh độ sâu giảm mẫu
+k lần của depth_filter_fast (30 khung/s thay cho ~10 của luồng HD). Khi đó:
+  - ảnh nền: dùng background_<w>x<h>.npz đúng cỡ nếu có, không thì SUY RA từ ảnh nền HD (background_<k·w>x<k·h>.npz,
+    cùng hệ ảnh màu): khối k×k lấy điểm gần nhất (như ảnh vào), độ nhiễu lấy lớn nhất, K co k lần, vùng làm việc co;
+  - mọi tham số tính bằng pixel (open_px, close_px, edge_px, trim_px, guard_px, resid_px, exclude_dilate_px,
+    robot_dilate_px; diện tích top_min_px, edge_min_hole_px) vẫn nhập theo pixel HD và được tự chia k (k² với diện tích);
+  - đa giác vật gắp (/targets/json, pixel HD) được co k lần; JSON ra có "px_scale": k — pixel trong poly_px / foot_px /
+    robot_polys_px nhân px_scale để vẽ lên ảnh màu HD.
 """
 import json
 import math
@@ -28,7 +37,7 @@ from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 
 from .geometry import R_to_quat, R_to_rpy_deg, tf_msg_to_T
-from .obstacles import Background, DetectParams, ObstacleDetector, Tracker
+from .obstacles import Background, DetectParams, ObstacleDetector, Tracker, background_decimated, scale_px
 from .robot_mask import DEFAULT_SKIP_LINKS, RobotMasker
 from .ros_utils import DATA_DIR, array_to_msg, depth16_view
 from .targets import exclusion_mask
@@ -225,6 +234,7 @@ class ObstacleDetectorNode(Node):
         self.n_mov = 0
         self.n_occ = 0
         self.failed = False
+        self.k = 1                      # hệ số giảm mẫu của ảnh vào so với ảnh nền HD (làn nhanh)
         self._pub_mk_ids = set()
         self._pub_vel_ids = set()
 
@@ -279,7 +289,7 @@ class ObstacleDetectorNode(Node):
             elif nm == "robot_dilate_px":
                 self.robot_dilate_px = max(0, int(val))
                 if self.robot_masker is not None:
-                    self.robot_masker.dilate_px = self.robot_dilate_px
+                    self.robot_masker.dilate_px = self._robot_dilate()
             elif nm == "robot_front_clear":
                 self.robot_front_clear = bool(val)
                 if self.robot_masker is not None:
@@ -309,9 +319,9 @@ class ObstacleDetectorNode(Node):
                 rebuild_robot = True
             elif nm in _TRACKER_MAP:
                 attr, cast = _TRACKER_MAP[nm]
-                setattr(self.tracker, attr, cast(val))
+                setattr(self.tracker, attr, cast(self._px(nm, val)))
             elif nm in self._det_defaults and self.det is not None:
-                setattr(self.det.p, nm, type(getattr(self.det.p, nm))(val))
+                setattr(self.det.p, nm, type(getattr(self.det.p, nm))(self._px(nm, val)))
                 if nm in ("edge_px", "edge_min_hole_px"):
                     rebuild_edge = True
         if rebuild_edge and self.det is not None:
@@ -319,10 +329,14 @@ class ObstacleDetectorNode(Node):
         if rebuild_robot and self.det is not None:
             self._init_robot_masker()
 
+    def _px(self, name, v):
+        """Tham số pixel (nhập theo pixel HD) -> pixel của ảnh đang xử lý (obstacles.scale_px)."""
+        return scale_px(name, v, self.k)
+
     def params(self):
         p = DetectParams()
         for k in p.__dict__:
-            setattr(p, k, type(getattr(p, k))(self.get_parameter(k).value))
+            setattr(p, k, type(getattr(p, k))(self._px(k, self.get_parameter(k).value)))
         return p
 
     def on_robot_description(self, msg):
@@ -337,7 +351,7 @@ class ObstacleDetectorNode(Node):
             return
         kw = dict(
             pad_m=self.robot_pad_m,
-            dilate_px=self.robot_dilate_px,
+            dilate_px=self._robot_dilate(),
             front_clear=self.robot_front_clear,
             z_front_margin_m=self.robot_z_front_margin_m,
             trail_frames=self.robot_mask_trail,
@@ -434,21 +448,43 @@ class ObstacleDetectorNode(Node):
                 )
         return self._T_wo
 
-    def setup(self, w, h):
+    def _robot_dilate(self):
+        return 0 if self.robot_dilate_px <= 0 else max(1, int(round(self.robot_dilate_px / self.k)))
+
+    def _load_background(self, w, h):
+        """Ảnh nền đúng cỡ (w, h); không có thì suy ra từ ảnh nền lớn hơn đúng k lần (làn nhanh). -> (bg, path, k)."""
         path = self.get_parameter("background_file").value or os.path.join(DATA_DIR, f"background_{w}x{h}.npz")
-        if not os.path.isfile(path):
+        cands = [path]
+        if not self.get_parameter("background_file").value:
+            cands += [os.path.join(DATA_DIR, f"background_{w * k}x{h * k}.npz") for k in (2, 3, 4)]
+        for c in cands:
+            if not os.path.isfile(c):
+                continue
+            bg = Background.load(c)
+            H, W = bg.depth.shape
+            if (H, W) == (h, w):
+                return bg, c, 1
+            k = W // w
+            if k >= 2 and W == k * w and H == k * h:
+                return background_decimated(bg, k), f"{c} (giảm mẫu {k} lần)", k
+        return None, path, 1
+
+    def setup(self, w, h):
+        bg, path, k = self._load_background(w, h)
+        if bg is None:
             self.get_logger().error(f"chưa có ảnh nền {path}: chạy capture_background (ván trống, robot ở tư thế đỗ)")
             self.failed = True
             return
-        bg = Background.load(path)
+        self.k = k
+        self.tracker.resid_px = self._px("resid_px", self.get_parameter("resid_px").value)
         if bg.depth.shape != (h, w):
             self.get_logger().error(f"ảnh nền {bg.depth.shape[1]}x{bg.depth.shape[0]} khác ảnh độ sâu {w}x{h}: "
                                     "chụp lại nền")
             self.failed = True
             return
-        roi = [int(v) for v in self.get_parameter("workspace_roi").value]
+        roi = [int(v) // k for v in self.get_parameter("workspace_roi").value]     # nhập theo pixel HD
         if not (len(roi) == 4 and roi[2] > roi[0] and roi[3] > roi[1]) and bg.meta.get("workspace_roi"):
-            roi = [int(v) for v in bg.meta["workspace_roi"]]
+            roi = [int(v) for v in bg.meta["workspace_roi"]]                       # đã co trong background_decimated
         ws = None
         if len(roi) == 4 and roi[2] > roi[0] and roi[3] > roi[1]:
             ws = np.zeros((h, w), bool)
@@ -479,7 +515,10 @@ class ObstacleDetectorNode(Node):
             return None
         key = (self.t_targets, shape, self.exclude_dilate_px)
         if self._ex_key != key:
-            self._ex_mask = exclusion_mask(self.target_polys, shape, self.exclude_dilate_px)
+            k = self.k
+            polys = self.target_polys if k <= 1 else [[[u / k, v / k] for u, v in pl] for pl in self.target_polys]
+            dil = self.exclude_dilate_px if k <= 1 else max(1, int(round(self.exclude_dilate_px / k)))
+            self._ex_mask = exclusion_mask(polys, shape, dil)
             self._ex_key = key
         return self._ex_mask
 
@@ -640,6 +679,7 @@ class ObstacleDetectorNode(Node):
             "predict_s": self.predict_s,
             "obstacles": items,
             "robot_polys_px": self._robot_polys,
+            "px_scale": self.k,
         }
         self.pub_json.publish(String(data=json.dumps(out, ensure_ascii=False, separators=(",", ":"))))
 
@@ -687,3 +727,4 @@ def main(args=None):
 
 if __name__ == "__main__":
     main()
+

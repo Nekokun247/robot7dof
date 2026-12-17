@@ -395,6 +395,30 @@ def bias_map(coef, deg, size, K, bounds=None):
     return (poly_terms(x, y, deg) @ np.asarray(coef, float)).astype(np.float32)
 
 
+def decimate_min(d, k):
+    """Giảm mẫu ảnh độ sâu uint16 k lần: mỗi khối k×k lấy điểm GẦN NHẤT có độ sâu (0 = không có).
+    Bảo thủ cho phát hiện vật cản: vật nhỏ / mép vật không bị mất như khi lấy trung bình hoặc bỏ cách. Cắt phần dư
+    ở mép phải / dưới khi kích thước không chia hết cho k."""
+    if k <= 1:
+        return d
+    h, w = (d.shape[0] // k) * k, (d.shape[1] // k) * k
+    v = np.asarray(d[:h, :w], np.uint16) - np.uint16(1)      # 0 -> 65535: lỗ không bao giờ là nhỏ nhất
+    m = v[0::k, 0::k].copy()
+    for i in range(k):                                        # min theo k² ảnh con cách bước: ~0.7 ms cho 1280x800
+        for j in range(k):                                    # (reshape + min theo trục: ~11 ms)
+            if i or j:
+                np.minimum(m, v[i::k, j::k], out=m)
+    return m + np.uint16(1)                                   # 65535 (cả khối là lỗ) -> 0
+
+
+def decimate_mean(a, k):
+    """Trung bình theo khối k×k (bản đồ hiệu chỉnh, ảnh float)."""
+    if k <= 1:
+        return a
+    h, w = (a.shape[0] // k) * k, (a.shape[1] // k) * k
+    return a[:h, :w].reshape(h // k, k, w // k, k).mean(axis=(1, 3))
+
+
 def load_depth_bias(size, K, path=""):
     """Đọc bản đồ hiệu chỉnh độ sâu (depth_flatfield). Trả về (c(u,v) theo 1/m, mô tả) hoặc None."""
     import os

@@ -10,6 +10,10 @@ register:=true dùng khi driver không tự căn ảnh độ sâu theo ảnh mà
 (camera.launch.py align:=sw). Khi đó node cần camera_info của cả hai camera và TF giữa hai hệ quang học
 (driver Orbbec tự phát). Ảnh ra nằm trong hệ ảnh màu, cùng kích thước ảnh màu; camera_info ra là của ảnh màu.
 Ảnh đã căn nhưng chưa lọc được phát ở `aligned_output` để so sánh.
+decimate:=k (>1): giảm mẫu ảnh độ sâu gốc k lần NGAY KHI NHẬN (mỗi khối k×k lấy điểm gần nhất, bảo thủ cho vật cản), rồi
+căn + lọc ở độ phân giải thấp; camera_info ra cũng co k lần. Dùng cho LÀN NHANH của phát hiện vật cản (camera.launch.py
+chạy node thứ hai depth_filter_fast -> /camera/depth_fast/...): HD 1280x800 lọc 37 ms/khung, k = 2 còn ~9.6 ms, k = 4
+~2.4 ms (đo 17/12) -> vật cản theo kịp 30 khung/s trong khi luồng HD vẫn phục vụ YOLO / đo vật gắp.
 
 Thông số trong config/depth_filter.yaml (đổi được lúc chạy bằng ros2 param set). Cứ 10 s node in thời gian
 xử lý trung bình của từng bước.
@@ -29,7 +33,8 @@ from .preprocess import BandedDepthFilter, DepthFilterParams, DepthRegistrarFast
 
 # Chỉ giữ khung mới nhất: nếu xử lý chậm hơn camera thì bỏ khung cũ thay vì xếp hàng (tránh trễ dồn tới 300 ms)
 LATEST_ONLY = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
-from .ros_utils import array_to_msg, camera_info_KD, depth16_view, fixed_camera_info
+from .preprocess import decimate_mean, decimate_min
+from .ros_utils import array_to_msg, camera_info_KD, depth16_view, fixed_camera_info, scale_camera_info
 
 
 class DepthFilterNode(Node):
@@ -45,6 +50,8 @@ class DepthFilterNode(Node):
         self.declare_parameter("output", "/camera/depth_filtered/image_raw")
         self.declare_parameter("output_info", "/camera/depth_filtered/camera_info")
         self.declare_parameter("register", False)
+        self.declare_parameter("decimate", 1)              # > 1: làn nhanh cho vật cản (xem đầu file)
+        self.k = max(1, int(self.get_parameter("decimate").value))
         self.declare_parameter("color_info", "/camera/color/camera_info")
         self.declare_parameter("aligned_output", "/camera/depth_aligned/image_raw")
         self.declare_parameter("threads", 4)              # số dải xử lý song song (lọc và căn ảnh)
@@ -81,7 +88,8 @@ class DepthFilterNode(Node):
         self.worker = threading.Thread(target=self.filter_loop, daemon=True)
         self.worker.start()
         self.create_timer(10.0, self.report)
-        self.get_logger().info(f"lọc độ sâu ({'căn bằng phần mềm' if self.register else 'ảnh đã căn sẵn'}): "
+        self.get_logger().info(f"lọc độ sâu ({'căn bằng phần mềm' if self.register else 'ảnh đã căn sẵn'}"
+                               + (f", giảm mẫu {self.k} lần" if self.k > 1 else "") + "): "
                                f"{self.filt.p}")
 
     def _params(self):
@@ -105,11 +113,11 @@ class DepthFilterNode(Node):
     def on_depth_info(self, msg):
         self.depth_info = msg
         if not self.register:
-            self.pub_info.publish(msg)
+            self.pub_info.publish(scale_camera_info(msg, self.k))
 
     def on_color_info(self, msg):
         if self.color_info is None or (msg.width, msg.height) != (self.color_info.width, self.color_info.height):
-            self.color_info_fixed = fixed_camera_info(msg)      # K toàn 0 ở 1280x720 -> lấy từ file
+            self.color_info_fixed = scale_camera_info(fixed_camera_info(msg), self.k)   # K toàn 0 ở 1280x720 -> file
         self.color_info = msg
         if self.register:
             info = self.color_info_fixed
@@ -128,10 +136,12 @@ class DepthFilterNode(Node):
         except Exception:  # noqa: BLE001 - TF chưa tới
             return None
         T = tf_msg_to_T(tf.transform)
-        Kd, Dd = camera_info_KD(self.depth_info)
-        Kc, Dc = camera_info_KD(self.color_info)
-        size_d = (self.depth_info.width, self.depth_info.height)
-        size_c = (self.color_info.width, self.color_info.height)
+        Kd_full, Dd = camera_info_KD(self.depth_info)
+        size_d_full = (self.depth_info.width, self.depth_info.height)
+        Kd, _ = camera_info_KD(scale_camera_info(self.depth_info, self.k))
+        Kc, Dc = camera_info_KD(self.color_info_fixed)
+        size_d = (self.depth_info.width // self.k, self.depth_info.height // self.k)
+        size_c = (self.color_info_fixed.width, self.color_info_fixed.height)
         self.get_logger().info(
             f"căn độ sâu {size_d[0]}x{size_d[1]} [{src}] -> {size_c[0]}x{size_c[1]} [{dst}]; "
             f"t = {np.round(T[:3, 3] * 1000, 1).tolist()} mm; "
@@ -142,9 +152,9 @@ class DepthFilterNode(Node):
             reg = DepthRegistrarFast(Kd, Dd, size_d, Kc, Dc, size_c, T[:3, :3], T[:3, 3] * 1000.0,
                                      bands=int(self.get_parameter("threads").value))
             if self.get_parameter("depth_bias").value:
-                b = load_depth_bias(size_d, Kd, self.get_parameter("depth_bias_file").value)
+                b = load_depth_bias(size_d_full, Kd_full, self.get_parameter("depth_bias_file").value)
                 if b is not None:
-                    reg.set_bias(b[0] / 1000.0)               # 1/m -> 1/mm
+                    reg.set_bias(decimate_mean(b[0], self.k) / 1000.0)    # 1/m -> 1/mm, co theo giảm mẫu
                     self.get_logger().info(f"hiệu chỉnh độ sâu theo vị trí: {b[1]}")
                 else:
                     self.get_logger().info("chưa có bản đồ hiệu chỉnh độ sâu theo vị trí (depth_flatfield)")
@@ -158,6 +168,8 @@ class DepthFilterNode(Node):
     def on_depth(self, msg):
         t0 = time.perf_counter()
         d = depth16_view(msg)
+        if self.k > 1:
+            d = decimate_min(d, self.k)
         header = msg.header
         if self.register:
             if getattr(self, "register_failed", False):
@@ -183,7 +195,8 @@ class DepthFilterNode(Node):
             if self.pub_aligned.get_subscription_count():
                 self.pub_aligned.publish(array_to_msg(d, "16UC1", header))
         elif (not self.warned and self.color_info is not None
-              and (msg.width, msg.height) != (self.color_info.width, self.color_info.height)):
+              and (msg.width // self.k, msg.height // self.k) != (self.color_info_fixed.width,
+                                                                   self.color_info_fixed.height)):
             self.get_logger().warning(
                 f"ảnh độ sâu {msg.width}x{msg.height} khác ảnh màu {self.color_info.width}x"
                 f"{self.color_info.height}: driver chưa căn ảnh. Chạy camera.launch.py align:=sw để căn bằng phần mềm")
