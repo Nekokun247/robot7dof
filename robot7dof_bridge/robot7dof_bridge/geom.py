@@ -786,8 +786,26 @@ class SceneMirror:
                 return g.valid(q, ignore)
         return ok
 
+    CHECK_CHUNK = 4              # số trạng thái mỗi lần giữ khoá (~1–2 ms): vòng CBF-QP 100 Hz không phải chờ cả lô
+
     def check(self, qs, ignore=(), stop_at_first=True, compute_distance=False):
+        """Như SceneGeom.check nhưng nhả khoá sau mỗi CHECK_CHUNK trạng thái. Trước đây giữ khoá cả lô (kiểm đường
+        lập trước 60–130 ms) -> vòng điều khiển trực tuyến đứng chờ, bộ đệm MCU cạn. Cảnh nạp lại giữa hai nhóm thì
+        các nhóm sau kiểm trên cảnh mới (an toàn hơn, không kém)."""
         self.refresh()
-        with self.lock:
-            self._sync_fingers()
-            return self.geom.check(qs, ignore, stop_at_first, compute_distance)
+        qs = list(qs)
+        out = None
+        for k in range(0, max(len(qs), 1), self.CHECK_CHUNK):
+            with self.lock:
+                self._sync_fingers()
+                r = self.geom.check(qs[k:k + self.CHECK_CHUNK], ignore, stop_at_first, compute_distance)
+            if out is None:
+                out = r
+            else:
+                for f in ("valid", "contact", "min_distance", "min_pair", "min_self_distance", "min_self_pair"):
+                    getattr(out, f).extend(getattr(r, f))
+            if r.first_invalid >= 0 and out.first_invalid < 0:
+                out.first_invalid = k + r.first_invalid
+            if out.first_invalid >= 0 and stop_at_first:
+                break
+        return out

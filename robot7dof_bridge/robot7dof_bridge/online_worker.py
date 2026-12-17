@@ -1,0 +1,303 @@
+"""Tiến trình riêng cho vòng CBF-QP trực tuyến 100 Hz (giai đoạn 3, rà soát 17/12).
+
+Vì sao: đo trong tiến trình pick_place (robot ảo, cảnh S01), một truy vấn khoảng cách ~0.9 ms nhưng đỉnh tới 52 ms chỉ vì
+executor ROS cùng tiến trình, và p99 86–97 ms khi luồng lập trước kiểm đường song song — do GIL của Python, không do
+khoá cảnh (khoá theo nhóm không đổi kết quả). Vòng điều khiển phải đứng một mình như controller server của robot tự hành.
+
+Thiết kế: tiến trình con (multiprocessing "spawn") có node ROS "online_ctrl" riêng và MỘT luồng duy nhất:
+    tính các điểm của chu kỳ -> spin_once trong phần thời gian còn lại (nhận /robot/servo_state, /obstacles/json,
+    /joint_states, /monitored_planning_scene) -> chu kỳ sau.
+Không luồng nào khác tranh GIL. Planning Scene đọc lại KHÔNG chặn (call_async, nạp khi xong, trong lúc rảnh).
+Tiến trình cha (OnlineExec.run) gửi việc qua Pipe: đường đi, tham số, T base, q0 / trạng thái tiếp quản; nhận về
+(code, reason, q_last, rec). Hỏng trước khi nhận việc -> cha chạy lại trong tiến trình như cũ; hỏng giữa chừng ->
+CONTROL_FAILED (MCU tự dừng khi hết điểm / watchdog).
+    ROBOT7DOF_ONLINE_PROC=0  tắt, chạy trong tiến trình như trước.
+"""
+from __future__ import annotations
+
+import multiprocessing as mp
+import os
+import threading
+import time
+import traceback
+
+READY_TIMEOUT_S = 40.0
+
+
+# ============================================================ phía tiến trình cha
+class WorkerHandle:
+    def __init__(self, use_sim_time=False, log=print):
+        ctx = mp.get_context("spawn")
+        self.conn, child = ctx.Pipe()
+        self.proc = ctx.Process(target=_main, args=(child, {"use_sim_time": bool(use_sim_time)}), daemon=True,
+                                name="online_ctrl")
+        self.proc.start()
+        child.close()
+        self.log = log
+        self.ready = False
+        self.info = {}
+        self._lock = threading.Lock()
+
+    def wait_ready(self, timeout=READY_TIMEOUT_S):
+        t_end = time.time() + timeout
+        while not self.ready and time.time() < t_end and self.proc.is_alive():
+            if self.conn.poll(0.1):
+                try:
+                    kind, val = self.conn.recv()
+                except (EOFError, OSError):
+                    break
+                if kind == "ready":
+                    self.ready, self.info = True, val
+                elif kind == "error":
+                    self.log(f"  (tiến trình điều khiển riêng lỗi khi khởi động: {val})")
+                    break
+                elif kind == "log":
+                    self.log(val)
+        if not self.ready:
+            self.log(f"  (tiến trình điều khiển riêng chưa sẵn sàng: còn chạy {self.proc.is_alive()}, "
+                     f"mã thoát {self.proc.exitcode})")
+        return self.ready
+
+    def run(self, job):
+        """Chạy một đường. None: chưa bắt đầu được (cha tự chạy trong tiến trình)."""
+        with self._lock:
+            if not self.ready and not self.wait_ready():
+                return None
+            try:
+                self.conn.send(("run", job))
+            except (BrokenPipeError, OSError):
+                return None
+            while True:
+                if not self.proc.is_alive() and not self.conn.poll(0):
+                    return _failed(job, "tiến trình điều khiển riêng dừng giữa chừng")
+                if not self.conn.poll(0.2):
+                    continue
+                try:
+                    kind, val = self.conn.recv()
+                except (EOFError, OSError):
+                    return _failed(job, "mất liên lạc với tiến trình điều khiển riêng")
+                if kind == "done":
+                    return val
+                if kind == "log":
+                    self.log(val)
+                elif kind == "error":
+                    return _failed(job, f"tiến trình điều khiển riêng: {val}")
+
+    def close(self):
+        try:
+            self.conn.send(("quit", None))
+        except (BrokenPipeError, OSError):
+            pass
+        self.proc.join(1.0)
+        if self.proc.is_alive():
+            self.proc.terminate()
+
+
+def _failed(job, reason):
+    import numpy as np
+    from moveit_msgs.msg import MoveItErrorCodes
+    from robot7dof_bridge.online_exec import empty_rec
+    return (MoveItErrorCodes.CONTROL_FAILED, reason, np.asarray(job["q0"], float),
+            empty_rec(job.get("what", ""), MoveItErrorCodes.CONTROL_FAILED, reason, job.get("qt", 0.0)))
+
+
+# ============================================================ phía tiến trình con
+class _Runtime:
+    """Môi trường chạy của control_loop trong tiến trình con (xem online_exec.control_loop)."""
+
+    SCENE_MAX_AGE_S = 2.0
+
+    def __init__(self, node, ex):
+        import rclpy
+        from moveit_msgs.msg import PlanningScene
+        from moveit_msgs.srv import GetPlanningScene
+        from sensor_msgs.msg import JointState
+        from std_msgs.msg import String
+
+        from robot7dof_bridge.dyn_obstacles import ObstacleStore
+
+        self.rclpy = rclpy
+        self.node, self.ex = node, ex
+        self.store = ObstacleStore(stale_s=0.5)
+        self._state = None
+        self.js = None
+        self.qlog = os.environ.get("ROBOT7DOF_ONLINE_QLOG")
+        self.qt = 0.0
+        self.pub = node.create_publisher(JointState, "/robot/servo_cmd", 10)
+        node.create_subscription(String, "/robot/servo_state", self._on_state, 10)
+        node.create_subscription(String, "/obstacles/json", self._on_obs, 10)
+        node.create_subscription(JointState, "joint_states", self._on_js, 10)
+        node.create_subscription(PlanningScene, "/monitored_planning_scene", self._on_scene, 10)
+        self.ps_cli = node.create_client(GetPlanningScene, "get_planning_scene")
+        self._fut = None
+        self.n_load = 0
+        # SceneMirror chỉ dùng để dựng mô hình robot + giữ geom/_sync_fingers; việc đọc cảnh làm KHÔNG chặn ở đây.
+        node.wait = self.wait
+        node.js = None
+        node.joint_values = self.joint_values
+        from robot7dof_bridge import geom
+        from robot7dof_bridge.move_pose import ARM_JOINTS
+        self.mir = geom.SceneMirror(node, ARM_JOINTS)
+
+    # -------- ROS
+    def wait(self, fut, timeout=10.0):
+        self.rclpy.spin_until_future_complete(self.node, fut, executor=self.ex, timeout_sec=timeout)
+        if not fut.done():
+            raise TimeoutError("hết thời gian chờ dịch vụ")
+        return fut.result()
+
+    def _on_state(self, msg):
+        import json
+        try:
+            self._state = json.loads(msg.data)
+        except ValueError:
+            pass
+
+    def _on_obs(self, msg):
+        import json
+
+        from robot7dof_bridge.dyn_obstacles import parse_obstacles_json
+        try:
+            data = json.loads(msg.data)
+        except ValueError:
+            return
+        t = self.now()
+        self.store.update(parse_obstacles_json(data, t, only_moving=True), t)
+
+    def _on_js(self, msg):
+        self.js = msg
+        self.node.js = msg
+
+    def _on_scene(self, msg):
+        self.mir.on_scene_msg(msg)
+
+    def joint_values(self):
+        js = self.js
+        return dict(zip(js.name, js.position)) if js is not None else {}
+
+    # -------- giao diện cho control_loop
+    def now(self):
+        return self.node.get_clock().now().nanoseconds * 1e-9
+
+    def state(self):
+        return self._state
+
+    def reset_state(self):
+        self._state = None
+
+    def publish(self, q, seq):
+        from sensor_msgs.msg import JointState
+        m = JointState()
+        m.header.stamp = self.node.get_clock().now().to_msg()
+        m.header.frame_id = str(seq)
+        m.name = [f"joint{i}" for i in range(1, 8)]
+        m.position = [float(x) for x in q]
+        self.pub.publish(m)
+
+    def idle(self, sec):
+        """Nhận tin trong phần thời gian còn lại của chu kỳ; đọc lại cảnh khi cần (không chặn)."""
+        t_end = time.perf_counter() + sec
+        while True:
+            rem = t_end - time.perf_counter()
+            if rem <= 0:
+                break
+            self.ex.spin_once(timeout_sec=rem)
+            self._poll_scene()
+
+    # -------- Planning Scene
+    def _request(self):
+        from moveit_msgs.msg import PlanningSceneComponents as C
+        from moveit_msgs.srv import GetPlanningScene
+        rq = GetPlanningScene.Request()
+        rq.components.components = (C.WORLD_OBJECT_NAMES | C.WORLD_OBJECT_GEOMETRY | C.ROBOT_STATE
+                                     | C.ROBOT_STATE_ATTACHED_OBJECTS | C.ALLOWED_COLLISION_MATRIX)
+        self.mir.dirty = False
+        return self.ps_cli.call_async(rq)
+
+    def _load(self, sc):
+        with self.mir.lock:
+            self.mir.geom.load_scene(sc)
+        self.mir.t_load, self.n_load = time.time(), self.n_load + 1
+
+    def _poll_scene(self):
+        m = self.mir
+        if self._fut is not None:
+            if self._fut.done():
+                f, self._fut = self._fut, None
+                try:
+                    self._load(f.result().scene)
+                except Exception:                                  # noqa: BLE001
+                    m.dirty = True
+            return
+        if m.dirty or time.time() - m.t_load > self.SCENE_MAX_AGE_S:
+            self._fut = self._request()
+
+    def refresh_now(self, timeout=3.0):
+        """Đọc cảnh và CHỜ (đầu mỗi việc: cha vừa có thể gắn / tháo vật)."""
+        if self._fut is not None:
+            self.wait(self._fut, timeout)
+            self._fut = None
+        self._load(self.wait(self._request(), timeout).scene)
+
+
+def _main(conn, cfg):
+    import rclpy
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.node import Node
+    from rclpy.parameter import Parameter
+    try:
+        os.nice(-5)                                         # có quyền thì ưu tiên hơn tiến trình lập kế hoạch
+    except OSError:
+        pass
+    try:
+        rclpy.init()
+        node = Node("online_ctrl", parameter_overrides=[Parameter("use_sim_time", value=cfg.get("use_sim_time", False))])
+        ex = SingleThreadedExecutor()
+        ex.add_node(node)
+        rt = _Runtime(node, ex)
+        rt.refresh_now(timeout=10.0)
+        conn.send(("ready", {"pid": os.getpid(), "n_bodies": len(rt.mir.geom.bodies)
+                             if hasattr(rt.mir.geom, "bodies") else None}))
+    except Exception as e:                                      # noqa: BLE001
+        try:
+            conn.send(("error", f"{type(e).__name__}: {e}"))
+        except (BrokenPipeError, OSError):
+            pass
+        return
+    from robot7dof_bridge.online_exec import control_loop
+    ppid = os.getppid()
+    while rclpy.ok():
+        if os.getppid() != ppid:                            # cha đã chết
+            break
+        try:
+            has = conn.poll(0)
+        except (EOFError, OSError):
+            break
+        if not has:
+            rt.idle(0.02)                                   # vẫn nhận tin: vật cản, trạng thái MCU, cảnh
+            continue
+        try:
+            kind, job = conn.recv()
+        except (EOFError, OSError):
+            break
+        if kind == "quit":
+            break
+        if kind != "run":
+            continue
+        try:
+            rt.refresh_now()
+            rt.qt = float(job.get("qt", 0.0))
+            res = control_loop(rt, job["qs"], job["p"], job["exclude"], job["what"], job["d_plan"], job["timeout"],
+                               job["start"], job["q0"], job["T"], job["secondary"], job["cam_prefix"])
+            res[3]["where"] = f", tiến trình riêng (đọc cảnh {rt.n_load} lần)"
+            conn.send(("done", res))
+        except Exception as e:                                  # noqa: BLE001
+            try:
+                conn.send(("error", f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=4)}"))
+            except (BrokenPipeError, OSError):
+                break
+    try:
+        node.destroy_node()
+        rclpy.shutdown()
+    except Exception:                                           # noqa: BLE001
+        pass

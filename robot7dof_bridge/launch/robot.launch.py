@@ -4,6 +4,12 @@ robot.launch.py - MoveIt2 + node cầu nối + scene_tools (C++), KHÔNG có ros
     ros2 launch robot7dof_bridge robot.launch.py sim:=true                 # robot ảo trong node cầu nối
     ros2 launch robot7dof_bridge robot.launch.py port:=/dev/ttyUSB0        # robot thật
     ros2 launch robot7dof_bridge robot.launch.py workcell:=false           # chỉ robot, không có khung camera
+    ros2 launch robot7dof_bridge robot.launch.py sim:=true vision:=true    # robot ảo + vật cản camera (dyn_obstacle_sim)
+
+vision (auto | true | false): chạy kèm vision_scene_sync (/obstacles/json -> Planning Scene). auto = bật với robot thật,
+tắt với sim:=true — nếu bật mà không có camera, /vision_scene_sync/status báo ok = false và pick_place (--vision-gate
+auto) sẽ chặn chuyển động. Tham số riêng: vision_params:=<file yaml> (mặc định: giá trị trong vision_scene_sync.py).
+Camera + obstacle_detector vẫn chạy bằng robot7dof_vision camera.launch.py (máy có camera).
 
 Không chạy cùng lúc với demo.launch.py (cả hai cùng mở arm_controller/follow_joint_trajectory).
 
@@ -47,6 +53,14 @@ def setup(context):
     )
 
     out = [bridge, scene_tools]
+
+    vis = context.launch_configurations.get("vision", "auto").lower()
+    sim = context.launch_configurations.get("sim", "false").lower() in ("1", "true", "yes")
+    if vis in ("1", "true", "yes") or (vis == "auto" and not sim):
+        vp = context.launch_configurations.get("vision_params", "")
+        out.append(Node(package="robot7dof_bridge", executable="vision_scene_sync", name="vision_scene_sync",
+                        output="screen", parameters=[vp] if vp else []))
+
     for part in (generate_static_virtual_joint_tfs_launch(mc), generate_rsp_launch(mc),
                  generate_move_group_launch(mc)):
         out += list(part.entities)
@@ -62,6 +76,9 @@ def generate_launch_description():
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument("workcell", default_value="true",
                               description="true = khung + camera theo CAD trong mô tả robot (hiện + kiểm va chạm)"),
+        DeclareLaunchArgument("vision", default_value="auto",
+                              description="vision_scene_sync: auto (bật với robot thật, tắt với sim) | true | false"),
+        DeclareLaunchArgument("vision_params", default_value="", description="file yaml tham số vision_scene_sync"),
         DeclareLaunchArgument("params", default_value=PathJoinSubstitution(
             [FindPackageShare("robot7dof_bridge"), "config", "bridge.yaml"]), description="file tham số của node"),
         OpaqueFunction(function=setup),
