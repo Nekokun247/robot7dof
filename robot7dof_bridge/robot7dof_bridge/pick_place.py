@@ -1084,7 +1084,8 @@ class PickPlace:
             )
             if self.lift_path is not None and lift >= P["lift"] - 1:
                 self.approach_path, self.approach_info, self.approach_goal = self.lift_path, self.lift_info, None
-            self.straight([0, 0, lift], P["speed_slow"], min_mm=P["min_lift"])
+            with self.mp.no_settle():                    # ngay sau là đoạn mang vật: không chờ đứng yên
+                self.straight([0, 0, lift], P["speed_slow"], min_mm=P["min_lift"])
 
             # Rời khỏi vị trí gắp -> tắt neo bóng mờ, khôi phục giám sát toàn phần
             self._ghost_anchor = None
@@ -1095,7 +1096,8 @@ class PickPlace:
                 f"({self.glob_name()}, tránh vật cản cùng vật)"
             )
             try:
-                R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", pre=pre, grasp_axes=None)
+                with self.mp.no_settle():                # ngay sau là đoạn hạ thẳng
+                    R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", pre=pre, grasp_axes=None)
             except PlanFail as e:
                 extra = P.get("lift_extra", 60)
                 print(f"  {e}\n    -> nhấc thêm {extra} mm rồi thử lại")
@@ -1129,12 +1131,13 @@ class PickPlace:
             self.excl = (obj_id,) + retreat_ghosts
             self.say(f"rút thẳng lên {P['approach']} mm")
             try:
-                self.straight(
-                    [0, 0, P["approach"]],
-                    P["speed_slow"],
-                    min_mm=P["min_lift"],
-                    on_path=self.prefetch_home if go_home else None,
-                )
+                with self.mp.no_settle():                # ngay sau là đoạn về home
+                    self.straight(
+                        [0, 0, P["approach"]],
+                        P["speed_slow"],
+                        min_mm=P["min_lift"],
+                        on_path=self.prefetch_home if go_home else None,
+                    )
             except Fail as e:
                 if abs(R_pl[2, 2]) >= 0.9:
                     raise

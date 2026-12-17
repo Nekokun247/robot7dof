@@ -266,6 +266,7 @@ class MovePose(Node):
         # paper = tầng cao bài báo ICMT2025 mở rộng 7 bậc (đối chứng)
         self.line_method = "own"
         self.online = None                     # giai đoạn 3: online_exec.OnlineExec khi chạy pick_place --online
+        self._quiet_override = None            # no_settle(): không chờ đứng yên giữa hai đoạn chuyển động liền nhau
         self.cbf_params = cbf_qp.CBFParams()
         self.paper_params = cbf_qp.PaperParams()
         self.last_line = None                   # kin.LineResult của lần đi thẳng gần nhất
@@ -921,11 +922,22 @@ class MovePose(Node):
         return self.online.run(rest, monitor.get("exclude", ()), monitor.get("what", ""), monitor.get("d_plan"),
                                start=start)
 
+    @contextlib.contextmanager
+    def no_settle(self):
+        """Đoạn chuyển động ngay sau đó là đoạn chuyển động khác (không gắp / nhả): chỉ cần tới đích trong dung sai,
+        không chờ đứng yên REACH_QUIET_S (J7 lắng) — bớt ~0.2 s mỗi chỗ nối (rà soát 17/12)."""
+        old, self._quiet_override = self._quiet_override, 0.0
+        try:
+            yield
+        finally:
+            self._quiet_override = old
+
     def wait_reached(self, q_goal, tol=REACH_TOL, timeout=REACH_TIMEOUT_S, quiet=None, still_deg=0.1):
         """Chờ /joint_states báo robot đã ở q_goal (sai lệch <= tol từng khớp) VÀ đứng yên `quiet` giây
         (J7 còn tự hiệu chỉnh vài lần sau khi tới nơi; MoveIt chỉ cho điểm đầu lệch 0.01 rad).
         Trả về sai lệch lớn nhất (rad)."""
-        quiet = REACH_QUIET_S if quiet is None else quiet
+        if quiet is None:
+            quiet = REACH_QUIET_S if self._quiet_override is None else self._quiet_override
         q_goal = None if q_goal is None else np.asarray(q_goal, float)     # None: chỉ chờ đứng yên
         t_end = time.time() + timeout
         q_prev, t_still = self.arm_q(), time.time()
