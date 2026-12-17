@@ -6,4 +6,13 @@
          làm controller_manager (demo.launch.py) báo lỗi giao diện trùng. robot.launch.py của robot7dof_bridge không
          dùng ros2_control. -->
     <xacro:include filename="$(find robot7dof_description)/urdf/robot.urdf.xacro" />
+
+    <!-- Khung camera + camera (mesh CAD, va chạm = bao lồi từng chi tiết): MoveIt, scene_tools và geom.py (CBF-QP)
+         kiểm va chạm robot - khung như mọi khâu khác; SRDF tắt cặp khung với khâu đứng yên.
+         camera_frame:=false -> chỉ robot (như trước). -->
+    <xacro:arg name="camera_frame" default="true"/>
+    <xacro:if value="$(arg camera_frame)">
+        <xacro:include filename="$(find robot7dof_description)/urdf/camera_frame.xacro" />
+        <xacro:camera_frame parent="world"/>
+    </xacro:if>
 </robot>

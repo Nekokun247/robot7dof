@@ -50,6 +50,10 @@
     <end_effector name="gripper" parent_link="link7" group="gripper" parent_group="arm"/>
     <!--DISABLE COLLISIONS: By default it is assumed that any link of the robot could potentially come into collision with any other link in the robot. This tag disables collision checking between a specified pair of links. -->
     <disable_collisions link1="base_link" link2="link0" reason="Adjacent"/>
+    <!-- khung camera (camera_frame.xacro) gắn cứng vào world như base_link / link0: không bao giờ chuyển động
+         tương đối -> tắt; mọi khâu chuyển động còn lại (link1..tool_link, ngón kẹp, vật đang cầm) VẪN kiểm với khung -->
+    <disable_collisions link1="base_link" link2="cam_frame" reason="Adjacent"/>
+    <disable_collisions link1="cam_frame" link2="link0" reason="Never"/>
     <disable_collisions link1="base_link" link2="link1" reason="Never"/>
     <disable_collisions link1="base_link" link2="link2" reason="Never"/>
     <disable_collisions link1="left_link" link2="link4" reason="Never"/>

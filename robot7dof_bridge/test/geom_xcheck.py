@@ -78,7 +78,9 @@ def main():
         dd_v = 0.0
         for q in qs:
             t = time.perf_counter()
-            mine = {(b, o): d for d, b, _l, _k, o, _ko, _p, _po, _n in mp.mirror.distances(q, a.dmax, True, ignore)}
+            mine = {}
+            for d, b, _l, _k, o, _ko, _p, _po, _n in mp.mirror.distances(q, a.dmax, True, ignore):
+                mine[(b, o)] = min(d, mine.get((b, o), np.inf))   # khâu nhiều hình va chạm (cam_frame): lấy nhỏ nhất
             t_in.append(time.perf_counter() - t)
             t = time.perf_counter()
             ref = svc_dist(mp, q, a.dmax, ignore)
@@ -92,6 +94,8 @@ def main():
                         inside += 1
                     elif R[k] > 0 or M[k] > 0:       # khi lún: FCL và coal đo độ lún khác nhau, chỉ so khi có khe hở
                         dd_v = max(dd_v, abs(M[k] - R[k]))
+                        if os.environ.get("XCHECK_DEBUG") and abs(M[k] - R[k]) > 1e-3:
+                            print(f"   lệch {k}: geom {M[k] * 1000:.1f} mm, scene_tools {R[k] * 1000:.1f} mm")
                 elif k in R and R[k] < a.dmax - 0.002:
                     miss += 1
                     if miss <= 3:

@@ -1,0 +1,58 @@
+<?xml version="1.0"?>
+<!-- Khung camera + camera theo CAD (cột / tay đòn nhôm 2020, cụm camera Orbbec Gemini + gá), gắn cứng vào world.
+     File STL đã ở toạ độ world (m) nên khớp world -> cam_frame là đơn vị.
+       visual   : mesh CAD gốc meshes/workcell/cam_frame_alu.stl (nhôm), cam_head_black.stl (camera)
+       collision: bao lồi của từng chi tiết trong chính mesh CAD đó (meshes/workcell/cam_frame_col_*.stl,
+                  sinh bằng scripts/make_cam_frame_collision.py) - KHÔNG phải hộp tự đặt
+       cam_design_link: vị trí camera THEO THIẾT KẾ: giữa mặt kính (393.13, 250, 706.6) mm, cùng hướng camera_link
+                  (x nhìn xuống, y theo -x world); so với camera_link hiệu chuẩn để biết khung lắp lệch bao nhiêu.
+     Dùng ở: robot7dof_moveit_config/config/robot7dof.urdf.xacro (MoveIt kiểm va chạm robot - khung, SRDF tắt cặp
+     khung với khâu đứng yên base_link / link0) và robot7dof_gazebo/urdf/workcell.urdf.xacro. -->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:macro name="cam_col" params="part">
+    <collision name="cam_frame_col_${part}">
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><mesh filename="package://robot7dof_description/meshes/workcell/cam_frame_col_${part}.stl"/></geometry>
+    </collision>
+  </xacro:macro>
+
+  <xacro:macro name="camera_frame" params="parent:=world">
+    <link name="cam_frame">
+      <visual name="cam_frame_alu_visual">
+        <origin xyz="0 0 0" rpy="0 0 0"/>
+        <geometry><mesh filename="package://robot7dof_description/meshes/workcell/cam_frame_alu.stl"/></geometry>
+        <material name="aluminum_silver"><color rgba="0.78 0.80 0.82 1.0"/></material>
+      </visual>
+      <visual name="cam_head_black_visual">
+        <origin xyz="0 0 0" rpy="0 0 0"/>
+        <geometry><mesh filename="package://robot7dof_description/meshes/workcell/cam_head_black.stl"/></geometry>
+        <material name="camera_black"><color rgba="0.25098 0.25098 0.25098 1"/></material>
+      </visual>
+      <xacro:cam_col part="alu0"/>   <!-- tay đòn 2020 -->
+      <xacro:cam_col part="alu1"/>   <!-- ke góc dưới -->
+      <xacro:cam_col part="alu2"/>   <!-- ke góc trên -->
+      <xacro:cam_col part="alu3"/>   <!-- ke đế -->
+      <xacro:cam_col part="alu4"/>   <!-- cột 2020 -->
+      <xacro:cam_col part="alu5"/>   <!-- ke đế -->
+      <xacro:cam_col part="alu6"/>   <!-- ke đế -->
+      <xacro:cam_col part="head"/>   <!-- camera + gá -->
+      <inertial>
+        <mass value="1.0"/>
+        <origin xyz="0.55 0.25 0.45"/>
+        <inertia ixx="0.05" iyy="0.05" izz="0.005" ixy="0" ixz="0" iyz="0"/>
+      </inertial>
+    </link>
+    <joint name="cam_frame_joint" type="fixed">
+      <parent link="${parent}"/>
+      <child link="cam_frame"/>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+    </joint>
+
+    <link name="cam_design_link"/>
+    <joint name="cam_design_joint" type="fixed">
+      <parent link="cam_frame"/>
+      <child link="cam_design_link"/>
+      <origin xyz="0.39313 0.25 0.7066" rpy="0 ${pi/2} ${pi/2}"/>
+    </joint>
+  </xacro:macro>
+</robot>
