@@ -10,13 +10,46 @@ static bool drift_ok(const Hold *h)
            llabs((int64_t)h->velocity) <= HOLD_VELOCITY_RAW;
 }
 static uint16_t state(uint16_t sw) { return sw & 0x6f; }
+static uint8_t other_mask(const Hold *h) { return ALL_AXES & ~(1u<<(h->node-1)); }
+static bool disabled(uint16_t sw) { return (sw & 0x4f)==0x40; }
+/* Statusword only on non-selected nodes; never write or start them. */
+static void guard_fault(Hold *h,uint8_t node,uint8_t error)
+{
+    h->guard_fault_node=node;
+    hold_fail(h,error);
+}
+static void guard_send(Hold *h,uint32_t now,HoldSend send)
+{
+    do {h->guard_node=h->guard_node%AXES+1;} while(h->guard_node==h->node);
+    Frame f={.id=0x600+h->guard_node,.len=8,.d={0x40,0x41,0x60,0,0,0,0,0}};
+    h->guard_pending=true;h->guard_sent_at=now;
+    if(!send(&f,1)) guard_fault(h,h->guard_node,BUS);
+}
+static void guard_response(Hold *h,const Frame *f,uint32_t now)
+{
+    if(!h->guard_pending || f->id!=0x580u+h->guard_node) return;
+    if(f->len!=8 || getle(f->d+1,2)!=0x6041 || f->d[3]!=0) return;
+    if(now-h->guard_sent_at>=HOLD_GUARD_TIMEOUT_MS) {
+        guard_fault(h,h->guard_node,TIMEOUT);return;
+    }
+    h->guard_pending=false;
+    if(f->d[0]!=0x4b) {
+        if(f->d[0]==0x80) h->abort_code=getle(f->d+4,4);
+        guard_fault(h,h->guard_node,f->d[0]==0x80?SDO_ABORT:MODE_ERROR);return;
+    }
+    unsigned j=h->guard_node-1;
+    h->guard_sw[j]=getle(f->d+4,2);
+    if(!disabled(h->guard_sw[j])) {guard_fault(h,h->guard_node,DRIVE);return;}
+    h->guard_at[j]=now;h->guard_mask|=1u<<j;h->guard_reads++;
+}
+
 
 uint8_t hold_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now)
 {
     if (node < 1 || node > AXES) return INVALID;
     if (h->stage != H_IDLE) return BUSY; /* one run per boot, even after failure */
     *h = (Hold){.stage=H_CHECK, .node=node, .seq=seq, .started=now,
-                .stage_at=now, .last_keep=now};
+                .stage_at=now, .last_keep=now, .guard_sent_at=now-HOLD_GUARD_INTERVAL_MS};
     return OK;
 }
 uint8_t hold_keep(Hold *h, uint8_t seq, uint32_t now)
@@ -29,7 +62,7 @@ uint8_t hold_keep(Hold *h, uint8_t seq, uint32_t now)
 void hold_fail(Hold *h, uint8_t error)
 {
     if (!active(h)) return;
-    h->error=error; h->stage=H_FAIL; h->pending=false; h->cycle_pending=false;
+    h->error=error; h->stage=H_FAIL; h->pending=false; h->cycle_pending=false; h->guard_pending=false;
 }
 
 /* Verify the T03 EDS mapping and relevant limits again on the selected drive. */
@@ -100,7 +133,23 @@ static void response(Hold *h,const Frame *f,uint32_t now)
 void hold_rx(Hold *h,const Frame *f,uint32_t now,uint32_t sync_count)
 {
     if(!active(h)) return;
+    /* Normal FDCAN mode has no local TX loopback. Foreign NMT/SYNC,
+     * standard RPDOs or SDO requests indicate a competing master. */
+    if(f->id==0 || f->id==0x80 || (f->id>=0x601 && f->id<=0x606) ||
+       (f->id>=0x201 && f->id<=0x206) || (f->id>=0x301 && f->id<=0x306) ||
+       (f->id>=0x401 && f->id<=0x406)) {hold_fail(h,INTERLOCK);return;}
     if(f->id==0x580u+h->node) {response(h,f,now);return;}
+    if(f->id>=0x581 && f->id<=0x586) {guard_response(h,f,now);return;}
+    /* Other nodes must remain pre-operational; any unsolicited TPDO is unexpected. */
+    for(uint8_t n=1;n<=AXES;n++) if(n!=h->node) {
+        if((f->id==0x180u+n || f->id==0x280u+n) ||
+           (f->id==0x80u+n && f->len==8 && getle(f->d,2))) {
+            guard_fault(h,n,DRIVE);return;
+        }
+        if(f->id==0x700u+n && (f->len!=1 || f->d[0]!=127)) {
+            guard_fault(h,n,DRIVE);return;
+        }
+    }
     if(f->id==0x80u+h->node && f->len==8 && getle(f->d,2)) {
         h->emcy=getle(f->d,2);hold_fail(h,DRIVE);return;
     }
@@ -134,7 +183,14 @@ bool hold_tx_allowed(const Hold *h,const Frame *f,unsigned n)
     if(n!=1) return false;
     if(f->id==0 && f->len==2 && f->d[1]==h->node)
         return (f->d[0]==1 && h->stage==H_NMT_START)||(f->d[0]==0x80 && h->stage==H_NMT_PREOP);
-    if(f->id!=0x600u+h->node||f->len!=8) return false;
+    if(f->id!=0x600u+h->node) {
+        return active(h) && h->guard_pending && h->guard_node>=1 &&
+               h->guard_node<=AXES && h->guard_node!=h->node &&
+               f->id==0x600u+h->guard_node && f->len==8 &&
+               f->d[0]==0x40 && getle(f->d+1,2)==0x6041 && f->d[3]==0 &&
+               getle(f->d+4,4)==0;
+    }
+    if(f->len!=8) return false;
     uint32_t v=getle(f->d+4,4); uint16_t idx=getle(f->d+1,2);
     if(h->stage==H_FAIL)
         return h->touched && f->d[0]==0x2b && idx==0x6040 && f->d[3]==0 && v==0;
@@ -175,13 +231,22 @@ static void cyclic(Hold *h,uint32_t now,uint32_t sync_count,HoldSend send)
     h->cycle_pending=true;h->cycles++;
     if(!send(f,2)) hold_fail(h,BUS);
 }
-void hold_tick(Hold *h,uint32_t now,bool permit,uint8_t live,uint8_t nmt,bool bus_fault,bool tx_idle,
+void hold_tick(Hold *h,uint32_t now,bool permit,uint8_t live,uint8_t preop,uint8_t nmt,bool bus_fault,bool tx_idle,
                uint32_t sync_count,HoldSend send)
 {
     if(active(h)) {
         if(bus_fault) hold_fail(h,BUS);
         else if(!permit || now-h->last_keep>=HOLD_KEEP_MS) hold_fail(h,INTERLOCK);
-        else if(live!=(1u<<(h->node-1))) hold_fail(h,FEEDBACK);
+        else if(live!=ALL_AXES) {
+            for(uint8_t n=1;n<=AXES;n++) if(!(live&(1u<<(n-1)))) {
+                guard_fault(h,n,FEEDBACK);break;
+            }
+        }
+        else if((preop&other_mask(h))!=other_mask(h)) {
+            for(uint8_t n=1;n<=AXES;n++) if(n!=h->node && !(preop&(1u<<(n-1)))) {
+                guard_fault(h,n,DRIVE);break;
+            }
+        }
         else if(h->stage<=H_NMT_START && nmt!=127) hold_fail(h,DRIVE);
         else if(h->stage>=H_SHUT && h->stage<=H_NMT_PREOP && nmt!=5) hold_fail(h,DRIVE);
         else if(h->stop && h->stage<H_HOLD) hold_fail(h,INTERLOCK);
@@ -195,8 +260,30 @@ void hold_tick(Hold *h,uint32_t now,bool permit,uint8_t live,uint8_t nmt,bool bu
         return;
     }
     if(!active(h)) return;
+    if(h->guard_pending && now-h->guard_sent_at>=HOLD_GUARD_TIMEOUT_MS) {
+        guard_fault(h,h->guard_node,TIMEOUT);return;
+    }
+    for(uint8_t n=1;n<=AXES;n++) if(n!=h->node && (h->guard_mask&(1u<<(n-1))) &&
+        now-h->guard_at[n-1]>=HOLD_GUARD_MAX_AGE_MS) {
+        guard_fault(h,n,FEEDBACK);return;
+    }
     if(h->pending) {if(now-h->sent_at>=100) hold_fail(h,TIMEOUT);return;}
     if(h->stage<=H_NMT_START && now-h->started>5000) {hold_fail(h,TIMEOUT);return;}
+    /* Initial guard checks must finish before any selected-node SDO or write.
+     * During cyclic control, only use a spare slot after both PDOs have arrived,
+     * at +3..5 ms; never delay the next 10 ms RPDO/SYNC deadline. */
+    bool cyclic_stage=h->stage>=H_SHUT && h->stage<=H_VOLTAGE;
+    bool initial=h->guard_mask!=other_mask(h);
+    bool due=now-h->guard_sent_at>=HOLD_GUARD_INTERVAL_MS;
+    if(cyclic_stage) {
+        uint32_t offset=now-h->last_cycle;
+        if(!h->guard_pending && due && tx_idle && h->cycle_pending && h->seen==3 &&
+            offset>=3 && offset<=5) {guard_send(h,now,send);return;}
+    } else {
+        if(h->guard_pending) return;
+        if(due && tx_idle) {guard_send(h,now,send);return;}
+        if(initial) return;
+    }
     switch(h->stage) {
     case H_CHECK: {
         const ScanObject *o=&scan_objects[h->check];sdo(h,o->index,o->sub,o->size,false,0,now,send);break;

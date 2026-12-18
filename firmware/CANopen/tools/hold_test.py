@@ -1,4 +1,4 @@
-"""T04: fixed-position HOLD on ONE isolated, unloaded bench motor; never a joint trajectory."""
+"""T04a: six CAN nodes, ONE unloaded and mechanically isolated motor HOLD; never a joint trajectory."""
 import argparse
 import csv
 import json
@@ -7,8 +7,37 @@ import time
 from pathlib import Path
 from monitor import packet, frames, decode, sequence_gap, BASE_FIELDS, EXTRA_FIELDS, HOST_FIELDS
 
-STATUS = struct.Struct("<4BiII4B")
-STATUS_FIELDS = "configured_node stage error node reference hold_cycles cycles emergency_attempted emergency_queued nmt seen".split()
+STATUS = struct.Struct("<4BiII4B2BI6B6H6I")
+STATUS_FIELDS = ("configured_node stage error node reference hold_cycles cycles emergency_attempted "
+                 "emergency_queued nmt seen guard_mask guard_fault_node guard_reads").split()
+STATUS_FIELDS += [f"nmt{i}" for i in range(1,7)]
+STATUS_FIELDS += [f"guard_sw{i}" for i in range(1,7)]
+STATUS_FIELDS += [f"guard_age_ms{i}" for i in range(1,7)]
+ALL_NODES = 0x3f
+ERROR_NAMES = ("OK INVALID LOCKED BUSY LIMIT SEQUENCE SDO_ABORT TIMEOUT DRIVE BUS "
+               "FEEDBACK INTERLOCK LATE FOLLOW MODE_ERROR").split()
+def error_name(code):
+    return ERROR_NAMES[code] if 0<=code<len(ERROR_NAMES) else str(code)
+
+def decode_status(payload):
+    return dict(zip(STATUS_FIELDS, STATUS.unpack(payload)))
+def wait_reason(latest, status):
+    if not latest:
+        return "No telemetry"
+    if latest["flags"] & 0x80 == 0:
+        return "LOCKED build"
+    missing = [i for i in range(1,7) if not latest["flags"] & (1<<(i-1))]
+    if missing:
+        return f"Missing CAN heartbeat: nodes {missing}"
+    if latest["phase"] != 0 or latest["error"] or latest["bus_error"]:
+        return f"MCU not idle/healthy: phase={latest['phase']} error={latest['error']} bus={latest['bus_error']}"
+    bad = [i for i in range(1,7) if status[f"nmt{i}"] != 127]
+    if bad:
+        return f"Expected NMT Pre-operational (127): nodes {bad}"
+    if not latest["permit"]:
+        return "START not active (PB12 LOW for >=1 s)"
+    return "Waiting for stable heartbeat / NMT"
+
 COUNTERS = ("telemetry_skipped", "missed_ticks", "can_rx_lost", "can_tx_errors", "bus_error",
             "sync_excluded", "sync_event_lost", "control_deadline_misses", "tx_queue_drop",
             "dma_tx_timeouts", "dma_tx_start_errors", "uart_hal_errors", "tx_failed_frames")
@@ -22,6 +51,7 @@ def run(args, link, log):
     gaps = resets = 0
     started = False
     final = None
+    initial = None
     peak_drift = 0
     peak_velocity = 0
     extrema = []
@@ -67,25 +97,37 @@ def run(args, link, log):
         raise TimeoutError(f"UART response timeout: {cmd:02x}")
 
     try:
-        if rpc(4) != b"0.1.3":
-            raise ValueError("Requires v0.1.3")
-        initial = dict(zip(STATUS_FIELDS, STATUS.unpack(rpc(8))))
+        if rpc(4) != b"0.1.3a":
+            raise ValueError("Requires v0.1.3a")
+        initial = decode_status(rpc(8))
         if initial["configured_node"] != args.node or initial["stage"] != 0:
             raise ValueError("Wrong build/node or previous run: reboot required")
-        print("Verify bench isolation and independent cutoff. Hold physical START continuously now.")
+        print("Keep all six CAN nodes connected and PRE-OP. Verify isolated unloaded motor and independent cutoff. Hold physical START (PB12 LOW) continuously now.")
         deadline = time.monotonic()+30
-        # Observe stable single-node heartbeat for at least 3 s before allowing start.
+        # Stable six-node heartbeat, all PRE-OP, plus physical permit; status polled before START only.
         stable = None
+        next_status = 0.0
         while time.monotonic() < deadline:
             read()
-            if latest and latest["flags"] == (0x80 | 1<<(args.node-1)) and latest["phase"] == 0 and not latest["error"]:
-                stable = stable if stable is not None else time.monotonic()
-                if time.monotonic()-stable >= 3 and latest["permit"]:
+            now = time.monotonic()
+            if now >= next_status:
+                initial = decode_status(rpc(8))
+                next_status = now + 0.5
+                print(f"WAIT: START={latest['permit'] if latest else '?'} "
+                      f"live=0x{(latest['flags'] & ALL_NODES) if latest else 0:02X} "
+                      f"NMT={[initial[f'nmt{i}'] for i in range(1,7)]} | "
+                      f"{wait_reason(latest, initial)}")
+            healthy = (latest and now-received_at < 0.25 and latest["flags"] == 0xbf
+                       and latest["phase"] == 0 and not latest["error"] and not latest["bus_error"]
+                       and all(initial[f"nmt{i}"]==127 for i in range(1,7)))
+            if healthy:
+                stable = stable if stable is not None else now
+                if now-stable >= 3 and latest["permit"]:
                     break
             else:
                 stable = None
         else:
-            raise TimeoutError("No stable isolated node and physical permit")
+            raise TimeoutError(wait_reason(latest, initial))
         baseline = latest.copy()
         before = (stats["crc_errors"], stats["discarded_bytes"], gaps, resets)
         started = True  # ambiguous START ACK is treated as potentially active
@@ -93,6 +135,7 @@ def run(args, link, log):
         print("HOLD requested; maintain START until DONE. Independent cutoff on unsafe behavior.")
         deadline = time.monotonic()+115
         next_keep = time.monotonic()
+        next_print = next_keep
         while time.monotonic() < deadline:
             read()
             now = time.monotonic()
@@ -101,8 +144,12 @@ def run(args, link, log):
                 if latest["step"] == 25:
                     until = now+0.15
                     while time.monotonic()<until: read()
-                final = dict(zip(STATUS_FIELDS, STATUS.unpack(rpc(8))))
+                final = decode_status(rpc(8))
                 break
+            if latest and now >= next_print:
+                print(f"RUN: stage={latest['step']} cycle={latest['cycle']} START={latest['permit']} "
+                      f"live=0x{latest['flags'] & ALL_NODES:02X} error={error_name(latest['error'])}")
+                next_print = now+1
             if now-received_at>0.25:
                 raise TimeoutError("Telemetry stopped")
             if now>=next_keep:
@@ -110,7 +157,7 @@ def run(args, link, log):
                     rpc(0x57)
                 except ValueError:
                     # KEEP may race automatic termination; accept only a terminal report.
-                    final = dict(zip(STATUS_FIELDS, STATUS.unpack(rpc(8))))
+                    final = decode_status(rpc(8))
                     if final["stage"] not in (24,25):
                         final = None
                         raise
@@ -125,11 +172,24 @@ def run(args, link, log):
                   and final["hold_cycles"] == 10000 and latest["step"] == 24
                   and latest[f"sw{args.node}"] & 0x6f == 0x40
                   and final["cycles"] == latest["sync_events"]
+                  and final["guard_mask"] == (ALL_NODES & ~(1<<(args.node-1)))
+                  and final["guard_reads"] >= 5 and not final["guard_fault_node"]
+                  and all(final[f"nmt{i}"] == 127 for i in range(1,7))
+                  and all((final[f"guard_sw{i}"] & 0x4f) == 0x40
+                          and final[f"guard_age_ms{i}"] < 250
+                          for i in range(1,7) if i != args.node)
                   and latest["sync_periods"] == latest["sync_events"]-1
                   and 9900 <= latest["sync_min_us"] <= latest["sync_max_us"] <= 10100
                   and not changed and peak_drift <= 64 and peak_velocity <= 2
                   and before == (stats["crc_errors"], stats["discarded_bytes"], gaps, resets))
-        return dict(result="PASS" if passed else "FAIL", status=final,
+        reason = None if passed else (
+            f"MCU {error_name(final['error'])}, guard_fault_node={final['guard_fault_node']}"
+            if final["error"] else "Terminal status or measured acceptance criterion failed")
+        if reason:
+            print(f"FAIL: {reason}")
+            if final["stage"]!=24:
+                print("Use independent cutoff; disabling is NOT confirmed.")
+        return dict(result="PASS" if passed else "FAIL", reason=reason, status=final,
                     changed_counters=changed, peak_sampled_drift=peak_drift,
                     peak_sampled_velocity=peak_velocity, last_telemetry=latest,
                     host_stats=stats, gaps=gaps, resets=resets)
@@ -138,7 +198,14 @@ def run(args, link, log):
             # Best-effort STOP; loss of KEEP also intentionally expires permit.
             try: rpc(0x55)
             except (Exception, KeyboardInterrupt): pass
-        print("ABORT: use independent power cutoff; do NOT assume drive disabled.")
+        if initial is not None and final is None:
+            try: final = decode_status(rpc(8))
+            except (Exception, KeyboardInterrupt): pass
+        print(f"FAIL: {str(exc) or 'interrupted'}")
+        if started:
+            print("ABORT: use independent power cutoff; do NOT assume drive disabled.")
+        else:
+            print("Preflight refused; no HOLD request sent by this script.")
         return dict(result="FAIL", reason=str(exc) or "interrupted", status=final,
                     last_telemetry=latest, host_stats=stats, gaps=gaps, resets=resets)
 

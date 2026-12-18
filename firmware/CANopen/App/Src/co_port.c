@@ -26,6 +26,13 @@ static volatile unsigned cursor, total;
 static bool permit;
 static uint32_t heartbeat[6];
 static uint8_t live;
+static uint8_t preop_mask(void)
+{
+    uint8_t mask=0;
+    for(unsigned j=0;j<AXES;j++)
+        if((live&(1u<<j)) && heartbeat_state[j]==127) mask|=1u<<j;
+    return mask;
+}
 static uint32_t telemetry_seq, telemetry_skipped, missed_ticks, control_deadline_misses;
 static uint32_t telemetry_late_max_us;
 static volatile uint32_t sync_event_lost;
@@ -266,7 +273,7 @@ static void run(void *arg)
                 hold_abort_done = true;
             }
             const uint8_t oldstage=hold.stage;
-            hold_tick(&hold,now,permit,live,heartbeat_state[hold.node-1],
+            hold_tick(&hold,now,permit,live,preop_mask(),heartbeat_state[hold.node-1],
                 bus_error!=0,hfdcan1.Instance->TXBRP==0,sync_stats.events,port_send);
             if (oldstage!=H_FAIL && hold.stage==H_FAIL && hold.error==LATE)
                 control_deadline_misses++;
@@ -292,7 +299,7 @@ uint8_t port_cmd(uint8_t job, uint8_t seq, const uint8_t *p, uint8_t len)
     vTaskSuspendAll();
     if (CO_HOLD_NODE && job==TRACK && p && len==5 && !memcmp(p,"HOLD",4) && p[4]==CO_HOLD_NODE) {
         if (scan.state!=SCAN_IDLE || hold.stage!=H_IDLE) ret=BUSY;
-        else if (bus_error || !permit || live!=(1u<<(p[4]-1)) || heartbeat_state[p[4]-1]!=127) ret=INTERLOCK;
+        else if (bus_error || !permit || live!=ALL_AXES || preop_mask()!=ALL_AXES) ret=INTERLOCK;
         else ret=hold_start(&hold,p[4],seq,ms);
     } else if (CO_HOLD_NODE && job==KEEP && !len)
         ret=hold_keep(&hold,seq,ms);
@@ -307,7 +314,7 @@ uint8_t port_cmd(uint8_t job, uint8_t seq, const uint8_t *p, uint8_t len)
 uint8_t port_scan_start(void)
 {
     vTaskSuspendAll();
-    uint8_t ret = hold.stage != H_IDLE || CO_HOLD_NODE ? LOCKED :
+    uint8_t ret = hold.stage != H_IDLE ? LOCKED :
                   master.phase != IDLE || bus_error ? BUS :
                   scan_start(&scan, ms) ? OK : BUSY;
     xTaskResumeAll();
@@ -349,6 +356,13 @@ uint8_t port_hold_report(uint8_t *out)
     *p++=hold.emergency_attempted; *p++=hold.emergency_queued;
     *p++=hold.node?heartbeat_state[hold.node-1]:0;
     *p++=hold.seen;
+    *p++=hold.guard_mask; *p++=hold.guard_fault_node;
+    putle(p,hold.guard_reads,4); p+=4;
+    for(unsigned j=0;j<AXES;j++) *p++=heartbeat_state[j];
+    for(unsigned j=0;j<AXES;j++) {putle(p,hold.guard_sw[j],2);p+=2;}
+    for(unsigned j=0;j<AXES;j++) {
+        putle(p,(hold.guard_mask&(1u<<j))?ms-hold.guard_at[j]:UINT32_MAX,4);p+=4;
+    }
     xTaskResumeAll();
     return (uint8_t)(p-out);
 }
@@ -366,6 +380,8 @@ uint8_t port_report(uint8_t *p)
         master.abort_code=hold.abort_code;master.index=hold.index;master.sub=hold.sub;master.seq=hold.seq;
         master.a[hold.node-1]=(Axis){.actual=hold.position,.velocity=hold.velocity,.ref=hold.ref,
             .sw=hold.sw,.emcy=hold.emcy,.mode=hold.mode};
+        for(unsigned j=0;j<AXES;j++) if(j!=hold.node-1u)
+            master.a[j]=(Axis){.sw=hold.guard_sw[j]};
         master.seen1=(hold.seen&1)?master.mask:0;
         master.seen2=(hold.seen&2)?master.mask:0;
     }
@@ -410,7 +426,7 @@ void port_init(void)
     FDCAN_FilterTypeDef filter = {.IdType = FDCAN_STANDARD_ID,
                                   .FilterType = FDCAN_FILTER_RANGE,
                                   .FilterConfig = FDCAN_FILTER_TO_RXFIFO0,
-                                  .FilterID1 = 0x81,
+                                  .FilterID1 = CO_HOLD_NODE ? 0 : 0x81,
                                   .FilterID2 = 0x706};
     configASSERT(HAL_FDCAN_ConfigFilter(&hfdcan1, &filter) == HAL_OK);
     configASSERT(HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_REJECT, FDCAN_REJECT,

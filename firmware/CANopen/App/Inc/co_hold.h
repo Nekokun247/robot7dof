@@ -2,6 +2,9 @@
 #include "co_scan.h"
 
 #define HOLD_KEEP_MS 500u
+#define HOLD_GUARD_INTERVAL_MS 10u
+#define HOLD_GUARD_TIMEOUT_MS 25u
+#define HOLD_GUARD_MAX_AGE_MS 150u
 #define HOLD_CYCLES 10000u
 #define HOLD_DRIFT_COUNTS 64
 #define HOLD_VELOCITY_RAW 2
@@ -18,6 +21,10 @@ typedef struct {
     uint32_t cycles, hold_cycles, abort_code;
     int32_t ref, position, velocity;
     uint8_t mode;
+    uint8_t guard_node, guard_mask, guard_fault_node;
+    bool guard_pending;
+    uint16_t guard_sw[AXES];
+    uint32_t guard_at[AXES], guard_sent_at, guard_reads;
     bool pending, cycle_pending, touched, stop, emergency_attempted, emergency_queued;
 } Hold;
 typedef bool (*HoldSend)(const Frame *, unsigned);
@@ -25,7 +32,7 @@ uint8_t hold_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now);
 uint8_t hold_keep(Hold *h, uint8_t seq, uint32_t now);
 void hold_fail(Hold *h, uint8_t error);
 void hold_rx(Hold *h, const Frame *f, uint32_t now, uint32_t sync_count);
-void hold_tick(Hold *h, uint32_t now, bool permit, uint8_t live, uint8_t nmt,
+void hold_tick(Hold *h, uint32_t now, bool permit, uint8_t live, uint8_t preop, uint8_t nmt,
                bool bus_fault, bool tx_idle, uint32_t sync_count, HoldSend send);
 bool hold_tx_allowed(const Hold *h, const Frame *f, unsigned n);
 bool hold_preflight_value(uint8_t node, unsigned object, uint32_t value);

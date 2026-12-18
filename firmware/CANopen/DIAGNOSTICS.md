@@ -149,18 +149,23 @@ C0 vẫn 42.97% tải TX. Không phải số đo thực tế.
 T02 baseline: 60,000 samples, zero CRC/sequence gaps, MCU period 9.989–10.011 ms.
 Các mục v0.1.1 phía trên chỉ là tài liệu lịch sử; thực hiện T03 theo README.
 
-## v0.1.3 — T04
+## v0.1.3a — T04a
 
 C0 size/layout unchanged. Flags bit 7 = single-node bench build.
-In a T04 run, step is HoldStage (not legacy co.c step); cycle counts all
+In a T04a run, step is HoldStage (not legacy co.c step); cycle counts all
 scheduled RPDO2/SYNC batches, including enable and shutdown. Only selected
-axis is populated with T04 raw PDO values. During setup the position is the
+axis is populated with T04a raw PDO position/velocity; the five unselected
+statuswords reflect the latest guard SDO read (zero until observed). During setup the position is the
 SDO-captured value; only cyclic feedback is fresh during HOLD.
 
-GET_HOLD (0x08, empty request) response after OK: 20 bytes little endian
+GET_HOLD (0x08, empty request) response after OK: 68 bytes little endian; first 20 bytes unchanged
 `<4BiII4B`: configured_node, stage, error, node, reference (i32),
 hold_cycles (u32, confirmed HOLD only), cycles (u32, scheduled),
 emergency_attempted, emergency_queued, nmt, seen (bit 0 TPDO1, bit 1 TPDO2).
+Appended layout `<2BI6B6H6I`: guard_mask, guard_fault_node,
+guard_reads, nmt1..6, guard_sw1..6, guard_age_ms1..6 (UINT32_MAX if unread).
+Selected-node guard status/age is unused; selected statusword via C0.
+Guard faults record culprit node, error enum, and abort code if applicable.
 Emergency queued is not a wire ACK or drive confirmation.
 Stage values: 0 IDLE, 1 CHECK, 2 CHECK_STATUS, 3 MODE_W, 4 MODE_R,
 5 PERIOD_W, 6 PERIOD_R, 7 EXP_R, 8 POS_R, 9 VEL_R, 10 SEED_W,
@@ -170,8 +175,14 @@ Stage values: 0 IDLE, 1 CHECK, 2 CHECK_STATUS, 3 MODE_W, 4 MODE_R,
 Error values follow co.h. 0x50 payload ASCII HOLD + configured node
 (5 bytes); 0x57 empty, sequence must increment modulo 256 from START or
 last KEEP; 0x55 empty STOP. All other motion commands rejected.
-Default build only supports read-only commissioning; bench build rejects
-the scan command. No automatic retries. Timestamp correlation uses FDCAN
+Default build only supports read-only commissioning; bench build accepts
+read-only scan before HOLD but must reboot after a scan to allow HOLD.
+T04a requires all six heartbeats live (flags 0xbf), all PRE-OP at start.
+Unselected nodes remain PRE-OP and switch-on disabled.
+Guard SDO statusword 6041 round-robin at ~100 requests/s, 25 ms response
+timeout, 150 ms freshness limit, scheduled only in spare cyclic slots.
+No write/RPDO/NMT to unselected nodes. Status checks supplement but do not
+replace independent power cutoff or mechanical isolation. No automatic retries. Timestamp correlation uses FDCAN
 RX/TX SOF 16-bit counter; both TPDOs must have a positive offset <10 ms
 from that cycle's TX SYNC. Hardware trace required to verify timestamp
 assumptions and actual drive feedback timing, not merely MCU counters.

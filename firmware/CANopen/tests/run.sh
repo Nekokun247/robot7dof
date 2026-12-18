@@ -18,3 +18,4 @@ cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/
 python3 -B tests/check_commission.py
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_hold.c App/Src/co_hold.c App/Src/co_scan.c App/Src/co.c -o "$d/hold"
 "$d/hold"
+python3 -B tests/check_hold_host.py

@@ -6,6 +6,7 @@ static Frame sent[2];
 static unsigned nsend;
 static uint32_t now, epoch;
 static uint8_t nmt;
+static bool guard_drop,guard_bad;
 static bool send(const Frame *f,unsigned n)
 {
     assert(hold_tx_allowed(&h,f,n));
@@ -37,9 +38,18 @@ static void step(bool permit,bool keep,bool feedback,bool wrong)
 {
     ++now;nsend=0;
     if(keep && now%100==0)assert(hold_keep(&h,h.seq+1,now)==OK);
-    hold_tick(&h,now,permit,1u<<(h.node-1),nmt,false,true,epoch,send);
+    hold_tick(&h,now,permit,ALL_AXES,nmt==127?ALL_AXES:ALL_AXES&~(1u<<(h.node-1)),nmt,false,true,epoch,send);
     if(nsend==1 && sent[0].id==0){nmt=sent[0].d[0]==1?5:127;}
-    else if(nsend==1 && h.pending){
+    else if(nsend==1 && h.guard_pending && sent[0].id==0x600u+h.guard_node){
+        Frame bad=sent[0];bad.d[0]=0x2b;assert(!hold_tx_allowed(&h,&bad,1));
+        bad=sent[0];bad.id=0x600+h.node;assert(!hold_tx_allowed(&h,&bad,1));
+        bad=sent[0];bad.d[1]=0x40;assert(!hold_tx_allowed(&h,&bad,1));
+        if(!guard_drop){
+            Frame r=sent[0];r.id-=0x80;r.d[0]=0x4b;
+            putle(r.d+4,guard_bad?0x27:0x40,2);
+            hold_rx(&h,&r,now,epoch);
+        }
+    }else if(nsend==1 && h.pending){
         Frame r=sent[0];r.id-=0x80;r.d[0]=h.expected;
         putle(r.d+4,wrong?99:value(h.index,h.sub),4);
         hold_rx(&h,&r,now,epoch);
@@ -62,7 +72,7 @@ static void step(bool permit,bool keep,bool feedback,bool wrong)
 }
 static void init(uint8_t node)
 {
-    h=(Hold){0};now=epoch=0;nmt=127;
+    h=(Hold){0};now=epoch=0;nmt=127;guard_drop=guard_bad=false;
     assert(hold_start(&h,0,0,0)==INVALID);
     assert(hold_start(&h,node,254,0)==OK);
     assert(hold_keep(&h,0,0)==SEQUENCE);
@@ -78,16 +88,29 @@ int main(void)
 {
     init(1);reach(H_HOLD);
     while(h.stage!=H_DONE && h.stage!=H_FAIL && now<110000)step(true,true,true,false);
-    assert(h.stage==H_DONE&&h.hold_cycles==10000&&h.cycles==10006&&nmt==127);
+    assert(h.stage==H_DONE&&h.hold_cycles==10000&&h.cycles==10006&&nmt==127&&h.guard_reads>=10000);
     assert(hold_start(&h,1,0,now)==BUSY);
     for(uint8_t node=1;node<=6;++node){init(node);reach(H_HOLD);h.stop=true;reach(H_DONE);assert(h.hold_cycles<10000);}
-    init(1);reach(H_PERIOD_R);step(true,true,true,true);assert(h.stage==H_FAIL&&h.error==MODE_ERROR);
+    init(1);reach(H_PERIOD_R);while(h.stage!=H_FAIL)step(true,true,true,true);assert(h.stage==H_FAIL&&h.error==MODE_ERROR);
     step(true,false,false,false);assert(h.emergency_attempted&&h.emergency_queued);
     init(1);reach(H_HOLD);step(false,false,false,false);assert(h.stage==H_FAIL&&h.error==INTERLOCK&&!h.emergency_attempted);
     step(false,false,false,false);assert(h.emergency_attempted);
     init(1);reach(H_HOLD);while(h.stage!=H_FAIL)step(true,false,true,false);assert(h.error==INTERLOCK);
     init(1);reach(H_HOLD);while(h.stage!=H_FAIL)step(true,true,false,false);assert(h.error==FEEDBACK);
     init(1);reach(H_HOLD);while(h.stage!=H_FAIL)step(true,true,true,true);assert(h.error==FOLLOW);
-    init(1);hold_tick(&h,1,true,3,127,false,true,0,send);assert(h.stage==H_FAIL&&!h.touched);
-    puts("PASS single-node hold: 10000 cycles, all node selections, STOP, whitelist, stale PDO, missing feedback, drift, period mismatch, interlocks");
+    init(1);hold_tick(&h,1,true,3,ALL_AXES,127,false,true,0,send);assert(h.stage==H_FAIL&&!h.touched);
+    init(1);guard_bad=true;step(true,true,true,false);assert(h.stage==H_FAIL&&!h.touched&&h.guard_fault_node==2);
+    init(1);reach(H_HOLD);guard_bad=true;while(h.stage!=H_FAIL)step(true,true,true,false);
+    assert(h.error==DRIVE&&h.guard_fault_node!=1);
+    init(1);reach(H_HOLD);guard_drop=true;while(h.stage!=H_FAIL)step(true,true,true,false);
+    assert(h.error==TIMEOUT&&h.guard_fault_node!=1);
+    init(1);reach(H_HOLD);Frame hb={.id=0x702,.len=1,.d={5}};
+    hold_rx(&h,&hb,now,epoch);assert(h.stage==H_FAIL&&h.guard_fault_node==2);
+    init(1);reach(H_HOLD);Frame pdo={.id=0x182,.len=3,.d={0x27,0,8}};
+    hold_rx(&h,&pdo,now,epoch);assert(h.stage==H_FAIL&&h.guard_fault_node==2);
+    init(1);hold_tick(&h,1,true,ALL_AXES,ALL_AXES&~2u,127,false,true,0,send);
+    assert(h.stage==H_FAIL&&!h.touched&&h.guard_fault_node==2);
+    init(1);reach(H_HOLD);Frame foreign={.id=0x80,.len=0};
+    hold_rx(&h,&foreign,now,epoch);assert(h.stage==H_FAIL&&h.error==INTERLOCK);
+    puts("PASS six-node guard & single-node hold: 10000 cycles, all node selections, STOP, whitelist, stale PDO, missing feedback, drift, period mismatch, interlocks");
 }
