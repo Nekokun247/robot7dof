@@ -1,6 +1,10 @@
 #include "app_main.h"
 #include "co.h"
 #include "commission.h"
+#include "co_scan.h"
+#if CO_ARM || CO_PROFILE || CO_AUX
+#error "v0.1.2 commissioning must remain read-only"
+#endif
 #include "fdcan.h"
 #include "pc_link.h"
 #include "telemetry_diag.h"
@@ -8,6 +12,8 @@
 #include "zl_servo.h"
 #include <string.h>
 static Master master;
+static Scan scan;
+static uint8_t heartbeat_state[AXES];
 static QueueHandle_t rx;
 static TaskHandle_t owner;
 static volatile uint32_t bus_error, ms, rx_lost, tx_errors;
@@ -16,7 +22,6 @@ static volatile unsigned cursor, total;
 static bool permit;
 static uint32_t heartbeat[6];
 static uint8_t live;
-static bool stop_sent;
 static uint32_t telemetry_seq, telemetry_skipped, missed_ticks, control_deadline_misses;
 static uint32_t telemetry_late_max_us;
 static volatile uint32_t sync_event_lost;
@@ -71,6 +76,9 @@ static void fill(void)
 }
 bool port_send(const Frame *f, unsigned n)
 {
+    /* Defense in depth: this image can only transmit whitelisted SDO uploads. */
+    if (n != 1 || !scan_read_frame(f))
+        return false;
     taskENTER_CRITICAL();
     bool ok = n <= 7 && cursor == total && hfdcan1.Instance->TXBRP == 0 && !bus_error;
     if (ok)
@@ -199,16 +207,8 @@ static void run(void *arg)
         else
             held = 0;
         permit = held >= 1000;
-        bool was_late_fault = master.phase == FAULT && master.error == LATE;
         if (bus_error)
             co_fault(&master, BUS);
-        if (master.phase != IDLE)
-        {
-            if (!permit)
-                co_fault(&master, INTERLOCK);
-            if (ticks > 1)
-                co_fault(&master, LATE);
-        }
         Frame f;
         for (unsigned i = 0; i < 64 && xQueueReceive(rx, &f, 0) == pdTRUE; i++)
         {
@@ -216,35 +216,23 @@ static void run(void *arg)
             {
                 unsigned j = f.id - 0x701;
                 heartbeat[j] = now;
+                heartbeat_state[j] = f.d[0];
                 live |= 1u << j;
             }
+            scan_rx(&scan, &f, now);
             co_rx(&master, &f, now);
         }
         for (unsigned j = 0; j < 6; j++)
             if (now - heartbeat[j] > 2500)
                 live &= ~(1u << j);
-        if (master.phase != IDLE && (live & master.mask) != master.mask)
-            co_fault(&master, FEEDBACK);
-        co_tick(&master, now);
-        if (!was_late_fault && master.phase == FAULT && master.error == LATE)
-            control_deadline_misses++;
-        if (master.phase == FAULT && master.mask && !stop_sent)
-        {
-            // Abort stale queued frames before best-effort Quick Stop. Never auto-reset.
+        uint8_t scan_before = scan.state;
+        scan_tick(&scan, now, bus_error != 0, port_send);
+        if (scan_before == SCAN_RUNNING && scan.state != SCAN_RUNNING) {
+            /* Stop a retained read request if CAN automatic retransmission stalls. */
             taskENTER_CRITICAL();
             total = cursor;
-            if (hfdcan1.Instance->TXBRP)
-                hfdcan1.Instance->TXBCR = hfdcan1.Instance->TXBRP;
+            hfdcan1.Instance->TXBCR = hfdcan1.Instance->TXBRP;
             taskEXIT_CRITICAL();
-            if (!hfdcan1.Instance->TXBRP && !bus_error)
-            {
-                Frame stop[6];
-                unsigned n = 0;
-                for (unsigned j = 0; j < 6; j++)
-                    if (master.mask & (1u << j))
-                        stop[n++] = (Frame){0x201 + j, 2, {2, 0}};
-                stop_sent = port_send(stop, n);
-            }
         }
         uint32_t slots = telemetry_due(now, &last_telemetry, PERIOD_MS);
         if (slots)
@@ -261,39 +249,43 @@ static void run(void *arg)
 }
 uint8_t port_cmd(uint8_t job, uint8_t seq, const uint8_t *p, uint8_t len)
 {
-    // Only PcRx can call. Prevent owner task from observing a partial update.
+    (void)job; (void)seq; (void)p; (void)len;
+    return LOCKED;
+}
+
+uint8_t port_scan_start(void)
+{
     vTaskSuspendAll();
-    uint8_t ret = LOCKED;
-    if (CO_ARM && permit && !bus_error && master.phase != FAULT)
-    {
-        if (job == AUX)
-        {
-            if (CO_AUX && master.phase == HOLD && len == 5 && p[0] < 2)
-            {
-                unsigned us = getle(p + 1, 2), duration = getle(p + 3, 2);
-                if (duration >= 400 && duration <= 9999 && us >= (p[0] ? 1500 : 560) &&
-                    us <= (p[0] ? 2300 : 2410))
-                    ret = Servo_Move(p[0], us, duration) ? OK : BUSY;
-            }
-        }
-        else
-        {
-            if (job >= TRACK && job <= HOME && len >= 4)
-            {
-                unsigned mask =
-                    (len == 4 ? ALL_AXES : ((p[4] > 0 && p[4] <= 6) ? 1u << (p[4] - 1) : 0));
-                if (!mask || (live & mask) != mask)
-                    ret = FEEDBACK;
-                else
-                    ret = co_request(&master, job, seq, p, len, ms);
-            }
-            else
-                ret = co_request(&master, job, seq, p, len, ms);
-        }
-    }
+    uint8_t ret = master.phase != IDLE || bus_error ? BUS :
+                  scan_start(&scan, ms) ? OK : BUSY;
     xTaskResumeAll();
     return ret;
 }
+
+uint8_t port_scan_page(uint8_t node, uint8_t page, uint8_t *out)
+{
+    if (node < 1 || node > AXES || page >= (SCAN_OBJECTS + SCAN_PAGE_SIZE - 1) / SCAN_PAGE_SIZE)
+        return 0;
+    const unsigned j = node - 1, first = page * SCAN_PAGE_SIZE;
+    unsigned count = SCAN_OBJECTS - first;
+    if (count > SCAN_PAGE_SIZE) count = SCAN_PAGE_SIZE;
+    uint8_t *p = out;
+    vTaskSuspendAll();
+    *p++ = scan.state; *p++ = node; *p++ = page; *p++ = count;
+    *p++ = !!(live & (1u << j)); *p++ = heartbeat_state[j];
+    putle(p, live & (1u << j) ? ms - heartbeat[j] : UINT32_MAX, 4); p += 4;
+    *p++ = SCAN_OBJECTS;
+    for (unsigned i = first; i < first + count; ++i) {
+        const ScanObject *o = &scan_objects[i];
+        const ScanEntry *r = &scan.result[j][i];
+        putle(p, o->index, 2); p += 2;
+        *p++ = o->sub; *p++ = o->size; *p++ = r->status;
+        putle(p, r->value, 4); p += 4;
+    }
+    xTaskResumeAll();
+    return (uint8_t)(p - out);
+}
+
 uint8_t port_report(uint8_t *p)
 {
     uint8_t *start = p;

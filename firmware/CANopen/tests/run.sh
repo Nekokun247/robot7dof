@@ -13,3 +13,6 @@ run_test -DCO_ARM=1 -DCO_PROFILE=1 -DCO_HOME_METHOD=-2 -DCO_PP_SPEED=5 -DCO_JOG_
 python3 -B tests/check.py
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_diag.c -o "$d/diag"
 "$d/diag"
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_scan.c App/Src/co_scan.c App/Src/co.c -o "$d/scan"
+"$d/scan"
+python3 -B tests/check_commission.py

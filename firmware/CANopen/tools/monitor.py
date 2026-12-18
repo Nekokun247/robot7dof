@@ -1,9 +1,10 @@
-"""Read-only CANopen telemetry (v0.1.0 and v0.1.1)."""
+"""Read-only CANopen telemetry (v0.1.0–v0.1.2; optional read-only SDO commissioning)."""
 import argparse
 import binascii
 import csv
 import struct
 import time
+from pathlib import Path
 from contextlib import ExitStack
 
 BASE = struct.Struct("<8BII" + "iiHH" * 6 + "H5B")
@@ -76,7 +77,16 @@ def main():
     parser.add_argument("--csv")
     parser.add_argument("--quiet", action="store_true", help="disable live terminal output")
     parser.add_argument("--duration", type=float, help="capture duration in seconds")
+    parser.add_argument("--commission", metavar="SDO_CSV", help="start one read-only SDO scan; reboot to repeat")
     args = parser.parse_args()
+    commission = None
+    if args.commission:
+        from commission import Commission
+        if Path(args.commission).suffix.lower() != ".csv":
+            parser.error("--commission requires a .csv output filename")
+        if args.csv and Path(args.csv).resolve() in (Path(args.commission).resolve(), Path(args.commission).with_suffix(".uart.json").resolve()):
+            parser.error("capture and commissioning outputs must differ")
+        commission = Commission(args.commission, packet)
     if args.duration is not None and args.duration <= 0:
         parser.error("--duration must be positive")
     with ExitStack() as stack:
@@ -86,7 +96,7 @@ def main():
             output = stack.enter_context(open(args.csv, "x", newline="", encoding="utf-8"))
             log = csv.writer(output)
             log.writerow(["host_ns"] + BASE_FIELDS + EXTRA_FIELDS + HOST_FIELDS)
-        link = stack.enter_context(serial.Serial(args.port, 460800, timeout=0.02))
+        link = stack.enter_context(serial.Serial(args.port, 460800, timeout=0.02, write_timeout=0.2))
         buf = bytearray()
         stats = {"crc_errors": 0, "discarded_bytes": 0}
         last_print = last_flush = start = time.monotonic()
@@ -94,8 +104,12 @@ def main():
         received = gaps = resets = 0
         try:
             while args.duration is None or time.monotonic() - start < args.duration:
+                if commission:
+                    commission.tick(link, time.monotonic())
                 buf.extend(link.read(1 + link.in_waiting))
                 for msg in frames(buf, stats):
+                    if commission:
+                        commission.receive(msg, time.monotonic())
                     if msg[0] != 0xc0 or len(msg) not in (BASE.size + 2, BASE.size + EXTRA.size + 2):
                         continue
                     host_ns = time.monotonic_ns()
@@ -128,6 +142,8 @@ def main():
             pass
         print(f"received={received} sequence_gaps={gaps} discontinuities={resets} "
               f"crc_errors={stats['crc_errors']} discarded_bytes={stats['discarded_bytes']}")
+        if commission and (not commission.finished or commission.error):
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

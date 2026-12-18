@@ -112,3 +112,39 @@ host_seq_gap với các counter MCU khi lập tổng mất mẫu.
   dùng counter tương ứng để khoanh vùng. Nếu hụt nhưng mọi counter
   MCU vẫn sạch, kiểm tra đường UART/USB và parser PC. Quan sát
   reset_cause, tick và sequence để phát hiện lần khởi động lại.
+
+## v0.1.2 — T03 Read-only commissioning
+
+Bản này giữ nguyên C0 và CRC, 460800 baud; version command 04 trả "0.1.2".
+Các lệnh mới chỉ dùng trong trạng thái khóa. Lệnh 05 khởi tạo đúng một
+lần quét mỗi lần boot, 06 truy vấn kết quả đã lưu, 07 trả chẩn đoán RX UART.
+Tất cả lệnh chuyển động trả LOCKED; lớp CAN TX kiểm tra cả whitelist
+index/subindex, COB-ID 601..606, len=8 và command 40, không có ghi.
+
+| CMD (hex) | Payload | Reply extra sau status |
+|---|---|---|
+|05|rỗng|rỗng; BUSY khi đã quét, BUS khi bus/master fault|
+|06|u8 node 1..6, u8 page 0..4|11-byte page header + tối đa 8 bản ghi x 9 byte|
+|07|rỗng|9 u32 LE: ore, fe, ne, pe, dma_errors, rx_restart_errors, rx_overflow, rx_crc_errors, rx_frames_ok|
+
+Page header: u8 state (0 idle, 1 running, 2 done, 3 aborted), node,
+page, count, heartbeat_live, heartbeat_state; u32 heartbeat_age_ms
+(UINT32_MAX khi không live), u8 total_objects=36.
+Record: u16 index, u8 sub, u8 expected_size, u8 result, u32 value.
+Result: 0 unread, 1 OK, 2 timeout, 3 abort (value=abort code),
+4 invalid upload format (value=response command), 5 bus failure.
+Kết quả raw unsigned; Python chuyển sang signed theo datatype EDS.
+Khi sai node/index/sub, bỏ qua và chờ timeout. Không retry, mỗi object
+chỉ được đọc một lần mỗi boot. 20 ms giữa các lần phát, timeout 100 ms,
+tối đa 216 uploads; khoảng 4.3 s khi tất cả phản hồi nhanh, khoảng
+22 s nếu tất cả timeout và bus vẫn ACK. Nếu bus không ACK, có thể abort sớm.
+
+UART 07 là số lần callback chứa từng bit lỗi, có thể nhiều bit/callback;
+counter tổng HAL vẫn có trong C0. Không thay thế kiểm tra tín hiệu vật lý.
+Bandwidth dự kiến thêm tối đa hai frame CAN 8 byte/mốc 20 ms, khoảng
+2.7% bus 500 kbit/s với giả định 135 bit/frame (gồm overhead/stuffing bảo thủ),
+ngoài heartbeat. UART page reply tối đa 91 byte cả frame, được poll <=10 Hz;
+C0 vẫn 42.97% tải TX. Không phải số đo thực tế.
+
+T02 baseline: 60,000 samples, zero CRC/sequence gaps, MCU period 9.989–10.011 ms.
+Các mục v0.1.1 phía trên chỉ là tài liệu lịch sử; thực hiện T03 theo README.

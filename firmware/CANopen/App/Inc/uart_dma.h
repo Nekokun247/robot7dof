@@ -35,6 +35,7 @@ typedef struct {
     volatile uint32_t     tx_timeouts;
     volatile uint32_t     tx_start_errors;
     volatile uint32_t     hal_errors;
+    volatile uint32_t     ore, fe, ne, pe, dma_errors, rx_restart_errors;
 } UartDma;
 
 /* Gọi trước khi scheduler chạy */

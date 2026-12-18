@@ -140,7 +140,23 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     else if (cmd == 3 && !len)
         reply(cmd, seq, OK, b, App_BuildDiag(b));
     else if (cmd == 4 && !len)
-        reply(cmd, seq, OK, (const uint8_t *)"0.1.1", 5);
+        reply(cmd, seq, OK, (const uint8_t *)"0.1.2", 5);
+    else if (cmd == 5 && !len)
+        reply(cmd, seq, port_scan_start(), NULL, 0);
+    else if (cmd == 6 && len == 2) {
+        uint8_t n = port_scan_page(p[0], p[1], b);
+        reply(cmd, seq, n ? OK : INVALID, b, n);
+    }
+    else if (cmd == 7 && !len) {
+        taskENTER_CRITICAL();
+        const uint32_t v[] = {s_uart.ore, s_uart.fe, s_uart.ne, s_uart.pe,
+            s_uart.dma_errors, s_uart.rx_restart_errors, s_uart.rx_overflow,
+            s_crc_err, s_frames_ok};
+        for (unsigned i = 0; i < sizeof v / sizeof v[0]; ++i)
+            putle(b + 4 * i, v[i], 4);
+        taskEXIT_CRITICAL();
+        reply(cmd, seq, OK, b, sizeof v);
+    }
     else
         reply(cmd, seq, port_cmd(cmd, seq, p, len), NULL, 0);
 }

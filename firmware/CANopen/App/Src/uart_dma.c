@@ -24,7 +24,8 @@ void UartDma_Start(UartDma *u)
 {
     u->rx_old_pos = 0;
     /* DMA RX phải được cấu hình Circular trong CubeMX */
-    HAL_UARTEx_ReceiveToIdle_DMA(u->huart, u->rx_dma_buf, u->rx_dma_size);
+    if (HAL_UARTEx_ReceiveToIdle_DMA(u->huart, u->rx_dma_buf, u->rx_dma_size) != HAL_OK)
+        u->rx_restart_errors++;
 }
 
 TickType_t UartDma_TxTimeout(const UartDma *u, uint16_t len)
@@ -128,11 +129,18 @@ void UartDma_OnError(UartDma *u)
      * là nửa câu trả lời của servo hoặc nửa khung lệnh từ PC). */
     u->err_count++;
     u->hal_errors++;
+    uint32_t errors = HAL_UART_GetError(u->huart);
+    if (errors & HAL_UART_ERROR_ORE) u->ore++;
+    if (errors & HAL_UART_ERROR_FE) u->fe++;
+    if (errors & HAL_UART_ERROR_NE) u->ne++;
+    if (errors & HAL_UART_ERROR_PE) u->pe++;
+    if (errors & HAL_UART_ERROR_DMA) u->dma_errors++;
     if (u->huart->hdmarx) {
         uint16_t pos = (uint16_t)(u->rx_dma_size - __HAL_DMA_GET_COUNTER(u->huart->hdmarx));
         if (pos <= u->rx_dma_size) UartDma_OnRxEvent(u, pos);
     }
     HAL_UART_AbortReceive(u->huart);
     u->rx_old_pos = 0;
-    HAL_UARTEx_ReceiveToIdle_DMA(u->huart, u->rx_dma_buf, u->rx_dma_size);
+    if (HAL_UARTEx_ReceiveToIdle_DMA(u->huart, u->rx_dma_buf, u->rx_dma_size) != HAL_OK)
+        u->rx_restart_errors++;
 }

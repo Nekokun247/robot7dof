@@ -1,9 +1,12 @@
-v0.1.1-test-460800
-PASS default lock
-PASS simulated CSP/PP/PV/HM, faults, limits, timeouts, wraparound
+v0.1.2 read-only commissioning
+PASS host default lock
+PASS simulated legacy CSP/PP/PV/HM, faults, limits, timeouts, wraparound (not enabled in target image)
 PASS EDS mapping, fragmented telemetry, CRC reject/resync
 PASS v0.1.1 telemetry layout, CRC, sequence gaps and wraparound
 PASS diagnostic scheduler, rollover, SYNC period and long-gap exclusion
-PASS previous Release dependency paths included in vendor archives
-Target cross build NOT RUN: arm-none-eabi-gcc, CMake and Ninja unavailable in current environment. No stale binary included.
-Hardware test pending.
+PASS read-only whitelist, 216 uploads, timeout, abort, malformed, unrelated/stale response, rollover and bus failure
+PASS EDS object order and datatype, page decoding, mock UART commissioning handshake and synthetic capture analyzer
+PASS native GCC syntax checks of co_port.c, pc_link.c, uart_dma.c, co_scan.c, app_main.c and zl_servo.c against target HAL headers
+PASS compile-time rejection of CO_ARM=1 / CO_PROFILE=1 in co_port.c
+ARM cross-build NOT RUN: arm-none-eabi-gcc, CMake and Ninja unavailable in current environment.
+Hardware T03, actual CRC/latency and CAN wire trace pending; no target binary included.
