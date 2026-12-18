@@ -434,8 +434,9 @@ uint8_t port_cmd(uint8_t job, uint8_t seq, const uint8_t *p, uint8_t len)
         if(ret==OK) ret=session_start(&hold,p[4],seq,ms,p[5]==1?1:-1);
         last_start_status=ret;
     } else if (CO_MOTION_TEST && CO_HOLD_NODE && hold.session && !bus_error && permit &&
-               job==TRACK && p && len==5 && !memcmp(p,"NEXT",4) && p[4]==CO_HOLD_NODE) {
-        ret=session_action(&hold,SESSION_NEXT,seq,ms);
+               job==TRACK && p && len==5 && p[4]==CO_HOLD_NODE &&
+               (!memcmp(p,"NEXT",4) || !memcmp(p,"BRAK",4))) {
+        ret=session_action(&hold,p[0]=='B'?SESSION_BRAKE:SESSION_NEXT,seq,ms);
     } else if (CO_MOTION_TEST && CO_HOLD_NODE && job==TRACK && p && len==6 &&
                (!memcmp(p,"MOVE",4) || !memcmp(p,"QUIN",4)) && p[4]==CO_HOLD_NODE && (p[5]==1 || p[5]==255)) {
         last_start_reason=admission();

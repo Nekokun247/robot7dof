@@ -333,3 +333,27 @@ driver_status_evidence. Historical paired observation is flagged
 separately. shutdown_sequence_result = PASS/INCOMPLETE; prior
 shutdown_result retained for compatibility. post_disable_result stays
 independent. No physical safety or torque measurement inferred.
+
+## v0.2.0 — T07 normal controlled stop
+
+Version RPC returns 0.2.0. Wire sizes and nominal 100 Hz traffic unchanged.
+Within SESS, TRACK 0x50 with ASCII BRAK + selected node (5 bytes) requires
+the next sequence, active quintic H_HOLD with pending cycle, enabled SW and
+valid permit. One-shot. The in-flight pair completes unchanged. Empty 0x55
+during motion remains an abort. STOP in stationary HOLD cancels NEXT.
+OFF requires stopped latch and >=100 verified HOLD cycles. KEEP cannot renew
+an expired lease. No new command applies to fault handling.
+
+hold_cycles freezes at the zero-based index k of the in-flight target.
+For t=1..20 advance the original ramp by floor((40t-t²+20)/40) indices,
+clamped within that ramp. No advance in dwells. Maximum +10 indices from k,
+<=1 count per adjacent target. These describe commands, not physical stopping
+distance, torque or latency from a PC request. No acceleration guarantee.
+Next 100 commands stay fixed, final 50 under standstill checks. Stage 27 and
+shutdown retain this target. reference remains the original admission seed.
+A stopped partial profile has profile_complete=0 and does not increment
+session_completed. The host checks the stop trace independently and reports
+hold_target_counts and endpoint_error relative to the retained target.
+When POST_RELEASE interrupts passive observation after at least one sample,
+consistent timing for the observed subset yields INCOMPLETE. Actual timing
+violations still fail. No partial record can pass the full test.

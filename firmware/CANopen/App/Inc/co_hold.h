@@ -34,6 +34,8 @@ enum Supervision { SUP_NONE, SUP_STANDSTILL, SUP_MOVING, SUP_SETTLING, SUP_PASSI
 #define POST_DRIFT_COUNTS MOTION_ENDPOINT_ERROR
 #define POST_TRAVEL_COUNTS 30u
 /* Bounded bench session only, no indefinite energization or arbitrary targets. */
+#define BRAKE_TICKS 20u
+#define BRAKE_TOTAL (BRAKE_TICKS + MOTION_DWELL)
 #define SESSION_MAX_PROFILES 2u
 #define SESSION_MIN_HOLD 100u
 #define SESSION_MAX_HOLD 500u
@@ -67,6 +69,9 @@ typedef struct {
     uint32_t post_peak_drift, post_peak_step, post_travel, post_peak_velocity;
     uint8_t post_samples, post_stable;
     bool profile_complete, disabled_observed, release_warning;
+    bool brake_requested;
+    uint16_t brake_tick;
+    int32_t stop_target;
     bool session, session_next, session_off, session_stopped;
     uint8_t session_completed, session_holds;
     uint16_t session_hold_cycles;
@@ -94,7 +99,7 @@ typedef bool (*HoldSend)(const Frame *, unsigned);
 uint8_t hold_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now);
 uint8_t motion_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now, int8_t direction);
 uint8_t motion_start_profile(Hold *h,uint8_t node,uint8_t seq,uint32_t now,int8_t direction,uint8_t profile);
-enum SessionAction { SESSION_NEXT, SESSION_STOP, SESSION_OFF };
+enum SessionAction { SESSION_NEXT, SESSION_STOP, SESSION_OFF, SESSION_BRAKE };
 uint8_t session_start(Hold *h,uint8_t node,uint8_t seq,uint32_t now,int8_t direction);
 uint8_t session_action(Hold *h,uint8_t action,uint8_t seq,uint32_t now);
 uint32_t motion_ramp(const Hold *h);

@@ -40,10 +40,9 @@ uint32_t motion_offset(uint8_t profile,uint32_t k)
     uint64_t num=MOTION_COUNTS*x*x*x*(10u*n*n+6u*x*x-15u*n*x);
     return (uint32_t)((num+den/2u)/den);
 }
-int32_t hold_target(const Hold *h)
+static int32_t profile_target(const Hold *h,uint32_t k)
 {
-    if(!h->direction || h->stage!=H_HOLD) return h->ref;
-    uint32_t k=h->hold_cycles, offset=0, ramp=motion_ramp(h);
+    uint32_t offset=0, ramp=motion_ramp(h);
     if(k>=MOTION_DWELL) {
         k-=MOTION_DWELL;
         if(k<ramp) offset=motion_offset(h->profile,k+1);
@@ -53,9 +52,48 @@ int32_t hold_target(const Hold *h)
     }
     return (int32_t)((int64_t)h->ref+h->direction*(int64_t)offset);
 }
+int32_t hold_target(const Hold *h)
+{
+    if(h->brake_tick) return h->stop_target;
+    if(!h->direction || h->stage!=H_HOLD) return h->ref;
+    return profile_target(h,h->hold_cycles);
+}
+
+/* Advance the original quintic clock at linearly decreasing rate.
+ * Round integral(t) = t - t*t/(2*N). Clamp at the current ramp end
+ * so a STOP during dwell never starts or reverses motion. */
+static void brake_next(Hold *h,uint32_t now)
+{
+    if(h->brake_tick==BRAKE_TOTAL) {
+        h->session_hold_cycles=0;
+        stage(h,H_SESSION_HOLD,now);
+        return;
+    }
+    uint32_t t=++h->brake_tick;
+    if(t>BRAKE_TICKS) return;
+    uint32_t k=h->hold_cycles;
+    uint32_t advance=(2u*BRAKE_TICKS*t-t*t+BRAKE_TICKS)/(2u*BRAKE_TICKS);
+    uint32_t span=MOTION_DWELL+MOTION_QUINTIC_RAMP;
+    uint32_t end=k<span?span:2u*span;
+    if(k%span<MOTION_DWELL) advance=0;
+    if(k>=end) advance=0;
+    else if(advance>=end-k) advance=end-k-1u;
+    h->stop_target=profile_target(h,k+advance);
+}
+
 static uint8_t supervision(const Hold *h)
 {
     if(!h->direction || h->stage!=H_HOLD) return SUP_STANDSTILL;
+    if(h->brake_tick) {
+        uint32_t span=MOTION_DWELL+MOTION_QUINTIC_RAMP;
+        if(h->hold_cycles>=2u*span || h->hold_cycles<MOTION_DWELL ||
+           (h->hold_cycles>=span+MOTION_DWELL-MOTION_SETTLE &&
+            h->hold_cycles<span+MOTION_DWELL)) return SUP_STANDSTILL;
+        if(h->brake_tick>BRAKE_TOTAL-MOTION_SETTLE) return SUP_STANDSTILL;
+        if(h->brake_tick>BRAKE_TICKS) return SUP_SETTLING;
+        if(h->hold_cycles%span<MOTION_DWELL) return SUP_SETTLING;
+        return SUP_MOVING;
+    }
     uint32_t k=h->hold_cycles, ramp=motion_ramp(h);
     if(k<MOTION_DWELL) return SUP_STANDSTILL;
     if((k>=MOTION_DWELL+ramp && k<2u*MOTION_DWELL+ramp) ||
@@ -86,7 +124,7 @@ static uint8_t feedback_error(Hold *h,uint64_t error)
     if(llabs((int64_t)h->velocity)>ceiling) return VELOCITY_LIMIT;
     if(h->direction && h->stage==H_HOLD && h->sample_supervision==SUP_STANDSTILL) {
         uint32_t k=h->hold_cycles;
-        if((k>=MOTION_DWELL-MOTION_SETTLE) && error>MOTION_ENDPOINT_ERROR) return SETTLING_ERROR;
+        if((h->brake_tick || k>=MOTION_DWELL-MOTION_SETTLE) && error>MOTION_ENDPOINT_ERROR) return SETTLING_ERROR;
     }
     if(h->stage==H_SESSION_HOLD && error>MOTION_ENDPOINT_ERROR) return SETTLING_ERROR;
     /* Stall only when moving with appreciable error in a consistent
@@ -241,8 +279,20 @@ uint8_t session_start(Hold *h,uint8_t node,uint8_t seq,uint32_t now,int8_t direc
 uint8_t session_action(Hold *h,uint8_t action,uint8_t seq,uint32_t now)
 {
     if(!h->session || !hold_active(h)) return LOCKED;
+    if(now-h->last_keep>=HOLD_KEEP_MS) return INTERLOCK;
+    if(action==SESSION_BRAKE) {
+        if(h->stage!=H_HOLD || h->profile!=PROFILE_QUINTIC || !h->cycle_pending ||
+           h->session_stopped || h->stop || h->session_off || state(h->sw)!=0x27)
+            return INTERLOCK;
+        if(seq!=(uint8_t)(h->seq+1)) return SEQUENCE;
+        /* Do not reinterpret the TPDO already in flight. */
+        h->brake_requested=true;
+        h->session_stopped=true;
+        h->seq=seq;h->last_keep=now;
+        return OK;
+    }
     /* STOP outside the stationary session hold remains a latched abort.
-     * No unvalidated moving-stop trajectory or automatic restart. */
+     * BRAK is separately sequenced and never used for fault recovery. */
     if(action==SESSION_STOP && (h->stage!=H_SESSION_HOLD || h->session_off)) {
         h->stop=true;return OK;
     }
@@ -252,13 +302,14 @@ uint8_t session_action(Hold *h,uint8_t action,uint8_t seq,uint32_t now)
         h->session_next=false;h->session_stopped=true;
     } else {
         if(h->session_hold_cycles<SESSION_MIN_HOLD || h->session_next ||
-           (h->sw&0x6f)!=0x27 || llabs((int64_t)h->position-h->ref)>MOTION_ENDPOINT_ERROR)
+           (h->sw&0x6f)!=0x27 || llabs((int64_t)h->position-hold_target(h))>MOTION_ENDPOINT_ERROR)
             return INTERLOCK;
         if(action==SESSION_NEXT) {
             if(h->session_stopped || h->session_completed>=SESSION_MAX_PROFILES ||
                !motion_reference_ok(h->node,h->ref,h->direction)) return LOCKED;
             h->session_next=true;
         } else if(action==SESSION_OFF) {
+            if(!h->session_stopped) return INTERLOCK;
             h->session_off=true;
         } else return INVALID;
     }
@@ -268,6 +319,7 @@ uint8_t session_action(Hold *h,uint8_t action,uint8_t seq,uint32_t now)
 uint8_t hold_keep(Hold *h, uint8_t seq, uint32_t now)
 {
     if (!hold_active(h)) return LOCKED;
+    if (now-h->last_keep>=HOLD_KEEP_MS) return INTERLOCK;
     if (seq != (uint8_t)(h->seq+1)) return SEQUENCE;
     h->seq=seq; h->last_keep=now;
     return OK;
@@ -465,6 +517,7 @@ static void cyclic(Hold *h,uint32_t now,uint32_t sync_count,HoldSend send)
         case H_ENABLE: if(sw==0x27) stage(h,H_HOLD,now); else if(sw!=0x23) hold_fail(h,DRIVE);break;
         case H_HOLD:
             if(sw!=0x27) {hold_fail(h,DRIVE);break;}
+            if(h->brake_requested) {brake_next(h,now);break;}
             if(++h->hold_cycles>=(h->direction?motion_cycles(h):HOLD_CYCLES) || h->stop) {
                 h->profile_complete=h->direction && h->hold_cycles==motion_cycles(h);
                 if(h->session && h->profile_complete) {

@@ -1,4 +1,37 @@
-# Robot_CANopen v0.1.9 — STM32G474VET6
+# Robot_CANopen v0.2.0 — STM32G474VET6
+
+## T07 — controlled session stop on one isolated, unloaded bench motor
+
+Read-only by default. No auto-enable, no multi-axis operation or arbitrary targets.
+Use only on a secured motor mechanically isolated from the arm with independent
+cutoff and the existing T03/T06 preflight conditions. Otherwise stay locked.
+Never rely on HOLD to support gravity loads. Permit loss, KEEP expiry, bus faults,
+guard violations or timeout can remove torque. PB12 is a test permit only.
+
+From firmware/CANopen, run native regression with `sh tests/run.sh`.
+Use a separate build directory to avoid leaving motion flags in the default cache.
+
+    cmake --preset Release -B build/T07 -DCO_HOLD_NODE=1 -DCO_MOTION_TEST=1
+    cmake --build build/T07
+    py tools/motion_test.py COM5 --node 1 --direction -1 --session --stop-test --confirm-isolated-bench
+
+Flash the T07 image before the Python step. Hold physical START as prompted until
+DONE. On unsafe behavior or fault use independent cutoff immediately. One run per boot.
+The script starts one full fixed quintic round trip, holds, requests NEXT, then
+requests BRAK during the second outbound ramp. The MCU slows the profile clock
+over 20 commands, observes 100 fixed-target cycles and enters enabled HOLD.
+The host observes at least 300 HOLD samples (~3 s) then explicitly requests OFF
+for the isolated bench shutdown test. The target remains offset from the seed.
+No automatic return or restart. Session limits remain 5 s per HOLD, 45 s total,
+KEEP <500 ms. This is not an indefinite torque mode or a validated safety stop.
+A session without --stop-test runs the original T06b regression. Single MOVE/QUIN
+and legacy HOLD tests still perform their original automatic shutdown.
+
+Acceptance requires exact second-ramp targets, a stationary endpoint, both HOLD
+windows, all timing/guard checks and complete OFF including 50 passive samples.
+A release fault remains FAIL even if timing is INCOMPLETE. See DIAGNOSTICS.md.
+
+## Earlier bench tests and prerequisites
 
 **T04b — one motor CSP HOLD on six-node CAN (experimental)**. Default build is still locked.
 T05c adds bounded quintic motion, multi-layer supervision and characterization; fault diagnostics retained. See below before changing build flags.
@@ -38,7 +71,7 @@ restored on initial configure automatically.
 
     cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0
     cmake --build --preset Release
-    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.1.9.bin
+    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.2.0.bin
 
 Use your local Cube/VS Code settings and check USART1 = 460800 before flashing.
 Do not load a previous .elf/.bin. The current commit does not contain a new
@@ -200,7 +233,7 @@ after reviewing the first test and rebooting:
 
 Both profiles are fixed firmware-generated, one attempt per boot. Direction
 is raw encoder sign, not calibrated joint direction. HOLD still available
-using v0.1.9 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
+using v0.2.0 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
 
 | Phase | Linear cycles | Quintic cycles |
 |---|---:|---:|

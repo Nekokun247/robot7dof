@@ -360,6 +360,47 @@ static void test_t05f_replay(void)
     }
     puts("PASS exact T05f release replay: cycle 1331/1346 failures preserved, no relaxed envelope");
 }
+static void test_brake(void)
+{
+    const unsigned stops[]={0,99,100,350,611,612,711,712,980,1223,1224,1323};
+    for(int dir=-1;dir<=1;dir+=2) for(unsigned i=0;i<sizeof stops/sizeof *stops;i++) {
+        init(1);h=(Hold){0};assert(session_start(&h,1,0,now,dir)==OK);
+        reach(H_HOLD);
+        while(h.hold_cycles<stops[i] && now<15000 && h.stage==H_HOLD)
+            step(true,true,true,false);
+        assert(h.hold_cycles==stops[i]);
+        int32_t start=hold_target(&h);
+        assert(session_action(&h,SESSION_BRAKE,h.seq+2,now)==SEQUENCE);
+        assert(session_action(&h,SESSION_BRAKE,h.seq+1,now)==OK);
+        assert(session_action(&h,SESSION_BRAKE,h.seq+1,now)==INTERLOCK);
+        assert(hold_target(&h)==start);
+        for(unsigned t=0;t<2500;t++) {
+            step(true,true,true,false);
+            assert(h.stage==H_HOLD || h.stage==H_SESSION_HOLD);
+            if(nsend==2) assert(getle(sent[0].d+4,2)==15);
+            int32_t delta=dir*(hold_target(&h)-start);
+            assert(delta>=-10 && delta<=10);
+            if(stops[i]==350) assert(delta>=0);
+            else if(stops[i]==980) assert(delta<=0);
+            else assert(delta==0);
+        }
+        assert(h.stage==H_SESSION_HOLD && h.session_stopped && !h.profile_complete);
+        assert(h.session_completed==0 && h.session_hold_cycles>=100 && h.ref==seed);
+        if(stops[i]==350 || stops[i]==980) assert(h.stop_target!=start);
+        assert(session_action(&h,SESSION_NEXT,h.seq+1,now)==LOCKED);
+        assert(session_action(&h,SESSION_OFF,h.seq+1,now)==OK);
+        reach(H_DONE);
+        assert(h.position==h.stop_target && h.post_samples==50);
+    }
+    init(1);h=(Hold){0};assert(session_start(&h,1,0,now,1)==OK);
+    reach(H_HOLD);
+    assert(session_action(&h,SESSION_BRAKE,h.seq+1,now)==OK);
+    for(unsigned t=0;t<20;t++) step(true,true,true,false);
+    step(false,true,true,false);
+    assert(h.stage==H_FAIL && h.error==INTERLOCK);
+    puts("PASS T07 brake, dwell boundaries, retained target through OFF, permit loss");
+}
+
 static void test_session(void)
 {
     /* One enable sequence, two fixed profiles using the same original seed,
@@ -465,7 +506,7 @@ int main(void)
     test_t05b_capture();
     test_profiles_and_rate();
     test_release();
-    test_session();
+    test_session();test_brake();
     test_t05f_replay();
     test_recovery();
     test_motion();

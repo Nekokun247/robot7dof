@@ -16,7 +16,7 @@ assert "Missing CAN heartbeat" in wait_reason(r,s)
 r["flags"]=0xbf
 s["nmt3"]=5
 assert "nodes [3]" in wait_reason(r,s)
-print("PASS v0.1.9 status decoding and host diagnostic reasons")
+print("PASS v0.2.0 status decoding and host diagnostic reasons")
 
 r["permit"]=1;s["nmt3"]=127;s["admission"]=5
 assert "SDO errors" in wait_reason(r,s)
@@ -56,7 +56,7 @@ class FakeLink:
         cmd,seq=wire[3:5]
         self.commands.append(cmd)
         if cmd==4:
-            tail=b"\0"+b"0.1.9"
+            tail=b"\0"+b"0.2.0"
         elif cmd==8:
             values=dict.fromkeys(STATUS_FIELDS,0)
             values.update(configured_node=1,scan_state=2,scan_ok_count=216,
@@ -117,7 +117,7 @@ class MotionLink(FakeLink):
         cmd,seq=wire[3:5]
         self.commands.append(cmd)
         if cmd==4:
-            tail=b"\0"+b"0.1.9"
+            tail=b"\0"+b"0.2.0"
         elif cmd==8:
             values=dict.fromkeys(STATUS_FIELDS,0)
             values.update(configured_node=1,permit=1,live=63,preop=63,tx_idle=1,
@@ -161,7 +161,7 @@ class MotionLink(FakeLink):
                 t=max(0,min(self.ramp,t))
                 if self.profile=="linear":return t
                 u=t/self.ramp
-                return round(256*(10*u**3-15*u**4+6*u**5))
+                return int(256*(10*u**3-15*u**4+6*u**5)+0.5)
             offset=excursion(k-100) if k<100+self.ramp+100 else 256-excursion(k-200-self.ramp)
             base.update(step=25 if self.fault is not None and self.cycle==148 else 24 if self.cycle==self.total+56 else 18, cycle=self.cycle,
                         pos1=123+(0 if self.frozen else self.direction*offset),
@@ -232,13 +232,14 @@ class SessionLink(FakeLink):
     """Mock a timed UART session with two complete profiles and explicit OFF."""
     def __init__(self, failure=None):
         super().__init__("session")
+        self.brake=0;self.anchor=123
         self.failure=failure;self.cycle=0;self.stage=0;self.k=0;self.completed=0
         self.hold_n=0;self.total_hold=0;self.holds=0;self.stop=False;self.off=False
         self.post_n=0;self.q=123;self.target=123;self.sw=0;self.status_reads=0
         self.sample_stage=0;self.sample_sup=0;self.delta=0
     def write(self,wire):
         cmd,seq=wire[3:5];self.commands.append(cmd)
-        if cmd==4: tail=b"\0"+b"0.1.9"
+        if cmd==4: tail=b"\0"+b"0.2.0"
         elif cmd==8:
             v=dict.fromkeys(STATUS_FIELDS,0)
             v.update(configured_node=1,permit=1,live=63,preop=63,tx_idle=1,motion_enabled=1,
@@ -254,8 +255,8 @@ class SessionLink(FakeLink):
                 if self.stage!=24:v["nmt1"]=5
             tail=b"\0"+STATUS.pack(*(v[k] for k in STATUS_FIELDS))
         elif cmd==9:
-            tail=b"\0"+POST_STATUS.pack(1,1,int(self.failure=="release"),self.post_n,
-                self.post_n if self.failure!="release" else 0,123,123,0,0,0,0)
+            tail=b"\0"+POST_STATUS.pack(int(not self.brake),1,int(self.failure=="release"),self.post_n,
+                self.post_n if self.failure!="release" else 0,self.anchor,self.anchor,0,0,0,0)
         elif cmd==10:
             tail=b"\0"+SESSION_STATUS.pack(1,self.completed,self.holds,int(self.stop),int(self.off),
                 self.hold_n,self.total_hold,0,9990,10010,self.cycle-self.post_n-1,
@@ -267,6 +268,9 @@ class SessionLink(FakeLink):
             if not self.after_start:
                 assert wire[5:11]==b"SESS\x01\xff"
                 self.after_start=True;self.stage=15
+            elif wire[5:10]==b"BRAK\x01":
+                assert self.stage==18 and self.completed==1 and self.k==350
+                self.stop=True;self.brake=1;self.k-=1
             else:
                 assert wire[5:10]==b"NEXT\x01" and self.stage==27 and self.hold_n>=100 and self.completed==1
                 self.stage=18;self.k=0
@@ -288,14 +292,21 @@ class SessionLink(FakeLink):
         sample=MOTION.pack(0,0,0,0,0,0,0)
         if self.after_start:
             if self.stage not in (24,25):
-                self.cycle+=1;self.sample_stage=self.stage;self.sample_sup=1;self.target=123;old=self.q
+                self.cycle+=1;self.sample_stage=self.stage;self.sample_sup=1;self.target=self.anchor;old=self.q
                 if self.stage in (15,16,17):
                     self.sw={15:0x21,16:0x23,17:0x27}[self.stage];self.stage+=1
+                elif self.stage==18 and self.brake:
+                    t=min(self.brake,20)
+                    u=(self.k+1-100+round(t-t*t/40))/512
+                    self.target=self.anchor=123-round(256*u**3*(10-15*u+6*u*u))
+                    self.sample_sup=2 if self.brake<=20 else 3 if self.brake<=70 else 1
+                    if self.brake==120:self.stage=27;self.hold_n=0
+                    self.brake+=1
                 elif self.stage==18:
                     self.k+=1;self.sw=0x27
                     def offset(t):
                         u=max(0,min(512,t))/512
-                        return round(256*(10*u**3-15*u**4+6*u**5))
+                        return int(256*(10*u**3-15*u**4+6*u**5)+0.5)
                     k=self.k
                     d=offset(k-100) if k<=712 else 256-offset(k-712)
                     self.target=123-d;self.sample_sup=2 if 100<k<=612 or 712<k<=1224 else 1
@@ -329,6 +340,7 @@ for issue,want in ((None,"PASS"),("release","FAIL"),("timing","FAIL"),("phasefau
     assert result["active_timing_result"]=="PASS"
     if issue in ("timing","phasefault"): assert result["all_sync_timing_result"]=="FAIL"
     if issue=="release":
+        assert result["all_sync_timing_result"]=="INCOMPLETE"
         assert result["post_disable_result"]=="FAIL"
         assert result["driver_status_result"]=="DISABLED_STATUS_OBSERVED"
         assert result["driver_status_evidence"]=="RECOVERY_SDO_6041"
@@ -337,3 +349,10 @@ for issue,want in ((None,"PASS"),("release","FAIL"),("timing","FAIL"),("phasefau
         assert result["driver_status_evidence"]=="TERMINAL_PAIRED_TPDO"
         assert result["shutdown_sequence_result"]=="PASS"
 print("PASS host session: two continuous profiles, STOP then OFF, separate motion/HOLD/release/timing verdicts")
+
+link=SessionLink(None)
+with patch("hold_test.time.monotonic",lambda:link.clock),redirect_stdout(io.StringIO()):
+    result=run(SimpleNamespace(node=1,direction=-1,profile="quintic",session=True,stop_test=True),link,csv.writer(io.StringIO()))
+assert result["result"]=="PASS" and result["hold_target_counts"]==link.anchor!=123,result
+assert link.commands.count(0x50)==3 and link.commands.count(0x56)==1
+print("PASS T07 host: reconstructed braking targets and stationary HOLD through explicit OFF")

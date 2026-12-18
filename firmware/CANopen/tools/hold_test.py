@@ -53,7 +53,7 @@ class CommandRejected(ValueError):
 def output_paths(path, motion=False):
     """Choose fresh filenames; caller still opens both files exclusively."""
     if path is None:
-        path = Path(time.strftime(("capture_motion_v019_" if motion else "capture_hold_v019_")+"%Y%m%d_%H%M%S.csv"))
+        path = Path(time.strftime(("capture_motion_v020_" if motion else "capture_hold_v020_")+"%Y%m%d_%H%M%S.csv"))
     path = Path(path)
     if path.suffix.lower() != ".csv":
         raise ValueError("Use .csv output")
@@ -132,6 +132,9 @@ def run(args, link, log):
     direction = getattr(args, "direction", 0)
     motion = direction != 0
     session = getattr(args,"session",False)
+    brake_test = getattr(args,"stop_test",False)
+    if brake_test and not session:
+        raise ValueError("Controlled stop test requires --session")
     profile = getattr(args,"profile","linear")
     if profile not in ("linear","quintic"): raise ValueError("Invalid motion profile")
     profile_id = int(motion and profile=="quintic")
@@ -215,8 +218,8 @@ def run(args, link, log):
         return status
 
     try:
-        if rpc(4) != b"0.1.9":
-            raise ValueError("Requires v0.1.9")
+        if rpc(4) != b"0.2.0":
+            raise ValueError("Requires v0.2.0")
         initial = decode_status(rpc(8))
         if initial["configured_node"] != args.node or initial["stage"] != 0:
             raise ValueError("Wrong build/node or previous run: reboot required")
@@ -279,7 +282,16 @@ def run(args, link, log):
                 next_print = now+1
             if now-received_at>0.25:
                 raise TimeoutError("Telemetry stopped")
-            # Commands only from a verified stationary HOLD, never retry
+            # T07 interrupts the second outbound ramp once. No retry.
+            if (brake_test and not stop_sent and len(profile_groups)==2
+                    and len(profile_groups[1])>=350 and latest["step"]==18):
+                if len(profile_groups[1])>375 or latest["sample_supervision"]!=2:
+                    raise RuntimeError("Missed controlled STOP window")
+                stop_sent=True
+                rpc(0x50,b"BRAK"+bytes([args.node]))
+                print("T07: controlled STOP accepted; maintain START through HOLD and OFF.")
+                next_keep=time.monotonic()+0.10
+            # Stationary commands only from HOLD, never retry
             # an ambiguous request. 110 visible samples leave a margin above
             # the firmware's 100 completed-sample minimum.
             if session and latest and latest["step"]==27 and hold_groups:
@@ -289,12 +301,12 @@ def run(args, link, log):
                     rpc(0x50,b"NEXT"+bytes([args.node]))
                     print("SESSION: NEXT requested; torque remains enabled.")
                     next_keep=time.monotonic()+0.10
-                elif len(hold_groups)==2 and n>=110 and not stop_sent:
+                elif len(hold_groups)==2 and n>=110 and not stop_sent and not brake_test:
                     stop_sent=True
                     rpc(0x55)
                     print("SESSION: STOP latched in HOLD; no further trajectories.")
                     next_keep=time.monotonic()+0.10
-                elif len(hold_groups)==2 and n>=120 and stop_sent and not off_sent:
+                elif len(hold_groups)==2 and n>=(300 if brake_test else 120) and stop_sent and not off_sent:
                     off_sent=True
                     rpc(0x56)
                     print("SESSION: OFF requested; maintain START through shutdown.")
@@ -319,8 +331,9 @@ def run(args, link, log):
         peak_drift = max((abs(p-final["reference"]) for p in extrema), default=0)
         peak_tracking = final["peak_tracking"]
         excursion = max((direction*(p-final["reference"]) for p in extrema), default=0)
-        endpoint_error = abs(latest[f"pos{args.node}"]-final["reference"])
-        active_endpoint_error = abs(response_samples[-1][2]-final["reference"]) if response_samples else None
+        anchor = hold_groups[-1][0][1] if brake_test and len(hold_groups)==2 else final["reference"]
+        endpoint_error = abs(latest[f"pos{args.node}"]-anchor)
+        active_endpoint_error = abs(response_samples[-1][2]-anchor) if response_samples else None
         sampled_target_excursion=max((direction*(t-final["reference"]) for _,t,_,_,_,_ in response_samples),default=0)
         # Recompute absolute travel for every fully observed 10-interval
         # window. MCU independently supervises all samples, including any
@@ -338,7 +351,7 @@ def run(args, link, log):
         peak_window=max(windows,default=None)
         profile_ok = (final["profile"]==profile_id and final["direction_raw"] == (direction&255) and
                       (not motion or final["motion_enabled"]==1) and
-                      final["hold_cycles"] == (expected_cycles if motion else 10000) and
+                      (349<=final["hold_cycles"]<=400 if brake_test else final["hold_cycles"] == (expected_cycles if motion else 10000)) and
                       (not motion or (sampled_target_excursion == MOTION_COUNTS and MOTION_COUNTS-16 <= excursion <= MOTION_COUNTS+64 and
                        peak_drift <= MOTION_COUNTS+64 and peak_tracking <= 64 and active_endpoint_error is not None and active_endpoint_error <= 16 and
                        final["peak_delta"] <= MOTION_MAX_STEP_COUNTS and peak_step <= MOTION_MAX_STEP_COUNTS and peak_window is not None and peak_window<=MOTION_WINDOW_COUNTS)))
@@ -346,33 +359,51 @@ def run(args, link, log):
             # Each trajectory independently observed, with immutable seed
             # and fixed direction, no gaps within the 1324-sample group.
             profile_ok = bool(profile_ok and session_status["session"]==1
-                and session_status["session_completed"]==2 and len(profile_groups)==2
+                and session_status["session_completed"]==(1 if brake_test else 2) and len(profile_groups)==2
                 and all(len(g)==expected_cycles
                         and max(direction*(x[1]-final["reference"]) for x in g)==MOTION_COUNTS
                         and MOTION_COUNTS-16<=max(direction*(x[2]-final["reference"]) for x in g)<=MOTION_COUNTS+64
-                        and abs(g[-1][2]-final["reference"])<=16 for g in profile_groups))
-        motion_ok = bool(motion and profile_ok and post["profile_complete"])
+                        and abs(g[-1][2]-final["reference"])<=16 for g in (profile_groups[:1] if brake_test else profile_groups)))
+            if brake_test and profile_ok:
+                k=final["hold_cycles"]
+                g=profile_groups[1]
+                # Independently reconstruct all quantized targets through STOP.
+                def expected_target(i):
+                    t=min(20,max(0,i-k))
+                    u=max(0,min(i,k)+(40*t-t*t+20)//40+1-100)/512
+                    return final["reference"]+direction*int(256*u**3*(10-15*u+6*u*u)+0.5)
+                profile_ok = bool(stop_sent and len(g)==k+121 and not post["profile_complete"]
+                    and anchor==expected_target(k+20)
+                    and all(x[1]==expected_target(i) for i,x in enumerate(g))
+                    and all(x[3]==1 and abs(x[2]-anchor)<=16 for x in g[-50:]))
+        motion_ok = bool(motion and profile_ok and (brake_test or post["profile_complete"]))
         hold_ok = bool(session and session_status["session_holds"]==2
             and session_status["session_total_hold"]>=200 and session_status["session_peak_hold_error"]<=16
-            and len(hold_groups)==2 and all(len(g)>=100 and all(
-                abs(x[2]-final["reference"])<=16 and abs(x[4])<=2 and x[3]==1 for x in g)
-                for g in hold_groups))
+            and len(hold_groups)==2 and all(len(g)>=(300 if brake_test and i else 100) and all(
+                x[1]==(anchor if i else final["reference"]) and abs(x[2]-x[1])<=16
+                and abs(x[4])<=2 and x[3]==1 for x in g)
+                for i,g in enumerate(hold_groups)))
         active_timing_ok = bool(session and session_status["active_sync_periods"]>0
             and 9900<=session_status["active_sync_min"]<=session_status["active_sync_max"]<=10100)
         timing_ok = 9900<=latest["sync_min_us"]<=latest["sync_max_us"]<=10100
+        partial=False
         if session:
-            timing_ok = bool(timing_ok and active_timing_ok
+            passive=post["post_samples"]
+            partial=0<passive<POST_CYCLES and final["error"] in (20,21)
+            timing_ok = bool(timing_ok and active_timing_ok and (partial or passive==POST_CYCLES)
                 and phase_status["phase_error"]==0 and phase_status["phase_us"]==700
                 and phase_status["slot_misses"]==0 and phase_status["slot_late_max_us"]<=50
                 and phase_status["slot_count"]==latest["sync_events"]
-                and phase_status["rpdo_count"]==phase_status["rpdo_gap_count"]==latest["sync_events"]-POST_CYCLES
+                and phase_status["rpdo_count"]==phase_status["rpdo_gap_count"]==latest["sync_events"]-passive
                 and 0<phase_status["rpdo_gap_min_us"]<=phase_status["rpdo_gap_max_us"]<=1000
                 and phase_status["rpdo_gap_min_us"]<=2*((phase_status["last_paired_sync_stamp"]-
                     phase_status["last_paired_rpdo_stamp"])&0xffff)<=phase_status["rpdo_gap_max_us"]
                 and 9900<=session_status["transition_sync_us"]<=10100
-                and session_status["passive_sync_periods"]==POST_CYCLES-1
-                and 9900<=session_status["passive_sync_min"]<=session_status["passive_sync_max"]<=10100
+                and session_status["passive_sync_periods"]==passive-1
+                and (passive==1 or 9900<=session_status["passive_sync_min"]<=session_status["passive_sync_max"]<=10100)
                 and session_status["active_sync_periods"]+1+session_status["passive_sync_periods"]==latest["sync_periods"])
+        timing_result=("INCOMPLETE" if partial else "PASS") if timing_ok else "FAIL"
+        timing_ok=timing_result=="PASS"
         shutdown_ok = bool(final["stage"]==24 and final["nmt"]==127 and
                            latest[f"sw{args.node}"] & 0x6f == 0x40 and
                            (not motion or post["disabled_observed"]))
@@ -395,7 +426,7 @@ def run(args, link, log):
                               else "NOT_CONFIRMED")
         print(f"DRIVER_STATUS={driver_status_result} ({disable_evidence}); not a physical safety guarantee.")
         if session:
-            print(f"SESSION_HOLD={'PASS' if hold_ok else 'FAIL'} | ACTIVE_TIMING={'PASS' if active_timing_ok else 'FAIL'} | ALL_SYNC_TIMING={'PASS' if timing_ok else 'FAIL'}")
+            print(f"SESSION_HOLD={'PASS' if hold_ok else 'FAIL'} | ACTIVE_TIMING={'PASS' if active_timing_ok else 'FAIL'} | ALL_SYNC_TIMING={timing_result}")
         if motion:
             print(f"MOTION={'PASS' if motion_ok else 'FAIL'} | SHUTDOWN={'PASS' if shutdown_ok else 'NOT_CONFIRMED'} | POST_DISABLE={'PASS' if post_ok else 'FAIL'}")
             if post["release_warning"]:
@@ -471,7 +502,7 @@ def run(args, link, log):
                     shutdown_sequence_result="PASS" if shutdown_ok else "INCOMPLETE",
                     session_hold_result=("PASS" if hold_ok else "FAIL") if session else None,
                     active_timing_result=("PASS" if active_timing_ok else "FAIL") if session else None,
-                    all_sync_timing_result="PASS" if timing_ok else "FAIL",
+                    all_sync_timing_result=timing_result, controlled_stop_test=brake_test, hold_target_counts=anchor,
                     session_profile_sample_counts=[len(g) for g in profile_groups] if session else None,
                     session_hold_sample_counts=[len(g) for g in hold_groups] if session else None,
                     motion_result=("PASS" if motion_ok else "FAIL") if motion else None,
@@ -525,8 +556,11 @@ def main(motion=False):
     if motion:
         parser.add_argument("--direction", required=True, type=int, choices=(-1,1), help="raw motor encoder direction")
         parser.add_argument("--profile", choices=("quintic","linear"), default="quintic", help="fixed profile, no arbitrary setpoints")
-        parser.add_argument("--session", action="store_true", help="T06a: two fixed quintic profiles with verified HOLD between")
+        parser.add_argument("--stop-test", action="store_true", help="T07: brake on second ramp, HOLD for 3 s, then explicit OFF")
+        parser.add_argument("--session", action="store_true", help="T06b: two fixed quintic profiles with verified HOLD between")
     args = parser.parse_args()
+    if getattr(args,"stop_test",False) and not args.session:
+        parser.error("--stop-test requires --session")
     if getattr(args,"session",False) and args.profile!="quintic":
         parser.error("--session requires --profile quintic")
     try:
