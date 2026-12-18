@@ -1,4 +1,62 @@
-# Robot_CANopen v0.2.2 — STM32G474VET6
+# Robot_CANopen v0.3.0 — STM32G474VET6
+
+## T09 — six-axis scheduler in RAM and live read-only commissioning
+
+T08 validated one isolated motor. T09 exercises six independent references
+with a shared quintic clock in RAM. The real drives stay PRE-OP. The LOCKED
+transmit gate accepts only whitelisted SDO uploads. No physical group SYNC,
+RPDO, NMT, enable, interpolation write or powered group motion in this build.
+The separate isolated T08 build remains available below.
+
+Use a mechanically supported system with drives already disabled, an
+independent cutoff, nodes 1..6 present and no other master. Do not rely on
+motor torque for support. T09 cannot disable an already enabled drive.
+From firmware/CANopen, build with the STM32 ARM toolchain and flash the ELF
+from build/T09. Use one fresh MCU boot per trial. Leave START released.
+Do not run another commissioning scan first.
+
+    cmake --preset Release -B build/T09 -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0
+    cmake --build build/T09
+    # After flashing Robot_CANopen.elf and closing other COM5 clients
+    py tools/group_test.py COM5
+
+Expect ~17 seconds and capture_group_v030_YYYYMMDD_HHMMSS.json. Keep the
+JSON on failure. No automatic restart. The finite read sequence can finish
+if the PC disconnects. Use the same script after a fresh boot for each run.
+
+* Command 13 with ASCII T09 starts one scan and a bounded probe. Command 14
+  reads an 88-byte little-endian snapshot (see tools/group_test.py).
+  States 0 idle, 1 scan, 2 probe, 3 done, 4 failed. Errors use enum Error
+  in App/Inc/co.h. Check node, index, sub and detail on failure. Detail
+  contains the raw rejected scan value or SDO abort code when available.
+* The MCU validates all 216 entries with T08 preflight rules per node.
+  One outstanding upload every 10 ms, alternating six statusword reads
+  and six position reads. Each object is sampled every 120 ms per node.
+  Require 1200/1200 responses before the next slot, disabled status,
+  PRE-OP heartbeats, clean timing, CAN and UART counters. max_ms is the
+  largest task-observed response age in milliseconds, with 1 ms resolution.
+  Position and peak_drift are raw observations relative to the scan seed.
+  No calibrated mechanical drift limit is inferred. Discarded bytes during
+  initial host synchronization are logged separately.
+* RAM model uses 512 ticks out, 88 HOLD, 512 back, 88 HOLD with independent
+  signed amplitudes. Six zero-controlword RPDO images precede a single
+  modeled SYNC. A missing, duplicate, stale or late completion is rejected.
+  The 2200 us lead and 500 us guard are design assumptions. T08 measured
+  666–682 us from one RPDO SOF to SYNC, insufficient for a six-frame burst.
+* 500 kbit/s Classic CAN standard IDs, including intermission and conservative
+  stuffing. At 100 Hz the proposed group traffic uses at most
+  6 × (115 + 85 + 135) + 55 = 2065 bits per 10 ms (41.3%) before heartbeat,
+  SDO, contention and retries. Six RPDOs alone need up to 1380 us of wire
+  time, leaving 320 us before the guard for queue refill and contention.
+  T09 actually sends only one SDO pair per slot during the probe (up to
+  5.4% plus heartbeat). UART 460800 8N1 carries 21400 B/s telemetry plus
+  under 2100 B/s of polls/replies. No change to the C0 telemetry layout.
+
+PASS covers read-only communication and simulated scheduling. Still to
+measure before group enable: real TX FIFO refill, six SOF timestamps before
+SYNC, paired TPDO freshness for all nodes, fault handling under load,
+joint calibration and gravity support. No seventh-axis command path here.
+Run sh tests/run.sh for native sanitizers, mocked UART and regression tests.
 
 ## T08 — bounded continuous CSP, one isolated unloaded motor
 
@@ -124,7 +182,7 @@ restored on initial configure automatically.
 
     cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0
     cmake --build --preset Release
-    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.2.2.bin
+    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.3.0.bin
 
 Use your local Cube/VS Code settings and check USART1 = 460800 before flashing.
 Do not load a previous .elf/.bin. The current commit does not contain a new
@@ -286,7 +344,7 @@ after reviewing the first test and rebooting:
 
 Both profiles are fixed firmware-generated, one attempt per boot. Direction
 is raw encoder sign, not calibrated joint direction. HOLD still available
-using v0.2.2 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
+using v0.3.0 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
 
 | Phase | Linear cycles | Quintic cycles |
 |---|---:|---:|

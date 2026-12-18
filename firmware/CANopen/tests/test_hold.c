@@ -544,8 +544,80 @@ static void test_recovery(void)
     }
     puts("PASS fault recovery: exact selected write ACK + status read, stale/abort/timeout/bus/unsafe status, no restart");
 }
+#include "co_group.h"
+static void test_group(void)
+{
+    GroupBatch b={0};
+    int32_t targets[AXES]={INT32_MIN,-12,0,14,15,INT32_MAX};
+    assert(group_plan(&b,1,targets));
+    assert(!group_plan(&b,2,targets));
+    assert(!group_complete(&b,2,1,100));
+    assert(!group_complete(&b,1,0,0));
+    assert(!group_complete(&b,1,6,1701));
+    for(unsigned j=0;j<AXES;j++) {
+        assert(!group_seal(&b,1,2200));
+        assert(group_complete(&b,1,j+1,230*(j+1)));
+        assert(!group_complete(&b,1,j+1,230*(j+1)));
+        assert((int32_t)getle(b.rpdo[j].d,4)==targets[j]);
+        assert(!getle(b.rpdo[j].d+4,2) && b.rpdo[j].id==0x301+j);
+    }
+    assert(!group_seal(&b,1,2199) && group_seal(&b,1,2200));
+    assert(!group_seal(&b,1,2200) && b.sync.id==0x80 && !b.sync.len);
+    Scan s={.state=SCAN_DONE};
+    for(unsigned j=0;j<AXES;j++) {
+        h.node=j+1;
+        for(unsigned k=0;k<SCAN_OBJECTS;k++)
+            s.result[j][k]=(ScanEntry){value(scan_objects[k].index,scan_objects[k].sub),SCAN_OK};
+    }
+    h=(Hold){0};
+    Group g={.state=G_SCAN};
+    uint32_t start=UINT32_MAX-25;
+    group_tick(&g,&s,start,true,scan_send);
+    assert(g.state==G_RUN);
+    Group copy=g;
+    group_tick(&copy,&s,start+11,true,scan_send);
+    assert(copy.error==LATE);
+    copy=g;
+    group_tick(&copy,&s,start+1,false,scan_send);
+    assert(copy.error==BUS);
+    for(unsigned i=1;i<=1200;i++){
+        uint32_t t=start+10*i;
+        group_tick(&g,&s,t,true,scan_send);
+        assert(g.pending && g.batch.sealed && g.batch.epoch==i);
+        assert(sent[0].id==0x601+(i-1)%6);
+        if(i==512 || i==600){
+            assert((int32_t)getle(g.batch.rpdo[0].d,4)==seed+256);
+            assert((int32_t)getle(g.batch.rpdo[1].d,4)==seed-224);
+        }
+        if(i>=1112) assert((int32_t)getle(g.batch.rpdo[0].d,4)==seed);
+        Frame f=sent[0];
+        f.id-=0x80;
+        bool status=((i-1)/6)%2==0;
+        f.d[0]=status?0x4b:0x43;
+        putle(f.d+4,status?0x240:seed,4);
+        if(i==1) {
+            copy=g;group_tick(&copy,&s,t+10,true,scan_send);assert(copy.error==TIMEOUT);
+            copy=g;Frame bad=f;bad.id++;group_rx(&copy,&bad,t+1);assert(copy.error==FEEDBACK);
+            copy=g;bad=f;bad.d[4]=0x27;group_rx(&copy,&bad,t+1);assert(copy.error==DRIVE);
+            copy=g;bad=f;bad.d[0]=0x80;group_rx(&copy,&bad,t+1);assert(copy.error==SDO_ABORT);
+        }
+        group_rx(&g,&f,t+2);
+        assert(!g.pending && !g.error);
+    }
+    group_tick(&g,&s,start+12010,true,scan_send);
+    uint8_t buf[88];
+    assert(g.state==G_DONE && g.replies==1200 && group_report(&g,buf)==88);
+    for(unsigned j=0;j<AXES;j++) assert(g.samples[j]==100 && !g.drift[j]);
+    s.result[5][6].value=0x27;
+    g=(Group){.state=G_SCAN};
+    group_tick(&g,&s,1,true,scan_send);
+    assert(g.error==INTERLOCK && g.node==6 && g.index==0x6041);
+    puts("PASS T09 six-axis shadow, read gate, rollover and fault injection");
+}
+
 int main(void)
 {
+    test_group();
     test_supervision();
     test_t05b_capture();
     test_profiles_and_rate();

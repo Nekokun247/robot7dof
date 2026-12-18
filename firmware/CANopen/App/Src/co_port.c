@@ -3,6 +3,7 @@
 #include "commission.h"
 #include "co_scan.h"
 #include "co_hold.h"
+#include "co_group.h"
 #if CO_ARM || CO_PROFILE || CO_AUX
 #error "Legacy motion modes must remain disabled"
 #endif
@@ -16,6 +17,7 @@
 #include <string.h>
 static Master master;
 static Scan scan;
+static Group group;
 static Hold hold;
 static bool hold_abort_done, recovery_cancelled;
 static uint8_t last_start_reason=UINT8_MAX, last_start_status=UINT8_MAX;
@@ -370,6 +372,7 @@ static void run(void *arg)
         permit = held >= 1000;
         if (bus_error)
             co_fault(&master, BUS);
+        bool testing = group.state==G_SCAN || group.state==G_RUN;
         RxItem item;
         for (unsigned i = 0; i < 64 && xQueueReceive(rx, &item, 0) == pdTRUE; i++)
         {
@@ -382,6 +385,7 @@ static void run(void *arg)
                 live |= 1u << j;
             }
             scan_rx(&scan, &f, now);
+            if (testing) group_rx(&group,&f,now);
             if (hold.stage != H_IDLE) {
                 /* Compare RX SOF against actual SYNC SOF in the same FDCAN clock.
                  * Reject stale PDOs (including those queued before a newer SYNC). */
@@ -398,13 +402,20 @@ static void run(void *arg)
             if (now - heartbeat[j] > 2500)
                 live &= ~(1u << j);
         uint8_t scan_before = scan.state;
-        scan_tick(&scan, now, bus_error != 0, port_send);
+        bool healthy = !bus_error && !rx_lost && !tx_errors && ticks==1 &&
+                       preop_mask()==ALL_AXES && master.phase==IDLE;
+        scan_tick(&scan, now, bus_error != 0 || (testing && (!healthy || group.state==G_FAIL)), port_send);
         if (scan_before == SCAN_RUNNING && scan.state != SCAN_RUNNING) {
             /* Stop a retained read request if CAN automatic retransmission stalls. */
             taskENTER_CRITICAL();
             phase_cancel();
             hfdcan1.Instance->TXBCR = hfdcan1.Instance->TXBRP;
             taskEXIT_CRITICAL();
+        }
+        if (testing) {
+            group_tick(&group,&scan,now,healthy,port_send);
+            if (group.state==G_FAIL)
+                hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
         }
         if (hold.stage != H_IDLE) {
             taskENTER_CRITICAL();
@@ -708,4 +719,27 @@ void port_init(void)
                                                 0) == HAL_OK);
     configASSERT(xTaskCreate(run, "canopen", 768, NULL, 40, &owner) == pdPASS);
     App_TrackTask(owner);
+}
+
+
+uint8_t port_group_start(void)
+{
+    vTaskSuspendAll();
+    uint8_t result = LOCKED;
+    if (!CO_HOLD_NODE && !CO_MOTION_TEST && hold.stage==H_IDLE &&
+        master.phase==IDLE && !bus_error && !rx_lost && !tx_errors &&
+        preop_mask()==ALL_AXES && group.state==G_IDLE && scan_start(&scan,ms)) {
+        group.state=G_SCAN;
+        result=OK;
+    }
+    xTaskResumeAll();
+    return result;
+}
+
+uint8_t port_group_report(uint8_t *out)
+{
+    vTaskSuspendAll();
+    uint8_t n=group_report(&group,out);
+    xTaskResumeAll();
+    return n;
 }
