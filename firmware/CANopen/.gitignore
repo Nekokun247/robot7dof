@@ -1,0 +1,7 @@
+build
+mx.scratch
+!.settings
+/Drivers/
+/Middlewares/
+/firmware/
+__pycache__/

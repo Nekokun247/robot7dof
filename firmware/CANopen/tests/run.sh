@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+export ASAN_OPTIONS=detect_leaks=0
+cd "$(dirname "$0")/.."
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+run_test(){
+ cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test.c App/Src/co.c "$@" -o "$d/test"
+ "$d/test"
+}
+run_test
+run_test -DCO_ARM=1 -DCO_PROFILE=1 -DCO_HOME_METHOD=-2 -DCO_PP_SPEED=5 -DCO_JOG_MAX=5 -DCO_RAMP=10
+python3 -B tests/check.py
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_diag.c -o "$d/diag"
+"$d/diag"

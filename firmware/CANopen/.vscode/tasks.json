@@ -1,0 +1,1 @@
+{"version":"2.0.0","tasks":[{"label":"Build","type":"cmake","command":"build","targets":["Robot_CANopen"],"group":"build","problemMatcher":"$gcc"}]}

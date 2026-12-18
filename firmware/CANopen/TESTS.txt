@@ -1,0 +1,9 @@
+v0.1.1-test-460800
+PASS default lock
+PASS simulated CSP/PP/PV/HM, faults, limits, timeouts, wraparound
+PASS EDS mapping, fragmented telemetry, CRC reject/resync
+PASS v0.1.1 telemetry layout, CRC, sequence gaps and wraparound
+PASS diagnostic scheduler, rollover, SYNC period and long-gap exclusion
+PASS previous Release dependency paths included in vendor archives
+Target cross build NOT RUN: arm-none-eabi-gcc, CMake and Ninja unavailable in current environment. No stale binary included.
+Hardware test pending.

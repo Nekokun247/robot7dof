@@ -1,0 +1,35 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Debug (DAP-Link)",
+            "type": "cortex-debug",
+            "request": "launch",
+            "servertype": "openocd",
+            "cwd": "${workspaceFolder}",
+            "executable": "${command:cmake.launchTargetPath}",
+            "searchDir": ["C:/openocd/scripts"],
+            "configFiles": ["interface/cmsis-dap.cfg", "target/stm32g4x.cfg"],
+            "openOCDLaunchCommands": ["adapter speed 4000"],
+            "svdFile": "C:/openocd/svd/STM32G474.svd",
+            "runToEntryPoint": "main",
+            "rtos": "FreeRTOS",
+            "preLaunchTask": "Build",
+            "liveWatch": { "enabled": true, "samplesPerSecond": 4 },
+            "showDevDebugOutput": "none"
+        },
+        {
+            "name": "Attach (DAP-Link)",
+            "type": "cortex-debug",
+            "request": "attach",
+            "servertype": "openocd",
+            "cwd": "${workspaceFolder}",
+            "executable": "${command:cmake.launchTargetPath}",
+            "searchDir": ["C:/openocd/scripts"],
+            "configFiles": ["interface/cmsis-dap.cfg", "target/stm32g4x.cfg"],
+            "svdFile": "C:/openocd/svd/STM32G474.svd",
+            "rtos": "FreeRTOS",
+            "liveWatch": { "enabled": true, "samplesPerSecond": 4 }
+        }
+    ]
+}
