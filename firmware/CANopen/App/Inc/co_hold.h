@@ -42,6 +42,10 @@ enum Supervision { SUP_NONE, SUP_STANDSTILL, SUP_MOVING, SUP_SETTLING, SUP_PASSI
 #define SESSION_MIN_HOLD 100u
 #define SESSION_MAX_HOLD 500u
 #define SESSION_TIMEOUT_MS 45000u
+/* T08 only: three explicit moves with supervised, finite HOLD windows. */
+#define CONT_MAX_PROFILES 3u
+#define CONT_MAX_HOLD 800u
+#define CONT_TIMEOUT_MS 70000u
 #define MOTION_QUINTIC_RAMP 512u
 #define MOTION_CYCLES (3u*MOTION_DWELL+2u*MOTION_COUNTS)
 #define MOTION_QUINTIC_CYCLES (3u*MOTION_DWELL+2u*MOTION_QUINTIC_RAMP)
@@ -74,7 +78,7 @@ typedef struct {
     bool brake_requested;
     uint16_t brake_tick;
     int32_t stop_target;
-    bool session, session_next, session_off, session_stopped;
+    bool continuous, session, session_next, session_off, session_stopped;
     uint8_t session_completed, session_holds;
     uint16_t session_hold_cycles;
     uint32_t session_total_hold, session_peak_hold_error;

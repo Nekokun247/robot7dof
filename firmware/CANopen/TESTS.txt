@@ -72,3 +72,8 @@ Native regression ASan/UBSan, ring wrap/fault/freeze, slot checks throughout
 all selected-node sessions, host trace pages and synthetic 10,114 us replay,
 early LATE at cycle 800 and unexecuted phase classification.
 Cross compile requires arm-none-eabi-gcc; physical timing not yet validated.
+
+v0.2.2 T08: opt-in CONT, 3 round trips, 6 s holds, explicit OFF, both
+directions, timeout and late NEXT refusal. Peak history survives rollover
+and shutdown traffic. Host tests cover a bad peak and passive release fault.
+Target build and powered timing still require hardware validation.

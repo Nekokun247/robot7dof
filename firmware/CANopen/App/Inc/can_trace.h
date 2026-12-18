@@ -10,7 +10,7 @@
 #define CAN_TRACE_RECORD_BYTES 20u
 #define CAN_TRACE_HEADER_BYTES 4u
 enum CanTraceKind {
-    CT_ARM=1, CT_REQUEST, CT_TX_EVENT, CT_RX, CT_FAULT, CT_TERMINAL
+    CT_ARM=1, CT_REQUEST, CT_TX_EVENT, CT_RX, CT_FAULT, CT_TERMINAL, CT_PEAK
 };
 enum CanTraceOrigin {
     CTO_NONE, CTO_ARM, CTO_COMPARE_ARM, CTO_PERMIT, CTO_COMPARE,
@@ -41,3 +41,28 @@ static inline const CanTraceRecord *can_trace_at(const CanTrace *t,unsigned i)
     return &t->rec[(t->next+CAN_TRACE_CAP-t->count+i)%CAN_TRACE_CAP];
 }
 static inline void can_trace_freeze(CanTrace *t) {t->frozen=true;}
+
+/* Only select in TX ISR. Owner copies after IRQ drainage, including RX
+ * callbacks that HAL may dispatch after the TX event. First equal peak wins. */
+typedef struct {
+    CanTrace history;
+    uint32_t cycle, period, magnitude;
+    bool pending;
+} PeakTrace;
+static inline void peak_select(PeakTrace *p,uint32_t cycle,uint32_t period)
+{
+    uint32_t magnitude=period>10000u?period-10000u:10000u-period;
+    if(!p->cycle || magnitude>p->magnitude) {
+        p->cycle=cycle;p->period=period;p->magnitude=magnitude;p->pending=true;
+    }
+}
+static inline void peak_capture(PeakTrace *p,const CanTrace *live)
+{
+    if(!p->pending) return;
+    p->history=*live;
+    p->history.frozen=false;
+    can_trace_add(&p->history,(CanTraceRecord){.kind=CT_PEAK,
+        .cycle=p->cycle,.aux=p->period});
+    can_trace_freeze(&p->history);
+    p->pending=false;
+}

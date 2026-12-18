@@ -305,8 +305,13 @@ uint8_t session_action(Hold *h,uint8_t action,uint8_t seq,uint32_t now)
            (h->sw&0x6f)!=0x27 || llabs((int64_t)h->position-hold_target(h))>MOTION_ENDPOINT_ERROR)
             return INTERLOCK;
         if(action==SESSION_NEXT) {
-            if(h->session_stopped || h->session_completed>=SESSION_MAX_PROFILES ||
+            if(h->session_stopped || h->session_completed>=(h->continuous?CONT_MAX_PROFILES:SESSION_MAX_PROFILES) ||
                !motion_reference_ok(h->node,h->ref,h->direction)) return LOCKED;
+            /* Budget for a full round trip, minimum hold and shutdown.
+             * A late NEXT must not start a move just before session expiry. */
+            if(h->continuous && now-h->started >= CONT_TIMEOUT_MS-
+               (MOTION_QUINTIC_CYCLES+SESSION_MIN_HOLD+POST_CYCLES)*10u-3000u)
+                return TIMEOUT;
             h->session_next=true;
         } else if(action==SESSION_OFF) {
             if(!h->session_stopped) return INTERLOCK;
@@ -534,7 +539,7 @@ static void cyclic(Hold *h,uint32_t now,uint32_t sync_count,HoldSend send)
             else if(h->session_next) {
                 h->session_next=false;h->profile_complete=false;h->hold_cycles=0;
                 stage(h,H_HOLD,now);
-            } else if(h->session_hold_cycles>=SESSION_MAX_HOLD) hold_fail(h,TIMEOUT);
+            } else if(h->session_hold_cycles>=(h->continuous?CONT_MAX_HOLD:SESSION_MAX_HOLD)) hold_fail(h,TIMEOUT);
             break;
         case H_DISABLE: if(sw==0x23) stage(h,H_READY,now); else if(sw!=0x27) hold_fail(h,DRIVE);break;
         case H_READY: if(sw==0x21) stage(h,H_VOLTAGE,now); else if(sw!=0x23) hold_fail(h,DRIVE);break;
@@ -567,7 +572,7 @@ void hold_tick(Hold *h,uint32_t now,bool permit,uint8_t live,uint8_t preop,uint8
     if(hold_active(h)) {
         if(bus_fault) hold_fail(h,BUS);
         else if(!permit || now-h->last_keep>=HOLD_KEEP_MS) hold_fail(h,INTERLOCK);
-        else if(h->session && now-h->started>=SESSION_TIMEOUT_MS) hold_fail(h,TIMEOUT);
+        else if(h->session && now-h->started>=(h->continuous?CONT_TIMEOUT_MS:SESSION_TIMEOUT_MS)) hold_fail(h,TIMEOUT);
         else if(live!=ALL_AXES) {
             for(uint8_t n=1;n<=AXES;n++) if(!(live&(1u<<(n-1)))) {
                 guard_fault(h,n,FEEDBACK);break;

@@ -1,4 +1,4 @@
-"""Host-side read-only commissioning controller for monitor.py (CO01 v0.1.2/v0.1.3/v0.1.3a/v0.1.3b/v0.1.4/v0.1.5/v0.1.6/v0.1.7/v0.1.8/v0.1.9/v0.2.0/v0.2.1 read-only)."""
+"""Host-side read-only commissioning controller for monitor.py (CO01 v0.1.2/v0.1.3/v0.1.3a/v0.1.3b/v0.1.4/v0.1.5/v0.1.6/v0.1.7/v0.1.8/v0.1.9/v0.2.0/v0.2.1/v0.2.2 read-only)."""
 import csv
 import json
 import struct
@@ -117,8 +117,8 @@ class Commission:
         self.pending=None
         payload=msg[3:]
         if self.stage=="version":
-            if payload not in (b"0.1.2", b"0.1.3", b"0.1.3a", b"0.1.3b", b"0.1.4", b"0.1.5", b"0.1.6", b"0.1.7", b"0.1.8", b"0.1.9", b"0.2.0", b"0.2.1"):
-                raise ValueError("Commissioning requires compatible locked firmware 0.1.2/0.1.3/0.1.3a/0.1.3b/0.1.4/0.1.5/0.1.6/0.1.7/0.1.8/0.1.9/0.2.0/0.2.1")
+            if payload not in (b"0.1.2", b"0.1.3", b"0.1.3a", b"0.1.3b", b"0.1.4", b"0.1.5", b"0.1.6", b"0.1.7", b"0.1.8", b"0.1.9", b"0.2.0", b"0.2.1", b"0.2.2"):
+                raise ValueError("Commissioning requires compatible locked firmware 0.1.2/0.1.3/0.1.3a/0.1.3b/0.1.4/0.1.5/0.1.6/0.1.7/0.1.8/0.1.9/0.2.0/0.2.1/0.2.2")
             self.stage="diag_before"
         elif self.stage.startswith("diag_"):
             self.diag[self.stage]=dict(zip(DIAG_FIELDS,DIAG.unpack(payload)))

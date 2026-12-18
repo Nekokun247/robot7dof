@@ -48,6 +48,7 @@ static uint32_t active_sync_min,active_sync_max,active_sync_periods;
 static uint32_t passive_sync_min,passive_sync_max,passive_sync_periods,transition_sync_us;
 static bool passive_sync_seen;
 static CanTrace can_trace;
+static PeakTrace peak_trace;
 
 /* stamp is a hardware SOF timestamp only for CT_RX / CT_TX_EVENT.
  * can_now is sampled from the same clock near TIM2. No PSR read (LEC side effect).
@@ -240,6 +241,7 @@ void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
             uint32_t dt=(uint32_t)(uint16_t)((uint16_t)event.TxTimestamp-sync_stats.previous_stamp)*2u;
             sync_observe(&sync_stats,(uint16_t)event.TxTimestamp,TIM2->CNT);
             if(sync_stats.periods!=before) {
+                peak_select(&peak_trace,hold.cycles,dt);
                 if(hold.stage==H_POST_DISABLE && !passive_sync_seen) {
                     transition_sync_us=dt;passive_sync_seen=true;
                 } else {
@@ -405,6 +407,9 @@ static void run(void *arg)
             taskEXIT_CRITICAL();
         }
         if (hold.stage != H_IDLE) {
+            taskENTER_CRITICAL();
+            peak_capture(&peak_trace,&can_trace);
+            taskEXIT_CRITICAL();
             if(phase_error) hold_fail(&hold,phase_error);
             if (ticks != 1 || sync_event_lost) {
                 if (ticks != 1) hold_fail(&hold,LATE);
@@ -464,9 +469,10 @@ uint8_t port_cmd(uint8_t job, uint8_t seq, const uint8_t *p, uint8_t len)
         if (ret==OK) ret=hold_start(&hold,p[4],seq,ms);
         last_start_status=ret;
     } else if (CO_MOTION_TEST && CO_HOLD_NODE && job==TRACK && p && len==6 &&
-               !memcmp(p,"SESS",4) && p[4]==CO_HOLD_NODE && (p[5]==1 || p[5]==255)) {
+               (!memcmp(p,"SESS",4) || !memcmp(p,"CONT",4)) && p[4]==CO_HOLD_NODE && (p[5]==1 || p[5]==255)) {
         last_start_reason=admission();ret=hold_admission_status(last_start_reason);
         if(ret==OK) ret=session_start(&hold,p[4],seq,ms,p[5]==1?1:-1);
+        if(ret==OK) hold.continuous=p[0]=='C';
         last_start_status=ret;
     } else if (CO_MOTION_TEST && CO_HOLD_NODE && hold.session && !bus_error && permit &&
                job==TRACK && p && len==5 && p[4]==CO_HOLD_NODE &&
@@ -606,14 +612,17 @@ uint8_t port_phase_report(uint8_t *out)
 uint8_t port_trace_page(uint8_t page,uint8_t *out)
 {
     if(!can_trace.frozen || (hold.stage!=H_DONE && hold.stage!=H_FAIL)) return 0;
+    const CanTrace *source=(page&0x80u)?&peak_trace.history:&can_trace;
+    if(!source->frozen) return 0;
+    page&=0x7fu;
     unsigned first=(unsigned)page*CAN_TRACE_PAGE;
-    if(first>=can_trace.count) return 0;
+    if(first>=source->count) return 0;
     uint8_t *p=out;
-    unsigned n=can_trace.count-first;
+    unsigned n=source->count-first;
     if(n>CAN_TRACE_PAGE) n=CAN_TRACE_PAGE;
-    *p++=1;*p++=can_trace.count;*p++=page;*p++=(uint8_t)n;
+    *p++=1;*p++=source->count;*p++=page;*p++=(uint8_t)n;
     for(unsigned i=0;i<n;i++) {
-        const CanTraceRecord *r=can_trace_at(&can_trace,first+i);
+        const CanTraceRecord *r=can_trace_at(source,first+i);
         putle(p,r->tim2_us,4);p+=4;putle(p,r->cycle,4);p+=4;
         putle(p,r->aux,4);p+=4;putle(p,r->id,2);p+=2;
         putle(p,r->stamp,2);p+=2;putle(p,r->can_now,2);p+=2;

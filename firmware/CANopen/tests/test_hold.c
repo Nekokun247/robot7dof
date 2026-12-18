@@ -405,6 +405,46 @@ static void test_brake(void)
     puts("PASS T07 brake, dwell boundaries, retained target through OFF, permit loss");
 }
 
+static void test_continuous(void)
+{
+    for(int dir=-1;dir<=1;dir+=2) {
+        init(1);h=(Hold){0};assert(session_start(&h,1,0,now,dir)==OK);
+        h.continuous=true;reach(H_HOLD);
+        while(now<CONT_TIMEOUT_MS && h.stage!=H_DONE && h.stage!=H_FAIL) {
+            step(true,true,true,false);
+            if(nsend==2 && !h.session_off) assert(getle(sent[0].d+4,2)==15);
+            if(h.stage!=H_SESSION_HOLD || h.session_hold_cycles!=600 ||
+               h.session_next || h.session_off) continue;
+            assert(h.ref==seed && h.position==seed);
+            if(h.session_completed<3) {
+                assert(session_action(&h,SESSION_NEXT,h.seq+1,now)==OK);
+            } else {
+                assert(session_action(&h,SESSION_NEXT,h.seq+1,now)==LOCKED);
+                assert(session_action(&h,SESSION_OFF,h.seq+1,now)==INTERLOCK);
+                assert(session_action(&h,SESSION_STOP,h.seq+1,now)==OK);
+                assert(session_action(&h,SESSION_OFF,h.seq+1,now)==OK);
+            }
+        }
+        assert(h.stage==H_DONE && h.session_completed==3 && h.session_holds==3);
+        assert(h.session_total_hold>=1800 && h.post_samples==50 && now>57000);
+    }
+    for(unsigned i=0;i<4;i++) {
+        init(1);h=(Hold){0};assert(session_start(&h,1,0,0,1)==OK);
+        h.continuous=true;h.stage=H_SESSION_HOLD;h.guard_mask=62;h.sw=0x27;
+        h.session_hold_cycles=CONT_MAX_HOLD-1;
+        h.cycle_pending=true;h.seen=3;h.sync_expected=1;
+        if(i==0) hold_tick(&h,10,true,63,62,5,false,true,1,send);
+        if(i==1) hold_tick(&h,500,true,63,62,5,false,true,1,send);
+        if(i==2) {h.last_keep=70000;hold_tick(&h,70000,true,63,62,5,false,true,1,send);}
+        if(i==3) {
+            h.last_keep=55000;
+            assert(session_action(&h,SESSION_NEXT,1,55000)==TIMEOUT && !h.session_next);
+            continue;
+        }
+        assert(h.stage==H_FAIL && h.error==(i==1?INTERLOCK:TIMEOUT));
+    }
+    puts("PASS T08: 3 moves both directions, 6 s holds, explicit OFF, expiry, NEXT budget");
+}
 static void test_session(void)
 {
     /* One enable sequence, two fixed profiles using the same original seed,
@@ -510,7 +550,7 @@ int main(void)
     test_t05b_capture();
     test_profiles_and_rate();
     test_release();
-    test_session();test_brake();
+    test_session();test_brake();test_continuous();
     test_t05f_replay();
     test_recovery();
     test_motion();

@@ -96,5 +96,25 @@ int main(void)
     assert(s.periods == 2);
     test_fixed_phase();
     test_trace();
+    PeakTrace p={0};
+    CanTrace live={0};
+    peak_select(&p,2,10000);
+    peak_capture(&p,&live);
+    assert(p.cycle==2 && p.history.frozen);
+    can_trace_add(&live,(CanTraceRecord){.cycle=100,.kind=CT_TX_EVENT,.id=128});
+    peak_select(&p,100,10072);
+    can_trace_add(&live,(CanTraceRecord){.kind=CT_RX,.id=0x704});
+    peak_capture(&p,&live);
+    for(unsigned i=0;i<200;i++) can_trace_add(&live,(CanTraceRecord){.kind=CT_RX});
+    peak_select(&p,101,9930);
+    peak_select(&p,102,9928);
+    peak_capture(&p,&live);
+    assert(p.cycle==100 && p.period==10072 && p.history.count==3);
+    assert(can_trace_at(&p.history,1)->id==0x704);
+    assert(can_trace_at(&p.history,2)->kind==CT_PEAK);
+    peak_select(&p,800,10114);
+    peak_capture(&p,&live);
+    assert(p.period==10114 && can_trace_at(&p.history,47)->cycle==800);
+    puts("PASS peak jitter history: 10072/9930, tie, overwrite protection and LATE");
     puts("PASS diagnostic scheduler, rollover, SYNC period and long-gap exclusion");
 }

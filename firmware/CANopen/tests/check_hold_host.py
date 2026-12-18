@@ -16,7 +16,7 @@ assert "Missing CAN heartbeat" in wait_reason(r,s)
 r["flags"]=0xbf
 s["nmt3"]=5
 assert "nodes [3]" in wait_reason(r,s)
-print("PASS v0.2.1 status decoding and host diagnostic reasons")
+print("PASS v0.2.2 status decoding and host diagnostic reasons")
 
 r["permit"]=1;s["nmt3"]=127;s["admission"]=5
 assert "SDO errors" in wait_reason(r,s)
@@ -56,7 +56,7 @@ class FakeLink:
         cmd,seq=wire[3:5]
         self.commands.append(cmd)
         if cmd==4:
-            tail=b"\0"+b"0.2.1"
+            tail=b"\0"+b"0.2.2"
         elif cmd==8:
             values=dict.fromkeys(STATUS_FIELDS,0)
             values.update(configured_node=1,scan_state=2,scan_ok_count=216,
@@ -117,7 +117,7 @@ class MotionLink(FakeLink):
         cmd,seq=wire[3:5]
         self.commands.append(cmd)
         if cmd==4:
-            tail=b"\0"+b"0.2.1"
+            tail=b"\0"+b"0.2.2"
         elif cmd==8:
             values=dict.fromkeys(STATUS_FIELDS,0)
             values.update(configured_node=1,permit=1,live=63,preop=63,tx_idle=1,
@@ -266,7 +266,7 @@ class SessionLink(FakeLink):
         self.sample_stage=0;self.sample_sup=0;self.delta=0
     def write(self,wire):
         cmd,seq=wire[3:5];self.commands.append(cmd)
-        if cmd==4: tail=b"\0"+b"0.2.1"
+        if cmd==4: tail=b"\0"+b"0.2.2"
         elif cmd==8:
             v=dict.fromkeys(STATUS_FIELDS,0)
             v.update(configured_node=1,permit=1,live=63,preop=63,tx_idle=1,motion_enabled=1,
@@ -290,23 +290,31 @@ class SessionLink(FakeLink):
                 9784 if self.failure=="timing" else 10000,9990,10010,max(0,self.post_n-1))
         elif cmd==12:
             assert self.stage in (24,25)
-            tail=b"\0"+make_trace_pages(self.failure in ("phasefault","earlylate"),self.cycle, (12 if self.failure in ("phasefault","earlylate") else 20) if self.stage==25 else 0)[wire[5]]
+            if wire[5]&128:
+                period=10114 if self.failure=="earlylate" else 9784 if self.failure in ("timing","phasefault") else 10010
+                if self.failure=="badpeak":period=10012
+                records=[(0,99,1,128,65000,0,3,99),
+                         (period,100,1,128,(65000+period//2)&65535,0,3,100),
+                         (0,100,period,0,0,0,7,0)]
+                tail=bytes([0,1,3,0,3])+b"".join(TRACE_RECORD.pack(*r) for r in records)
+            else:tail=b"\0"+make_trace_pages(self.failure in ("phasefault","earlylate"),self.cycle, (12 if self.failure in ("phasefault","earlylate") else 20) if self.stage==25 else 0)[wire[5]]
         elif cmd==11:
             tail=b"\0"+PHASE_STATUS.pack(12 if self.failure in ("phasefault","earlylate") else 0,700,self.cycle,int(self.failure in ("phasefault","earlylate")),5,self.cycle-self.post_n,
                 self.cycle-self.post_n,620,690,65000,65320)
         elif cmd==0x50:
             if not self.after_start:
-                assert wire[5:11]==b"SESS\x01\xff"
+                self.continuous=wire[5:9]==b"CONT"
+                assert wire[5:11] in (b"SESS\x01\xff",b"CONT\x01\xff")
                 self.after_start=True;self.stage=15
             elif wire[5:10]==b"BRAK\x01":
                 assert self.stage==18 and self.completed==1 and self.k==350
                 self.stop=True;self.brake=1;self.k-=1
             else:
-                assert wire[5:10]==b"NEXT\x01" and self.stage==27 and self.hold_n>=100 and self.completed==1
+                assert wire[5:10]==b"NEXT\x01" and self.stage==27 and self.hold_n>=(600 if self.continuous else 100) and 1<=self.completed<=(2 if self.continuous else 1)
                 self.stage=18;self.k=0
             tail=b"\0"
         elif cmd==0x55:
-            assert self.stage==27 and self.completed==2
+            assert self.stage==27 and self.completed==(3 if self.continuous else 2)
             self.stop=True;tail=b"\0"
         elif cmd==0x56:
             assert self.stop and self.stage==27
@@ -398,3 +406,16 @@ assert result["post_disable_result"]=="NOT_RUN" and result["session_hold_result"
 assert result["can_trace"]["fault"]["origin"]=="PERIOD"
 assert link.commands.count(0x50)==1 and 0x56 not in link.commands
 print("PASS T07 early LATE at cycle 800: fault retained, unexecuted phases NOT_RUN")
+
+for issue in (None,"release","badpeak"):
+    link=SessionLink(issue)
+    with patch("hold_test.time.monotonic",lambda:link.clock),redirect_stdout(io.StringIO()):
+        result=run(SimpleNamespace(node=1,direction=-1,profile="quintic",session=True,continuous=True),link,csv.writer(io.StringIO()))
+    assert result["result"]==("PASS" if issue is None else "FAIL"),result
+    assert result["active_csp_result"]=="PASS" and link.completed==3
+    assert link.commands.count(0x50)==3 and link.commands.count(0x56)==1
+    assert min(result["session_hold_sample_counts"])>=600
+    if issue=="release":assert result["post_disable_result"]=="FAIL"
+    if issue=="badpeak":assert result["peak_trace_error"]
+    else:assert result["peak_trace"]["sync_events"][-1]["period_us"]==10010
+print("PASS T08 host: NEXT x2, split OFF verdict, independent peak trace validation")

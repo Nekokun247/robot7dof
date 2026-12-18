@@ -391,3 +391,30 @@ without overwriting a real MCU reason. NOT_RUN distinguishes unexecuted
 phase from FAIL; existing POST_RELEASE / INCOMPLETE timing stays unchanged.
 The synthetic 10,114-us replay checks classification and trace arithmetic;
 an example competing CAN ID in tests is fabricated, not an observed root cause.
+
+## v0.2.2 — T08 CONT and persistent peak jitter trace
+
+TRACK payload CONT + node + signed direction byte uses the same admission as
+SESS, with a maximum of three fixed profiles. NEXT remains sequenced, requires
+>=100 completed hold cycles and rejects late starts that would exhaust the
+70 s budget. The T08 host waits for >=600 samples per HOLD, requires complete
+profile groups and healthy telemetry before NEXT. No changes to 100 Hz C0,
+guard scheduling, physical permit, single-node whitelist or post-release limits.
+
+GET_TRACE 0x0C page bit 7 selects the peak bank, lower 7 bits are the
+zero-based page echoed in the reply. Original terminal bank remains intact.
+The first largest absolute deviation from 10,000 us wins, including passive
+cycles. The TX IRQ selects the peak, the owner copies the ring under a short
+critical section after IRQ service. Extra storage ~1 KiB. The final PEAK
+record (kind 7) is metadata: cycle and aux=period_us, other fields zero.
+The host reconstructs the adjacent SYNC pair, checks it against the marker
+and global extrema, and saves peak_trace, peak_cycle and peak_period_us.
+Unavailable/invalid evidence fails full session acceptance. No trace reads
+during motion. The ring covers filtered events only. Measure ISR latency
+and timing on the MCU; native tests do not establish real-time bounds.
+
+ACTIVE_CSP requires complete contiguous profile/HOLD groups, requested
+STOP/OFF, active timing and link integrity through the OFF request. Active
+period count also checks the last paired disable event. It is a diagnostic
+verdict only. A passive fault such as POST_RELEASE may coexist with
+ACTIVE_CSP=PASS, while full result remains FAIL.

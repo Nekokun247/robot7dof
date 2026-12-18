@@ -1,4 +1,35 @@
-# Robot_CANopen v0.2.1 — STM32G474VET6
+# Robot_CANopen v0.2.2 — STM32G474VET6
+
+## T08 — bounded continuous CSP, one isolated unloaded motor
+
+Default build remains read-only. No automatic enable at power-up. Do not run
+on the assembled arm or use motor torque for gravity support. Keep all six
+nodes present and PRE-OP, no other CAN master. Use a secured, mechanically
+isolated unloaded motor, independent cutoff and the T03/T07b prerequisites.
+START is a software permit only. Faults and expiry can remove torque.
+
+From firmware/CANopen, build in a separate directory:
+
+    cmake --preset Release -B build/T08 -DCO_HOLD_NODE=1 -DCO_MOTION_TEST=1
+    cmake --build build/T08
+
+Flash the T08 image, then run once per boot:
+
+    py tools/motion_test.py COM5 --node 1 --direction -1 --session --continuous --confirm-isolated-bench
+
+Hold START when prompted through DONE. Use independent cutoff immediately on
+fault or unsafe behavior. Three fixed 256-count quintic round trips (13.24 s
+each) with 6 seconds of enabled HOLD after each. Two explicit NEXT requests,
+no intermediate disable or reseed. Host latches stationary STOP then issues
+OFF after another 10 samples. Expect ~58 s active plus setup and shutdown.
+CONT allows 8 s maximum per HOLD and 70 s total. KEEP expires after 500 ms.
+No indefinite mode, no change to the legacy SESS limits or motion envelope.
+Use --session --stop-test without --continuous for T07b.
+
+Read active_csp_result separately from post_disable_result and overall result.
+POST_RELEASE still fails the full test. Peak and terminal CAN histories are
+read after the run. See DIAGNOSTICS.md for trace validation. Retain the CSV
+and motion.json even if the test fails. Native regression: sh tests/run.sh.
 
 ## T07b — CAN timing diagnosis with controlled stop (v0.2.1)
 
@@ -93,7 +124,7 @@ restored on initial configure automatically.
 
     cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0
     cmake --build --preset Release
-    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.2.1.bin
+    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.2.2.bin
 
 Use your local Cube/VS Code settings and check USART1 = 460800 before flashing.
 Do not load a previous .elf/.bin. The current commit does not contain a new
@@ -255,7 +286,7 @@ after reviewing the first test and rebooting:
 
 Both profiles are fixed firmware-generated, one attempt per boot. Direction
 is raw encoder sign, not calibrated joint direction. HOLD still available
-using v0.2.1 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
+using v0.2.2 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
 
 | Phase | Linear cycles | Quintic cycles |
 |---|---:|---:|
