@@ -24,6 +24,11 @@ SESSION_FIELDS = ("session session_completed session_holds session_stopped sessi
                   "passive_sync_min passive_sync_max passive_sync_periods").split()
 def decode_session(payload):
     return dict(zip(SESSION_FIELDS, SESSION_STATUS.unpack(payload)))
+PHASE_STATUS = struct.Struct("<B10I")
+PHASE_FIELDS = ("phase_error phase_us slot_count slot_misses slot_late_max_us "
+                "rpdo_count rpdo_gap_count rpdo_gap_min_us rpdo_gap_max_us last_paired_rpdo_stamp last_paired_sync_stamp").split()
+def decode_phase(payload):
+    return dict(zip(PHASE_FIELDS, PHASE_STATUS.unpack(payload)))
 POST_CYCLES = 50
 def decode_post(payload):
     return dict(zip(POST_FIELDS, POST_STATUS.unpack(payload)))
@@ -48,7 +53,7 @@ class CommandRejected(ValueError):
 def output_paths(path, motion=False):
     """Choose fresh filenames; caller still opens both files exclusively."""
     if path is None:
-        path = Path(time.strftime(("capture_motion_v018_" if motion else "capture_hold_v018_")+"%Y%m%d_%H%M%S.csv"))
+        path = Path(time.strftime(("capture_motion_v019_" if motion else "capture_hold_v019_")+"%Y%m%d_%H%M%S.csv"))
     path = Path(path)
     if path.suffix.lower() != ".csv":
         raise ValueError("Use .csv output")
@@ -113,6 +118,7 @@ def run(args, link, log):
     initial = None
     post = None
     session_status = None
+    phase_status = None
     next_sent = stop_sent = off_sent = False
     hold_groups = []
     profile_groups = []
@@ -209,8 +215,8 @@ def run(args, link, log):
         return status
 
     try:
-        if rpc(4) != b"0.1.8":
-            raise ValueError("Requires v0.1.8")
+        if rpc(4) != b"0.1.9":
+            raise ValueError("Requires v0.1.9")
         initial = decode_status(rpc(8))
         if initial["configured_node"] != args.node or initial["stage"] != 0:
             raise ValueError("Wrong build/node or previous run: reboot required")
@@ -309,6 +315,7 @@ def run(args, link, log):
             raise TimeoutError(f"{label} did not reach terminal state")
         post = decode_post(rpc(9)) if motion else None
         session_status=decode_session(rpc(10)) if session else None
+        phase_status=decode_phase(rpc(11)) if session else None
         peak_drift = max((abs(p-final["reference"]) for p in extrema), default=0)
         peak_tracking = final["peak_tracking"]
         excursion = max((direction*(p-final["reference"]) for p in extrema), default=0)
@@ -355,6 +362,13 @@ def run(args, link, log):
         timing_ok = 9900<=latest["sync_min_us"]<=latest["sync_max_us"]<=10100
         if session:
             timing_ok = bool(timing_ok and active_timing_ok
+                and phase_status["phase_error"]==0 and phase_status["phase_us"]==700
+                and phase_status["slot_misses"]==0 and phase_status["slot_late_max_us"]<=50
+                and phase_status["slot_count"]==latest["sync_events"]
+                and phase_status["rpdo_count"]==phase_status["rpdo_gap_count"]==latest["sync_events"]-POST_CYCLES
+                and 0<phase_status["rpdo_gap_min_us"]<=phase_status["rpdo_gap_max_us"]<=1000
+                and phase_status["rpdo_gap_min_us"]<=2*((phase_status["last_paired_sync_stamp"]-
+                    phase_status["last_paired_rpdo_stamp"])&0xffff)<=phase_status["rpdo_gap_max_us"]
                 and 9900<=session_status["transition_sync_us"]<=10100
                 and session_status["passive_sync_periods"]==POST_CYCLES-1
                 and 9900<=session_status["passive_sync_min"]<=session_status["passive_sync_max"]<=10100
@@ -368,6 +382,18 @@ def run(args, link, log):
                        and post["post_peak_step"]<=16 and post["post_travel"]<=30
                        and post["post_peak_velocity"]<=8 and endpoint_error<=16
                        and final["error"] not in (20,21))
+        # Driver-reported evidence is independent of completion of the
+        # orderly NMT shutdown and the passive-motion acceptance. No
+        # historical PDO alone confirms present electrical/physical safety.
+        recovery_disabled=bool(final["recovery"]==5 and final["recovery_sw_valid"]
+                               and final["recovery_sw"]&0x4f==0x40)
+        terminal_disabled=bool(final["stage"]==24 and latest[f"sw{args.node}"]&0x6f==0x40)
+        disable_evidence=("RECOVERY_SDO_6041" if recovery_disabled else
+                          "TERMINAL_PAIRED_TPDO" if terminal_disabled else
+                          "HISTORICAL_PAIRED_TPDO" if post and post["disabled_observed"] else "NONE")
+        driver_status_result=("DISABLED_STATUS_OBSERVED" if recovery_disabled or terminal_disabled
+                              else "NOT_CONFIRMED")
+        print(f"DRIVER_STATUS={driver_status_result} ({disable_evidence}); not a physical safety guarantee.")
         if session:
             print(f"SESSION_HOLD={'PASS' if hold_ok else 'FAIL'} | ACTIVE_TIMING={'PASS' if active_timing_ok else 'FAIL'} | ALL_SYNC_TIMING={'PASS' if timing_ok else 'FAIL'}")
         if motion:
@@ -439,7 +465,11 @@ def run(args, link, log):
         after_outer=[x for x in response_samples if outer and x[0]>outer[-1][0] and x[1]==seed and x[5]==18]
         recovery_name=RECOVERY_NAMES[final["recovery"]] if final["recovery"]<len(RECOVERY_NAMES) else "UNKNOWN"
         return dict(result="PASS" if passed else "FAIL", reason=reason, start_state=start_state, status=final,
-                    session=session_status, session_hold_result=("PASS" if hold_ok else "FAIL") if session else None,
+                    session=session_status, phase=phase_status,
+                    driver_status_result=driver_status_result, driver_status_evidence=disable_evidence,
+                    disable_transition_observed=bool(post and post["disabled_observed"]),
+                    shutdown_sequence_result="PASS" if shutdown_ok else "INCOMPLETE",
+                    session_hold_result=("PASS" if hold_ok else "FAIL") if session else None,
                     active_timing_result=("PASS" if active_timing_ok else "FAIL") if session else None,
                     all_sync_timing_result="PASS" if timing_ok else "FAIL",
                     session_profile_sample_counts=[len(g) for g in profile_groups] if session else None,
@@ -483,7 +513,7 @@ def run(args, link, log):
         else:
             print(f"Preflight refused; no {label} request sent by this script.")
         return dict(result="FAIL", reason=reason, start_state=start_state, status=final,
-                    session=session_status, post_disable=post, last_telemetry=latest, host_stats=stats, gaps=gaps, resets=resets)
+                    session=session_status, phase=phase_status, post_disable=post, last_telemetry=latest, host_stats=stats, gaps=gaps, resets=resets)
 
 def main(motion=False):
     import serial

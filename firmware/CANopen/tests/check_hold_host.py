@@ -16,7 +16,7 @@ assert "Missing CAN heartbeat" in wait_reason(r,s)
 r["flags"]=0xbf
 s["nmt3"]=5
 assert "nodes [3]" in wait_reason(r,s)
-print("PASS v0.1.8 status decoding and host diagnostic reasons")
+print("PASS v0.1.9 status decoding and host diagnostic reasons")
 
 r["permit"]=1;s["nmt3"]=127;s["admission"]=5
 assert "SDO errors" in wait_reason(r,s)
@@ -56,7 +56,7 @@ class FakeLink:
         cmd,seq=wire[3:5]
         self.commands.append(cmd)
         if cmd==4:
-            tail=b"\0"+b"0.1.8"
+            tail=b"\0"+b"0.1.9"
         elif cmd==8:
             values=dict.fromkeys(STATUS_FIELDS,0)
             values.update(configured_node=1,scan_state=2,scan_ok_count=216,
@@ -117,7 +117,7 @@ class MotionLink(FakeLink):
         cmd,seq=wire[3:5]
         self.commands.append(cmd)
         if cmd==4:
-            tail=b"\0"+b"0.1.8"
+            tail=b"\0"+b"0.1.9"
         elif cmd==8:
             values=dict.fromkeys(STATUS_FIELDS,0)
             values.update(configured_node=1,permit=1,live=63,preop=63,tx_idle=1,
@@ -227,7 +227,7 @@ for drift,stable,want in ((12,10,"PASS"),(17,10,"FAIL"),(12,9,"FAIL")):
     assert result["post_disable_result"]==want
 print("PASS host separates active motion and post-disable acceptance including release warning and unstable/excess drift")
 
-from hold_test import SESSION_STATUS
+from hold_test import SESSION_STATUS, PHASE_STATUS
 class SessionLink(FakeLink):
     """Mock a timed UART session with two complete profiles and explicit OFF."""
     def __init__(self, failure=None):
@@ -238,14 +238,14 @@ class SessionLink(FakeLink):
         self.sample_stage=0;self.sample_sup=0;self.delta=0
     def write(self,wire):
         cmd,seq=wire[3:5];self.commands.append(cmd)
-        if cmd==4: tail=b"\0"+b"0.1.8"
+        if cmd==4: tail=b"\0"+b"0.1.9"
         elif cmd==8:
             v=dict.fromkeys(STATUS_FIELDS,0)
             v.update(configured_node=1,permit=1,live=63,preop=63,tx_idle=1,motion_enabled=1,
                      last_start_reason=255,last_start_status=255)
             v.update({f"nmt{i}":127 for i in range(1,7)})
             if self.after_start:
-                v.update(stage=self.stage,error=20 if self.stage==25 else 0,node=1,reference=123,
+                v.update(stage=self.stage,error=(12 if self.failure=="phasefault" else 20) if self.stage==25 else 0,node=1,reference=123,
                          hold_cycles=self.k,cycles=self.cycle,nmt=127 if self.stage==24 else 5,
                          profile=1,guard_mask=62,guard_reads=self.cycle,direction_raw=255,
                          recovery=5 if self.stage==25 else 0,recovery_sw_valid=int(self.stage==25),
@@ -260,6 +260,9 @@ class SessionLink(FakeLink):
             tail=b"\0"+SESSION_STATUS.pack(1,self.completed,self.holds,int(self.stop),int(self.off),
                 self.hold_n,self.total_hold,0,9990,10010,self.cycle-self.post_n-1,
                 9784 if self.failure=="timing" else 10000,9990,10010,max(0,self.post_n-1))
+        elif cmd==11:
+            tail=b"\0"+PHASE_STATUS.pack(12 if self.failure=="phasefault" else 0,700,self.cycle,int(self.failure=="phasefault"),5,self.cycle-self.post_n,
+                self.cycle-self.post_n,620,690,65000,65320)
         elif cmd==0x50:
             if not self.after_start:
                 assert wire[5:11]==b"SESS\x01\xff"
@@ -306,24 +309,31 @@ class SessionLink(FakeLink):
                     else:self.stage+=1
                 elif self.stage==26:
                     self.sw=0x40;self.sample_sup=4;self.post_n+=1
-                    if self.failure=="release":self.stage=25
+                    if self.failure in ("release","phasefault"):self.stage=25
                     elif self.post_n==50:self.stage=24
                 self.q=self.target;self.delta=abs(self.q-old)
             base.update(step=self.stage,cycle=self.cycle,pos1=self.q,sw1=self.sw,node=1,
-                        error=20 if self.stage==25 else 0)
+                        error=(12 if self.failure=="phasefault" else 20) if self.stage==25 else 0)
             extra.update(sync_events=self.cycle,sync_periods=self.cycle-1,
-                         sync_min_us=9784 if self.failure=="timing" and self.post_n else 9990,sync_max_us=10010)
+                         sync_min_us=9784 if self.failure in ("timing","phasefault") and self.post_n else 9990,sync_max_us=10010)
             sample=MOTION.pack(self.target,self.cycle,self.delta,self.sample_stage,self.sample_sup,0,0)
         wire=packet(0xc0,self.counter&255,BASE.pack(*(base[k] for k in BASE_FIELDS))+EXTRA.pack(*(extra[k] for k in EXTRA_FIELDS))+sample)
         wire+=b"".join(self.replies);self.replies.clear();return wire
 
-for issue,want in ((None,"PASS"),("release","FAIL"),("timing","FAIL")):
+for issue,want in ((None,"PASS"),("release","FAIL"),("timing","FAIL"),("phasefault","FAIL")):
     link=SessionLink(issue)
     with patch("hold_test.time.monotonic",lambda:link.clock),redirect_stdout(io.StringIO()):
         result=run(SimpleNamespace(node=1,direction=-1,profile="quintic",session=True),link,csv.writer(io.StringIO()))
     assert result["result"]==want and result["motion_result"]=="PASS" and result["session_hold_result"]=="PASS",result
     assert link.commands.count(0x50)==2 and link.commands.count(0x55)==1 and link.commands.count(0x56)==1
     assert result["active_timing_result"]=="PASS"
-    if issue=="timing": assert result["all_sync_timing_result"]=="FAIL"
-    if issue=="release": assert result["post_disable_result"]=="FAIL"
+    if issue in ("timing","phasefault"): assert result["all_sync_timing_result"]=="FAIL"
+    if issue=="release":
+        assert result["post_disable_result"]=="FAIL"
+        assert result["driver_status_result"]=="DISABLED_STATUS_OBSERVED"
+        assert result["driver_status_evidence"]=="RECOVERY_SDO_6041"
+        assert result["shutdown_sequence_result"]=="INCOMPLETE"
+    elif issue is None:
+        assert result["driver_status_evidence"]=="TERMINAL_PAIRED_TPDO"
+        assert result["shutdown_sequence_result"]=="PASS"
 print("PASS host session: two continuous profiles, STOP then OFF, separate motion/HOLD/release/timing verdicts")

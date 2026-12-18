@@ -1,4 +1,4 @@
-# Robot_CANopen v0.1.8 — STM32G474VET6
+# Robot_CANopen v0.1.9 — STM32G474VET6
 
 **T04b — one motor CSP HOLD on six-node CAN (experimental)**. Default build is still locked.
 T05c adds bounded quintic motion, multi-layer supervision and characterization; fault diagnostics retained. See below before changing build flags.
@@ -38,7 +38,7 @@ restored on initial configure automatically.
 
     cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0
     cmake --build --preset Release
-    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.1.8.bin
+    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.1.9.bin
 
 Use your local Cube/VS Code settings and check USART1 = 460800 before flashing.
 Do not load a previous .elf/.bin. The current commit does not contain a new
@@ -200,7 +200,7 @@ after reviewing the first test and rebooting:
 
 Both profiles are fixed firmware-generated, one attempt per boot. Direction
 is raw encoder sign, not calibrated joint direction. HOLD still available
-using v0.1.8 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
+using v0.1.9 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
 
 | Phase | Linear cycles | Quintic cycles |
 |---|---:|---:|
@@ -370,3 +370,48 @@ hardware TX timestamp intervals. No artificial padding CAN frames or
 widening of timing tolerance. The timing-offset hypothesis must be
 verified on hardware before correcting the scheduler. If the same release
 failure persists, do not repeat to chase PASS; inspect the logs.
+
+## T06b — v0.1.9 fixed-phase SYNC and drive lifecycle diagnostics
+
+**Same mechanically isolated, secured, unloaded single-motor bench only.
+Independent physical cutoff required.** Do not run on the assembled or
+coupled robot, gravity-loaded axis, or without independent cutoff. LOCKED
+default remains. No wiring, CubeMX pin/clock config, PDO mappings or bitrate
+changes. TIM2 previously used as 1 MHz free-running timestamp now also uses
+internal channel 1 compare (no GPIO). TIM7 retains the 1 ms owner wakeup.
+
+T06a observed 9784 us at the first SYNC-only cycle in both trials. Active
+and subsequent passive periods were within 9900..10100 us. This supports
+the hypothesis that removing the RPDO advanced SYNC SOF by 216 us.
+v0.1.9 separates TX requests:
+- Every 10 ms owner cycle, stage and validate a single RPDO if required.
+- Arm TIM2 compare at fixed TIM7-grid phase +700 us. Require >=350 us
+  lead to queue RPDO, >=50 us for SYNC-only. Confirm exact RPDO TX event
+  (matching cycle marker) and empty CAN TX before SYNC is requested.
+- Compare releases SYNC only with valid cycle, permit, KEEP, no fault,
+  <=50 us compare lateness. No catch-up or padding CAN frame.
+- Track actual paired RPDO/SYNC hardware SOF timestamps. All measured
+  SYNC intervals still require 9900..10100 us; violation now latches LATE
+  immediately at next owner tick. A fixed request time does NOT guarantee
+  fixed physical SOF under CAN arbitration. Real hardware validation needed.
+- Missing/stale TX event, pending/busy CAN or invalid state inhibits
+  the slot; fault cancels queued traffic and uses existing bounded
+  emergency disable/readback. Phase failure never blocks recovery SDO.
+
+Phase 700 us and lead/lateness values are provisional single-node bench
+engineering choices; do not assume sufficient lead for six RPDOs.
+All v0.1.8 motion and post-release thresholds remain. STOP while moving
+still aborts; normal deceleration STOP, loaded/multi-axis operation are
+deferred, not implemented. The 17-count release fault remains a fault.
+The 16-count trial can pass only if all other criteria pass.
+Report driver-reported disabled evidence separately from completed NMT
+shutdown and post-release stability; no statusword proves physical safety.
+
+Same session test command after updating/building v0.1.9:
+    py tools/motion_test.py COM5 --node 1 --direction -1 --profile quintic --session --confirm-isolated-bench
+
+Call it T06b. Keep START until terminal; use independent cutoff immediately
+if abnormal. Do not retry automatically. A phase fault must fail the test,
+even if the previous trajectory completed. Examine separate motion, HOLD,
+driver-status, shutdown, post-release and timing results; overall PASS
+still requires ALL original acceptance criteria plus phase diagnostics.

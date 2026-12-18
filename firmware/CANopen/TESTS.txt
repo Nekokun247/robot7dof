@@ -51,3 +51,18 @@ PASS native GCC ASan/UBSan + Python tests/run.sh:
 PASS native HAL header syntax for (0,0),(1,0),(1,1),(6,1).
 NOT RUN: ARM cross-build/link (toolchain unavailable), hardware T06a,
   physical cutoff, driver torque/load validation, timing correction.
+
+v0.1.9 T06b — fixed-phase SYNC and distinct drive evidence
+PASS native GCC/ASan/UBSan + Python tests/run.sh:
+  all v0.1.8 motion, HOLD/session, release replay, recovery regressions;
+  pure compare-slot tests: active/passive same modeled 10 ms phase,
+  wraparound TIM2/FDCAN/marker, exact RPDO marker, stale/duplicate event,
+  missing RPDO, CAN busy, late compare, early compare, cancellation.
+  Host mock tests: correct phase counts and paired gap, no full PASS on
+  incorrect timing or release error; disabled SDO evidence independent
+  of incomplete shutdown.
+PASS HAL-header native syntax for locked (0,0), HOLD (1,0),
+  selected motion (1,1),(6,1).
+NOT RUN: ARM cross-build/link (toolchain unavailable), actual compare IRQ,
+  FDCAN event latency/arbitration, hardware T06b, loaded motor or cutoff.
+  Simulated timing is not physical timing verification.

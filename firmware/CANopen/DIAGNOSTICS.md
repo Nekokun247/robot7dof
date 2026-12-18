@@ -311,3 +311,25 @@ Zero counts mean unobserved. Hardware TX event timestamps partition
 actual periods; global stats in C0 remain unchanged. No timing compensation
 or threshold relaxation in v0.1.8. Host queries 0x0A after terminal, not
 during timed KEEP stream. Terminal failure can retain profile/HOLD PASS.
+
+## v0.1.9 — T06b phase diagnostics
+C0, 0x08, 0x09, 0x0A byte layouts unchanged; version 0.1.9.
+Read-only GET_PHASE 0x0B empty request, 41 bytes LE:
+0 phase_error u8 (first scheduler fault, 0=none),
+1 phase_us u32 (700), 5 slot_count u32 (SYNC TX requests successfully queued),
+9 slot_misses u32 (phase/event/period violations),
+13 slot_late_max_us u32 (accepted compare lateness),
+17 rpdo_count u32 (matched RPDO TX events),
+21 rpdo_gap_count u32 (completed paired event cycles),
+25 rpdo_gap_min_us u32, 29 rpdo_gap_max_us u32 (actual SOF-to-SOF),
+33 last_paired_rpdo_stamp u32, 37 last_paired_sync_stamp u32
+(raw 16-bit FDCAN counter zero-extended; tick 2 us, wrap-safe subtraction).
+Counts distinguish observed versus requested. Existing global/phase
+SYNC period statistics remain based on actual TX events; no excluded
+transition or widened threshold. Host queries 0x0B at session terminal.
+JSON driver_status_result = DISABLED_STATUS_OBSERVED only on confirmed
+recovery SDO 6041 or normal terminal disabled paired TPDO; source via
+driver_status_evidence. Historical paired observation is flagged
+separately. shutdown_sequence_result = PASS/INCOMPLETE; prior
+shutdown_result retained for compatibility. post_disable_result stays
+independent. No physical safety or torque measurement inferred.

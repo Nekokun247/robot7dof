@@ -9,6 +9,7 @@
 #include "fdcan.h"
 #include "pc_link.h"
 #include "telemetry_diag.h"
+#include "sync_slot.h"
 #include "queue.h"
 #include "zl_servo.h"
 #include <string.h>
@@ -22,8 +23,12 @@ typedef struct { Frame frame; uint16_t stamp; } RxItem;
 static QueueHandle_t rx;
 static TaskHandle_t owner;
 static volatile uint32_t bus_error, ms, rx_lost, tx_errors;
-static Frame batch[7];
-static volatile unsigned cursor, total;
+static volatile SyncSlot sync_slot;
+static volatile uint32_t tick_anchor_us;
+static volatile uint8_t phase_error;
+static volatile uint32_t slot_count, slot_misses, slot_late_max_us;
+static uint32_t rpdo_count, rpdo_gap_count, rpdo_gap_min_us, rpdo_gap_max_us;
+static uint16_t last_paired_rpdo_stamp,last_paired_sync_stamp;
 static bool permit;
 static uint32_t heartbeat[6];
 static uint8_t live;
@@ -71,56 +76,91 @@ static void telemetry_report(uint32_t now, uint32_t timestamp_us)
     PcLink_Post(PC_TELEMETRY_CMD, (uint8_t)telemetry_seq, data, sizeof data);
 }
 
-// FIFO mode only. A SYNC enters the peripheral only after the previous
-// group of six RPDOs has drained. ISR and task share a single producer.
-static void fill(void)
+/* One validated RPDO at most, then a separately timed SYNC. No queued
+ * batches or FIFO-empty ISR producer. All HAL TX calls are serialized
+ * against FDCAN IRQs using the FreeRTOS interrupt mask. */
+static bool tx_frame(const Frame *f,bool event,uint8_t marker)
 {
-    while (cursor < total && HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1))
-    {
-        Frame *f = &batch[cursor];
-        FDCAN_TxHeaderTypeDef h = {.Identifier = f->id,
-                                   .IdType = FDCAN_STANDARD_ID,
-                                   .TxFrameType = FDCAN_DATA_FRAME,
-                                   .DataLength = f->len,
-                                   .FDFormat = FDCAN_CLASSIC_CAN,
-                                   .ErrorStateIndicator = FDCAN_ESI_ACTIVE,
-                                   .BitRateSwitch = FDCAN_BRS_OFF,
-                                   .TxEventFifoControl = f->id == 0x80 ? FDCAN_STORE_TX_EVENTS : FDCAN_NO_TX_EVENTS};
-        if (HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &h, f->d) != HAL_OK)
-        {
-            tx_errors++;
-            bus_error = 1;
-            total = 0;
-            return;
-        }
-        cursor++;
+    FDCAN_TxHeaderTypeDef h={.Identifier=f->id,.IdType=FDCAN_STANDARD_ID,
+        .TxFrameType=FDCAN_DATA_FRAME,.DataLength=f->len,.FDFormat=FDCAN_CLASSIC_CAN,
+        .ErrorStateIndicator=FDCAN_ESI_ACTIVE,.BitRateSwitch=FDCAN_BRS_OFF,
+        .TxEventFifoControl=event?FDCAN_STORE_TX_EVENTS:FDCAN_NO_TX_EVENTS,
+        .MessageMarker=marker};
+    if(HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1,&h,f->d)!=HAL_OK) {
+        tx_errors++;bus_error=1;return false;
     }
+    return true;
 }
-bool port_send(const Frame *f, unsigned n)
+static void phase_cancel(void)
 {
-    /* Exactly one owner. Default image cannot transmit any motion command. */
-    if (hold.stage == H_IDLE) {
-        if (n != 1 || !scan_read_frame(f)) return false;
-    } else if (!CO_HOLD_NODE || hold.node != CO_HOLD_NODE || (hold.direction && !CO_MOTION_TEST) || !hold_tx_allowed(&hold,f,n))
-        return false;
+    TIM2->DIER &= ~TIM_DIER_CC1IE;
+    TIM2->SR=0;
+    slot_cancel(&sync_slot);
+}
+static void phase_fault(uint8_t cause)
+{
+    if(!phase_error) phase_error=cause;
+    slot_misses++;
+    hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
+    phase_cancel();
+}
+bool port_send(const Frame *f,unsigned n)
+{
+    if(hold.stage==H_IDLE) {
+        if(n!=1 || !scan_read_frame(f)) return false;
+    } else if(!CO_HOLD_NODE || hold.node!=CO_HOLD_NODE ||
+              (hold.direction && !CO_MOTION_TEST) || !hold_tx_allowed(&hold,f,n)) return false;
     taskENTER_CRITICAL();
-    bool ok = n <= 7 && cursor == total && hfdcan1.Instance->TXBRP == 0 && !bus_error;
-    if (ok)
-    {
-        memcpy(batch, f, n * sizeof *f);
-        cursor = 0;
-        total = n;
-        fill();
-    }
-    else
-        tx_errors++;
+    bool ok=sync_slot.state==SLOT_IDLE && hfdcan1.Instance->TXBRP==0 && !bus_error;
+    bool sync=(n==2 && f[1].id==0x80)||(n==1 && f[0].id==0x80);
+    if(ok && sync) {
+        /* The state machine increments cycles and sync_expected before
+         * invoking the gate. Only one compare can be armed for that cycle. */
+        if(phase_error || !slot_arm(&sync_slot,TIM2->CNT,tick_anchor_us,hold.cycles,n==2)) {
+            phase_fault(LATE);ok=false;
+        } else {
+            if(n==2) ok=tx_frame(f,true,sync_slot.marker);
+            if(ok) {
+                TIM2->CCR1=sync_slot.due;
+                TIM2->SR=0;
+                /* Do not arm a compare already passed while preparing. */
+                uint32_t lead=sync_slot.due-TIM2->CNT;
+                if(!lead || lead>SYNC_PHASE_US) {phase_fault(LATE);ok=false;}
+                else TIM2->DIER |= TIM_DIER_CC1IE;
+            } else phase_cancel();
+        }
+    } else if(ok && n==1) ok=tx_frame(f,false,0);
+    else if(!ok) tx_errors++;
+    else ok=false;
     taskEXIT_CRITICAL();
-    return ok && !bus_error;
+    if(sync && phase_error) hold_fail(&hold,phase_error);
+    return ok && !bus_error && (!sync || !phase_error);
 }
-void HAL_FDCAN_TxFifoEmptyCallback(FDCAN_HandleTypeDef *h)
+void TIM2_IRQHandler(void)
 {
-    if (h == &hfdcan1 && !bus_error && hold.stage != H_FAIL)
-        fill();
+    UBaseType_t mask=portSET_INTERRUPT_MASK_FROM_ISR();
+    bool compare=(TIM2->SR & TIM_SR_CC1IF)!=0;
+    if(!compare) {portCLEAR_INTERRUPT_MASK_FROM_ISR(mask);return;}
+    TIM2->SR=0;TIM2->DIER &= ~TIM_DIER_CC1IE;
+    if(sync_slot.state==SLOT_ARMED) {
+        uint32_t now=TIM2->CNT,late=now-sync_slot.due;
+        if(bus_error || phase_error || !hold_active(&hold) || !hold.cycle_pending ||
+           hold.cycles!=sync_slot.epoch || sync_stats.events+1u!=hold.sync_expected ||
+           !permit || HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)!=GPIO_PIN_RESET ||
+           ms-hold.last_keep>=HOLD_KEEP_MS || (hold.stop && (hold.direction || hold.stage<H_HOLD))) {
+            phase_fault(INTERLOCK);
+        } else {
+            uint8_t result=slot_release(&sync_slot,now,hfdcan1.Instance->TXBRP==0);
+            if(result!=SLOT_OK) phase_fault(result==SLOT_LATE?LATE:FEEDBACK);
+            else {
+                Frame f={.id=0x80,.len=0};
+                if(late>slot_late_max_us) slot_late_max_us=late;
+                if(tx_frame(&f,true,sync_slot.marker)) slot_count++;
+                else phase_cancel();
+            }
+        }
+    }
+    portCLEAR_INTERRUPT_MASK_FROM_ISR(mask);
 }
 void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
 {
@@ -131,6 +171,7 @@ void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
     {
         sync_event_lost++;
         sync_stats.valid = false;
+        phase_fault(FEEDBACK);
     }
     while (h->Instance->TXEFS & FDCAN_TXEFS_EFFL)
     {
@@ -139,9 +180,30 @@ void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
         {
             sync_event_lost++;
             sync_stats.valid = false;
+            phase_fault(FEEDBACK);
             return;
         }
-        if (event.Identifier == 0x80 && !lost) {
+        if(lost || hold.stage==H_FAIL) continue;
+        if(event.EventType!=FDCAN_TX_EVENT) {phase_fault(FEEDBACK);continue;}
+        if(event.Identifier==0x300u+hold.node && event.DataLength==6) {
+            if(!slot_rpdo(&sync_slot,(uint8_t)event.MessageMarker,(uint16_t)event.TxTimestamp))
+                phase_fault(FEEDBACK);
+            else rpdo_count++;
+            continue;
+        }
+        if (event.Identifier == 0x80 && event.DataLength==0) {
+            uint32_t gap;
+            bool paired=sync_slot.rpdo_required;
+            if(!slot_complete(&sync_slot,(uint8_t)event.MessageMarker,(uint16_t)event.TxTimestamp,&gap)) {
+                phase_fault(FEEDBACK);continue;
+            }
+            if(paired) {
+                last_paired_rpdo_stamp=sync_slot.rpdo_stamp;
+                last_paired_sync_stamp=(uint16_t)event.TxTimestamp;
+                if(!rpdo_gap_count || gap<rpdo_gap_min_us) rpdo_gap_min_us=gap;
+                if(gap>rpdo_gap_max_us) rpdo_gap_max_us=gap;
+                rpdo_gap_count++;
+            }
             uint32_t before=sync_stats.periods;
             uint32_t dt=(uint32_t)(uint16_t)((uint16_t)event.TxTimestamp-sync_stats.previous_stamp)*2u;
             sync_observe(&sync_stats,(uint16_t)event.TxTimestamp,TIM2->CNT);
@@ -156,8 +218,9 @@ void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
                     if(dt>*hi) *hi=dt;
                     (*n)++;
                 }
-            }
-        }
+                if(dt<SYNC_PERIOD_MIN_US || dt>SYNC_PERIOD_MAX_US) phase_fault(LATE);
+            } else if(before || sync_stats.excluded) phase_fault(FEEDBACK);
+        } else phase_fault(FEEDBACK);
     }
 }
 void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
@@ -188,6 +251,25 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *h, uint32_t flags)
             continue;
         Frame f = {.id = r.Identifier, .len = r.DataLength};
         memcpy(f.d, b, f.len);
+        /* Inhibit a not-yet-fired compare if an immediate known interlock
+         * arrives between the owner's check and the 700-us SYNC slot.
+         * Owner still validates every queued frame and owns fault recovery. */
+        if(sync_slot.state!=SLOT_IDLE && hold_active(&hold)) {
+            bool foreign=f.id==0 || f.id==0x80 || (f.id>=0x601 && f.id<=0x606) ||
+                (f.id>=0x201 && f.id<=0x206) || (f.id>=0x301 && f.id<=0x306) ||
+                (f.id>=0x401 && f.id<=0x406);
+            if(foreign) phase_fault(INTERLOCK);
+            else if(f.id==0x700u+hold.node && (f.len!=1 || f.d[0]!=5)) phase_fault(DRIVE);
+            else {
+                for(uint8_t node=1;node<=AXES;node++) {
+                    if((f.id==0x80u+node && f.len==8 && getle(f.d,2)) ||
+                       (node!=hold.node && (f.id==0x180u+node || f.id==0x280u+node ||
+                         (f.id==0x700u+node && (f.len!=1 || f.d[0]!=127))))) {
+                        phase_fault(DRIVE);break;
+                    }
+                }
+            }
+        }
         RxItem item = {.frame=f, .stamp=(uint16_t)r.RxTimestamp};
         if (xQueueSendFromISR(rx, &item, NULL) != pdTRUE)
         {
@@ -201,21 +283,24 @@ void TIM7_DAC_IRQHandler(void)
     BaseType_t wake = pdFALSE;
     TIM7->SR = 0;
     ms++;
+    tick_anchor_us+=1000u;
     vTaskNotifyGiveFromISR(owner, &wake);
     portYIELD_FROM_ISR(wake);
 }
 static void tick_start(void)
 {
     configASSERT(HAL_RCC_GetPCLK1Freq() == 170000000);
-    /* TIM2 is otherwise unused by this project. Free-running 1 MHz
-     * counter, no IRQ, independent of missed TIM7 notifications. */
+    /* TIM2 1 MHz free-running timestamp + compare channel 1 for SYNC. */
     __HAL_RCC_TIM2_CLK_ENABLE();
     TIM2->CR1 = 0;
     TIM2->PSC = 169;
     TIM2->ARR = UINT32_MAX;
     TIM2->EGR = TIM_EGR_UG;
     TIM2->SR = 0;
+    TIM2->DIER=0;TIM2->CCMR1=0;TIM2->CCER=0;
     TIM2->CR1 = TIM_CR1_CEN;
+    HAL_NVIC_SetPriority(TIM2_IRQn,6,0);
+    HAL_NVIC_EnableIRQ(TIM2_IRQn);
     __HAL_RCC_TIM7_CLK_ENABLE();
     TIM7->PSC = 169;
     TIM7->ARR = 999;
@@ -224,6 +309,7 @@ static void tick_start(void)
     HAL_NVIC_SetPriority(TIM7_DAC_IRQn, 6, 0);
     HAL_NVIC_EnableIRQ(TIM7_DAC_IRQn);
     TIM7->DIER = TIM_DIER_UIE;
+    tick_anchor_us=TIM2->CNT;
     TIM7->CR1 = TIM_CR1_CEN;
 }
 static void run(void *arg)
@@ -281,11 +367,12 @@ static void run(void *arg)
         if (scan_before == SCAN_RUNNING && scan.state != SCAN_RUNNING) {
             /* Stop a retained read request if CAN automatic retransmission stalls. */
             taskENTER_CRITICAL();
-            total = cursor;
+            phase_cancel();
             hfdcan1.Instance->TXBCR = hfdcan1.Instance->TXBRP;
             taskEXIT_CRITICAL();
         }
         if (hold.stage != H_IDLE) {
+            if(phase_error) hold_fail(&hold,phase_error);
             if (ticks != 1 || sync_event_lost) {
                 if (ticks != 1) hold_fail(&hold,LATE);
                 else hold_fail(&hold,FEEDBACK);
@@ -293,17 +380,17 @@ static void run(void *arg)
             /* Cancel queued traffic before emergency disable voltage. */
             if (hold.stage == H_FAIL && !hold_abort_done) {
                 taskENTER_CRITICAL();
-                total = cursor;
+                phase_cancel();
                 hfdcan1.Instance->TXBCR = hfdcan1.Instance->TXBRP;
                 taskEXIT_CRITICAL();
                 hold_abort_done = true;
             }
             const uint8_t oldstage=hold.stage;
             hold_tick(&hold,now,permit,live,preop_mask(),heartbeat_state[hold.node-1],
-                bus_error!=0,hfdcan1.Instance->TXBRP==0,sync_stats.events,port_send);
+                bus_error!=0,sync_slot.state==SLOT_IDLE && hfdcan1.Instance->TXBRP==0,sync_stats.events,port_send);
             if(hold.stage==H_FAIL && hold.recovery==R_UNCONFIRMED && !recovery_cancelled) {
                 taskENTER_CRITICAL();
-                total=cursor;
+                phase_cancel();
                 hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
                 taskEXIT_CRITICAL();
                 recovery_cancelled=true;
@@ -329,7 +416,7 @@ static void run(void *arg)
 static uint8_t admission(void)
 {
     return hold_admission(&hold,&scan,ms,CO_HOLD_NODE!=0,permit,live,preop_mask(),
-                          bus_error!=0,cursor==total && hfdcan1.Instance->TXBRP==0,
+                          bus_error!=0 || phase_error!=0,sync_slot.state==SLOT_IDLE && hfdcan1.Instance->TXBRP==0,
                           master.phase==IDLE && master.error==OK);
 }
 uint8_t port_cmd(uint8_t job, uint8_t seq, const uint8_t *p, uint8_t len)
@@ -424,7 +511,7 @@ uint8_t port_hold_report(uint8_t *out)
     putle(p,scan_ok_count(&scan),2);p+=2;
     *p++=admission(); *p++=last_start_reason; *p++=last_start_status;
     *p++=permit; *p++=live; *p++=preop_mask();
-    *p++=cursor==total && hfdcan1.Instance->TXBRP==0;
+    *p++=sync_slot.state==SLOT_IDLE && hfdcan1.Instance->TXBRP==0;
     *p++=bus_error!=0;
     *p++=CO_MOTION_TEST; *p++=(uint8_t)hold.direction;
     putle(p,hold.peak_tracking,4);p+=4;
@@ -462,6 +549,18 @@ uint8_t port_session_report(uint8_t *out)
     const uint32_t vals[]={hold.session_total_hold,hold.session_peak_hold_error,
         active_sync_min,active_sync_max,active_sync_periods,
         transition_sync_us,passive_sync_min,passive_sync_max,passive_sync_periods};
+    for(unsigned i=0;i<sizeof vals/sizeof vals[0];i++,p+=4) putle(p,vals[i],4);
+    taskEXIT_CRITICAL();
+    return (uint8_t)(p-out);
+}
+uint8_t port_phase_report(uint8_t *out)
+{
+    uint8_t *p=out;
+    taskENTER_CRITICAL();
+    *p++=phase_error;
+    const uint32_t vals[]={SYNC_PHASE_US,slot_count,slot_misses,slot_late_max_us,
+        rpdo_count,rpdo_gap_count,rpdo_gap_min_us,rpdo_gap_max_us,
+        last_paired_rpdo_stamp,last_paired_sync_stamp};
     for(unsigned i=0;i<sizeof vals/sizeof vals[0];i++,p+=4) putle(p,vals[i],4);
     taskEXIT_CRITICAL();
     return (uint8_t)(p-out);
@@ -535,7 +634,7 @@ void port_init(void)
     configASSERT(HAL_FDCAN_ActivateNotification(&hfdcan1,
                                                 FDCAN_IT_RX_FIFO0_NEW_MESSAGE |
                                                     FDCAN_IT_RX_FIFO0_MESSAGE_LOST |
-                                                    FDCAN_IT_BUS_OFF | FDCAN_IT_TX_FIFO_EMPTY |
+                                                    FDCAN_IT_BUS_OFF |
                                                     FDCAN_IT_TX_EVT_FIFO_NEW_DATA |
                                                     FDCAN_IT_TX_EVT_FIFO_ELT_LOST,
                                                 0) == HAL_OK);
