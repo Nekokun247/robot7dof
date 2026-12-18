@@ -1,0 +1,93 @@
+#include "co_hold.h"
+#include <assert.h>
+#include <stdio.h>
+static Hold h;
+static Frame sent[2];
+static unsigned nsend;
+static uint32_t now, epoch;
+static uint8_t nmt;
+static bool send(const Frame *f,unsigned n)
+{
+    assert(hold_tx_allowed(&h,f,n));
+    nsend=n;sent[0]=f[0];if(n==2)sent[1]=f[1];
+    return true;
+}
+bool port_send(const Frame *f,unsigned n){return send(f,n);}
+static uint32_t value(uint16_t i,uint8_t s)
+{
+    switch(i){
+    case 0x1000:return 402;
+    case 0x1017:return 1000;
+    case 0x6041:return 0x40;
+    case 0x6061:return 8;
+    case 0x6064:case 0x607a:return 123;
+    case 0x60c2:return s==2?0xfd:h.stage==H_PERIOD_R?10:60;
+    case 0x2002:return limits[h.node-1].rpm;
+    case 0x1400:case 0x1401:case 0x1402:return s==1?0x200+0x100*(i-0x1400)+h.node:255;
+    case 0x1800:case 0x1801:return s==1?0x180+0x100*(i-0x1800)+h.node:1;
+    case 0x1600:return s==0?1:0x60400010;
+    case 0x1601:return s==0?2:s==1?0x607a0020:0x60400010;
+    case 0x1602:return s==0?1:0x60ff0020;
+    case 0x1a00:return s==0?2:s==1?0x60410010:0x60610008;
+    case 0x1a01:return s==0?2:s==1?0x60640020:0x606c0020;
+    default:return 0;
+    }
+}
+static void step(bool permit,bool keep,bool feedback,bool wrong)
+{
+    ++now;nsend=0;
+    if(keep && now%100==0)assert(hold_keep(&h,h.seq+1,now)==OK);
+    hold_tick(&h,now,permit,1u<<(h.node-1),nmt,false,true,epoch,send);
+    if(nsend==1 && sent[0].id==0){nmt=sent[0].d[0]==1?5:127;}
+    else if(nsend==1 && h.pending){
+        Frame r=sent[0];r.id-=0x80;r.d[0]=h.expected;
+        putle(r.d+4,wrong?99:value(h.index,h.sub),4);
+        hold_rx(&h,&r,now,epoch);
+    }else if(nsend==2){
+        assert(getle(sent[0].d,4)==123);
+        Frame bad[2]={sent[0],sent[1]};bad[0].d[0]++;
+        assert(!hold_tx_allowed(&h,bad,2));
+        bad[0]=sent[0];bad[0].id++;assert(!hold_tx_allowed(&h,bad,2));
+        ++epoch;
+        if(feedback){
+            uint16_t cw=getle(sent[0].d+4,2);
+            Frame a={.id=0x180+h.node,.len=3,.d={0,0,8}};
+            putle(a.d,cw==6?0x21:cw==7?0x23:cw==15?0x27:0x40,2);
+            Frame b={.id=0x280+h.node,.len=8};
+            putle(b.d,wrong?200:123,4);
+            hold_rx(&h,&a,now,epoch-1);assert(h.seen==0);
+            hold_rx(&h,&a,now,epoch);hold_rx(&h,&b,now,epoch);
+        }
+    }
+}
+static void init(uint8_t node)
+{
+    h=(Hold){0};now=epoch=0;nmt=127;
+    assert(hold_start(&h,0,0,0)==INVALID);
+    assert(hold_start(&h,node,254,0)==OK);
+    assert(hold_keep(&h,0,0)==SEQUENCE);
+    assert(hold_keep(&h,255,0)==OK);
+    assert(hold_keep(&h,0,0)==OK);
+}
+static void reach(uint8_t target)
+{
+    for(unsigned i=0;i<1000&&h.stage!=target;i++)step(true,true,true,false);
+    assert(h.stage==target);
+}
+int main(void)
+{
+    init(1);reach(H_HOLD);
+    while(h.stage!=H_DONE && h.stage!=H_FAIL && now<110000)step(true,true,true,false);
+    assert(h.stage==H_DONE&&h.hold_cycles==10000&&h.cycles==10006&&nmt==127);
+    assert(hold_start(&h,1,0,now)==BUSY);
+    for(uint8_t node=1;node<=6;++node){init(node);reach(H_HOLD);h.stop=true;reach(H_DONE);assert(h.hold_cycles<10000);}
+    init(1);reach(H_PERIOD_R);step(true,true,true,true);assert(h.stage==H_FAIL&&h.error==MODE_ERROR);
+    step(true,false,false,false);assert(h.emergency_attempted&&h.emergency_queued);
+    init(1);reach(H_HOLD);step(false,false,false,false);assert(h.stage==H_FAIL&&h.error==INTERLOCK&&!h.emergency_attempted);
+    step(false,false,false,false);assert(h.emergency_attempted);
+    init(1);reach(H_HOLD);while(h.stage!=H_FAIL)step(true,false,true,false);assert(h.error==INTERLOCK);
+    init(1);reach(H_HOLD);while(h.stage!=H_FAIL)step(true,true,false,false);assert(h.error==FEEDBACK);
+    init(1);reach(H_HOLD);while(h.stage!=H_FAIL)step(true,true,true,true);assert(h.error==FOLLOW);
+    init(1);hold_tick(&h,1,true,3,127,false,true,0,send);assert(h.stage==H_FAIL&&!h.touched);
+    puts("PASS single-node hold: 10000 cycles, all node selections, STOP, whitelist, stale PDO, missing feedback, drift, period mismatch, interlocks");
+}

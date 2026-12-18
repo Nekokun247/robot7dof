@@ -70,8 +70,12 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 )
 
 # Add project symbols (macros)
+set(CO_HOLD_NODE "0" CACHE STRING "0: read-only; 1..6: isolated CSP Hold bench node")
+if(NOT CO_HOLD_NODE MATCHES "^[0-6]$")
+    message(FATAL_ERROR "CO_HOLD_NODE must be 0..6")
+endif()
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user defined symbols
+    CO_HOLD_NODE=${CO_HOLD_NODE}
 )
 
 # Remove wrong libob.a library dependency when using cpp files

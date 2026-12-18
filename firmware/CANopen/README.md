@@ -1,7 +1,12 @@
-# Robot_CANopen v0.1.2 — STM32G474VET6
+# Robot_CANopen v0.1.3 — STM32G474VET6
+
+**T04 — isolated single-motor CSP HOLD (experimental)**. Default build is still locked.
+See T04 below before changing build flags.
+
+## T03 compatibility (default build only)
 
 **T03 — read-only commissioning**. Based on v0.1.1-test-460800 (T02:
-60,000 frames / 600 s, zero host CRC errors and sequence gaps). This image
+60,000 frames / 600 s, zero host CRC errors and sequence gaps). The default CO_HOLD_NODE=0 image
 is not a motion firmware. Keep power-stage isolation / independent E-stop,
 hardware support and no other CAN master; a software lock is not a safety function.
 An already enabled drive or external CAN master can still cause motion.
@@ -32,9 +37,9 @@ CMake >=3.22, Ninja, arm-none-eabi-gcc + newlib nano.
 The checked-in vendor archives contain necessary CubeMX libraries and are
 restored on initial configure automatically.
 
-    cmake --preset Release
+    cmake --preset Release -DCO_HOLD_NODE=0
     cmake --build --preset Release
-    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.1.2.bin
+    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.1.3.bin
 
 Use your local Cube/VS Code settings and check USART1 = 460800 before flashing.
 Do not load a previous .elf/.bin. The current commit does not contain a new
@@ -81,3 +86,58 @@ Send the three files and console errors if any. Do not enable motion.
   motion tracking or real-time SYNC. A CAN logger is needed for TX verification.
 
 See DIAGNOSTICS.md for protocol, fields and prior T02 baseline.
+
+## T04 — fixed position bench test
+
+**Do not use on the assembled arm or any gravity-loaded joint.** Only one
+X42S and its mechanically uncoupled unloaded motor on the bench, secured
+against movement; disconnect other drives from CAN, no other master. Keep
+an independent physical power cutoff accessible. START is a software
+permit, not a safety-rated E-stop; even fixed reference can cause movement
+if the driver interprets units differently or its internal state differs.
+Fault disable is best effort and cannot work on a dead CAN bus or MCU.
+
+The test never accepts a user position, trajectory, torque or velocity.
+It rechecks T03 mappings/limits, then sets CSP and interpolation period
+10 ms (readback), captures encoder position and requires zero velocity,
+seeds 607A with the captured value, and reads it back. It starts only the
+selected node and advances CiA 402 state using status feedback. Each 10 ms
+pair is one RPDO2 (fixed target + controlword) then SYNC. Both synchronous
+TPDOs and a real SYNC TX event are required each cycle. Provisional raw
+guards: |position-reference| <=64 counts, |velocity| <=2 raw units.
+No PDO remapping, homing, parameter persistence or enable of other axes.
+The period write changes runtime configuration; persistence across power
+cycles depends on driver behavior. Verify on the next read-only scan.
+
+T04 build example, only if node 1 is the isolated motor:
+    
+    cmake --preset Release -DCO_HOLD_NODE=1
+    cmake --build --preset Release
+
+Check the CMakeCache.txt value before flashing the newly built ELF.
+Start MCU and driver in Pre-operational / switch-on disabled; if not,
+do not proceed. For the default LOCKED image always explicitly configure
+-DCO_HOLD_NODE=0 (CMake cache persists across builds).
+Run (COM5 and node selected in the build must match):
+
+    python tools/hold_test.py COM5 --node 1 --csv capture_hold_v013.csv --confirm-isolated-bench
+
+The host checks version/config, waits for stable isolated heartbeat and
+physical START held >=1 s, then sends an explicit HOLD request. Keep START
+held until DONE; automatic stop after 10,000 confirmed HOLD cycles (~100 s).
+KEEP every ~100 ms, watchdog 500 ms; release START, communication loss,
+missing feedback, unexpected status, drift, EMCY, missed deadline latch
+FAULT. On STOP or completion, verify CiA 402 0x23 -> 0x21 -> 0x40, then
+targeted NMT Pre-operational and heartbeat 127. No restart without reboot.
+On any fault or uncertainty cut power independently and inspect logs,
+do not repeatedly retry. The host outputs capture_hold_v013.csv and
+capture_hold_v013.hold.json; Ctrl+C is an abort, not a verified shutdown.
+
+T04 PASS: 10,000 confirmed HOLD cycles, DONE, error=0, heartbeat 127,
+final statusword switched-on-disabled, no growing error/gap counters,
+one SYNC TX event per transmitted cycle, measured 9.9–10.1 ms SYNC
+periods, no raw follow-limit violations. Host PASS is provisional:
+validate actual CAN frame order, period, target, TPDO correlation and
+disable on a CAN logger, and actual stationary motor behavior. A failed
+test must not be treated as proof of safe stop. Cross-build and hardware
+T04 not run in the development environment.

@@ -140,7 +140,7 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     else if (cmd == 3 && !len)
         reply(cmd, seq, OK, b, App_BuildDiag(b));
     else if (cmd == 4 && !len)
-        reply(cmd, seq, OK, (const uint8_t *)"0.1.2", 5);
+        reply(cmd, seq, OK, (const uint8_t *)"0.1.3", 5);
     else if (cmd == 5 && !len)
         reply(cmd, seq, port_scan_start(), NULL, 0);
     else if (cmd == 6 && len == 2) {
@@ -156,6 +156,10 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
             putle(b + 4 * i, v[i], 4);
         taskEXIT_CRITICAL();
         reply(cmd, seq, OK, b, sizeof v);
+    }
+    else if (cmd == 8 && !len) {
+        uint8_t n=port_hold_report(b);
+        reply(cmd,seq,OK,b,n);
     }
     else
         reply(cmd, seq, port_cmd(cmd, seq, p, len), NULL, 0);

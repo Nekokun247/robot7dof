@@ -20,4 +20,14 @@
 #define CO_JOG_MAX 0
 #endif
 #define CO_FOLLOW_COUNTS 512
+#ifndef CO_AUX
 #define CO_AUX 0
+#endif
+
+/* v0.1.3 is read-only unless exactly one isolated bench node is selected at build. */
+#ifndef CO_HOLD_NODE
+#define CO_HOLD_NODE 0
+#endif
+#if CO_HOLD_NODE < 0 || CO_HOLD_NODE > 6
+#error "CO_HOLD_NODE must be 0..6"
+#endif

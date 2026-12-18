@@ -2,8 +2,9 @@
 #include "co.h"
 #include "commission.h"
 #include "co_scan.h"
+#include "co_hold.h"
 #if CO_ARM || CO_PROFILE || CO_AUX
-#error "v0.1.2 commissioning must remain read-only"
+#error "Legacy motion modes must remain disabled"
 #endif
 #include "fdcan.h"
 #include "pc_link.h"
@@ -13,7 +14,10 @@
 #include <string.h>
 static Master master;
 static Scan scan;
+static Hold hold;
+static bool hold_abort_done;
 static uint8_t heartbeat_state[AXES];
+typedef struct { Frame frame; uint16_t stamp; } RxItem;
 static QueueHandle_t rx;
 static TaskHandle_t owner;
 static volatile uint32_t bus_error, ms, rx_lost, tx_errors;
@@ -76,8 +80,10 @@ static void fill(void)
 }
 bool port_send(const Frame *f, unsigned n)
 {
-    /* Defense in depth: this image can only transmit whitelisted SDO uploads. */
-    if (n != 1 || !scan_read_frame(f))
+    /* Exactly one owner. Default image cannot transmit any motion command. */
+    if (hold.stage == H_IDLE) {
+        if (n != 1 || !scan_read_frame(f)) return false;
+    } else if (!CO_HOLD_NODE || hold.node != CO_HOLD_NODE || !hold_tx_allowed(&hold,f,n))
         return false;
     taskENTER_CRITICAL();
     bool ok = n <= 7 && cursor == total && hfdcan1.Instance->TXBRP == 0 && !bus_error;
@@ -95,7 +101,7 @@ bool port_send(const Frame *f, unsigned n)
 }
 void HAL_FDCAN_TxFifoEmptyCallback(FDCAN_HandleTypeDef *h)
 {
-    if (h == &hfdcan1 && !bus_error)
+    if (h == &hfdcan1 && !bus_error && hold.stage != H_FAIL)
         fill();
 }
 void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
@@ -149,7 +155,8 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *h, uint32_t flags)
             continue;
         Frame f = {.id = r.Identifier, .len = r.DataLength};
         memcpy(f.d, b, f.len);
-        if (xQueueSendFromISR(rx, &f, NULL) != pdTRUE)
+        RxItem item = {.frame=f, .stamp=(uint16_t)r.RxTimestamp};
+        if (xQueueSendFromISR(rx, &item, NULL) != pdTRUE)
         {
             rx_lost++;
             bus_error = 1;
@@ -209,9 +216,10 @@ static void run(void *arg)
         permit = held >= 1000;
         if (bus_error)
             co_fault(&master, BUS);
-        Frame f;
-        for (unsigned i = 0; i < 64 && xQueueReceive(rx, &f, 0) == pdTRUE; i++)
+        RxItem item;
+        for (unsigned i = 0; i < 64 && xQueueReceive(rx, &item, 0) == pdTRUE; i++)
         {
+            Frame f=item.frame;
             if (f.id >= 0x701 && f.id <= 0x706 && f.len == 1)
             {
                 unsigned j = f.id - 0x701;
@@ -220,7 +228,17 @@ static void run(void *arg)
                 live |= 1u << j;
             }
             scan_rx(&scan, &f, now);
-            co_rx(&master, &f, now);
+            if (hold.stage != H_IDLE) {
+                /* Compare RX SOF against actual SYNC SOF in the same FDCAN clock.
+                 * Reject stale PDOs (including those queued before a newer SYNC). */
+                taskENTER_CRITICAL();
+                uint32_t epoch=sync_stats.events;
+                uint16_t delta=(uint16_t)(item.stamp-sync_stats.previous_stamp);
+                bool correlated=sync_stats.valid && delta>0 && delta<5000u;
+                taskEXIT_CRITICAL();
+                hold_rx(&hold,&f,now,correlated?epoch:0);
+            }
+            else co_rx(&master, &f, now);
         }
         for (unsigned j = 0; j < 6; j++)
             if (now - heartbeat[j] > 2500)
@@ -233,6 +251,27 @@ static void run(void *arg)
             total = cursor;
             hfdcan1.Instance->TXBCR = hfdcan1.Instance->TXBRP;
             taskEXIT_CRITICAL();
+        }
+        if (hold.stage != H_IDLE) {
+            if (ticks != 1 || sync_event_lost) {
+                if (ticks != 1) hold_fail(&hold,LATE);
+                else hold_fail(&hold,FEEDBACK);
+            }
+            /* Cancel queued traffic before emergency disable voltage. */
+            if (hold.stage == H_FAIL && !hold_abort_done) {
+                taskENTER_CRITICAL();
+                total = cursor;
+                hfdcan1.Instance->TXBCR = hfdcan1.Instance->TXBRP;
+                taskEXIT_CRITICAL();
+                hold_abort_done = true;
+            }
+            const uint8_t oldstage=hold.stage;
+            hold_tick(&hold,now,permit,live,heartbeat_state[hold.node-1],
+                bus_error!=0,hfdcan1.Instance->TXBRP==0,sync_stats.events,port_send);
+            if (oldstage!=H_FAIL && hold.stage==H_FAIL && hold.error==LATE)
+                control_deadline_misses++;
+            if (hold.stage==H_FAIL && hold.error==LATE && !control_deadline_misses)
+                control_deadline_misses++;
         }
         uint32_t slots = telemetry_due(now, &last_telemetry, PERIOD_MS);
         if (slots)
@@ -249,14 +288,27 @@ static void run(void *arg)
 }
 uint8_t port_cmd(uint8_t job, uint8_t seq, const uint8_t *p, uint8_t len)
 {
-    (void)job; (void)seq; (void)p; (void)len;
-    return LOCKED;
+    uint8_t ret=LOCKED;
+    vTaskSuspendAll();
+    if (CO_HOLD_NODE && job==TRACK && p && len==5 && !memcmp(p,"HOLD",4) && p[4]==CO_HOLD_NODE) {
+        if (scan.state!=SCAN_IDLE || hold.stage!=H_IDLE) ret=BUSY;
+        else if (bus_error || !permit || live!=(1u<<(p[4]-1)) || heartbeat_state[p[4]-1]!=127) ret=INTERLOCK;
+        else ret=hold_start(&hold,p[4],seq,ms);
+    } else if (CO_HOLD_NODE && job==KEEP && !len)
+        ret=hold_keep(&hold,seq,ms);
+    else if (CO_HOLD_NODE && job==STOP && !len && hold.stage>H_IDLE && hold.stage<H_DONE) {
+        hold.stop=true;
+        ret=OK;
+    }
+    xTaskResumeAll();
+    return ret;
 }
 
 uint8_t port_scan_start(void)
 {
     vTaskSuspendAll();
-    uint8_t ret = master.phase != IDLE || bus_error ? BUS :
+    uint8_t ret = hold.stage != H_IDLE || CO_HOLD_NODE ? LOCKED :
+                  master.phase != IDLE || bus_error ? BUS :
                   scan_start(&scan, ms) ? OK : BUSY;
     xTaskResumeAll();
     return ret;
@@ -286,10 +338,37 @@ uint8_t port_scan_page(uint8_t node, uint8_t page, uint8_t *out)
     return (uint8_t)(p - out);
 }
 
+uint8_t port_hold_report(uint8_t *out)
+{
+    uint8_t *p=out;
+    vTaskSuspendAll();
+    *p++=CO_HOLD_NODE; *p++=hold.stage; *p++=hold.error; *p++=hold.node;
+    putle(p,(uint32_t)hold.ref,4); p+=4;
+    putle(p,hold.hold_cycles,4); p+=4;
+    putle(p,hold.cycles,4); p+=4;
+    *p++=hold.emergency_attempted; *p++=hold.emergency_queued;
+    *p++=hold.node?heartbeat_state[hold.node-1]:0;
+    *p++=hold.seen;
+    xTaskResumeAll();
+    return (uint8_t)(p-out);
+}
+
 uint8_t port_report(uint8_t *p)
 {
     uint8_t *start = p;
     taskENTER_CRITICAL();
+    /* Hold has separate ownership; expose its state in the legacy C0 layout. */
+    if (hold.stage != H_IDLE) {
+        master.phase = hold.stage==H_FAIL?FAULT:hold.stage==H_DONE?IDLE:
+            hold.stage==H_HOLD?HOLD:hold.stage>=H_DISABLE?DISARM:SETUP;
+        master.error=hold.error;master.mode=8;master.mask=1u<<(hold.node-1);
+        master.node=hold.node;master.step=hold.stage;master.cycles=hold.cycles;
+        master.abort_code=hold.abort_code;master.index=hold.index;master.sub=hold.sub;master.seq=hold.seq;
+        master.a[hold.node-1]=(Axis){.actual=hold.position,.velocity=hold.velocity,.ref=hold.ref,
+            .sw=hold.sw,.emcy=hold.emcy,.mode=hold.mode};
+        master.seen1=(hold.seen&1)?master.mask:0;
+        master.seen2=(hold.seen&2)?master.mask:0;
+    }
     *p++ = master.phase;
     *p++ = master.error;
     *p++ = master.mode;
@@ -320,13 +399,13 @@ uint8_t port_report(uint8_t *p)
     *p++ = master.seq;
     *p++ = master.seen1;
     *p++ = master.seen2;
-    *p++ = (CO_ARM ? 0x80 : 0) | live;
+    *p++ = (CO_HOLD_NODE ? 0x80 : 0) | live;
     taskEXIT_CRITICAL();
     return (uint8_t)(p - start);
 }
 void port_init(void)
 {
-    rx = xQueueCreate(64, sizeof(Frame));
+    rx = xQueueCreate(64, sizeof(RxItem));
     configASSERT(rx);
     FDCAN_FilterTypeDef filter = {.IdType = FDCAN_STANDARD_ID,
                                   .FilterType = FDCAN_FILTER_RANGE,

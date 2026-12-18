@@ -1,12 +1,13 @@
-v0.1.2 read-only commissioning
-PASS host default lock
-PASS simulated legacy CSP/PP/PV/HM, faults, limits, timeouts, wraparound (not enabled in target image)
-PASS EDS mapping, fragmented telemetry, CRC reject/resync
-PASS v0.1.1 telemetry layout, CRC, sequence gaps and wraparound
-PASS diagnostic scheduler, rollover, SYNC period and long-gap exclusion
-PASS read-only whitelist, 216 uploads, timeout, abort, malformed, unrelated/stale response, rollover and bus failure
-PASS EDS object order and datatype, page decoding, mock UART commissioning handshake and synthetic capture analyzer
-PASS native GCC syntax checks of co_port.c, pc_link.c, uart_dma.c, co_scan.c, app_main.c and zl_servo.c against target HAL headers
-PASS compile-time rejection of CO_ARM=1 / CO_PROFILE=1 in co_port.c
-ARM cross-build NOT RUN: arm-none-eabi-gcc, CMake and Ninja unavailable in current environment.
-Hardware T03, actual CRC/latency and CAN wire trace pending; no target binary included.
+v0.1.3 T04 — isolated single-node CSP HOLD, default locked
+PASS sh tests/run.sh: existing lock, legacy simulation, EDS, framing/CRC,
+  telemetry layout/scheduler, read-only scan and host commissioning.
+PASS native ASan/UBSan T04 state machine: complete 10,000-cycle hold and
+  controlled disable, all six node choices, STOP, stale/missing feedback,
+  wrong interpolation readback, immutable target/selected-node whitelist,
+  drift, keepalive/physical permit loss and multiple live nodes.
+PASS native GCC syntax checks against HAL headers (co_port/co_hold/pc_link/
+  co_scan, CO_HOLD_NODE 0,1,6); reject CO_ARM/CO_PROFILE/CO_AUX=1 and node 7.
+PASS Python syntax check for hold_test.py.
+Not run: ARM cross-compile/link (toolchain, CMake, Ninja absent), real
+UART host HOLD handshake, hardware CAN trace, motor behavior, power cutoff.
+No target binary included. Host tests do not establish hardware safety.

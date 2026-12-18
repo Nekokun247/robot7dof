@@ -1,4 +1,4 @@
-"""Host-side read-only commissioning controller for monitor.py (CO01 v0.1.2)."""
+"""Host-side read-only commissioning controller for monitor.py (CO01 v0.1.2/v0.1.3 locked)."""
 import csv
 import json
 import struct
@@ -117,8 +117,8 @@ class Commission:
         self.pending=None
         payload=msg[3:]
         if self.stage=="version":
-            if payload!=b"0.1.2":
-                raise ValueError("Commissioning requires firmware 0.1.2")
+            if payload not in (b"0.1.2", b"0.1.3"):
+                raise ValueError("Commissioning requires compatible locked firmware 0.1.2/0.1.3")
             self.stage="diag_before"
         elif self.stage.startswith("diag_"):
             self.diag[self.stage]=dict(zip(DIAG_FIELDS,DIAG.unpack(payload)))

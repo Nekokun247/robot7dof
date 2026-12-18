@@ -1,0 +1,226 @@
+#include "co_hold.h"
+#include <stdlib.h>
+
+/* T04 uses a separate state machine; legacy multi-axis/profile code is not called. */
+static bool active(const Hold *h) { return h->stage > H_IDLE && h->stage < H_DONE; }
+static void stage(Hold *h, uint8_t next, uint32_t now) { h->stage = next; h->stage_at = now; }
+static bool drift_ok(const Hold *h)
+{
+    return llabs((int64_t)h->position - h->ref) <= HOLD_DRIFT_COUNTS &&
+           llabs((int64_t)h->velocity) <= HOLD_VELOCITY_RAW;
+}
+static uint16_t state(uint16_t sw) { return sw & 0x6f; }
+
+uint8_t hold_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now)
+{
+    if (node < 1 || node > AXES) return INVALID;
+    if (h->stage != H_IDLE) return BUSY; /* one run per boot, even after failure */
+    *h = (Hold){.stage=H_CHECK, .node=node, .seq=seq, .started=now,
+                .stage_at=now, .last_keep=now};
+    return OK;
+}
+uint8_t hold_keep(Hold *h, uint8_t seq, uint32_t now)
+{
+    if (!active(h)) return LOCKED;
+    if (seq != (uint8_t)(h->seq+1)) return SEQUENCE;
+    h->seq=seq; h->last_keep=now;
+    return OK;
+}
+void hold_fail(Hold *h, uint8_t error)
+{
+    if (!active(h)) return;
+    h->error=error; h->stage=H_FAIL; h->pending=false; h->cycle_pending=false;
+}
+
+/* Verify the T03 EDS mapping and relevant limits again on the selected drive. */
+bool hold_preflight_value(uint8_t node, unsigned o, uint32_t v)
+{
+    if (node<1 || node>AXES || o>=SCAN_OBJECTS) return false;
+    const ScanObject *p=&scan_objects[o];
+    switch (p->index) {
+    case 0x1000: return v==402;
+    case 0x1017: return v==1000;
+    case 0x6041: return (v&0x4f)==0x40;
+    case 0x606c: return v==0;
+    case 0x60c2: return p->sub==2 ? v==0xfd : v>=1 && v<=100;
+    case 0x2002: return v==limits[node-1].rpm;
+    case 0x1400: case 0x1401: case 0x1402:
+        return v==(p->sub==1 ? 0x200u+0x100u*(p->index-0x1400u)+node : 255u);
+    case 0x1800: case 0x1801:
+        return v==(p->sub==1 ? 0x180u+0x100u*(p->index-0x1800u)+node : 1u);
+    case 0x1600: return v==(p->sub==0 ? 1u : 0x60400010u);
+    case 0x1601: return v==(p->sub==0 ? 2u : p->sub==1 ? 0x607a0020u : 0x60400010u);
+    case 0x1602: return v==(p->sub==0 ? 1u : 0x60ff0020u);
+    case 0x1a00: return v==(p->sub==0 ? 2u : p->sub==1 ? 0x60410010u : 0x60610008u);
+    case 0x1a01: return v==(p->sub==0 ? 2u : p->sub==1 ? 0x60640020u : 0x606c0020u);
+    default: return true; /* identity, initial mode, initial position observed */
+    }
+}
+static void sdo(Hold *h,uint16_t idx,uint8_t sub,uint8_t size,bool wr,uint32_t v,uint32_t now,HoldSend send)
+{
+    Frame f={.id=0x600+h->node,.len=8,.d={wr ? 0x23+4*(4-size) : 0x40}};
+    putle(f.d+1,idx,2); f.d[3]=sub;
+    if(wr) { putle(f.d+4,v,size); h->touched=true; }
+    h->index=idx; h->sub=sub; h->expected=wr?0x60:0x43+4*(4-size);
+    h->pending=true; h->sent_at=now;
+    if(!send(&f,1)) hold_fail(h,BUS);
+}
+static void response(Hold *h,const Frame *f,uint32_t now)
+{
+    if(!h->pending || f->len!=8 || now-h->sent_at>=100 ||
+       getle(f->d+1,2)!=h->index || f->d[3]!=h->sub) return;
+    h->pending=false;
+    if(f->d[0]==0x80) { h->abort_code=getle(f->d+4,4); hold_fail(h,SDO_ABORT); return; }
+    if(f->d[0]!=h->expected) { hold_fail(h,MODE_ERROR); return; }
+    uint32_t v=h->expected==0x60?0:getle(f->d+4,4-((h->expected>>2)&3));
+    /* getle width for 0x43 (4), 0x47 (3), 0x4b (2), 0x4f (1). */
+    if(h->stage==H_CHECK) {
+        if(!hold_preflight_value(h->node,h->check,v)) { hold_fail(h,MODE_ERROR); return; }
+        if(++h->check==SCAN_OBJECTS) stage(h,H_CHECK_STATUS,now);
+        return;
+    }
+    switch(h->stage) {
+    case H_MODE_R: if(v!=8) { hold_fail(h,MODE_ERROR); return; } break;
+    case H_PERIOD_R: if(v!=10) { hold_fail(h,MODE_ERROR); return; } break;
+    case H_EXP_R: if(v!=0xfd) { hold_fail(h,MODE_ERROR); return; } break;
+    case H_POS_R: {
+        unsigned j=h->node-1;
+        int32_t q=(int32_t)v;
+        int32_t lo=counts(j,limits[j].min_cd), hi=counts(j,limits[j].max_cd);
+        if(q<(lo<hi?lo:hi)||q>(lo>hi?lo:hi)) {hold_fail(h,LIMIT); return;}
+        h->position=h->ref=q; break;
+    }
+    case H_VEL_R: if(v!=0) {hold_fail(h,FOLLOW); return;} break;
+    case H_SEED_R: if((int32_t)v!=h->ref) {hold_fail(h,FOLLOW); return;} break;
+    case H_CHECK_STATUS: case H_STATUS_R: if((v&0x4f)!=0x40) {hold_fail(h,DRIVE); return;} break;
+    default: break;
+    }
+    stage(h,h->stage+1,now);
+}
+void hold_rx(Hold *h,const Frame *f,uint32_t now,uint32_t sync_count)
+{
+    if(!active(h)) return;
+    if(f->id==0x580u+h->node) {response(h,f,now);return;}
+    if(f->id==0x80u+h->node && f->len==8 && getle(f->d,2)) {
+        h->emcy=getle(f->d,2);hold_fail(h,DRIVE);return;
+    }
+    if(!h->cycle_pending || sync_count!=h->sync_expected) return;
+    if(f->id==0x180u+h->node) {
+        if(f->len!=3 || (h->seen&1)) {hold_fail(h,FEEDBACK);return;}
+        h->sw=getle(f->d,2);h->mode=f->d[2];h->seen|=1;
+        if((h->sw&8)||h->mode!=8) hold_fail(h,DRIVE);
+    } else if(f->id==0x280u+h->node) {
+        if(f->len!=8 || (h->seen&2)) {hold_fail(h,FEEDBACK);return;}
+        h->position=(int32_t)getle(f->d,4);h->velocity=(int32_t)getle(f->d+4,4);h->seen|=2;
+        if(!drift_ok(h)) hold_fail(h,FOLLOW);
+    }
+}
+static uint16_t cw_for(uint8_t st)
+{
+    switch(st) {
+    case H_SHUT: case H_READY:return 6;
+    case H_SWITCH: case H_DISABLE:return 7;
+    case H_ENABLE: case H_HOLD:return 15;
+    default:return 0;
+    }
+}
+/* Second gate at target CAN enqueue: selected node and immutable seed only. */
+bool hold_tx_allowed(const Hold *h,const Frame *f,unsigned n)
+{
+    if(h->node<1||h->node>AXES) return false;
+    if(n==2 && h->stage>=H_SHUT && h->stage<=H_VOLTAGE)
+        return f[0].id==0x300u+h->node && f[0].len==6 && (int32_t)getle(f[0].d,4)==h->ref &&
+            getle(f[0].d+4,2)==cw_for(h->stage) && f[1].id==0x80 && f[1].len==0;
+    if(n!=1) return false;
+    if(f->id==0 && f->len==2 && f->d[1]==h->node)
+        return (f->d[0]==1 && h->stage==H_NMT_START)||(f->d[0]==0x80 && h->stage==H_NMT_PREOP);
+    if(f->id!=0x600u+h->node||f->len!=8) return false;
+    uint32_t v=getle(f->d+4,4); uint16_t idx=getle(f->d+1,2);
+    if(h->stage==H_FAIL)
+        return h->touched && f->d[0]==0x2b && idx==0x6040 && f->d[3]==0 && v==0;
+    if(f->d[0]==0x40 && v==0 && h->pending && idx==h->index && f->d[3]==h->sub)
+        return scan_read_frame(f)||(h->stage==H_SEED_R && idx==0x607a && f->d[3]==0);
+    return (h->stage==H_MODE_W && idx==0x6060 && f->d[3]==0 && f->d[0]==0x2f && v==8) ||
+           (h->stage==H_PERIOD_W && idx==0x60c2 && f->d[3]==1 && f->d[0]==0x2f && v==10) ||
+           (h->stage==H_SEED_W && idx==0x607a && f->d[3]==0 && f->d[0]==0x23 && (int32_t)v==h->ref);
+}
+static void cyclic(Hold *h,uint32_t now,uint32_t sync_count,HoldSend send)
+{
+    if(h->cycle_pending) {
+        uint32_t dt=now-h->last_cycle;
+        if(dt<10) return;
+        if(dt!=10) {hold_fail(h,LATE);return;}
+        if(sync_count!=h->sync_expected||h->seen!=3) {hold_fail(h,FEEDBACK);return;}
+        h->cycle_pending=false;
+        uint16_t sw=state(h->sw);
+        switch(h->stage) {
+        case H_SHUT: if(sw==0x21) stage(h,H_SWITCH,now); else if(sw!=0x40) hold_fail(h,DRIVE);break;
+        case H_SWITCH: if(sw==0x23) stage(h,H_ENABLE,now); else if(sw!=0x21) hold_fail(h,DRIVE);break;
+        case H_ENABLE: if(sw==0x27) stage(h,H_HOLD,now); else if(sw!=0x23) hold_fail(h,DRIVE);break;
+        case H_HOLD:
+            if(sw!=0x27) {hold_fail(h,DRIVE);break;}
+            if(++h->hold_cycles>=HOLD_CYCLES || h->stop) stage(h,H_DISABLE,now);
+            break;
+        case H_DISABLE: if(sw==0x23) stage(h,H_READY,now); else if(sw!=0x27) hold_fail(h,DRIVE);break;
+        case H_READY: if(sw==0x21) stage(h,H_VOLTAGE,now); else if(sw!=0x23) hold_fail(h,DRIVE);break;
+        case H_VOLTAGE: if(sw==0x40) stage(h,H_NMT_PREOP,now); else if(sw!=0x21) hold_fail(h,DRIVE);break;
+        default:break;
+        }
+    }
+    if(h->stage<H_SHUT||h->stage>H_VOLTAGE) return;
+    if(h->stage!=H_HOLD && now-h->stage_at>=100) {hold_fail(h,TIMEOUT);return;}
+    Frame f[2]={{.id=0x300+h->node,.len=6},{.id=0x80,.len=0}};
+    putle(f[0].d,h->ref,4);putle(f[0].d+4,cw_for(h->stage),2);
+    h->sync_expected=sync_count+1;h->seen=0;h->last_cycle=now;
+    h->cycle_pending=true;h->cycles++;
+    if(!send(f,2)) hold_fail(h,BUS);
+}
+void hold_tick(Hold *h,uint32_t now,bool permit,uint8_t live,uint8_t nmt,bool bus_fault,bool tx_idle,
+               uint32_t sync_count,HoldSend send)
+{
+    if(active(h)) {
+        if(bus_fault) hold_fail(h,BUS);
+        else if(!permit || now-h->last_keep>=HOLD_KEEP_MS) hold_fail(h,INTERLOCK);
+        else if(live!=(1u<<(h->node-1))) hold_fail(h,FEEDBACK);
+        else if(h->stage<=H_NMT_START && nmt!=127) hold_fail(h,DRIVE);
+        else if(h->stage>=H_SHUT && h->stage<=H_NMT_PREOP && nmt!=5) hold_fail(h,DRIVE);
+        else if(h->stop && h->stage<H_HOLD) hold_fail(h,INTERLOCK);
+        if(h->stage==H_FAIL) return; /* owner cancels queued traffic before next tick */
+    }
+    if(h->stage==H_FAIL) {
+        if(h->touched&&!h->emergency_attempted&&tx_idle&&!bus_fault) {
+            Frame f={.id=0x600+h->node,.len=8,.d={0x2b,0x40,0x60,0,0,0,0,0}};
+            h->emergency_attempted=true;h->emergency_queued=send(&f,1);
+        }
+        return;
+    }
+    if(!active(h)) return;
+    if(h->pending) {if(now-h->sent_at>=100) hold_fail(h,TIMEOUT);return;}
+    if(h->stage<=H_NMT_START && now-h->started>5000) {hold_fail(h,TIMEOUT);return;}
+    switch(h->stage) {
+    case H_CHECK: {
+        const ScanObject *o=&scan_objects[h->check];sdo(h,o->index,o->sub,o->size,false,0,now,send);break;
+    }
+    case H_CHECK_STATUS:sdo(h,0x6041,0,2,false,0,now,send);break;
+    case H_MODE_W:sdo(h,0x6060,0,1,true,8,now,send);break;
+    case H_MODE_R:sdo(h,0x6061,0,1,false,0,now,send);break;
+    case H_PERIOD_W:sdo(h,0x60c2,1,1,true,10,now,send);break;
+    case H_PERIOD_R:sdo(h,0x60c2,1,1,false,0,now,send);break;
+    case H_EXP_R:sdo(h,0x60c2,2,1,false,0,now,send);break;
+    case H_POS_R:sdo(h,0x6064,0,4,false,0,now,send);break;
+    case H_VEL_R:sdo(h,0x606c,0,4,false,0,now,send);break;
+    case H_SEED_W:sdo(h,0x607a,0,4,true,(uint32_t)h->ref,now,send);break;
+    case H_SEED_R:sdo(h,0x607a,0,4,false,0,now,send);break;
+    case H_STATUS_R:sdo(h,0x6041,0,2,false,0,now,send);break;
+    case H_NMT_START:case H_NMT_PREOP:{
+        Frame f={.id=0,.len=2,.d={h->stage==H_NMT_START?1:0x80,h->node}};
+        if(!send(&f,1)) hold_fail(h,BUS);else stage(h,h->stage+1,now);
+        break;
+    }
+    case H_WAIT_OPERATIONAL:case H_WAIT_PREOP:
+        if(nmt==(h->stage==H_WAIT_OPERATIONAL?5:127)) stage(h,h->stage==H_WAIT_OPERATIONAL?H_SHUT:H_DONE,now);
+        else if(now-h->stage_at>=1800) hold_fail(h,TIMEOUT);
+        break;
+    default:cyclic(h,now,sync_count,send);break;
+    }
+}

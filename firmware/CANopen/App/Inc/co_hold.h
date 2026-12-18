@@ -1,0 +1,31 @@
+#pragma once
+#include "co_scan.h"
+
+#define HOLD_KEEP_MS 500u
+#define HOLD_CYCLES 10000u
+#define HOLD_DRIFT_COUNTS 64
+#define HOLD_VELOCITY_RAW 2
+enum HoldStage {
+    H_IDLE, H_CHECK, H_CHECK_STATUS, H_MODE_W, H_MODE_R, H_PERIOD_W, H_PERIOD_R, H_EXP_R,
+    H_POS_R, H_VEL_R, H_SEED_W, H_SEED_R, H_STATUS_R,
+    H_NMT_START, H_WAIT_OPERATIONAL, H_SHUT, H_SWITCH, H_ENABLE,
+    H_HOLD, H_DISABLE, H_READY, H_VOLTAGE, H_NMT_PREOP, H_WAIT_PREOP, H_DONE, H_FAIL
+};
+typedef struct {
+    uint8_t stage, node, check, error, seq, expected, sub, seen;
+    uint16_t index, sw, emcy;
+    uint32_t started, stage_at, last_keep, sent_at, last_cycle, sync_expected;
+    uint32_t cycles, hold_cycles, abort_code;
+    int32_t ref, position, velocity;
+    uint8_t mode;
+    bool pending, cycle_pending, touched, stop, emergency_attempted, emergency_queued;
+} Hold;
+typedef bool (*HoldSend)(const Frame *, unsigned);
+uint8_t hold_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now);
+uint8_t hold_keep(Hold *h, uint8_t seq, uint32_t now);
+void hold_fail(Hold *h, uint8_t error);
+void hold_rx(Hold *h, const Frame *f, uint32_t now, uint32_t sync_count);
+void hold_tick(Hold *h, uint32_t now, bool permit, uint8_t live, uint8_t nmt,
+               bool bus_fault, bool tx_idle, uint32_t sync_count, HoldSend send);
+bool hold_tx_allowed(const Hold *h, const Frame *f, unsigned n);
+bool hold_preflight_value(uint8_t node, unsigned object, uint32_t value);
