@@ -3,8 +3,8 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
 from hold_test import STATUS, decode_status, wait_reason, output_paths, CommandRejected, admission_name
 from tempfile import TemporaryDirectory
-payload=STATUS.pack(1,0,0,0,0,0,0,0,0,0,0,0,0,0,*([127]*6),*([0]*6),*([0xffffffff]*6),2,0,216,0,255,255,1,63,63,1,0)
-assert len(payload)==80
+payload=STATUS.pack(1,0,0,0,0,0,0,0,0,0,0,0,0,0,*([127]*6),*([0]*6),*([0xffffffff]*6),2,0,216,0,255,255,1,63,63,1,0,0,0,0)
+assert len(payload)==86
 s=decode_status(payload)
 assert s["configured_node"]==1 and s["guard_age_ms6"]==0xffffffff
 r=dict(flags=0xbf,phase=0,error=0,bus_error=0,permit=1)
@@ -16,7 +16,7 @@ assert "Missing CAN heartbeat" in wait_reason(r,s)
 r["flags"]=0xbf
 s["nmt3"]=5
 assert "nodes [3]" in wait_reason(r,s)
-print("PASS v0.1.3b status decoding and host diagnostic reasons")
+print("PASS v0.1.4 status decoding and host diagnostic reasons")
 
 r["permit"]=1;s["nmt3"]=127;s["admission"]=5
 assert "SDO errors" in wait_reason(r,s)
@@ -56,7 +56,7 @@ class FakeLink:
         cmd,seq=wire[3:5]
         self.commands.append(cmd)
         if cmd==4:
-            tail=b"\0"+b"0.1.3b"
+            tail=b"\0"+b"0.1.4"
         elif cmd==8:
             values=dict.fromkeys(STATUS_FIELDS,0)
             values.update(configured_node=1,scan_state=2,scan_ok_count=216,
@@ -100,3 +100,63 @@ for behavior,expected,stops,starts in (("reject","rejected",0,1),("lost","uncert
     if behavior=="reject":
         assert "BUSY" in result["reason"] and "Commissioning running" in result["reason"]
 print("PASS host mocked UART: explicit NACK vs lost ACK, no automatic HOLD retry, failed scan blocks START")
+
+class MotionLink(FakeLink):
+    def __init__(self, direction, enabled=True, frozen=False):
+        super().__init__("motion")
+        self.direction=direction
+        self.enabled=enabled
+        self.frozen=frozen
+        self.cycle=0
+    def write(self, wire):
+        cmd,seq=wire[3:5]
+        self.commands.append(cmd)
+        if cmd==4:
+            tail=b"\0"+b"0.1.4"
+        elif cmd==8:
+            values=dict.fromkeys(STATUS_FIELDS,0)
+            values.update(configured_node=1,permit=1,live=63,preop=63,tx_idle=1,
+                          motion_enabled=int(self.enabled),last_start_reason=255,last_start_status=255)
+            values.update({f"nmt{i}":127 for i in range(1,7)})
+            if self.cycle>=818:
+                values.update(stage=24,node=1,reference=123,hold_cycles=812,cycles=818,nmt=127,
+                              guard_mask=62,guard_reads=818,direction_raw=self.direction&255)
+                values.update({f"guard_sw{i}":64 for i in range(2,7)})
+            tail=b"\0"+STATUS.pack(*(values[k] for k in STATUS_FIELDS))
+        elif cmd==0x50:
+            assert wire[5:11]==b"MOVE"+bytes([1,self.direction&255])
+            self.after_start=True
+            tail=b"\0"
+        elif cmd in (0x57,0x55):
+            tail=b"\0"
+        else:
+            raise AssertionError(cmd)
+        self.replies.append(packet(cmd|0x80,seq,tail))
+        return len(wire)
+    def read(self,n):
+        self.clock+=0.01; self.counter+=1
+        base=dict.fromkeys(BASE_FIELDS,0)
+        base.update(permit=1,flags=0xbf)
+        extra=dict.fromkeys(EXTRA_FIELDS,0)
+        extra.update(telemetry_seq=self.counter,mcu_tick_ms=self.counter*10,mcu_us=self.counter*10000)
+        if self.after_start:
+            self.cycle=min(818,self.cycle+1)
+            k=max(0,self.cycle-4)
+            offset=max(0,min(256,k-100,712-k))
+            base.update(step=24 if self.cycle==818 else 18, cycle=self.cycle,
+                        pos1=123+(0 if self.frozen else self.direction*offset),
+                        sw1=64 if self.cycle==818 else 39)
+            extra.update(sync_events=self.cycle,sync_periods=self.cycle-1,
+                         sync_min_us=9990,sync_max_us=10010)
+        wire=packet(0xc0,self.counter&255,BASE.pack(*(base[k] for k in BASE_FIELDS))+EXTRA.pack(*(extra[k] for k in EXTRA_FIELDS)))
+        wire+=b"".join(self.replies);self.replies.clear()
+        return wire
+
+for direction,enabled,frozen,want in [(1,True,False,"PASS"),(-1,True,False,"PASS"),
+                                      (1,True,True,"FAIL"),(1,False,False,"FAIL")]:
+    link=MotionLink(direction,enabled,frozen)
+    with patch("hold_test.time.monotonic",lambda:link.clock),redirect_stdout(io.StringIO()):
+        result=run(SimpleNamespace(node=1,direction=direction),link,csv.writer(io.StringIO()))
+    assert result["result"]==want,result
+    assert link.commands.count(0x50)==int(enabled)
+print("PASS mocked T05 host: both directions, frozen feedback refused, motion-locked build refused")

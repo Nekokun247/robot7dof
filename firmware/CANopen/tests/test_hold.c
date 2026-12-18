@@ -6,7 +6,8 @@ static Frame sent[2];
 static unsigned nsend;
 static uint32_t now, epoch;
 static uint8_t nmt;
-static bool guard_drop,guard_bad;
+static bool guard_drop,guard_bad,freeze;
+static int32_t seed=123;
 static bool send(const Frame *f,unsigned n)
 {
     assert(hold_tx_allowed(&h,f,n));
@@ -21,7 +22,7 @@ static uint32_t value(uint16_t i,uint8_t s)
     case 0x1017:return 1000;
     case 0x6041:return 0x40;
     case 0x6061:return 8;
-    case 0x6064:case 0x607a:return 123;
+    case 0x6064:case 0x607a:return (uint32_t)seed;
     case 0x60c2:return s==2?0xfd:h.stage==H_PERIOD_R?10:60;
     case 0x2002:return limits[h.node-1].rpm;
     case 0x1400:case 0x1401:case 0x1402:return s==1?0x200+0x100*(i-0x1400)+h.node:255;
@@ -54,7 +55,7 @@ static void step(bool permit,bool keep,bool feedback,bool wrong)
         putle(r.d+4,wrong?99:value(h.index,h.sub),4);
         hold_rx(&h,&r,now,epoch);
     }else if(nsend==2){
-        assert(getle(sent[0].d,4)==123);
+        assert((int32_t)getle(sent[0].d,4)==hold_target(&h));
         Frame bad[2]={sent[0],sent[1]};bad[0].d[0]++;
         assert(!hold_tx_allowed(&h,bad,2));
         bad[0]=sent[0];bad[0].id++;assert(!hold_tx_allowed(&h,bad,2));
@@ -64,7 +65,7 @@ static void step(bool permit,bool keep,bool feedback,bool wrong)
             Frame a={.id=0x180+h.node,.len=3,.d={0,0,8}};
             putle(a.d,cw==6?0x21:cw==7?0x23:cw==15?0x27:0x40,2);
             Frame b={.id=0x280+h.node,.len=8};
-            putle(b.d,wrong?200:123,4);
+            putle(b.d,wrong?(uint32_t)(hold_target(&h)+77):freeze?(uint32_t)seed:getle(sent[0].d,4),4);
             hold_rx(&h,&a,now,epoch-1);assert(h.seen==0);
             hold_rx(&h,&a,now,epoch);hold_rx(&h,&b,now,epoch);
         }
@@ -72,7 +73,7 @@ static void step(bool permit,bool keep,bool feedback,bool wrong)
 }
 static void init(uint8_t node)
 {
-    h=(Hold){0};now=epoch=0;nmt=127;guard_drop=guard_bad=false;
+    h=(Hold){0};now=epoch=0;nmt=127;guard_drop=guard_bad=freeze=false;seed=123;
     assert(hold_start(&h,0,0,0)==INVALID);
     assert(hold_start(&h,node,254,0)==OK);
     assert(hold_keep(&h,0,0)==SEQUENCE);
@@ -95,7 +96,7 @@ static uint8_t gate(const Scan *s,uint32_t t)
 }
 static void commission_then_hold(void)
 {
-    Scan s={0};h=(Hold){0};now=epoch=0;nmt=127;guard_drop=guard_bad=false;
+    Scan s={0};h=(Hold){0};now=epoch=0;nmt=127;guard_drop=guard_bad=freeze=false;seed=123;
     assert(gate(&s,0)==HA_READY);
     assert(hold_admission(&h,&s,0,false,true,ALL_AXES,ALL_AXES,false,true,true)==HA_LOCKED);
     assert(hold_admission(&h,&s,0,true,false,ALL_AXES,ALL_AXES,false,true,true)==HA_PERMIT);
@@ -138,8 +139,46 @@ static void commission_then_hold(void)
     assert(scan_ok_count(&s)==216 && s.state==SCAN_DONE && !scan_start(&s,now));
     puts("PASS commissioning -> quiet handoff -> full HOLD, scan result retention, blocked invalid states");
 }
+static void test_motion(void)
+{
+    for(uint8_t node=1;node<=6;node++) for(int dir=-1;dir<=1;dir+=2) {
+        init(node);h=(Hold){0};
+        assert(motion_start(&h,node,0,now,0)==INVALID);
+        assert(motion_start(&h,node,0,now,dir)==OK);
+        reach(H_HOLD);
+        int32_t prev=seed, peak=0;
+        while(h.stage!=H_DONE && h.stage!=H_FAIL && now<20000) {
+            step(true,true,true,false);
+            if(nsend==2) {
+                int32_t t=(int32_t)getle(sent[0].d,4);
+                int32_t x=(t-seed)*dir;
+                assert(x>=0 && x<=(int32_t)MOTION_COUNTS);
+                assert(t-prev>=-1 && t-prev<=1);
+                if(x>peak)peak=x;
+                prev=t;
+            }
+        }
+        assert(h.stage==H_DONE && h.hold_cycles==MOTION_CYCLES && h.cycles==MOTION_CYCLES+6 &&
+               h.position==seed && peak==MOTION_COUNTS && nmt==127);
+        assert(motion_start(&h,node,0,now,dir)==BUSY);
+    }
+    init(1);h=(Hold){0};seed=counts(0,limits[0].max_cd)-100;
+    assert(!motion_reference_ok(1,seed,1));
+    assert(motion_reference_ok(1,seed,-1));
+    assert(!motion_reference_ok(1,INT32_MAX,1));
+    assert(!motion_reference_ok(1,INT32_MIN,-1));
+    assert(motion_start(&h,1,0,now,1)==OK);
+    reach(H_FAIL);assert(h.error==LIMIT);
+    init(1);h=(Hold){0};assert(motion_start(&h,1,0,now,1)==OK);
+    reach(H_HOLD);freeze=true;for(unsigned i=0;i<3000 && h.stage!=H_FAIL;i++)step(true,true,true,false);assert(h.stage==H_FAIL);assert(h.error==FOLLOW);
+    init(1);h=(Hold){0};assert(motion_start(&h,1,0,now,-1)==OK);
+    reach(H_HOLD);h.stop=true;step(true,true,true,false);
+    assert(h.stage==H_FAIL&&h.error==INTERLOCK);
+    puts("PASS T05 all nodes/directions, bounded 1-count steps, endpoints, limit margin, frozen encoder and STOP");
+}
 int main(void)
 {
+    test_motion();
     commission_then_hold();
     init(1);reach(H_HOLD);
     while(h.stage!=H_DONE && h.stage!=H_FAIL && now<110000)step(true,true,true,false);

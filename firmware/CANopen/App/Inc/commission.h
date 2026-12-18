@@ -24,10 +24,17 @@
 #define CO_AUX 0
 #endif
 
-/* v0.1.3b is read-only unless exactly one bench node is selected at build. */
+/* v0.1.4 is read-only unless exactly one bench node is selected at build. */
 #ifndef CO_HOLD_NODE
 #define CO_HOLD_NODE 0
 #endif
 #if CO_HOLD_NODE < 0 || CO_HOLD_NODE > 6
 #error "CO_HOLD_NODE must be 0..6"
+#endif
+
+#ifndef CO_MOTION_TEST
+#define CO_MOTION_TEST 0
+#endif
+#if (CO_MOTION_TEST != 0 && CO_MOTION_TEST != 1) || (CO_MOTION_TEST && !CO_HOLD_NODE)
+#error "CO_MOTION_TEST requires explicit bench node and 0/1 selection"
 #endif

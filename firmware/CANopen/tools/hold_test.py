@@ -1,4 +1,4 @@
-"""T04b: six CAN nodes, ONE unloaded and mechanically isolated motor HOLD; never a joint trajectory."""
+"""T04b HOLD / T05 fixed CSP excursion on ONE unloaded mechanically isolated motor."""
 import argparse
 import csv
 import json
@@ -7,13 +7,13 @@ import time
 from pathlib import Path
 from monitor import packet, frames, decode, sequence_gap, BASE_FIELDS, EXTRA_FIELDS, HOST_FIELDS
 
-STATUS = struct.Struct("<4BiII4B2BI6B6H6I2BH8B")
+STATUS = struct.Struct("<4BiII4B2BI6B6H6I2BH10BI")
 STATUS_FIELDS = ("configured_node stage error node reference hold_cycles cycles emergency_attempted "
                  "emergency_queued nmt seen guard_mask guard_fault_node guard_reads").split()
 STATUS_FIELDS += [f"nmt{i}" for i in range(1,7)]
 STATUS_FIELDS += [f"guard_sw{i}" for i in range(1,7)]
 STATUS_FIELDS += [f"guard_age_ms{i}" for i in range(1,7)]
-STATUS_FIELDS += "scan_state scan_pending scan_ok_count admission last_start_reason last_start_status permit live preop tx_idle bus_fault".split()
+STATUS_FIELDS += "scan_state scan_pending scan_ok_count admission last_start_reason last_start_status permit live preop tx_idle bus_fault motion_enabled direction_raw peak_tracking".split()
 ALL_NODES = 0x3f
 SCAN_NAMES = ("IDLE", "RUNNING", "DONE", "ABORTED")
 ADMISSION_NAMES = ("READY", "LOCKED build", "Previous HOLD attempt; reboot required",
@@ -31,17 +31,18 @@ class CommandRejected(ValueError):
         self.cmd, self.status = cmd, status
         super().__init__(f"Rejected cmd 0x{cmd:02X}: {error_name(status)} (0x{status:02X}, reply={raw.hex()})")
 
-def output_paths(path):
+def output_paths(path, motion=False):
     """Choose fresh filenames; caller still opens both files exclusively."""
     if path is None:
-        path = Path(time.strftime("capture_hold_v013b_%Y%m%d_%H%M%S.csv"))
+        path = Path(time.strftime(("capture_motion_v014_" if motion else "capture_hold_v014_")+"%Y%m%d_%H%M%S.csv"))
     path = Path(path)
     if path.suffix.lower() != ".csv":
         raise ValueError("Use .csv output")
     candidate = path
+    suffix = ".motion.json" if motion else ".hold.json"
     for n in range(2,10000):
-        if not candidate.exists() and not candidate.with_suffix(".hold.json").exists():
-            return candidate,candidate.with_suffix(".hold.json")
+        if not candidate.exists() and not candidate.with_suffix(suffix).exists():
+            return candidate,candidate.with_suffix(suffix)
         candidate = path.with_name(f"{path.stem}_r{n:02d}{path.suffix}")
     raise FileExistsError("No unused output filename")
 
@@ -75,6 +76,9 @@ COUNTERS = ("telemetry_skipped", "missed_ticks", "can_rx_lost", "can_tx_errors",
             "sync_excluded", "sync_event_lost", "control_deadline_misses", "tx_queue_drop",
             "dma_tx_timeouts", "dma_tx_start_errors", "uart_hal_errors", "tx_failed_frames")
 
+MOTION_COUNTS = 256
+MOTION_CYCLES = 812
+
 def run(args, link, log):
     buf = bytearray()
     stats = {"crc_errors": 0, "discarded_bytes": 0}
@@ -88,6 +92,9 @@ def run(args, link, log):
     peak_drift = 0
     peak_velocity = 0
     extrema = []
+    direction = getattr(args, "direction", 0)
+    motion = direction != 0
+    label = "MOVE" if motion else "HOLD"
     def read():
         nonlocal previous, latest, received_at, gaps, resets, peak_drift, peak_velocity
         buf.extend(link.read(1 + link.in_waiting))
@@ -132,11 +139,13 @@ def run(args, link, log):
         raise TimeoutError(f"UART response timeout: {cmd:02x}")
 
     try:
-        if rpc(4) != b"0.1.3b":
-            raise ValueError("Requires v0.1.3b")
+        if rpc(4) != b"0.1.4":
+            raise ValueError("Requires v0.1.4")
         initial = decode_status(rpc(8))
         if initial["configured_node"] != args.node or initial["stage"] != 0:
             raise ValueError("Wrong build/node or previous run: reboot required")
+        if motion and initial["motion_enabled"] != 1:
+            raise ValueError("Motion requires CO_MOTION_TEST=1")
         print("Keep all six CAN nodes connected and PRE-OP. Verify isolated unloaded motor and independent cutoff. Hold physical START (PB12 LOW) continuously now.")
         deadline = time.monotonic()+30
         # Stable six-node heartbeat, all PRE-OP, plus physical permit; status polled before START only.
@@ -173,13 +182,13 @@ def run(args, link, log):
         # Never auto-retry a rejected or ambiguous motion request.
         start_state = "uncertain"
         try:
-            rpc(0x50, b"HOLD"+bytes([args.node]))
+            rpc(0x50, b"MOVE"+bytes([args.node,direction&255]) if motion else b"HOLD"+bytes([args.node]))
         except CommandRejected:
             start_state = "rejected"
             raise
         start_state = "accepted"
-        print("HOLD requested; maintain START until DONE. Independent cutoff on unsafe behavior.")
-        deadline = time.monotonic()+115
+        print(f"{label} requested; maintain START until DONE. Independent cutoff on unsafe behavior.")
+        deadline = time.monotonic()+(25 if motion else 115)
         next_keep = time.monotonic()
         next_print = next_keep
         while time.monotonic() < deadline:
@@ -211,11 +220,19 @@ def run(args, link, log):
                     break
                 next_keep = now+0.10
         else:
-            raise TimeoutError("HOLD did not reach terminal state")
+            raise TimeoutError(f"{label} did not reach terminal state")
         peak_drift = max((abs(p-final["reference"]) for p in extrema), default=0)
+        peak_tracking = final["peak_tracking"]
+        excursion = max((direction*(p-final["reference"]) for p in extrema), default=0)
+        endpoint_error = abs(latest[f"pos{args.node}"]-final["reference"])
+        profile_ok = (final["direction_raw"] == (direction&255) and
+                      (not motion or final["motion_enabled"]==1) and
+                      final["hold_cycles"] == (MOTION_CYCLES if motion else 10000) and
+                      (not motion or (MOTION_COUNTS-16 <= excursion <= MOTION_COUNTS+64 and
+                       peak_drift <= MOTION_COUNTS+64 and peak_tracking <= 64 and endpoint_error <= 64)))
         changed = [k for k in COUNTERS if latest[k]!=baseline[k]]
         passed = (final["stage"] == 24 and not final["error"] and final["nmt"] == 127
-                  and final["hold_cycles"] == 10000 and latest["step"] == 24
+                  and profile_ok and latest["step"] == 24
                   and latest[f"sw{args.node}"] & 0x6f == 0x40
                   and final["cycles"] == latest["sync_events"]
                   and final["guard_mask"] == (ALL_NODES & ~(1<<(args.node-1)))
@@ -226,7 +243,7 @@ def run(args, link, log):
                           for i in range(1,7) if i != args.node)
                   and latest["sync_periods"] == latest["sync_events"]-1
                   and 9900 <= latest["sync_min_us"] <= latest["sync_max_us"] <= 10100
-                  and not changed and peak_drift <= 64 and peak_velocity <= 2
+                  and not changed and (motion or peak_drift <= 64) and peak_velocity <= 2
                   and before == (stats["crc_errors"], stats["discarded_bytes"], gaps, resets))
         reason = None if passed else (
             f"MCU {error_name(final['error'])}, guard_fault_node={final['guard_fault_node']}"
@@ -236,7 +253,9 @@ def run(args, link, log):
             if final["stage"]!=24:
                 print("Use independent cutoff; disabling is NOT confirmed.")
         return dict(result="PASS" if passed else "FAIL", reason=reason, start_state=start_state, status=final,
-                    changed_counters=changed, peak_sampled_drift=peak_drift,
+                    changed_counters=changed, direction=direction, peak_sampled_drift=peak_drift,
+                    peak_firmware_tracking_error=peak_tracking, sampled_excursion=excursion,
+                    endpoint_error=endpoint_error,
                     peak_sampled_velocity=peak_velocity, last_telemetry=latest,
                     host_stats=stats, gaps=gaps, resets=resets)
     except (Exception, KeyboardInterrupt) as exc:
@@ -255,22 +274,24 @@ def run(args, link, log):
         if start_state in ("accepted","uncertain"):
             print("ABORT: use independent power cutoff; do NOT assume drive disabled.")
         elif start_state=="rejected":
-            print("HOLD explicitly rejected; no accepted HOLD in this script. Check hardware state before retry.")
+            print(f"{label} explicitly rejected; no accepted {label} in this script. Check hardware state before retry.")
         else:
-            print("Preflight refused; no HOLD request sent by this script.")
+            print(f"Preflight refused; no {label} request sent by this script.")
         return dict(result="FAIL", reason=reason, start_state=start_state, status=final,
                     last_telemetry=latest, host_stats=stats, gaps=gaps, resets=resets)
 
-def main():
+def main(motion=False):
     import serial
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port")
     parser.add_argument("--node", required=True, type=int, choices=range(1,7))
     parser.add_argument("--csv", type=Path, help="optional output path; existing files get an unused suffix")
     parser.add_argument("--confirm-isolated-bench", action="store_true", required=True)
+    if motion:
+        parser.add_argument("--direction", required=True, type=int, choices=(-1,1), help="raw motor encoder direction")
     args = parser.parse_args()
     try:
-        args.csv,status_path=output_paths(args.csv)
+        args.csv,status_path=output_paths(args.csv, motion)
     except (ValueError,FileExistsError) as exc:
         parser.error(str(exc))
     print(f"Capture: {args.csv} | Report: {status_path}")

@@ -8,6 +8,12 @@
 #define HOLD_CYCLES 10000u
 #define HOLD_DRIFT_COUNTS 64
 #define HOLD_VELOCITY_RAW 2
+/* Fixed raw-count excursion, no host-supplied target or speed. */
+#define MOTION_COUNTS 256u
+#define MOTION_DWELL 100u
+#define MOTION_SETTLE 50u
+#define MOTION_ENDPOINT_ERROR 16
+#define MOTION_CYCLES (3u*MOTION_DWELL+2u*MOTION_COUNTS)
 enum HoldStage {
     H_IDLE, H_CHECK, H_CHECK_STATUS, H_MODE_W, H_MODE_R, H_PERIOD_W, H_PERIOD_R, H_EXP_R,
     H_POS_R, H_VEL_R, H_SEED_W, H_SEED_R, H_STATUS_R,
@@ -18,8 +24,9 @@ typedef struct {
     uint8_t stage, node, check, error, seq, expected, sub, seen;
     uint16_t index, sw, emcy;
     uint32_t started, stage_at, last_keep, sent_at, last_cycle, sync_expected;
-    uint32_t cycles, hold_cycles, abort_code;
+    uint32_t cycles, hold_cycles, abort_code, peak_tracking;
     int32_t ref, position, velocity;
+    int8_t direction; /* 0: HOLD; +/-1: bounded motion */
     uint8_t mode;
     uint8_t guard_node, guard_mask, guard_fault_node;
     bool guard_pending;
@@ -40,6 +47,9 @@ uint8_t hold_admission(const Hold *h,const Scan *s,uint32_t now,bool configured,
 uint8_t hold_admission_status(uint8_t reason);
 typedef bool (*HoldSend)(const Frame *, unsigned);
 uint8_t hold_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now);
+uint8_t motion_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now, int8_t direction);
+int32_t hold_target(const Hold *h);
+bool motion_reference_ok(uint8_t node, int32_t ref, int8_t direction);
 uint8_t hold_keep(Hold *h, uint8_t seq, uint32_t now);
 void hold_fail(Hold *h, uint8_t error);
 void hold_rx(Hold *h, const Frame *f, uint32_t now, uint32_t sync_count);

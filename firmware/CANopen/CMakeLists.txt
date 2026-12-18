@@ -74,7 +74,12 @@ set(CO_HOLD_NODE "0" CACHE STRING "0: read-only; 1..6: isolated CSP Hold bench n
 if(NOT CO_HOLD_NODE MATCHES "^[0-6]$")
     message(FATAL_ERROR "CO_HOLD_NODE must be 0..6")
 endif()
+set(CO_MOTION_TEST "0" CACHE STRING "1: allow fixed T05 CSP excursion on selected bench node")
+if(NOT CO_MOTION_TEST MATCHES "^[01]$" OR (CO_MOTION_TEST STREQUAL "1" AND CO_HOLD_NODE STREQUAL "0"))
+    message(FATAL_ERROR "CO_MOTION_TEST must be 0 or 1; 1 requires CO_HOLD_NODE=1..6")
+endif()
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
+    CO_MOTION_TEST=${CO_MOTION_TEST}
     CO_HOLD_NODE=${CO_HOLD_NODE}
 )
 

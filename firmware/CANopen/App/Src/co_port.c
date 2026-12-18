@@ -91,7 +91,7 @@ bool port_send(const Frame *f, unsigned n)
     /* Exactly one owner. Default image cannot transmit any motion command. */
     if (hold.stage == H_IDLE) {
         if (n != 1 || !scan_read_frame(f)) return false;
-    } else if (!CO_HOLD_NODE || hold.node != CO_HOLD_NODE || !hold_tx_allowed(&hold,f,n))
+    } else if (!CO_HOLD_NODE || hold.node != CO_HOLD_NODE || (hold.direction && !CO_MOTION_TEST) || !hold_tx_allowed(&hold,f,n))
         return false;
     taskENTER_CRITICAL();
     bool ok = n <= 7 && cursor == total && hfdcan1.Instance->TXBRP == 0 && !bus_error;
@@ -309,6 +309,12 @@ uint8_t port_cmd(uint8_t job, uint8_t seq, const uint8_t *p, uint8_t len)
         ret=hold_admission_status(last_start_reason);
         if (ret==OK) ret=hold_start(&hold,p[4],seq,ms);
         last_start_status=ret;
+    } else if (CO_MOTION_TEST && CO_HOLD_NODE && job==TRACK && p && len==6 &&
+               !memcmp(p,"MOVE",4) && p[4]==CO_HOLD_NODE && (p[5]==1 || p[5]==255)) {
+        last_start_reason=admission();
+        ret=hold_admission_status(last_start_reason);
+        if(ret==OK) ret=motion_start(&hold,p[4],seq,ms,p[5]==1?1:-1);
+        last_start_status=ret;
     } else if (CO_HOLD_NODE && job==KEEP && !len)
         ret=hold_keep(&hold,seq,ms);
     else if (CO_HOLD_NODE && job==STOP && !len && hold.stage>H_IDLE && hold.stage<H_DONE) {
@@ -378,6 +384,8 @@ uint8_t port_hold_report(uint8_t *out)
     *p++=permit; *p++=live; *p++=preop_mask();
     *p++=cursor==total && hfdcan1.Instance->TXBRP==0;
     *p++=bus_error!=0;
+    *p++=CO_MOTION_TEST; *p++=(uint8_t)hold.direction;
+    putle(p,hold.peak_tracking,4);p+=4;
     xTaskResumeAll();
     return (uint8_t)(p-out);
 }
@@ -389,11 +397,11 @@ uint8_t port_report(uint8_t *p)
     /* Hold has separate ownership; expose its state in the legacy C0 layout. */
     if (hold.stage != H_IDLE) {
         master.phase = hold.stage==H_FAIL?FAULT:hold.stage==H_DONE?IDLE:
-            hold.stage==H_HOLD?HOLD:hold.stage>=H_DISABLE?DISARM:SETUP;
+            hold.stage==H_HOLD?(hold.direction?RUN:HOLD):hold.stage>=H_DISABLE?DISARM:SETUP;
         master.error=hold.error;master.mode=8;master.mask=1u<<(hold.node-1);
         master.node=hold.node;master.step=hold.stage;master.cycles=hold.cycles;
         master.abort_code=hold.abort_code;master.index=hold.index;master.sub=hold.sub;master.seq=hold.seq;
-        master.a[hold.node-1]=(Axis){.actual=hold.position,.velocity=hold.velocity,.ref=hold.ref,
+        master.a[hold.node-1]=(Axis){.actual=hold.position,.velocity=hold.velocity,.ref=hold_target(&hold),
             .sw=hold.sw,.emcy=hold.emcy,.mode=hold.mode};
         for(unsigned j=0;j<AXES;j++) if(j!=hold.node-1u)
             master.a[j]=(Axis){.sw=hold.guard_sw[j]};

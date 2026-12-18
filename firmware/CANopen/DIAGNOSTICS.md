@@ -197,3 +197,16 @@ replace independent power cutoff or mechanical isolation. No automatic retries. 
 RX/TX SOF 16-bit counter; both TPDOs must have a positive offset <10 ms
 from that cycle's TX SYNC. Hardware trace required to verify timestamp
 assumptions and actual drive feedback timing, not merely MCU counters.
+
+## v0.1.4 — T05
+C0 remains 191 bytes; 100 Hz, no new periodic UART/CAN frames.
+Version reply is ASCII 0.1.4. Command 0x50 accepts existing HOLD + node
+or MOVE + node + direction (0x01 / 0xff) only with CO_MOTION_TEST=1 and
+matching CO_HOLD_NODE. Same KEEP/STOP/admission and one attempt per boot.
+Status cmd 0x08 grows from 80 to 86 bytes:
+offset 80 motion_enabled u8; 81 direction u8 (0 HOLD, 1 positive, 255
+negative); 82..85 peak correlated position error u32 LE (counts).
+Reference at offset 4 remains initial seed, not instantaneous target.
+The hold_cycles field counts completed profile cycles for MOVE; stage 18
+remains H_HOLD internally, C0 phase=RUN for MOVE. Use updated host scripts;
+older version-specific HOLD tool refuses this firmware.

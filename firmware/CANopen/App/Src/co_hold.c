@@ -1,13 +1,50 @@
 #include "co_hold.h"
 #include <stdlib.h>
 
-/* T04 uses a separate state machine; legacy multi-axis/profile code is not called. */
+/* T04/T05 use a separate state machine; legacy multi-axis/profile code is not called. */
 static bool active(const Hold *h) { return h->stage > H_IDLE && h->stage < H_DONE; }
 static void stage(Hold *h, uint8_t next, uint32_t now) { h->stage = next; h->stage_at = now; }
+/* Preflight reserves the complete excursion plus feedback tolerance, using
+ * int64_t before narrowing. These are configured software limits, NOT
+ * calibrated joint limits or an independent physical safety function. */
+bool motion_reference_ok(uint8_t node,int32_t ref,int8_t direction)
+{
+    if(node<1 || node>AXES || (direction!=1 && direction!=-1)) return false;
+    unsigned j=node-1;
+    int64_t a=counts(j,limits[j].min_cd), b=counts(j,limits[j].max_cd);
+    int64_t lo=a<b?a:b, hi=a>b?a:b;
+    int64_t end=(int64_t)ref+direction*(int64_t)MOTION_COUNTS;
+    return (int64_t)ref-HOLD_DRIFT_COUNTS>=lo && (int64_t)ref+HOLD_DRIFT_COUNTS<=hi &&
+           end-HOLD_DRIFT_COUNTS>=lo && end+HOLD_DRIFT_COUNTS<=hi;
+}
+int32_t hold_target(const Hold *h)
+{
+    if(!h->direction || h->stage!=H_HOLD) return h->ref;
+    uint32_t k=h->hold_cycles, offset=0;
+    if(k>=MOTION_DWELL) {
+        k-=MOTION_DWELL;
+        if(k<MOTION_COUNTS) offset=k+1;
+        else if(k<MOTION_COUNTS+MOTION_DWELL) offset=MOTION_COUNTS;
+        else if(k<2u*MOTION_COUNTS+MOTION_DWELL) offset=2u*MOTION_COUNTS+MOTION_DWELL-k-1;
+    }
+    /* motion_reference_ok() checked before any selected drive writes/enable
+     * except the existing mode/period setup. */
+    return (int32_t)((int64_t)h->ref+h->direction*(int64_t)offset);
+}
 static bool drift_ok(const Hold *h)
 {
-    return llabs((int64_t)h->position - h->ref) <= HOLD_DRIFT_COUNTS &&
-           llabs((int64_t)h->velocity) <= HOLD_VELOCITY_RAW;
+    if(llabs((int64_t)h->position-hold_target(h))>HOLD_DRIFT_COUNTS ||
+       llabs((int64_t)h->velocity)>HOLD_VELOCITY_RAW) return false;
+    if(h->direction && h->stage==H_HOLD) {
+        uint32_t k=h->hold_cycles;
+        /* During the last half of each dwell require settled tracking.
+         * This also prevents a fake PASS with a frozen encoder. */
+        bool settled=(k>=MOTION_DWELL-MOTION_SETTLE && k<MOTION_DWELL) ||
+            (k>=2u*MOTION_DWELL+MOTION_COUNTS-MOTION_SETTLE && k<2u*MOTION_DWELL+MOTION_COUNTS) ||
+            k>=MOTION_CYCLES-MOTION_SETTLE;
+        if(settled && llabs((int64_t)h->position-hold_target(h))>MOTION_ENDPOINT_ERROR) return false;
+    }
+    return true;
 }
 static uint16_t state(uint16_t sw) { return sw & 0x6f; }
 static uint8_t other_mask(const Hold *h) { return ALL_AXES & ~(1u<<(h->node-1)); }
@@ -84,6 +121,13 @@ uint8_t hold_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now)
                 .stage_at=now, .last_keep=now, .guard_sent_at=now-HOLD_GUARD_INTERVAL_MS};
     return OK;
 }
+uint8_t motion_start(Hold *h,uint8_t node,uint8_t seq,uint32_t now,int8_t direction)
+{
+    if(direction!=1 && direction!=-1) return INVALID;
+    uint8_t ret=hold_start(h,node,seq,now);
+    if(ret==OK) h->direction=direction;
+    return ret;
+}
 uint8_t hold_keep(Hold *h, uint8_t seq, uint32_t now)
 {
     if (!active(h)) return LOCKED;
@@ -153,6 +197,7 @@ static void response(Hold *h,const Frame *f,uint32_t now)
         int32_t q=(int32_t)v;
         int32_t lo=counts(j,limits[j].min_cd), hi=counts(j,limits[j].max_cd);
         if(q<(lo<hi?lo:hi)||q>(lo>hi?lo:hi)) {hold_fail(h,LIMIT); return;}
+        if(h->direction && !motion_reference_ok(h->node,q,h->direction)) {hold_fail(h,LIMIT);return;}
         h->position=h->ref=q; break;
     }
     case H_VEL_R: if(v!=0) {hold_fail(h,FOLLOW); return;} break;
@@ -193,6 +238,8 @@ void hold_rx(Hold *h,const Frame *f,uint32_t now,uint32_t sync_count)
     } else if(f->id==0x280u+h->node) {
         if(f->len!=8 || (h->seen&2)) {hold_fail(h,FEEDBACK);return;}
         h->position=(int32_t)getle(f->d,4);h->velocity=(int32_t)getle(f->d+4,4);h->seen|=2;
+        uint64_t error=(uint64_t)llabs((int64_t)h->position-hold_target(h));
+        if(error>h->peak_tracking) h->peak_tracking=(uint32_t)error;
         if(!drift_ok(h)) hold_fail(h,FOLLOW);
     }
 }
@@ -205,12 +252,13 @@ static uint16_t cw_for(uint8_t st)
     default:return 0;
     }
 }
-/* Second gate at target CAN enqueue: selected node and immutable seed only. */
+/* Second gate: selected node and exactly the internally scheduled target. */
 bool hold_tx_allowed(const Hold *h,const Frame *f,unsigned n)
 {
     if(h->node<1||h->node>AXES) return false;
     if(n==2 && h->stage>=H_SHUT && h->stage<=H_VOLTAGE)
-        return f[0].id==0x300u+h->node && f[0].len==6 && (int32_t)getle(f[0].d,4)==h->ref &&
+        return f[0].id==0x300u+h->node && f[0].len==6 && (int32_t)getle(f[0].d,4)==hold_target(h) &&
+            (!h->direction || motion_reference_ok(h->node,h->ref,h->direction)) &&
             getle(f[0].d+4,2)==cw_for(h->stage) && f[1].id==0x80 && f[1].len==0;
     if(n!=1) return false;
     if(f->id==0 && f->len==2 && f->d[1]==h->node)
@@ -247,7 +295,7 @@ static void cyclic(Hold *h,uint32_t now,uint32_t sync_count,HoldSend send)
         case H_ENABLE: if(sw==0x27) stage(h,H_HOLD,now); else if(sw!=0x23) hold_fail(h,DRIVE);break;
         case H_HOLD:
             if(sw!=0x27) {hold_fail(h,DRIVE);break;}
-            if(++h->hold_cycles>=HOLD_CYCLES || h->stop) stage(h,H_DISABLE,now);
+            if(++h->hold_cycles>=(h->direction?MOTION_CYCLES:HOLD_CYCLES) || h->stop) stage(h,H_DISABLE,now);
             break;
         case H_DISABLE: if(sw==0x23) stage(h,H_READY,now); else if(sw!=0x27) hold_fail(h,DRIVE);break;
         case H_READY: if(sw==0x21) stage(h,H_VOLTAGE,now); else if(sw!=0x23) hold_fail(h,DRIVE);break;
@@ -258,7 +306,7 @@ static void cyclic(Hold *h,uint32_t now,uint32_t sync_count,HoldSend send)
     if(h->stage<H_SHUT||h->stage>H_VOLTAGE) return;
     if(h->stage!=H_HOLD && now-h->stage_at>=100) {hold_fail(h,TIMEOUT);return;}
     Frame f[2]={{.id=0x300+h->node,.len=6},{.id=0x80,.len=0}};
-    putle(f[0].d,h->ref,4);putle(f[0].d+4,cw_for(h->stage),2);
+    putle(f[0].d,(uint32_t)hold_target(h),4);putle(f[0].d+4,cw_for(h->stage),2);
     h->sync_expected=sync_count+1;h->seen=0;h->last_cycle=now;
     h->cycle_pending=true;h->cycles++;
     if(!send(f,2)) hold_fail(h,BUS);
@@ -281,7 +329,7 @@ void hold_tick(Hold *h,uint32_t now,bool permit,uint8_t live,uint8_t preop,uint8
         }
         else if(h->stage<=H_NMT_START && nmt!=127) hold_fail(h,DRIVE);
         else if(h->stage>=H_SHUT && h->stage<=H_NMT_PREOP && nmt!=5) hold_fail(h,DRIVE);
-        else if(h->stop && h->stage<H_HOLD) hold_fail(h,INTERLOCK);
+        else if(h->stop && (h->direction || h->stage<H_HOLD)) hold_fail(h,INTERLOCK);
         if(h->stage==H_FAIL) return; /* owner cancels queued traffic before next tick */
     }
     if(h->stage==H_FAIL) {
