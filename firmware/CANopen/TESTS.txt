@@ -1,15 +1,17 @@
-v0.1.4 T05 — bounded CSP single-motor excursion, default locked
-PASS sh tests/run.sh (native GCC ASan/UBSan + Python).
-  Existing 10,000-cycle HOLD, 216 SDO commissioning, guard, timing,
-  whitelist, failure and host admission tests retained.
-  T05 12 simulated runs (six node selections, +/- direction), exact
-  812-cycle profile, target increments <=1 count and endpoint return;
-  mutated target rejection, configured position margin, int32 extremes,
-  frozen encoder, STOP interlock, one attempt per boot.
-  Host mock: positive/negative PASS, frozen feedback FAIL, locked
-  motion build refused; NACK/lost ACK and filename handling retained.
-PASS native HAL-header syntax: nodes 0/1/6, with/without motion;
-  unsafe build options rejected.
-NOT RUN: ARM compiler/link, hardware T05, actual motor/driver response,
-  actual raw velocity scaling, mechanical zero/direction, bus arbitration,
-  independent cutoff. No target binary. No physical safety certification.
+v0.1.5 T05b — separated CSP motion supervision and bounded fault status check
+PASS sh tests/run.sh (native GCC ASan/UBSan + Python):
+  HOLD 10,000 cycles; commissioning 216 reads; six-node guard and all
+  prior admission, framing, CRC, timing and fault regressions.
+  T05 profile 812 cycles in both directions on all 6 node selections, raw
+  velocity 3 during ramp; 148th-cycle T05 sample replay; standby raw=3,
+  over-limit raw, position step, settling error, frozen encoder rejected.
+  Fault path exact SDO ACK + selected 6041 read, stale read ignored,
+  unsafe status, abort, lost ACK/read, bus fault, no second START.
+  V3 207-byte payload and paired signed error; host mock normal MOVE,
+  frozen/locked refusal, confirmed/unconfirmed fault diagnostics, NACK
+  vs lost ACK, no automatic retry; no physical UART opened.
+PASS native HAL header syntax at CO_HOLD_NODE=0,1,6 with/without motion;
+  unsafe options rejected.
+NOT RUN: ARM cross-build/link, actual T05b, physical zero/position scale,
+  velocity raw scaling, actual drive response or physical cutoff. No binary.
+  Position-rate and raw velocity limits are experimental bench guards.

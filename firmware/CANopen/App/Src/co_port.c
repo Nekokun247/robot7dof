@@ -15,7 +15,7 @@
 static Master master;
 static Scan scan;
 static Hold hold;
-static bool hold_abort_done;
+static bool hold_abort_done, recovery_cancelled;
 static uint8_t last_start_reason=UINT8_MAX, last_start_status=UINT8_MAX;
 static uint8_t heartbeat_state[AXES];
 typedef struct { Frame frame; uint16_t stamp; } RxItem;
@@ -41,7 +41,7 @@ static SyncStats sync_stats;
 
 static void telemetry_report(uint32_t now, uint32_t timestamp_us)
 {
-    uint8_t data[PC_TELEMETRY_V2_SIZE];
+    uint8_t data[PC_TELEMETRY_V3_SIZE];
     uint8_t *p = data + port_report(data);
     taskENTER_CRITICAL();
     const uint32_t values[] = {
@@ -57,7 +57,14 @@ static void telemetry_report(uint32_t now, uint32_t timestamp_us)
         putle(p, values[i], 4);
     PcLink_ReportTxDiag(p);
     taskEXIT_CRITICAL();
-    configASSERT(p + 20 == data + sizeof data);
+    p+=20;
+    /* last correlated TPDO2 target and cycle; not the next scheduled target */
+    putle(p,(uint32_t)hold.sample_target,4);p+=4;
+    putle(p,hold.sample_cycle,4);p+=4;
+    putle(p,hold.sample_delta,4);p+=4;
+    *p++=hold.sample_stage;*p++=hold.sample_supervision;
+    *p++=hold.recovery;*p++=hold.recovery_sw_valid;
+    configASSERT(p == data + sizeof data);
     PcLink_Post(PC_TELEMETRY_CMD, (uint8_t)telemetry_seq, data, sizeof data);
 }
 
@@ -276,6 +283,13 @@ static void run(void *arg)
             const uint8_t oldstage=hold.stage;
             hold_tick(&hold,now,permit,live,preop_mask(),heartbeat_state[hold.node-1],
                 bus_error!=0,hfdcan1.Instance->TXBRP==0,sync_stats.events,port_send);
+            if(hold.stage==H_FAIL && hold.recovery==R_UNCONFIRMED && !recovery_cancelled) {
+                taskENTER_CRITICAL();
+                total=cursor;
+                hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
+                taskEXIT_CRITICAL();
+                recovery_cancelled=true;
+            }
             if (oldstage!=H_FAIL && hold.stage==H_FAIL && hold.error==LATE)
                 control_deadline_misses++;
             if (hold.stage==H_FAIL && hold.error==LATE && !control_deadline_misses)
@@ -386,6 +400,9 @@ uint8_t port_hold_report(uint8_t *out)
     *p++=bus_error!=0;
     *p++=CO_MOTION_TEST; *p++=(uint8_t)hold.direction;
     putle(p,hold.peak_tracking,4);p+=4;
+    *p++=hold.recovery;*p++=hold.recovery_sw_valid;
+    putle(p,hold.recovery_sw,2);p+=2;
+    putle(p,hold.peak_delta,4);p+=4;
     xTaskResumeAll();
     return (uint8_t)(p-out);
 }

@@ -31,20 +31,32 @@ int32_t hold_target(const Hold *h)
      * except the existing mode/period setup. */
     return (int32_t)((int64_t)h->ref+h->direction*(int64_t)offset);
 }
-static bool drift_ok(const Hold *h)
+static uint8_t supervision(const Hold *h)
 {
-    if(llabs((int64_t)h->position-hold_target(h))>HOLD_DRIFT_COUNTS ||
-       llabs((int64_t)h->velocity)>HOLD_VELOCITY_RAW) return false;
-    if(h->direction && h->stage==H_HOLD) {
-        uint32_t k=h->hold_cycles;
-        /* During the last half of each dwell require settled tracking.
-         * This also prevents a fake PASS with a frozen encoder. */
-        bool settled=(k>=MOTION_DWELL-MOTION_SETTLE && k<MOTION_DWELL) ||
-            (k>=2u*MOTION_DWELL+MOTION_COUNTS-MOTION_SETTLE && k<2u*MOTION_DWELL+MOTION_COUNTS) ||
-            k>=MOTION_CYCLES-MOTION_SETTLE;
-        if(settled && llabs((int64_t)h->position-hold_target(h))>MOTION_ENDPOINT_ERROR) return false;
+    if(!h->direction || h->stage!=H_HOLD) return SUP_STANDSTILL;
+    uint32_t k=h->hold_cycles;
+    if(k<MOTION_DWELL) return SUP_STANDSTILL;
+    if((k>=MOTION_DWELL+MOTION_COUNTS && k<2u*MOTION_DWELL+MOTION_COUNTS) ||
+       k>=2u*MOTION_DWELL+2u*MOTION_COUNTS) {
+        if((k>=2u*MOTION_DWELL+MOTION_COUNTS-MOTION_SETTLE && k<2u*MOTION_DWELL+MOTION_COUNTS) ||
+           k>=MOTION_CYCLES-MOTION_SETTLE) return SUP_STANDSTILL;
+        return SUP_SETTLING;
     }
-    return true;
+    return SUP_MOVING;
+}
+static uint8_t feedback_error(const Hold *h,uint64_t error)
+{
+    if(error>HOLD_DRIFT_COUNTS) return FOLLOW;
+    /* Position derivative in native counts: no assumption about 606C scale.
+     * Only consecutive correlated samples are used; a lost cycle fails earlier. */
+    if(h->direction && h->sample_delta>MOTION_MAX_STEP_COUNTS) return POSITION_RATE;
+    int32_t ceiling=h->sample_supervision==SUP_STANDSTILL?HOLD_VELOCITY_RAW:MOTION_VELOCITY_RAW;
+    if(llabs((int64_t)h->velocity)>ceiling) return VELOCITY_LIMIT;
+    if(h->direction && h->stage==H_HOLD && h->sample_supervision==SUP_STANDSTILL) {
+        uint32_t k=h->hold_cycles;
+        if((k>=MOTION_DWELL-MOTION_SETTLE) && error>MOTION_ENDPOINT_ERROR) return SETTLING_ERROR;
+    }
+    return OK;
 }
 static uint16_t state(uint16_t sw) { return sw & 0x6f; }
 static uint8_t other_mask(const Hold *h) { return ALL_AXES & ~(1u<<(h->node-1)); }
@@ -138,7 +150,7 @@ uint8_t hold_keep(Hold *h, uint8_t seq, uint32_t now)
 void hold_fail(Hold *h, uint8_t error)
 {
     if (!active(h)) return;
-    h->error=error; h->stage=H_FAIL; h->pending=false; h->cycle_pending=false; h->guard_pending=false;
+    h->error=error; h->stage=H_FAIL; h->recovery=h->touched?R_WAIT_TX:R_NOT_TOUCHED; h->pending=false; h->cycle_pending=false; h->guard_pending=false;
 }
 
 /* Verify the T03 EDS mapping and relevant limits again on the selected drive. */
@@ -207,14 +219,38 @@ static void response(Hold *h,const Frame *f,uint32_t now)
     }
     stage(h,h->stage+1,now);
 }
+static bool foreign(const Frame *f)
+{
+    return f->id==0 || f->id==0x80 || (f->id>=0x601 && f->id<=0x606) ||
+           (f->id>=0x201 && f->id<=0x206) || (f->id>=0x301 && f->id<=0x306) ||
+           (f->id>=0x401 && f->id<=0x406);
+}
+static void recovery_rx(Hold *h,const Frame *f,uint32_t now)
+{
+    if(foreign(f)) {
+        if(h->recovery!=R_NONE && h->recovery!=R_NOT_TOUCHED) h->recovery=R_UNCONFIRMED;
+        return;
+    }
+    if(!h->recovery_clock_started || now-h->recovery_started>=RECOVERY_TIMEOUT_MS ||
+       f->id!=0x580u+h->node || f->len!=8 || f->d[3]!=0) return;
+    uint16_t idx=getle(f->d+1,2);
+    if(h->recovery==R_WAIT_ACK && idx==0x6040) {
+        h->recovery=f->d[0]==0x60?R_WAIT_READ:R_UNCONFIRMED;
+        h->recovery_at=now;
+    } else if(h->recovery==R_WAIT_STATUS && idx==0x6041) {
+        if(f->d[0]==0x4b) {
+            h->recovery_sw=getle(f->d+4,2);h->recovery_sw_valid=true;
+            h->recovery=disabled(h->recovery_sw)?R_CONFIRMED:R_UNCONFIRMED;
+        } else h->recovery=R_UNCONFIRMED;
+    }
+}
 void hold_rx(Hold *h,const Frame *f,uint32_t now,uint32_t sync_count)
 {
+    if(h->stage==H_FAIL) {recovery_rx(h,f,now);return;}
     if(!active(h)) return;
     /* Normal FDCAN mode has no local TX loopback. Foreign NMT/SYNC,
      * standard RPDOs or SDO requests indicate a competing master. */
-    if(f->id==0 || f->id==0x80 || (f->id>=0x601 && f->id<=0x606) ||
-       (f->id>=0x201 && f->id<=0x206) || (f->id>=0x301 && f->id<=0x306) ||
-       (f->id>=0x401 && f->id<=0x406)) {hold_fail(h,INTERLOCK);return;}
+    if(foreign(f)) {hold_fail(h,INTERLOCK);return;}
     if(f->id==0x580u+h->node) {response(h,f,now);return;}
     if(f->id>=0x581 && f->id<=0x586) {guard_response(h,f,now);return;}
     /* Other nodes must remain pre-operational; any unsolicited TPDO is unexpected. */
@@ -237,10 +273,16 @@ void hold_rx(Hold *h,const Frame *f,uint32_t now,uint32_t sync_count)
         if((h->sw&8)||h->mode!=8) hold_fail(h,DRIVE);
     } else if(f->id==0x280u+h->node) {
         if(f->len!=8 || (h->seen&2)) {hold_fail(h,FEEDBACK);return;}
-        h->position=(int32_t)getle(f->d,4);h->velocity=(int32_t)getle(f->d+4,4);h->seen|=2;
-        uint64_t error=(uint64_t)llabs((int64_t)h->position-hold_target(h));
+        int32_t q=(int32_t)getle(f->d,4);
+        h->sample_delta=h->sample_cycle?(uint32_t)llabs((int64_t)q-h->position):0;
+        if(h->sample_delta>h->peak_delta) h->peak_delta=h->sample_delta;
+        h->position=q;h->velocity=(int32_t)getle(f->d+4,4);h->seen|=2;
+        h->sample_cycle=h->cycles;h->sample_target=hold_target(h);
+        h->sample_stage=h->stage;h->sample_supervision=supervision(h);
+        uint64_t error=(uint64_t)llabs((int64_t)h->position-h->sample_target);
         if(error>h->peak_tracking) h->peak_tracking=(uint32_t)error;
-        if(!drift_ok(h)) hold_fail(h,FOLLOW);
+        uint8_t cause=feedback_error(h,error);
+        if(cause!=OK) hold_fail(h,cause);
     }
 }
 static uint16_t cw_for(uint8_t st)
@@ -273,7 +315,9 @@ bool hold_tx_allowed(const Hold *h,const Frame *f,unsigned n)
     if(f->len!=8) return false;
     uint32_t v=getle(f->d+4,4); uint16_t idx=getle(f->d+1,2);
     if(h->stage==H_FAIL)
-        return h->touched && f->d[0]==0x2b && idx==0x6040 && f->d[3]==0 && v==0;
+        return h->touched && f->d[3]==0 && v==0 &&
+            ((h->recovery==R_WAIT_ACK && f->d[0]==0x2b && idx==0x6040) ||
+             (h->recovery==R_WAIT_STATUS && f->d[0]==0x40 && idx==0x6041));
     if(f->d[0]==0x40 && v==0 && h->pending && idx==h->index && f->d[3]==h->sub)
         return scan_read_frame(f)||(h->stage==H_SEED_R && idx==0x607a && f->d[3]==0);
     return (h->stage==H_MODE_W && idx==0x6060 && f->d[3]==0 && f->d[0]==0x2f && v==8) ||
@@ -333,9 +377,22 @@ void hold_tick(Hold *h,uint32_t now,bool permit,uint8_t live,uint8_t preop,uint8
         if(h->stage==H_FAIL) return; /* owner cancels queued traffic before next tick */
     }
     if(h->stage==H_FAIL) {
-        if(h->touched&&!h->emergency_attempted&&tx_idle&&!bus_fault) {
+        if(h->recovery==R_NONE || h->recovery>=R_CONFIRMED) return;
+        if(!h->recovery_clock_started) {
+            h->recovery_clock_started=true;h->recovery_started=now;
+        }
+        if(bus_fault || now-h->recovery_started>=RECOVERY_TIMEOUT_MS) {
+            h->recovery=R_UNCONFIRMED;return;
+        }
+        if(h->recovery==R_WAIT_TX && tx_idle) {
             Frame f={.id=0x600+h->node,.len=8,.d={0x2b,0x40,0x60,0,0,0,0,0}};
-            h->emergency_attempted=true;h->emergency_queued=send(&f,1);
+            h->recovery=R_WAIT_ACK;h->emergency_attempted=true;
+            h->emergency_queued=send(&f,1);
+            if(!h->emergency_queued) h->recovery=R_UNCONFIRMED;
+        } else if(h->recovery==R_WAIT_READ && tx_idle && now-h->recovery_at>=RECOVERY_SETTLE_MS) {
+            Frame f={.id=0x600+h->node,.len=8,.d={0x40,0x41,0x60,0,0,0,0,0}};
+            h->recovery=R_WAIT_STATUS;
+            if(!send(&f,1)) h->recovery=R_UNCONFIRMED;
         }
         return;
     }

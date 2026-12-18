@@ -5,15 +5,15 @@ import json
 import struct
 import time
 from pathlib import Path
-from monitor import packet, frames, decode, sequence_gap, BASE_FIELDS, EXTRA_FIELDS, HOST_FIELDS
+from monitor import packet, frames, decode, sequence_gap, BASE_FIELDS, EXTRA_FIELDS, MOTION_FIELDS, following_error, HOST_FIELDS
 
-STATUS = struct.Struct("<4BiII4B2BI6B6H6I2BH10BI")
+STATUS = struct.Struct("<4BiII4B2BI6B6H6I2BH10BIBBHI")
 STATUS_FIELDS = ("configured_node stage error node reference hold_cycles cycles emergency_attempted "
                  "emergency_queued nmt seen guard_mask guard_fault_node guard_reads").split()
 STATUS_FIELDS += [f"nmt{i}" for i in range(1,7)]
 STATUS_FIELDS += [f"guard_sw{i}" for i in range(1,7)]
 STATUS_FIELDS += [f"guard_age_ms{i}" for i in range(1,7)]
-STATUS_FIELDS += "scan_state scan_pending scan_ok_count admission last_start_reason last_start_status permit live preop tx_idle bus_fault motion_enabled direction_raw peak_tracking".split()
+STATUS_FIELDS += "scan_state scan_pending scan_ok_count admission last_start_reason last_start_status permit live preop tx_idle bus_fault motion_enabled direction_raw peak_tracking recovery recovery_sw_valid recovery_sw peak_delta".split()
 ALL_NODES = 0x3f
 SCAN_NAMES = ("IDLE", "RUNNING", "DONE", "ABORTED")
 ADMISSION_NAMES = ("READY", "LOCKED build", "Previous HOLD attempt; reboot required",
@@ -34,7 +34,7 @@ class CommandRejected(ValueError):
 def output_paths(path, motion=False):
     """Choose fresh filenames; caller still opens both files exclusively."""
     if path is None:
-        path = Path(time.strftime(("capture_motion_v014_" if motion else "capture_hold_v014_")+"%Y%m%d_%H%M%S.csv"))
+        path = Path(time.strftime(("capture_motion_v015_" if motion else "capture_hold_v015_")+"%Y%m%d_%H%M%S.csv"))
     path = Path(path)
     if path.suffix.lower() != ".csv":
         raise ValueError("Use .csv output")
@@ -47,7 +47,7 @@ def output_paths(path, motion=False):
     raise FileExistsError("No unused output filename")
 
 ERROR_NAMES = ("OK INVALID LOCKED BUSY LIMIT SEQUENCE SDO_ABORT TIMEOUT DRIVE BUS "
-               "FEEDBACK INTERLOCK LATE FOLLOW MODE_ERROR").split()
+               "FEEDBACK INTERLOCK LATE FOLLOW MODE_ERROR VELOCITY_LIMIT SETTLING_ERROR POSITION_RATE").split()
 def error_name(code):
     return ERROR_NAMES[code] if 0<=code<len(ERROR_NAMES) else str(code)
 
@@ -78,6 +78,11 @@ COUNTERS = ("telemetry_skipped", "missed_ticks", "can_rx_lost", "can_tx_errors",
 
 MOTION_COUNTS = 256
 MOTION_CYCLES = 812
+MOTION_VELOCITY_RAW = 8
+MOTION_MAX_STEP_COUNTS = 4
+RECOVERY_NAMES = ("NONE","WAIT_TX","WAIT_ACK","WAIT_READ","WAIT_STATUS",
+                  "DISABLED_STATUS_OBSERVED","UNCONFIRMED","NO_SELECTED_WRITE")
+
 
 def run(args, link, log):
     buf = bytearray()
@@ -92,11 +97,15 @@ def run(args, link, log):
     peak_drift = 0
     peak_velocity = 0
     extrema = []
+    sample_cycles = set()
+    settle_errors = []
+    peak_step = 0
+    response_samples = []
     direction = getattr(args, "direction", 0)
     motion = direction != 0
     label = "MOVE" if motion else "HOLD"
     def read():
-        nonlocal previous, latest, received_at, gaps, resets, peak_drift, peak_velocity
+        nonlocal previous, latest, received_at, gaps, resets, peak_drift, peak_velocity, peak_step
         buf.extend(link.read(1 + link.in_waiting))
         replies = []
         for msg in frames(buf, stats):
@@ -104,18 +113,27 @@ def run(args, link, log):
                 replies.append(msg)
                 continue
             row = decode(msg[2:])
-            if len(row) != len(BASE_FIELDS) + len(EXTRA_FIELDS):
-                raise ValueError("CO01 telemetry V2 required")
-            extra = row[len(BASE_FIELDS):]
+            if len(row) != len(BASE_FIELDS) + len(EXTRA_FIELDS) + len(MOTION_FIELDS):
+                raise ValueError("CO01 telemetry V3 required")
+            extra = row[len(BASE_FIELDS):len(BASE_FIELDS)+len(EXTRA_FIELDS)]
+            motion_row = row[len(BASE_FIELDS)+len(EXTRA_FIELDS):]
+            error = following_error(row[:len(BASE_FIELDS)], motion_row)
             gap, reset = sequence_gap(previous, extra)
             previous = extra
             gaps += gap
             resets += reset
-            latest = dict(zip(BASE_FIELDS + EXTRA_FIELDS, row))
+            latest = dict(zip(BASE_FIELDS + EXTRA_FIELDS + MOTION_FIELDS, row))
+            latest["following_error_counts"]=error
             received_at = time.monotonic()
-            log.writerow((time.monotonic_ns(), *row, stats["crc_errors"],
+            log.writerow((time.monotonic_ns(), *row, error, stats["crc_errors"],
                           stats["discarded_bytes"], gap, reset))
-            if 15 <= latest["step"] <= 21:
+            if latest["sample_cycle"] and latest["sample_cycle"] not in sample_cycles:
+                sample_cycles.add(latest["sample_cycle"])
+                peak_step=max(peak_step,latest["sample_delta"])
+                response_samples.append((latest["sample_cycle"], latest["sample_target"], latest[f"pos{args.node}"],
+                                         latest["sample_supervision"],latest[f"vel{args.node}"],latest["sample_stage"]))
+                if latest["sample_stage"]==18 and latest["sample_supervision"]==1:
+                    settle_errors.append(abs(error))
                 extrema.append(latest[f"pos{args.node}"])
                 peak_velocity = max(peak_velocity, abs(latest[f"vel{args.node}"]))
         return replies
@@ -138,9 +156,23 @@ def run(args, link, log):
                 return msg[3:]
         raise TimeoutError(f"UART response timeout: {cmd:02x}")
 
+    def terminal_status():
+        status=decode_status(rpc(8))
+        if status["stage"]==25:
+            print("FAULT: use independent cutoff immediately; reading diagnostic status only.")
+            deadline=time.monotonic()+0.45
+            while status["recovery"] in (1,2,3,4) and time.monotonic()<deadline:
+                read()
+                status=decode_status(rpc(8))
+        # ACK may precede the terminal C0. Wait briefly without KEEP/motion.
+        until=time.monotonic()+0.15
+        while latest and latest["step"]!=status["stage"] and time.monotonic()<until:
+            read()
+        return status
+
     try:
-        if rpc(4) != b"0.1.4":
-            raise ValueError("Requires v0.1.4")
+        if rpc(4) != b"0.1.5":
+            raise ValueError("Requires v0.1.5")
         initial = decode_status(rpc(8))
         if initial["configured_node"] != args.node or initial["stage"] != 0:
             raise ValueError("Wrong build/node or previous run: reboot required")
@@ -195,11 +227,7 @@ def run(args, link, log):
             read()
             now = time.monotonic()
             if latest and latest["step"] in (24,25):
-                # Give latched fault path time for its one best-effort disable.
-                if latest["step"] == 25:
-                    until = now+0.15
-                    while time.monotonic()<until: read()
-                final = decode_status(rpc(8))
+                final = terminal_status()
                 break
             if latest and now >= next_print:
                 print(f"RUN: stage={latest['step']} cycle={latest['cycle']} START={latest['permit']} "
@@ -212,7 +240,7 @@ def run(args, link, log):
                     rpc(0x57)
                 except CommandRejected:
                     # KEEP may race automatic termination; accept only a terminal report.
-                    final = decode_status(rpc(8))
+                    final = terminal_status()
                     if final["stage"] not in (24,25):
                         final = None
                         raise
@@ -225,11 +253,13 @@ def run(args, link, log):
         peak_tracking = final["peak_tracking"]
         excursion = max((direction*(p-final["reference"]) for p in extrema), default=0)
         endpoint_error = abs(latest[f"pos{args.node}"]-final["reference"])
+        sampled_target_excursion=max((direction*(t-final["reference"]) for _,t,_,_,_,_ in response_samples),default=0)
         profile_ok = (final["direction_raw"] == (direction&255) and
                       (not motion or final["motion_enabled"]==1) and
                       final["hold_cycles"] == (MOTION_CYCLES if motion else 10000) and
-                      (not motion or (MOTION_COUNTS-16 <= excursion <= MOTION_COUNTS+64 and
-                       peak_drift <= MOTION_COUNTS+64 and peak_tracking <= 64 and endpoint_error <= 64)))
+                      (not motion or (sampled_target_excursion == MOTION_COUNTS and MOTION_COUNTS-16 <= excursion <= MOTION_COUNTS+64 and
+                       peak_drift <= MOTION_COUNTS+64 and peak_tracking <= 64 and endpoint_error <= 64 and
+                       final["peak_delta"] <= MOTION_MAX_STEP_COUNTS and peak_step <= MOTION_MAX_STEP_COUNTS)))
         changed = [k for k in COUNTERS if latest[k]!=baseline[k]]
         passed = (final["stage"] == 24 and not final["error"] and final["nmt"] == 127
                   and profile_ok and latest["step"] == 24
@@ -243,7 +273,7 @@ def run(args, link, log):
                           for i in range(1,7) if i != args.node)
                   and latest["sync_periods"] == latest["sync_events"]-1
                   and 9900 <= latest["sync_min_us"] <= latest["sync_max_us"] <= 10100
-                  and not changed and (motion or peak_drift <= 64) and peak_velocity <= 2
+                  and not changed and (motion or peak_drift <= 64) and peak_velocity <= (MOTION_VELOCITY_RAW if motion else 2)
                   and before == (stats["crc_errors"], stats["discarded_bytes"], gaps, resets))
         reason = None if passed else (
             f"MCU {error_name(final['error'])}, guard_fault_node={final['guard_fault_node']}"
@@ -251,11 +281,42 @@ def run(args, link, log):
         if reason:
             print(f"FAIL: {reason}")
             if final["stage"]!=24:
-                print("Use independent cutoff; disabling is NOT confirmed.")
+                if final["recovery"]==5 and final["recovery_sw_valid"] and (final["recovery_sw"]&0x4f)==0x40:
+                    print(f"Selected drive reported disabled Statusword=0x{final['recovery_sw']:04x}; not a physical safety guarantee.")
+                else:
+                    print("Use independent cutoff; disabling is NOT confirmed.")
+        # Arrival-independent count-domain response estimate. Not actuator
+        # delay calibration: includes quantization, friction, filtering.
+        lag_ms=None
+        if motion:
+            moving=[abs(t-p) for _,t,p,s,_,_ in response_samples if s==2]
+            if moving: lag_ms=max(moving)*10
+        # Sampled settling time after target first reaches endpoint, requiring
+        # a contiguous observable suffix within the endpoint/standstill band.
+        # No result if the requested endpoint was not reached or coverage is
+        # insufficient. Firmware independently checks every correlated PDO.
+        def settling_ms(group):
+            if len(group)<50 or any(b[0]!=a[0]+1 for a,b in zip(group,group[1:])):
+                return None
+            if any(abs(t-p)>16 or abs(v)>2 for _,t,p,_,v,_ in group[-50:]):
+                return None
+            idx=len(group)-1
+            while idx>0 and abs(group[idx-1][1]-group[idx-1][2])<=16 and abs(group[idx-1][4])<=2:
+                idx-=1
+            return (group[idx][0]-group[0][0])*10
+        seed=final["reference"]
+        outer=[x for x in response_samples if x[1]==seed+direction*MOTION_COUNTS and x[5]==18]
+        after_outer=[x for x in response_samples if outer and x[0]>outer[-1][0] and x[1]==seed and x[5]==18]
+        recovery_name=RECOVERY_NAMES[final["recovery"]] if final["recovery"]<len(RECOVERY_NAMES) else "UNKNOWN"
         return dict(result="PASS" if passed else "FAIL", reason=reason, start_state=start_state, status=final,
                     changed_counters=changed, direction=direction, peak_sampled_drift=peak_drift,
                     peak_firmware_tracking_error=peak_tracking, sampled_excursion=excursion,
-                    endpoint_error=endpoint_error,
+                    endpoint_error=endpoint_error, peak_sampled_step_counts=peak_step,
+                    peak_sampled_standstill_error=max(settle_errors,default=None),
+                    equivalent_peak_lag_ms=lag_ms, recovery_status=recovery_name,
+                    sampled_target_excursion=sampled_target_excursion,
+                    sampled_outer_settling_ms=settling_ms(outer) if motion else None,
+                    sampled_return_settling_ms=settling_ms(after_outer) if motion else None,
                     peak_sampled_velocity=peak_velocity, last_telemetry=latest,
                     host_stats=stats, gaps=gaps, resets=resets)
     except (Exception, KeyboardInterrupt) as exc:
@@ -264,7 +325,7 @@ def run(args, link, log):
             try: rpc(0x55)
             except (Exception, KeyboardInterrupt): pass
         if initial is not None and final is None:
-            try: final = decode_status(rpc(8))
+            try: final = terminal_status()
             except (Exception, KeyboardInterrupt): pass
         reason=str(exc) or "interrupted"
         if start_state=="rejected" and final is not None:
@@ -297,7 +358,7 @@ def main(motion=False):
     print(f"Capture: {args.csv} | Report: {status_path}")
     with args.csv.open("x", newline="", encoding="utf-8", buffering=1) as f:
         log = csv.writer(f)
-        log.writerow(["host_ns"]+BASE_FIELDS+EXTRA_FIELDS+HOST_FIELDS)
+        log.writerow(["host_ns"]+BASE_FIELDS+EXTRA_FIELDS+MOTION_FIELDS+["following_error_counts"]+HOST_FIELDS)
         with serial.Serial(args.port, 460800, timeout=0.01, write_timeout=0.15) as link:
             result = run(args, link, log)
     with status_path.open("x", encoding="utf-8") as f:

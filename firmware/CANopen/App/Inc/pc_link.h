@@ -16,9 +16,10 @@
 #include <stdint.h>
 
 #define PC_MAX_PAYLOAD      96 /* command / legacy state */
-#define PC_MAX_TX_PAYLOAD   192 /* extended telemetry */
+#define PC_MAX_TX_PAYLOAD   208 /* extended telemetry */
 #define PC_TELEMETRY_CMD    0xc0
 #define PC_TELEMETRY_V2_SIZE 191
+#define PC_TELEMETRY_V3_SIZE 207
 
 #define PC_CMD_PING             0x01
 #define PC_CMD_GET_STATE        0x02

@@ -37,7 +37,10 @@ enum Error
     INTERLOCK,
     LATE,
     FOLLOW,
-    MODE_ERROR
+    MODE_ERROR,
+    VELOCITY_LIMIT,
+    SETTLING_ERROR,
+    POSITION_RATE
 };
 enum Job
 {

@@ -210,3 +210,36 @@ Reference at offset 4 remains initial seed, not instantaneous target.
 The hold_cycles field counts completed profile cycles for MOVE; stage 18
 remains H_HOLD internally, C0 phase=RUN for MOVE. Use updated host scripts;
 older version-specific HOLD tool refuses this firmware.
+
+## v0.1.5 — T05b
+C0 V3 extends the 191-byte V2 prefix by 16 bytes; 207 payload, 214 wire,
+100 Hz at UART 460800 8N1 = 46.44% nominal TX utilization (V2 42.97%).
+No periodic CAN traffic growth. New little-endian fields:
+191 i32 sample_target (paired to latest accepted TPDO2)
+195 u32 sample_cycle (0 = no correlated position yet)
+199 u32 sample_delta (absolute position difference between correlated samples)
+203 u8 sample_stage
+204 u8 sample_supervision (0 none / 1 standstill / 2 moving / 3 settling)
+205 u8 recovery
+206 u8 recovery_sw_valid
+CSV following_error_counts = sample_target - actual position of selected
+node; blank when sample_cycle=0. sample_cycle can trail the current TX
+cycle, or repeat during terminal telemetry; never pair with next target.
+The failure-causing TPDO2 sample is retained, even after stage becomes 25.
+Raw velocity remains uncalibrated; 8 is provisional moving/settling
+plausibility cap, 2 at standstill. Position delta independently capped at
+4 counts/10 ms for MOVE. No arbitrary target accepted.
+
+0x08 status 94 bytes: 86 byte v0.1.4 prefix then 86 recovery u8,
+87 recovery_sw_valid u8, 88 recovery_sw u16 LE, 90 peak_delta u32 LE.
+Response with status byte is 95 bytes (within existing 96 byte cap).
+Recovery states: 0 NONE, 1 WAIT_TX, 2 WAIT_ACK, 3 WAIT_READ,
+4 WAIT_STATUS, 5 DISABLED_STATUS_OBSERVED, 6 UNCONFIRMED, 7 NO_SELECTED_WRITE.
+On failure retain stage=25, original error, target/position/sample and
+abort code; cancel prior queued traffic. One 6040=0 attempt, exact ACK,
+20 ms settle, one 6041 upload and 300 ms overall deadline. Late/unrelated
+responses are ignored; selected status observation is not a safety claim.
+No automatic retry or rearm. Fault report remains FAIL in every case.
+Host prints independent cutoff instruction immediately, then polls only
+diagnostics for bounded recovery. Firmware does not depend on host for
+recovery. V3 monitor retains V1/V2 decode; motion/HOLD tool requires 0.1.5.

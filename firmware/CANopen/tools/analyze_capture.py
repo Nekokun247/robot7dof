@@ -10,7 +10,7 @@ COUNTERS = ZERO + ["uart_hal_errors","host_discarded_bytes"]
 
 def analyze(path, min_samples=60000):
     with open(path, newline="", encoding="utf-8-sig") as f:
-        rows=[{k:int(v) for k,v in r.items()} for r in csv.DictReader(f)]
+        rows=[{k:int(v) if v!="" else None for k,v in r.items()} for r in csv.DictReader(f)]
     if len(rows)<2:
         raise ValueError("Need at least two complete telemetry rows")
     first,last=rows[0],rows[-1]

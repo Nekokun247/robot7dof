@@ -24,7 +24,7 @@
 #define CO_AUX 0
 #endif
 
-/* v0.1.4 is read-only unless exactly one bench node is selected at build. */
+/* v0.1.5 is read-only unless exactly one bench node is selected at build. */
 #ifndef CO_HOLD_NODE
 #define CO_HOLD_NODE 0
 #endif

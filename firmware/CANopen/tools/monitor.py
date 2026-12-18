@@ -1,4 +1,4 @@
-"""Read-only CANopen telemetry (v0.1.0–v0.1.4; optional read-only SDO commissioning)."""
+"""Read-only CANopen telemetry (v0.1.0–v0.1.5; optional read-only SDO commissioning)."""
 import argparse
 import binascii
 import csv
@@ -9,6 +9,8 @@ from contextlib import ExitStack
 
 BASE = struct.Struct("<8BII" + "iiHH" * 6 + "H5B")
 EXTRA = struct.Struct("<24I")
+MOTION = struct.Struct("<iIIBBBB")
+MOTION_FIELDS = "sample_target sample_cycle sample_delta sample_stage sample_supervision recovery recovery_sw_valid".split()
 BASE_FIELDS = (
     "phase error mode mask node step expired permit cycle abort".split()
     + [f"{key}{axis}" for axis in range(1, 7) for key in ("pos", "vel", "sw", "emcy")]
@@ -22,7 +24,7 @@ EXTRA_FIELDS = (
     "dma_tx_start_errors uart_hal_errors tx_failed_frames"
 ).split()
 HOST_FIELDS = ["host_crc_errors", "host_discarded_bytes", "host_seq_gap", "host_seq_reset"]
-MAX_PAYLOAD = 192
+MAX_PAYLOAD = 208
 
 
 def packet(cmd, seq, payload=b""):
@@ -55,7 +57,16 @@ def decode(payload):
         return BASE.unpack(payload)
     if len(payload) == BASE.size + EXTRA.size:
         return BASE.unpack_from(payload) + EXTRA.unpack_from(payload, BASE.size)
+    if len(payload) == BASE.size + EXTRA.size + MOTION.size:
+        return BASE.unpack_from(payload) + EXTRA.unpack_from(payload, BASE.size) + MOTION.unpack_from(payload, BASE.size+EXTRA.size)
     raise ValueError(f"Unsupported telemetry length {len(payload)}")
+
+
+def following_error(base,motion):
+    # target minus actual from the SAME TPDO2. No sample -> no error.
+    if not motion or not motion[1] or not 1<=base[4]<=6:
+        return ""
+    return motion[0]-base[10+4*(base[4]-1)]
 
 
 def sequence_gap(previous, current):
@@ -95,7 +106,7 @@ def main():
         if args.csv:
             output = stack.enter_context(open(args.csv, "x", newline="", encoding="utf-8"))
             log = csv.writer(output)
-            log.writerow(["host_ns"] + BASE_FIELDS + EXTRA_FIELDS + HOST_FIELDS)
+            log.writerow(["host_ns"] + BASE_FIELDS + EXTRA_FIELDS + MOTION_FIELDS + ["following_error_counts"] + HOST_FIELDS)
         link = stack.enter_context(serial.Serial(args.port, 460800, timeout=0.02, write_timeout=0.2))
         buf = bytearray()
         stats = {"crc_errors": 0, "discarded_bytes": 0}
@@ -110,11 +121,13 @@ def main():
                 for msg in frames(buf, stats):
                     if commission:
                         commission.receive(msg, time.monotonic())
-                    if msg[0] != 0xc0 or len(msg) not in (BASE.size + 2, BASE.size + EXTRA.size + 2):
+                    if msg[0] != 0xc0 or len(msg) not in (BASE.size + 2, BASE.size + EXTRA.size + 2, BASE.size + EXTRA.size + MOTION.size + 2):
                         continue
                     host_ns = time.monotonic_ns()
                     row = decode(msg[2:])
-                    base, extra = row[:len(BASE_FIELDS)], row[len(BASE_FIELDS):]
+                    base, extra = row[:len(BASE_FIELDS)], row[len(BASE_FIELDS):len(BASE_FIELDS)+len(EXTRA_FIELDS)]
+                    motion = row[len(BASE_FIELDS)+len(EXTRA_FIELDS):]
+                    following = following_error(base,motion)
                     gap = reset = 0
                     if extra:
                         gap, reset = sequence_gap(previous, extra)
@@ -124,6 +137,7 @@ def main():
                     received += 1
                     if log:
                         log.writerow((host_ns, *base, *(extra or ("",) * len(EXTRA_FIELDS)),
+                                      *(motion or ("",)*len(MOTION_FIELDS)), following,
                                       stats["crc_errors"], stats["discarded_bytes"],
                                       gap if extra else "", reset if extra else ""))
                     now = time.monotonic()

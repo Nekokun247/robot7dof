@@ -43,3 +43,15 @@ assert sequence_gap((1, 10), (4, 40)) == (2, 0)
 assert sequence_gap((0xffffffff, 0xffffffff), (0, 9)) == (0, 0)
 assert sequence_gap((1000, 10000), (1, 10)) == (0, 1)
 print("PASS v0.1.1 telemetry layout, CRC, sequence gaps and wraparound")
+
+from monitor import MOTION,MOTION_FIELDS,following_error
+base=list(BASE.unpack(payload[:BASE.size]));base[4]=2;base[14]=-20
+motion=MOTION.pack(-30,148,3,18,2,0,0)
+v3=BASE.pack(*base)+payload[BASE.size:]+motion
+assert len(v3)==207 and len(packet(0xc0,1,v3))==214
+row=decode(v3)
+assert len(row)==len(BASE_FIELDS)+len(EXTRA_FIELDS)+len(MOTION_FIELDS)
+assert following_error(row[:len(BASE_FIELDS)],row[-len(MOTION_FIELDS):])==-10
+assert following_error(base,(0,0,0,0,0,0,0))==""
+assert next(frames(bytearray(packet(0xc0,1,v3))))[2:]==v3
+print("PASS V3 207-byte framing and signed paired target/actual error")

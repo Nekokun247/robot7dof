@@ -8,6 +8,15 @@
 #define HOLD_CYCLES 10000u
 #define HOLD_DRIFT_COUNTS 64
 #define HOLD_VELOCITY_RAW 2
+/* Experimental raw guard, not calibrated RPM. Separate encoder displacement
+ * bound: 4 counts per correlated 10 ms versus commanded 1 count. */
+#define MOTION_VELOCITY_RAW 8
+#define MOTION_MAX_STEP_COUNTS 4u
+#define RECOVERY_TIMEOUT_MS 300u
+#define RECOVERY_SETTLE_MS 20u
+enum RecoveryState { R_NONE, R_WAIT_TX, R_WAIT_ACK, R_WAIT_READ, R_WAIT_STATUS,
+                     R_CONFIRMED, R_UNCONFIRMED, R_NOT_TOUCHED };
+enum Supervision { SUP_NONE, SUP_STANDSTILL, SUP_MOVING, SUP_SETTLING };
 /* Fixed raw-count excursion, no host-supplied target or speed. */
 #define MOTION_COUNTS 256u
 #define MOTION_DWELL 100u
@@ -25,6 +34,11 @@ typedef struct {
     uint16_t index, sw, emcy;
     uint32_t started, stage_at, last_keep, sent_at, last_cycle, sync_expected;
     uint32_t cycles, hold_cycles, abort_code, peak_tracking;
+    uint32_t sample_cycle, sample_delta, peak_delta, recovery_started, recovery_at;
+    int32_t sample_target;
+    uint16_t recovery_sw;
+    uint8_t sample_stage, sample_supervision, recovery;
+    bool recovery_sw_valid, recovery_clock_started;
     int32_t ref, position, velocity;
     int8_t direction; /* 0: HOLD; +/-1: bounded motion */
     uint8_t mode;

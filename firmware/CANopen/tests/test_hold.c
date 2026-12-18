@@ -7,6 +7,7 @@ static unsigned nsend;
 static uint32_t now, epoch;
 static uint8_t nmt;
 static bool guard_drop,guard_bad,freeze;
+static int32_t moving_velocity;
 static int32_t seed=123;
 static bool send(const Frame *f,unsigned n)
 {
@@ -66,6 +67,10 @@ static void step(bool permit,bool keep,bool feedback,bool wrong)
             putle(a.d,cw==6?0x21:cw==7?0x23:cw==15?0x27:0x40,2);
             Frame b={.id=0x280+h.node,.len=8};
             putle(b.d,wrong?(uint32_t)(hold_target(&h)+77):freeze?(uint32_t)seed:getle(sent[0].d,4),4);
+            if(h.direction && h.stage==H_HOLD &&
+               ((h.hold_cycles>=MOTION_DWELL && h.hold_cycles<MOTION_DWELL+MOTION_COUNTS) ||
+                (h.hold_cycles>=2u*MOTION_DWELL+MOTION_COUNTS && h.hold_cycles<2u*MOTION_DWELL+2u*MOTION_COUNTS)))
+                putle(b.d+4,(uint32_t)moving_velocity,4);
             hold_rx(&h,&a,now,epoch-1);assert(h.seen==0);
             hold_rx(&h,&a,now,epoch);hold_rx(&h,&b,now,epoch);
         }
@@ -73,7 +78,7 @@ static void step(bool permit,bool keep,bool feedback,bool wrong)
 }
 static void init(uint8_t node)
 {
-    h=(Hold){0};now=epoch=0;nmt=127;guard_drop=guard_bad=freeze=false;seed=123;
+    h=(Hold){0};now=epoch=0;nmt=127;guard_drop=guard_bad=freeze=false;seed=123;moving_velocity=0;
     assert(hold_start(&h,0,0,0)==INVALID);
     assert(hold_start(&h,node,254,0)==OK);
     assert(hold_keep(&h,0,0)==SEQUENCE);
@@ -96,7 +101,7 @@ static uint8_t gate(const Scan *s,uint32_t t)
 }
 static void commission_then_hold(void)
 {
-    Scan s={0};h=(Hold){0};now=epoch=0;nmt=127;guard_drop=guard_bad=freeze=false;seed=123;
+    Scan s={0};h=(Hold){0};now=epoch=0;nmt=127;guard_drop=guard_bad=freeze=false;seed=123;moving_velocity=0;
     assert(gate(&s,0)==HA_READY);
     assert(hold_admission(&h,&s,0,false,true,ALL_AXES,ALL_AXES,false,true,true)==HA_LOCKED);
     assert(hold_admission(&h,&s,0,true,false,ALL_AXES,ALL_AXES,false,true,true)==HA_PERMIT);
@@ -145,6 +150,7 @@ static void test_motion(void)
         init(node);h=(Hold){0};
         assert(motion_start(&h,node,0,now,0)==INVALID);
         assert(motion_start(&h,node,0,now,dir)==OK);
+        moving_velocity=3*dir;
         reach(H_HOLD);
         int32_t prev=seed, peak=0;
         while(h.stage!=H_DONE && h.stage!=H_FAIL && now<20000) {
@@ -176,8 +182,75 @@ static void test_motion(void)
     assert(h.stage==H_FAIL&&h.error==INTERLOCK);
     puts("PASS T05 all nodes/directions, bounded 1-count steps, endpoints, limit margin, frozen encoder and STOP");
 }
+static void test_supervision(void)
+{
+    /* Emulate correlated TPDO2 samples at the same schedule phase as T05.
+     * No assumption about the vendor raw-velocity scale. */
+    for(unsigned scenario=0;scenario<5;scenario++) {
+        init(1);h=(Hold){0};
+        assert(motion_start(&h,1,0,now,1)==OK);
+        h.stage=H_HOLD;h.hold_cycles=scenario==2?100+256+75:144;
+        h.ref=3;h.cycles=148;h.sample_cycle=147;h.position=27;
+        h.cycle_pending=true;h.sync_expected=148;
+        Frame b={.id=0x281,.len=8};
+        int32_t q=30,v=3;
+        if(scenario==1)v=MOTION_VELOCITY_RAW+1;
+        if(scenario==2){q=240;h.position=240;v=0;}
+        if(scenario==3)q=32;
+        if(scenario==4){h.hold_cycles=90;q=3;h.position=3;v=3;}
+        putle(b.d,q,4);putle(b.d+4,v,4);
+        hold_rx(&h,&b,10,148);
+        const uint8_t errors[]={OK,VELOCITY_LIMIT,SETTLING_ERROR,POSITION_RATE,VELOCITY_LIMIT};
+        assert(h.error==errors[scenario]);
+        assert(h.sample_cycle==148 && h.sample_target==(scenario==2?259:scenario==4?3:48));
+        if(!scenario)assert(h.stage==H_HOLD && h.sample_delta==3);
+        else assert(h.stage==H_FAIL);
+    }
+    puts("PASS T05 failure replay: raw 3 accepted during ramp; rate/velocity/settling and standstill violations latched");
+}
+static void test_recovery(void)
+{
+    for(unsigned scenario=0;scenario<7;scenario++) {
+        init(1);reach(H_HOLD);hold_fail(&h,FOLLOW);
+        assert(h.recovery==R_WAIT_TX && h.error==FOLLOW);
+        uint32_t start=now;
+        hold_tick(&h,now,false,ALL_AXES,0,5,scenario==5,true,epoch,send);
+        if(scenario==5){assert(h.recovery==R_UNCONFIRMED && !h.emergency_attempted);continue;}
+        assert(h.recovery==R_WAIT_ACK && h.emergency_queued);
+        Frame bogus={.id=0x581,.len=8,.d={0x4b,0x41,0x60,0,0x40}};
+        hold_rx(&h,&bogus,now,epoch);assert(h.recovery==R_WAIT_ACK); /* stale read ignored */
+        if(scenario==1) {
+            hold_tick(&h,start+RECOVERY_TIMEOUT_MS,false,0,0,5,false,true,epoch,send);
+            assert(h.recovery==R_UNCONFIRMED&&!h.recovery_sw_valid);continue;
+        }
+        Frame ack={.id=0x581,.len=8,.d={0x60,0x40,0x60,0}};
+        if(scenario==2)ack.d[0]=0x80;
+        hold_rx(&h,&ack,now+1,epoch);
+        if(scenario==2){assert(h.recovery==R_UNCONFIRMED);continue;}
+        assert(h.recovery==R_WAIT_READ);
+        nsend=0;hold_tick(&h,now+1,false,0,0,5,false,true,epoch,send);assert(!nsend);
+        hold_tick(&h,now+1+RECOVERY_SETTLE_MS,false,0,0,5,false,true,epoch,send);
+        assert(h.recovery==R_WAIT_STATUS && sent[0].d[0]==0x40 && sent[0].d[1]==0x41);
+        Frame bad=sent[0];bad.id++;assert(!hold_tx_allowed(&h,&bad,1));
+        bad=sent[0];bad.d[0]=0x2b;assert(!hold_tx_allowed(&h,&bad,1));
+        if(scenario==3) {
+            hold_tick(&h,start+RECOVERY_TIMEOUT_MS,false,0,0,5,false,true,epoch,send);
+            assert(h.recovery==R_UNCONFIRMED&&!h.recovery_sw_valid);continue;
+        }
+        if(scenario==4)bogus.d[4]=0x27;
+        if(scenario==6)bogus.d[0]=0x80;
+        hold_rx(&h,&bogus,now+2+RECOVERY_SETTLE_MS,epoch);
+        assert(h.recovery==(scenario==0?R_CONFIRMED:R_UNCONFIRMED));
+        assert(h.error==FOLLOW && h.stage==H_FAIL);
+        assert(hold_start(&h,1,0,now)==BUSY);
+        nsend=0;hold_tick(&h,now+300,false,0,0,5,false,true,epoch,send);assert(!nsend);
+    }
+    puts("PASS fault recovery: exact selected write ACK + status read, stale/abort/timeout/bus/unsafe status, no restart");
+}
 int main(void)
 {
+    test_supervision();
+    test_recovery();
     test_motion();
     commission_then_hold();
     init(1);reach(H_HOLD);
