@@ -15,6 +15,12 @@ STATUS_FIELDS += [f"nmt{i}" for i in range(1,7)]
 STATUS_FIELDS += [f"guard_sw{i}" for i in range(1,7)]
 STATUS_FIELDS += [f"guard_age_ms{i}" for i in range(1,7)]
 STATUS_FIELDS += "scan_state scan_pending scan_ok_count admission last_start_reason last_start_status permit live preop tx_idle bus_fault motion_enabled direction_raw peak_tracking recovery recovery_sw_valid recovery_sw peak_delta profile".split()
+POST_STATUS = struct.Struct("<5B2i4I")
+POST_FIELDS = "profile_complete disabled_observed release_warning post_samples post_stable pre_disable_q released_q post_peak_drift post_peak_step post_travel post_peak_velocity".split()
+POST_CYCLES = 50
+def decode_post(payload):
+    return dict(zip(POST_FIELDS, POST_STATUS.unpack(payload)))
+
 ALL_NODES = 0x3f
 SCAN_NAMES = ("IDLE", "RUNNING", "DONE", "ABORTED")
 ADMISSION_NAMES = ("READY", "LOCKED build", "Previous HOLD attempt; reboot required",
@@ -35,7 +41,7 @@ class CommandRejected(ValueError):
 def output_paths(path, motion=False):
     """Choose fresh filenames; caller still opens both files exclusively."""
     if path is None:
-        path = Path(time.strftime(("capture_motion_v016_" if motion else "capture_hold_v016_")+"%Y%m%d_%H%M%S.csv"))
+        path = Path(time.strftime(("capture_motion_v017_" if motion else "capture_hold_v017_")+"%Y%m%d_%H%M%S.csv"))
     path = Path(path)
     if path.suffix.lower() != ".csv":
         raise ValueError("Use .csv output")
@@ -48,7 +54,7 @@ def output_paths(path, motion=False):
     raise FileExistsError("No unused output filename")
 
 ERROR_NAMES = ("OK INVALID LOCKED BUSY LIMIT SEQUENCE SDO_ABORT TIMEOUT DRIVE BUS "
-               "FEEDBACK INTERLOCK LATE FOLLOW MODE_ERROR VELOCITY_LIMIT SETTLING_ERROR POSITION_RATE SUSTAINED_RATE NO_PROGRESS").split()
+               "FEEDBACK INTERLOCK LATE FOLLOW MODE_ERROR VELOCITY_LIMIT SETTLING_ERROR POSITION_RATE SUSTAINED_RATE NO_PROGRESS POST_RELEASE POST_UNSTABLE").split()
 def error_name(code):
     return ERROR_NAMES[code] if 0<=code<len(ERROR_NAMES) else str(code)
 
@@ -98,6 +104,7 @@ def run(args, link, log):
     start_state = "not_sent"
     final = None
     initial = None
+    post = None
     peak_drift = 0
     peak_velocity = 0
     extrema = []
@@ -137,6 +144,9 @@ def run(args, link, log):
                           stats["discarded_bytes"], gap, reset))
             if latest["sample_cycle"] and latest["sample_cycle"] not in sample_cycles:
                 sample_cycles.add(latest["sample_cycle"])
+                # Passive samples have independent release/drift criteria.
+                if latest["sample_supervision"]==4:
+                    continue
                 peak_step=max(peak_step,latest["sample_delta"])
                 response_samples.append((latest["sample_cycle"], latest["sample_target"], latest[f"pos{args.node}"],
                                          latest["sample_supervision"],latest[f"vel{args.node}"],latest["sample_stage"]))
@@ -179,8 +189,8 @@ def run(args, link, log):
         return status
 
     try:
-        if rpc(4) != b"0.1.6":
-            raise ValueError("Requires v0.1.6")
+        if rpc(4) != b"0.1.7":
+            raise ValueError("Requires v0.1.7")
         initial = decode_status(rpc(8))
         if initial["configured_node"] != args.node or initial["stage"] != 0:
             raise ValueError("Wrong build/node or previous run: reboot required")
@@ -257,10 +267,12 @@ def run(args, link, log):
                 next_keep = now+0.10
         else:
             raise TimeoutError(f"{label} did not reach terminal state")
+        post = decode_post(rpc(9)) if motion else None
         peak_drift = max((abs(p-final["reference"]) for p in extrema), default=0)
         peak_tracking = final["peak_tracking"]
         excursion = max((direction*(p-final["reference"]) for p in extrema), default=0)
         endpoint_error = abs(latest[f"pos{args.node}"]-final["reference"])
+        active_endpoint_error = abs(response_samples[-1][2]-final["reference"]) if response_samples else None
         sampled_target_excursion=max((direction*(t-final["reference"]) for _,t,_,_,_,_ in response_samples),default=0)
         # Recompute absolute travel for every fully observed 10-interval
         # window. MCU independently supervises all samples, including any
@@ -280,11 +292,25 @@ def run(args, link, log):
                       (not motion or final["motion_enabled"]==1) and
                       final["hold_cycles"] == (expected_cycles if motion else 10000) and
                       (not motion or (sampled_target_excursion == MOTION_COUNTS and MOTION_COUNTS-16 <= excursion <= MOTION_COUNTS+64 and
-                       peak_drift <= MOTION_COUNTS+64 and peak_tracking <= 64 and endpoint_error <= 64 and
+                       peak_drift <= MOTION_COUNTS+64 and peak_tracking <= 64 and active_endpoint_error is not None and active_endpoint_error <= 16 and
                        final["peak_delta"] <= MOTION_MAX_STEP_COUNTS and peak_step <= MOTION_MAX_STEP_COUNTS and peak_window is not None and peak_window<=MOTION_WINDOW_COUNTS)))
+        motion_ok = bool(motion and profile_ok and post["profile_complete"])
+        shutdown_ok = bool(final["stage"]==24 and final["nmt"]==127 and
+                           latest[f"sw{args.node}"] & 0x6f == 0x40 and
+                           (not motion or post["disabled_observed"]))
+        post_ok = bool(motion and post["disabled_observed"] and post["post_samples"]==POST_CYCLES
+                       and post["post_stable"]>=10 and final["cycles"]>=expected_cycles+6+POST_CYCLES
+                       and post["post_peak_drift"]<=16
+                       and post["post_peak_step"]<=16 and post["post_travel"]<=30
+                       and post["post_peak_velocity"]<=8 and endpoint_error<=16
+                       and final["error"] not in (20,21))
+        if motion:
+            print(f"MOTION={'PASS' if motion_ok else 'FAIL'} | SHUTDOWN={'PASS' if shutdown_ok else 'NOT_CONFIRMED'} | POST_DISABLE={'PASS' if post_ok else 'FAIL'}")
+            if post["release_warning"]:
+                print("WARNING: release excursion observed after disabled Statusword; bench characterization only.")
         changed = [k for k in COUNTERS if latest[k]!=baseline[k]]
         passed = (final["stage"] == 24 and not final["error"] and final["nmt"] == 127
-                  and profile_ok and latest["step"] == 24
+                  and profile_ok and shutdown_ok and (not motion or (motion_ok and post_ok)) and latest["step"] == 24
                   and latest[f"sw{args.node}"] & 0x6f == 0x40
                   and final["cycles"] == latest["sync_events"]
                   and final["guard_mask"] == (ALL_NODES & ~(1<<(args.node-1)))
@@ -345,6 +371,11 @@ def run(args, link, log):
         after_outer=[x for x in response_samples if outer and x[0]>outer[-1][0] and x[1]==seed and x[5]==18]
         recovery_name=RECOVERY_NAMES[final["recovery"]] if final["recovery"]<len(RECOVERY_NAMES) else "UNKNOWN"
         return dict(result="PASS" if passed else "FAIL", reason=reason, start_state=start_state, status=final,
+                    motion_result=("PASS" if motion_ok else "FAIL") if motion else None,
+                    shutdown_result="PASS" if shutdown_ok else "NOT_CONFIRMED",
+                    post_disable_result=("PASS" if post_ok else "FAIL") if motion else None,
+                    post_disable=post, release_warning=bool(post and post["release_warning"]),
+                    active_endpoint_error=active_endpoint_error,
                     changed_counters=changed, direction=direction, peak_sampled_drift=peak_drift,
                     peak_firmware_tracking_error=peak_tracking, sampled_excursion=excursion,
                     endpoint_error=endpoint_error, peak_sampled_step_counts=peak_step,
@@ -379,7 +410,7 @@ def run(args, link, log):
         else:
             print(f"Preflight refused; no {label} request sent by this script.")
         return dict(result="FAIL", reason=reason, start_state=start_state, status=final,
-                    last_telemetry=latest, host_stats=stats, gaps=gaps, resets=resets)
+                    post_disable=post, last_telemetry=latest, host_stats=stats, gaps=gaps, resets=resets)
 
 def main(motion=False):
     import serial

@@ -17,3 +17,22 @@ PASS native HAL header syntax (locked, HOLD, selected motion builds).
 NOT RUN: ARM cross-build/link (toolchain unavailable), actual T05c,
   physical zero/scale, 606C units, motion under load or independent cutoff.
   No binary. Bench guards are not calibrated physical safety limits.
+
+v0.1.7 T05f — state-aware shutdown
+PASS sh tests/run.sh (native GCC ASan/UBSan + Python):
+  All v0.1.6 active-profile, T04 and commissioning regression tests.
+  T05e release pairs 6 -> -3, 3 -> -9; raw velocity -6, SW 0x0240,
+  both PDO orders, followed by synthetic stable samples (not a measured
+  post-release trace). Separate release warning and bounded 50 SYNC-only
+  samples, no RPDO, preserve guard and permit.
+  Reject non-disabled/faulted status, missing feedback, lost permit,
+  >16 count excursion, raw >8, subsequent step >4, absolute travel >30,
+  unstable final window, re-enabled status.
+  24 complete simulated profile runs with 50 passive cycles, old HOLD
+  unchanged. Host checks separate motion/shutdown/post results and
+  rejects excess drift or insufficient stable samples.
+PASS native HAL-header syntax for locked (0,0), HOLD (1,0),
+  motion (1,1), motion (6,1) configurations.
+NOT RUN: ARM cross-build/link (toolchain unavailable), physical T05f,
+  driver TPDO behavior after disabling, actual passive settling, calibrated
+  physical safety/limits. Do not run on assembled robot.

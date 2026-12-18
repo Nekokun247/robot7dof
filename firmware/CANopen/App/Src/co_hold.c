@@ -2,7 +2,10 @@
 #include <stdlib.h>
 
 /* T04/T05 use a separate state machine; legacy multi-axis/profile code is not called. */
-static bool active(const Hold *h) { return h->stage > H_IDLE && h->stage < H_DONE; }
+bool hold_active(const Hold *h) { return (h->stage > H_IDLE && h->stage < H_DONE) || h->stage==H_POST_DISABLE; }
+static bool cyclic_stage(const Hold *h) {
+    return (h->stage>=H_SHUT && h->stage<=H_VOLTAGE) || h->stage==H_POST_DISABLE;
+}
 static void stage(Hold *h, uint8_t next, uint32_t now) { h->stage = next; h->stage_at = now; }
 /* Preflight reserves the complete excursion plus feedback tolerance, using
  * int64_t before narrowing. These are configured software limits, NOT
@@ -98,6 +101,50 @@ static uint8_t feedback_error(Hold *h,uint64_t error)
     return OK;
 }
 static uint16_t state(uint16_t sw) { return sw & 0x6f; }
+/* Only classify the release after both PDOs from the same SYNC.
+ * No change to guards before the drive reports exactly switch-on disabled. */
+static bool release_pair(const Hold *h)
+{
+    return h->direction && (h->stage==H_VOLTAGE || h->stage==H_POST_DISABLE);
+}
+static void position_sample(Hold *h,int32_t q,int32_t v)
+{
+    h->sample_delta=h->sample_cycle?(uint32_t)llabs((int64_t)q-h->position):0;
+    h->position=q;h->velocity=v;
+    h->sample_cycle=h->cycles;h->sample_target=hold_target(h);
+    h->sample_stage=h->stage;h->sample_supervision=supervision(h);
+    uint32_t error=(uint32_t)llabs((int64_t)q-h->sample_target);
+    if(release_pair(h) && state(h->sw)==0x40) {
+        bool first=!h->disabled_observed;
+        h->sample_supervision=SUP_PASSIVE;
+        if(first) {h->disabled_observed=true;h->released_q=q;}
+        uint32_t drift=(uint32_t)llabs((int64_t)q-h->pre_disable_q);
+        uint32_t vel=(uint32_t)llabs((int64_t)v);
+        if(drift>h->post_peak_drift) h->post_peak_drift=drift;
+        if(h->sample_delta>h->post_peak_step) h->post_peak_step=h->sample_delta;
+        if(vel>h->post_peak_velocity) h->post_peak_velocity=vel;
+        /* Saturating accumulation: even INT32_MIN/MAX jumps fail closed. */
+        if(UINT32_MAX-h->post_travel<h->sample_delta) h->post_travel=UINT32_MAX;
+        else h->post_travel+=h->sample_delta;
+        if(first && (h->sample_delta>MOTION_STANDSTILL_STEP_COUNTS || vel>HOLD_VELOCITY_RAW))
+            h->release_warning=true;
+        if(!first) {
+            h->post_samples++;
+            if(h->sample_delta<=2 && vel<=HOLD_VELOCITY_RAW) h->post_stable++;
+            else h->post_stable=0;
+        }
+        if(drift>POST_DRIFT_COUNTS || error>POST_DRIFT_COUNTS ||
+           h->sample_delta>(first?POST_DRIFT_COUNTS:MOTION_STANDSTILL_STEP_COUNTS) ||
+           vel>MOTION_VELOCITY_RAW || h->post_travel>POST_TRAVEL_COUNTS)
+            hold_fail(h,POST_RELEASE);
+        return;
+    }
+    if(h->stage==H_POST_DISABLE) {hold_fail(h,DRIVE);return;}
+    if(h->sample_delta>h->peak_delta) h->peak_delta=h->sample_delta;
+    if(error>h->peak_tracking) h->peak_tracking=error;
+    uint8_t cause=feedback_error(h,error);
+    if(cause!=OK) hold_fail(h,cause);
+}
 static uint8_t other_mask(const Hold *h) { return ALL_AXES & ~(1u<<(h->node-1)); }
 static bool disabled(uint16_t sw) { return (sw & 0x4f)==0x40; }
 /* Statusword only on non-selected nodes; never write or start them. */
@@ -185,14 +232,14 @@ uint8_t motion_start_profile(Hold *h,uint8_t node,uint8_t seq,uint32_t now,int8_
 }
 uint8_t hold_keep(Hold *h, uint8_t seq, uint32_t now)
 {
-    if (!active(h)) return LOCKED;
+    if (!hold_active(h)) return LOCKED;
     if (seq != (uint8_t)(h->seq+1)) return SEQUENCE;
     h->seq=seq; h->last_keep=now;
     return OK;
 }
 void hold_fail(Hold *h, uint8_t error)
 {
-    if (!active(h)) return;
+    if (!hold_active(h)) return;
     h->error=error; h->stage=H_FAIL; h->recovery=h->touched?R_WAIT_TX:R_NOT_TOUCHED; h->pending=false; h->cycle_pending=false; h->guard_pending=false;
 }
 
@@ -290,7 +337,7 @@ static void recovery_rx(Hold *h,const Frame *f,uint32_t now)
 void hold_rx(Hold *h,const Frame *f,uint32_t now,uint32_t sync_count)
 {
     if(h->stage==H_FAIL) {recovery_rx(h,f,now);return;}
-    if(!active(h)) return;
+    if(!hold_active(h)) return;
     /* Normal FDCAN mode has no local TX loopback. Foreign NMT/SYNC,
      * standard RPDOs or SDO requests indicate a competing master. */
     if(foreign(f)) {hold_fail(h,INTERLOCK);return;}
@@ -316,17 +363,14 @@ void hold_rx(Hold *h,const Frame *f,uint32_t now,uint32_t sync_count)
         if((h->sw&8)||h->mode!=8) hold_fail(h,DRIVE);
     } else if(f->id==0x280u+h->node) {
         if(f->len!=8 || (h->seen&2)) {hold_fail(h,FEEDBACK);return;}
-        int32_t q=(int32_t)getle(f->d,4);
-        h->sample_delta=h->sample_cycle?(uint32_t)llabs((int64_t)q-h->position):0;
-        if(h->sample_delta>h->peak_delta) h->peak_delta=h->sample_delta;
-        h->position=q;h->velocity=(int32_t)getle(f->d+4,4);h->seen|=2;
-        h->sample_cycle=h->cycles;h->sample_target=hold_target(h);
-        h->sample_stage=h->stage;h->sample_supervision=supervision(h);
-        uint64_t error=(uint64_t)llabs((int64_t)h->position-h->sample_target);
-        if(error>h->peak_tracking) h->peak_tracking=(uint32_t)error;
-        uint8_t cause=feedback_error(h,error);
-        if(cause!=OK) hold_fail(h,cause);
+        int32_t q=(int32_t)getle(f->d,4),v=(int32_t)getle(f->d+4,4);
+        h->seen|=2;
+        if(release_pair(h)) {h->pair_q=q;h->pair_v=v;}
+        else position_sample(h,q,v);
     }
+    if(hold_active(h) && release_pair(h) && h->seen==3 &&
+       (f->id==0x180u+h->node || f->id==0x280u+h->node))
+        position_sample(h,h->pair_q,h->pair_v);
 }
 static uint16_t cw_for(uint8_t st)
 {
@@ -348,10 +392,12 @@ bool hold_tx_allowed(const Hold *h,const Frame *f,unsigned n)
               (!h->sample_cycle || llabs((int64_t)hold_target(h)-h->sample_target)<=1))) &&
             getle(f[0].d+4,2)==cw_for(h->stage) && f[1].id==0x80 && f[1].len==0;
     if(n!=1) return false;
+    if(f->id==0x80) return h->stage==H_POST_DISABLE && h->disabled_observed &&
+        state(h->sw)==0x40 && h->cycle_pending && h->seen==0 && f->len==0;
     if(f->id==0 && f->len==2 && f->d[1]==h->node)
         return (f->d[0]==1 && h->stage==H_NMT_START)||(f->d[0]==0x80 && h->stage==H_NMT_PREOP);
     if(f->id!=0x600u+h->node) {
-        return active(h) && h->guard_pending && h->guard_node>=1 &&
+        return hold_active(h) && h->guard_pending && h->guard_node>=1 &&
                h->guard_node<=AXES && h->guard_node!=h->node &&
                f->id==0x600u+h->guard_node && f->len==8 &&
                f->d[0]==0x40 && getle(f->d+1,2)==0x6041 && f->d[3]==0 &&
@@ -384,26 +430,40 @@ static void cyclic(Hold *h,uint32_t now,uint32_t sync_count,HoldSend send)
         case H_ENABLE: if(sw==0x27) stage(h,H_HOLD,now); else if(sw!=0x23) hold_fail(h,DRIVE);break;
         case H_HOLD:
             if(sw!=0x27) {hold_fail(h,DRIVE);break;}
-            if(++h->hold_cycles>=(h->direction?motion_cycles(h):HOLD_CYCLES) || h->stop) stage(h,H_DISABLE,now);
+            if(++h->hold_cycles>=(h->direction?motion_cycles(h):HOLD_CYCLES) || h->stop) {
+                h->profile_complete=h->direction && h->hold_cycles==motion_cycles(h);
+                stage(h,H_DISABLE,now);
+            }
             break;
         case H_DISABLE: if(sw==0x23) stage(h,H_READY,now); else if(sw!=0x27) hold_fail(h,DRIVE);break;
         case H_READY: if(sw==0x21) stage(h,H_VOLTAGE,now); else if(sw!=0x23) hold_fail(h,DRIVE);break;
-        case H_VOLTAGE: if(sw==0x40) stage(h,H_NMT_PREOP,now); else if(sw!=0x21) hold_fail(h,DRIVE);break;
+        case H_VOLTAGE:
+            if(sw==0x40) stage(h,h->direction?H_POST_DISABLE:H_NMT_PREOP,now);
+            else if(sw!=0x21) hold_fail(h,DRIVE);
+            break;
+        case H_POST_DISABLE:
+            if(sw!=0x40) hold_fail(h,DRIVE);
+            else if(h->post_samples==POST_CYCLES) {
+                if(h->post_stable<POST_STABLE_CYCLES) hold_fail(h,POST_UNSTABLE);
+                else stage(h,H_NMT_PREOP,now);
+            }
+            break;
         default:break;
         }
     }
-    if(h->stage<H_SHUT||h->stage>H_VOLTAGE) return;
-    if(h->stage!=H_HOLD && now-h->stage_at>=100) {hold_fail(h,TIMEOUT);return;}
+    if(!cyclic_stage(h)) return;
+    if(h->stage!=H_HOLD && now-h->stage_at>=(h->stage==H_POST_DISABLE?POST_CYCLES*10u+10u:100u)) {hold_fail(h,TIMEOUT);return;}
     Frame f[2]={{.id=0x300+h->node,.len=6},{.id=0x80,.len=0}};
     putle(f[0].d,(uint32_t)hold_target(h),4);putle(f[0].d+4,cw_for(h->stage),2);
+    if(h->stage==H_VOLTAGE && h->direction) h->pre_disable_q=h->position;
     h->sync_expected=sync_count+1;h->seen=0;h->last_cycle=now;
     h->cycle_pending=true;h->cycles++;
-    if(!send(f,2)) hold_fail(h,BUS);
+    if(!(h->stage==H_POST_DISABLE?send(f+1,1):send(f,2))) hold_fail(h,BUS);
 }
 void hold_tick(Hold *h,uint32_t now,bool permit,uint8_t live,uint8_t preop,uint8_t nmt,bool bus_fault,bool tx_idle,
                uint32_t sync_count,HoldSend send)
 {
-    if(active(h)) {
+    if(hold_active(h)) {
         if(bus_fault) hold_fail(h,BUS);
         else if(!permit || now-h->last_keep>=HOLD_KEEP_MS) hold_fail(h,INTERLOCK);
         else if(live!=ALL_AXES) {
@@ -417,7 +477,7 @@ void hold_tick(Hold *h,uint32_t now,bool permit,uint8_t live,uint8_t preop,uint8
             }
         }
         else if(h->stage<=H_NMT_START && nmt!=127) hold_fail(h,DRIVE);
-        else if(h->stage>=H_SHUT && h->stage<=H_NMT_PREOP && nmt!=5) hold_fail(h,DRIVE);
+        else if(((h->stage>=H_SHUT && h->stage<=H_NMT_PREOP)||h->stage==H_POST_DISABLE) && nmt!=5) hold_fail(h,DRIVE);
         else if(h->stop && (h->direction || h->stage<H_HOLD)) hold_fail(h,INTERLOCK);
         if(h->stage==H_FAIL) return; /* owner cancels queued traffic before next tick */
     }
@@ -441,7 +501,7 @@ void hold_tick(Hold *h,uint32_t now,bool permit,uint8_t live,uint8_t preop,uint8
         }
         return;
     }
-    if(!active(h)) return;
+    if(!hold_active(h)) return;
     if(h->guard_pending && now-h->guard_sent_at>=HOLD_GUARD_TIMEOUT_MS) {
         guard_fault(h,h->guard_node,TIMEOUT);return;
     }
@@ -454,10 +514,10 @@ void hold_tick(Hold *h,uint32_t now,bool permit,uint8_t live,uint8_t preop,uint8
     /* Initial guard checks must finish before any selected-node SDO or write.
      * During cyclic control, only use a spare slot after both PDOs have arrived,
      * at +3..5 ms; never delay the next 10 ms RPDO/SYNC deadline. */
-    bool cyclic_stage=h->stage>=H_SHUT && h->stage<=H_VOLTAGE;
+    bool cyclic_now=cyclic_stage(h);
     bool initial=h->guard_mask!=other_mask(h);
     bool due=now-h->guard_sent_at>=HOLD_GUARD_INTERVAL_MS;
-    if(cyclic_stage) {
+    if(cyclic_now) {
         uint32_t offset=now-h->last_cycle;
         if(!h->guard_pending && due && tx_idle && h->cycle_pending && h->seen==3 &&
             offset>=3 && offset<=5) {guard_send(h,now,send);return;}

@@ -55,6 +55,17 @@ static void step(bool permit,bool keep,bool feedback,bool wrong)
         Frame r=sent[0];r.id-=0x80;r.d[0]=h.expected;
         putle(r.d+4,wrong?99:value(h.index,h.sub),4);
         hold_rx(&h,&r,now,epoch);
+    }else if(nsend==1 && sent[0].id==0x80){
+        assert(h.stage==H_POST_DISABLE && h.disabled_observed);
+        Frame bad={.id=0x300+h.node,.len=6};
+        assert(!hold_tx_allowed(&h,&bad,1));
+        Frame batch[2]={bad,sent[0]};assert(!hold_tx_allowed(&h,batch,2));
+        ++epoch;
+        if(feedback) {
+            Frame a={.id=0x180+h.node,.len=3,.d={0x40,0,8}};
+            Frame b={.id=0x280+h.node,.len=8};putle(b.d,(uint32_t)h.position,4);
+            hold_rx(&h,&b,now,epoch);hold_rx(&h,&a,now,epoch);
+        }
     }else if(nsend==2){
         assert((int32_t)getle(sent[0].d,4)==hold_target(&h));
         Frame bad[2]={sent[0],sent[1]};bad[0].d[0]++;
@@ -166,7 +177,7 @@ static void test_motion(void)
                 prev=t;
             }
         }
-        assert(h.stage==H_DONE && h.hold_cycles==motion_cycles(&h) && h.cycles==motion_cycles(&h)+6 &&
+        assert(h.stage==H_DONE && h.hold_cycles==motion_cycles(&h) && h.cycles==motion_cycles(&h)+6+POST_CYCLES && h.post_samples==POST_CYCLES && h.disabled_observed && h.profile_complete &&
                h.position==seed && peak==MOTION_COUNTS && nmt==127);
         assert(motion_start(&h,node,0,now,dir)==BUSY);
     }
@@ -262,6 +273,68 @@ static void test_profiles_and_rate(void)
     assert(h.error==POSITION_RATE);
     puts("PASS quintic monotonic/endpoints/quantized step; sustained oscillation and standstill burst fault");
 }
+static void test_release(void)
+{
+    /* Both measured T05e release pairs, both arrival orders, and failure cases. */
+    for(unsigned scenario=0;scenario<8;scenario++) {
+        init(1);h=(Hold){0};assert(motion_start_profile(&h,1,0,0,-1,PROFILE_QUINTIC)==OK);
+        h.stage=H_VOLTAGE;h.ref=scenario==0?6:2;
+        h.position=h.pre_disable_q=scenario==0?6:3;
+        h.cycles=h.sync_expected=1330;h.sample_cycle=1329;h.cycle_pending=true;
+        h.profile_complete=true;
+        Frame a={.id=0x181,.len=3,.d={0x40,2,8}};
+        Frame b={.id=0x281,.len=8};
+        putle(b.d,(uint32_t)(scenario==0?-3:scenario==2?-20:-9),4);
+        putle(b.d+4,(uint32_t)-6,4);
+        if(scenario==3)a.d[0]=0x21; /* not disabled: old guard applies */
+        if(scenario==4)a.d[0]=0x48; /* fault */
+        if(scenario==5)putle(b.d+4,9,4);
+        if(scenario==0){hold_rx(&h,&a,0,1330);hold_rx(&h,&b,0,1330);}
+        else {
+            hold_rx(&h,&b,0,1330);assert(h.sample_cycle==1329 && !h.disabled_observed);
+            hold_rx(&h,&a,0,1330);
+        }
+        if(scenario==2 || scenario==5){assert(h.error==POST_RELEASE && h.disabled_observed);continue;}
+        if(scenario==3){assert(h.error==POSITION_RATE && !h.disabled_observed);continue;}
+        if(scenario==4){assert(h.error==DRIVE && !h.disabled_observed);continue;}
+        assert(h.error==OK && h.disabled_observed && h.release_warning && h.peak_delta==0);
+        assert(h.sample_supervision==SUP_PASSIVE && h.post_peak_step==(scenario==0?9:12));
+        h.last_cycle=0;h.stage_at=0;h.guard_mask=62;
+        now=10;epoch=1330;nmt=5;nsend=0;
+        hold_tick(&h,now,true,ALL_AXES,62,5,false,true,epoch,send);
+        assert(h.stage==H_POST_DISABLE && nsend==1 && sent[0].id==0x80);
+        if(scenario==6){hold_tick(&h,20,true,ALL_AXES,62,5,false,true,epoch+1,send);assert(h.error==FEEDBACK);continue;}
+        if(scenario==7){hold_tick(&h,11,false,ALL_AXES,62,5,false,true,epoch,send);assert(h.error==INTERLOCK);continue;}
+        ++epoch;b.d[4]=0;b.d[5]=0;b.d[6]=0;b.d[7]=0;
+        hold_rx(&h,&a,now,epoch);hold_rx(&h,&b,now,epoch);
+        for(unsigned i=0;i<800 && h.stage!=H_DONE && h.stage!=H_FAIL;i++)step(true,true,true,false);
+        assert(h.stage==H_DONE && h.post_samples==POST_CYCLES && h.post_stable>=10);
+        assert(h.post_travel==(scenario==0?9:12) && nmt==127);
+    }
+    /* Subsequent passive motion does not reuse the first-release allowance. */
+    init(1);h.stage=H_POST_DISABLE;h.direction=1;h.disabled_observed=true;
+    h.cycle_pending=true;h.cycles=h.sync_expected=2;h.sample_cycle=1;
+    Frame a={.id=0x181,.len=3,.d={0x40,0,8}}, b={.id=0x281,.len=8};
+    putle(b.d,5,4);hold_rx(&h,&a,0,2);hold_rx(&h,&b,0,2);
+    assert(h.error==POST_RELEASE);
+    init(1);h.stage=H_POST_DISABLE;h.direction=1;h.disabled_observed=true;
+    h.cycle_pending=true;h.cycles=h.sync_expected=2;h.sample_cycle=1;
+    a.d[0]=0x27;hold_rx(&h,&a,0,2);hold_rx(&h,&b,0,2);
+    assert(h.error==DRIVE);
+    /* Passive cumulative travel and insufficient final stability still fail. */
+    init(1);h.stage=H_POST_DISABLE;h.direction=1;h.disabled_observed=true;
+    h.cycle_pending=true;h.cycles=h.sync_expected=2;h.sample_cycle=1;
+    h.post_travel=29;a.d[0]=0x40;putle(b.d,2,4);
+    hold_rx(&h,&a,0,2);hold_rx(&h,&b,0,2);assert(h.error==POST_RELEASE);
+    init(1);h.stage=H_POST_DISABLE;h.direction=1;h.disabled_observed=true;
+    h.cycle_pending=true;h.cycles=h.sync_expected=2;h.sample_cycle=1;
+    h.post_samples=POST_CYCLES-1;h.post_stable=0;h.guard_mask=62;
+    putle(b.d,3,4);hold_rx(&h,&a,0,2);hold_rx(&h,&b,0,2);
+    assert(h.error==OK && h.post_samples==POST_CYCLES && h.post_stable==0);
+    hold_tick(&h,10,true,ALL_AXES,62,5,false,true,2,send);
+    assert(h.error==POST_UNSTABLE);
+    puts("PASS T05e 9/12-count release replay, both PDO orders, passive whitelist, limits, unconfirmed state, missing feedback and permit");
+}
 static void test_recovery(void)
 {
     for(unsigned scenario=0;scenario<7;scenario++) {
@@ -306,6 +379,7 @@ int main(void)
     test_supervision();
     test_t05b_capture();
     test_profiles_and_rate();
+    test_release();
     test_recovery();
     test_motion();
     commission_then_hold();

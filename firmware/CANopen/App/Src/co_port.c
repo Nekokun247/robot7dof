@@ -331,7 +331,7 @@ uint8_t port_cmd(uint8_t job, uint8_t seq, const uint8_t *p, uint8_t len)
         last_start_status=ret;
     } else if (CO_HOLD_NODE && job==KEEP && !len)
         ret=hold_keep(&hold,seq,ms);
-    else if (CO_HOLD_NODE && job==STOP && !len && hold.stage>H_IDLE && hold.stage<H_DONE) {
+    else if (CO_HOLD_NODE && job==STOP && !len && hold_active(&hold)) {
         hold.stop=true;
         ret=OK;
     }
@@ -408,6 +408,22 @@ uint8_t port_hold_report(uint8_t *out)
     return (uint8_t)(p-out);
 }
 
+/* Read-only terminal/diagnostic snapshot. 0x08 and C0 layouts unchanged. */
+uint8_t port_post_report(uint8_t *out)
+{
+    uint8_t *p=out;
+    vTaskSuspendAll();
+    *p++=hold.profile_complete; *p++=hold.disabled_observed; *p++=hold.release_warning;
+    *p++=hold.post_samples; *p++=hold.post_stable;
+    putle(p,(uint32_t)hold.pre_disable_q,4);p+=4;
+    putle(p,(uint32_t)hold.released_q,4);p+=4;
+    putle(p,hold.post_peak_drift,4);p+=4;
+    putle(p,hold.post_peak_step,4);p+=4;
+    putle(p,hold.post_travel,4);p+=4;
+    putle(p,hold.post_peak_velocity,4);p+=4;
+    xTaskResumeAll();
+    return (uint8_t)(p-out);
+}
 uint8_t port_report(uint8_t *p)
 {
     uint8_t *start = p;

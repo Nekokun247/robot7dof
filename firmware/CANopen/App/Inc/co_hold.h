@@ -22,12 +22,17 @@
 #define RECOVERY_SETTLE_MS 20u
 enum RecoveryState { R_NONE, R_WAIT_TX, R_WAIT_ACK, R_WAIT_READ, R_WAIT_STATUS,
                      R_CONFIRMED, R_UNCONFIRMED, R_NOT_TOUCHED };
-enum Supervision { SUP_NONE, SUP_STANDSTILL, SUP_MOVING, SUP_SETTLING };
+enum Supervision { SUP_NONE, SUP_STANDSTILL, SUP_MOVING, SUP_SETTLING, SUP_PASSIVE };
 /* Fixed raw-count excursion, no host-supplied target or speed. */
 #define MOTION_COUNTS 256u
 #define MOTION_DWELL 100u
 #define MOTION_SETTLE 50u
 #define MOTION_ENDPOINT_ERROR 16
+/* Bench characterization only; not a calibrated physical safety envelope. */
+#define POST_CYCLES 50u
+#define POST_STABLE_CYCLES 10u
+#define POST_DRIFT_COUNTS MOTION_ENDPOINT_ERROR
+#define POST_TRAVEL_COUNTS 30u
 #define MOTION_QUINTIC_RAMP 512u
 #define MOTION_CYCLES (3u*MOTION_DWELL+2u*MOTION_COUNTS)
 #define MOTION_QUINTIC_CYCLES (3u*MOTION_DWELL+2u*MOTION_QUINTIC_RAMP)
@@ -36,7 +41,7 @@ enum HoldStage {
     H_IDLE, H_CHECK, H_CHECK_STATUS, H_MODE_W, H_MODE_R, H_PERIOD_W, H_PERIOD_R, H_EXP_R,
     H_POS_R, H_VEL_R, H_SEED_W, H_SEED_R, H_STATUS_R,
     H_NMT_START, H_WAIT_OPERATIONAL, H_SHUT, H_SWITCH, H_ENABLE,
-    H_HOLD, H_DISABLE, H_READY, H_VOLTAGE, H_NMT_PREOP, H_WAIT_PREOP, H_DONE, H_FAIL
+    H_HOLD, H_DISABLE, H_READY, H_VOLTAGE, H_NMT_PREOP, H_WAIT_PREOP, H_DONE, H_FAIL, H_POST_DISABLE
 };
 typedef struct {
     uint8_t stage, node, check, error, seq, expected, sub, seen;
@@ -53,6 +58,10 @@ typedef struct {
     uint8_t sample_stage, sample_supervision, recovery;
     bool recovery_sw_valid, recovery_clock_started;
     int32_t ref, position, velocity;
+    int32_t pair_q, pair_v, pre_disable_q, released_q;
+    uint32_t post_peak_drift, post_peak_step, post_travel, post_peak_velocity;
+    uint8_t post_samples, post_stable;
+    bool profile_complete, disabled_observed, release_warning;
     int8_t direction; /* 0: HOLD; +/-1: bounded motion */
     uint8_t mode;
     uint8_t guard_node, guard_mask, guard_fault_node;
@@ -81,6 +90,7 @@ uint32_t motion_cycles(const Hold *h);
 uint32_t motion_offset(uint8_t profile,uint32_t k);
 int32_t hold_target(const Hold *h);
 bool motion_reference_ok(uint8_t node, int32_t ref, int8_t direction);
+bool hold_active(const Hold *h);
 uint8_t hold_keep(Hold *h, uint8_t seq, uint32_t now);
 void hold_fail(Hold *h, uint8_t error);
 void hold_rx(Hold *h, const Frame *f, uint32_t now, uint32_t sync_count);

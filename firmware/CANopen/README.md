@@ -1,4 +1,4 @@
-# Robot_CANopen v0.1.6 — STM32G474VET6
+# Robot_CANopen v0.1.7 — STM32G474VET6
 
 **T04b — one motor CSP HOLD on six-node CAN (experimental)**. Default build is still locked.
 T05c adds bounded quintic motion, multi-layer supervision and characterization; fault diagnostics retained. See below before changing build flags.
@@ -38,7 +38,7 @@ restored on initial configure automatically.
 
     cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0
     cmake --build --preset Release
-    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.1.6.bin
+    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.1.7.bin
 
 Use your local Cube/VS Code settings and check USART1 = 460800 before flashing.
 Do not load a previous .elf/.bin. The current commit does not contain a new
@@ -200,7 +200,7 @@ after reviewing the first test and rebooting:
 
 Both profiles are fixed firmware-generated, one attempt per boot. Direction
 is raw encoder sign, not calibrated joint direction. HOLD still available
-using v0.1.6 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
+using v0.1.7 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
 
 | Phase | Linear cycles | Quintic cycles |
 |---|---:|---:|
@@ -275,3 +275,49 @@ Review both before another run. No need to repeat T04b unless investigating
 regression. On completion restore explicitly locked flags:
     cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0
     cmake --build --preset Release
+
+## T05f — v0.1.7 state-aware release characterization
+
+T05e (- quintic) completed all 1324 commanded profile cycles twice, then
+failed at cycle 1330 (H_VOLTAGE): raw position 6 -> -3 and 3 -> -9,
+raw 606C=-6, Statusword 0x0240. This is evidence of a transitory
+feedback excursion at voltage disable, not proof of actual shaft motion
+or of a safe stop. No further position samples existed in those files.
+
+Only motion (MOVE/QUIN) changes; T04b HOLD behavior remains unchanged.
+Enabled/transition monitoring retains the existing tracking/rate/velocity,
+progress, and endpoint bounds. The voltage-disable sample is classified
+as passive ONLY if both correlated TPDOs arrived and the Statusword
+masked by 0x006f equals 0x0040 (no fault bit, mode 8). Before that,
+normal limits apply, regardless of PDO arrival order.
+
+After confirmed disabled, H_POST_DISABLE (26) sends **SYNC only** to
+observe 50 further paired samples (500 ms, no selected RPDO or targets).
+The other five nodes stay guarded PRE-OP/disabled. START, KEEP, bus,
+deadline, heartbeat, foreign-master and feedback requirements remain.
+Then request selected NMT PRE-OP, verify heartbeat, and finish.
+A fault still latches and follows the preexisting best-effort one-shot
+voltage disable/readback path; no re-enable and no automatic retry.
+
+Provisional raw bench acceptance (not calibrated physical safety):
+- First release step <=16 counts, raw |606C| <=8; report release_warning
+  if step >4 or |606C| >2, even if the whole characterization passes.
+- Throughout observation, |q-pre_disable_q| and |q-reference| <=16 counts,
+  total absolute travel including release <=30 counts, raw |606C| <=8.
+- Subsequent steps <=4 counts; final 10 consecutive samples require
+  step <=2 and raw |606C| <=2. No automatic extension of the window.
+- Missing/invalid paired PDO, unexpected state/NMT, excessive drift,
+  instability, or lost permit fails. No relaxation while torque is enabled.
+
+T05f uses the same build flags and isolated bench requirements as T05c.
+Start with negative quintic, one attempt per reboot:
+
+    py tools/motion_test.py COM5 --node 1 --direction -1 --profile quintic --confirm-isolated-bench
+
+Expected profile cycles 1324 (unchanged), normal total SYNC 1380;
+linear 812 / 868. T04b 10000 / 10006 unchanged. The driver may fail to
+produce TPDOs when disabled; if so the test must fail, not bypass feedback.
+CSV captures passive samples, JSON separately records motion_result,
+shutdown_result, post_disable_result and release_warning. PASS is a
+bounded bench characterization, never certification of motor safety.
+If WARNING, inspect post-release drift and settling even with PASS.

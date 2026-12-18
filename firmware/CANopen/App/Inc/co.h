@@ -42,7 +42,9 @@ enum Error
     SETTLING_ERROR,
     POSITION_RATE,
     SUSTAINED_RATE,
-    NO_PROGRESS
+    NO_PROGRESS,
+    POST_RELEASE,
+    POST_UNSTABLE
 };
 enum Job
 {
@@ -101,3 +103,4 @@ uint8_t port_scan_start(void);
 uint8_t port_scan_page(uint8_t node, uint8_t page, uint8_t *out);
 
 uint8_t port_hold_report(uint8_t *out);
+uint8_t port_post_report(uint8_t *out);

@@ -265,3 +265,26 @@ every correlated sample. Onset/RMS/settling are count-domain
 characterization, not calibrated physical delay. Quintic has no linear
 error/constant-speed lag estimate. Fault recovery status remains the
 v0.1.5 bounded readback, not safety acknowledgement.
+
+## v0.1.7 — T05f
+Version 0.1.7. 0x08 status remains 95 bytes; C0 V3 remains 207-byte
+payload / 214 wire bytes (46.44% of 460800 baud at 100 Hz).
+Stage 26 = H_POST_DISABLE; terminal stages unchanged (24/25).
+sample_supervision=4 denotes confirmed-disabled sample, excluded from
+active tracking/rate metrics, included in CSV and separate release metrics.
+H_VOLTAGE sample may be passive only with the correlated disabled TPDO1.
+Errors 20 POST_RELEASE (envelope/absolute travel/raw velocity) and
+21 POST_UNSTABLE (final 100 ms stationary band not met).
+
+GET_POST (0x09, empty request, read-only) OK payload 29 bytes LE:
+0 profile_complete u8, 1 disabled_observed u8 (historical observation,
+not a guarantee of current state), 2 release_warning u8,
+3 post_samples u8 (excludes initial release), 4 post_stable u8
+(consecutive final stationary samples), 5 pre_disable_q i32,
+9 released_q i32, 13 post_peak_drift u32, 17 post_peak_step u32,
+21 post_travel u32, 25 post_peak_velocity u32.
+Release metrics valid only if disabled_observed=1. Neither GET_POST nor
+GET_HOLD authorizes motion. Host requests GET_POST after terminal status,
+not during the timed KEEP stream. Active profile completion is independent
+of post-release acceptance; shutdown PASS requires successful PRE-OP and
+disabled status, not a physical safety claim.
