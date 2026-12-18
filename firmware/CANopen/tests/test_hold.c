@@ -43,6 +43,10 @@ static void step(bool permit,bool keep,bool feedback,bool wrong)
     hold_tick(&h,now,permit,ALL_AXES,nmt==127?ALL_AXES:ALL_AXES&~(1u<<(h.node-1)),nmt,false,true,epoch,send);
     if(nsend==1 && sent[0].id==0){nmt=sent[0].d[0]==1?5:127;}
     else if(nsend==1 && h.guard_pending && sent[0].id==0x600u+h.guard_node){
+        if(h.cycle_pending) {
+            assert(now-h.last_cycle>=HOLD_GUARD_SLOT_FIRST_MS);
+            assert(now-h.last_cycle<=HOLD_GUARD_SLOT_LAST_MS);
+        }
         Frame bad=sent[0];bad.d[0]=0x2b;assert(!hold_tx_allowed(&h,&bad,1));
         bad=sent[0];bad.id=0x600+h.node;assert(!hold_tx_allowed(&h,&bad,1));
         bad=sent[0];bad.d[1]=0x40;assert(!hold_tx_allowed(&h,&bad,1));

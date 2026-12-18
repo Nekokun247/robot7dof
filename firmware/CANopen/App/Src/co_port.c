@@ -10,6 +10,7 @@
 #include "pc_link.h"
 #include "telemetry_diag.h"
 #include "sync_slot.h"
+#include "can_trace.h"
 #include "queue.h"
 #include "zl_servo.h"
 #include <string.h>
@@ -46,6 +47,27 @@ static SyncStats sync_stats;
 static uint32_t active_sync_min,active_sync_max,active_sync_periods;
 static uint32_t passive_sync_min,passive_sync_max,passive_sync_periods,transition_sync_us;
 static bool passive_sync_seen;
+static CanTrace can_trace;
+
+/* stamp is a hardware SOF timestamp only for CT_RX / CT_TX_EVENT.
+ * can_now is sampled from the same clock near TIM2. No PSR read (LEC side effect).
+ * aux carries due time, expected interval, TX pending mask or fault origin. */
+static void trace(uint8_t kind,uint16_t id,uint16_t stamp,uint8_t detail,uint32_t aux)
+{
+    if(can_trace.frozen || hold.stage==H_IDLE) return;
+    CanTraceRecord r={.tim2_us=TIM2->CNT,.cycle=hold.cycles,.aux=aux,
+        .id=id,.stamp=stamp,.can_now=(uint16_t)hfdcan1.Instance->TSCV,
+        .kind=kind,.detail=detail};
+    can_trace_add(&can_trace,r);
+}
+static void trace_terminal(void)
+{
+    if(can_trace.frozen || (hold.stage!=H_DONE && hold.stage!=H_FAIL)) return;
+    taskENTER_CRITICAL();
+    trace(CT_TERMINAL,0,0,hold.error,hold.stage);
+    can_trace_freeze(&can_trace);
+    taskEXIT_CRITICAL();
+}
 
 static void telemetry_report(uint32_t now, uint32_t timestamp_us)
 {
@@ -86,6 +108,7 @@ static bool tx_frame(const Frame *f,bool event,uint8_t marker)
         .ErrorStateIndicator=FDCAN_ESI_ACTIVE,.BitRateSwitch=FDCAN_BRS_OFF,
         .TxEventFifoControl=event?FDCAN_STORE_TX_EVENTS:FDCAN_NO_TX_EVENTS,
         .MessageMarker=marker};
+    trace(CT_REQUEST,(uint16_t)f->id,0,marker,hfdcan1.Instance->TXBRP);
     if(HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1,&h,f->d)!=HAL_OK) {
         tx_errors++;bus_error=1;return false;
     }
@@ -97,9 +120,15 @@ static void phase_cancel(void)
     TIM2->SR=0;
     slot_cancel(&sync_slot);
 }
-static void phase_fault(uint8_t cause)
+static void phase_fault(uint8_t cause,uint8_t origin)
 {
-    if(!phase_error) phase_error=cause;
+    if(!phase_error) {
+        phase_error=cause;
+        trace(CT_FAULT,0,0,cause,origin);
+        /* HAL services TX events before RX FIFO. Let the owner freeze
+         * after IRQ drainage so an already-received competing frame is
+         * still captured. Recovery traffic starts after trace_terminal. */
+    }
     slot_misses++;
     hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
     phase_cancel();
@@ -117,15 +146,16 @@ bool port_send(const Frame *f,unsigned n)
         /* The state machine increments cycles and sync_expected before
          * invoking the gate. Only one compare can be armed for that cycle. */
         if(phase_error || !slot_arm(&sync_slot,TIM2->CNT,tick_anchor_us,hold.cycles,n==2)) {
-            phase_fault(LATE);ok=false;
+            phase_fault(LATE,CTO_ARM);ok=false;
         } else {
+            trace(CT_ARM,0x80,0,sync_slot.marker,sync_slot.due);
             if(n==2) ok=tx_frame(f,true,sync_slot.marker);
             if(ok) {
                 TIM2->CCR1=sync_slot.due;
                 TIM2->SR=0;
                 /* Do not arm a compare already passed while preparing. */
                 uint32_t lead=sync_slot.due-TIM2->CNT;
-                if(!lead || lead>SYNC_PHASE_US) {phase_fault(LATE);ok=false;}
+                if(!lead || lead>SYNC_PHASE_US) {phase_fault(LATE,CTO_COMPARE_ARM);ok=false;}
                 else TIM2->DIER |= TIM_DIER_CC1IE;
             } else phase_cancel();
         }
@@ -148,10 +178,10 @@ void TIM2_IRQHandler(void)
            hold.cycles!=sync_slot.epoch || sync_stats.events+1u!=hold.sync_expected ||
            !permit || HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)!=GPIO_PIN_RESET ||
            ms-hold.last_keep>=HOLD_KEEP_MS || (hold.stop && (hold.direction || hold.stage<H_HOLD))) {
-            phase_fault(INTERLOCK);
+            phase_fault(INTERLOCK,CTO_PERMIT);
         } else {
             uint8_t result=slot_release(&sync_slot,now,hfdcan1.Instance->TXBRP==0);
-            if(result!=SLOT_OK) phase_fault(result==SLOT_LATE?LATE:FEEDBACK);
+            if(result!=SLOT_OK) phase_fault(result==SLOT_LATE?LATE:FEEDBACK,CTO_COMPARE);
             else {
                 Frame f={.id=0x80,.len=0};
                 if(late>slot_late_max_us) slot_late_max_us=late;
@@ -171,7 +201,7 @@ void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
     {
         sync_event_lost++;
         sync_stats.valid = false;
-        phase_fault(FEEDBACK);
+        phase_fault(FEEDBACK,CTO_EVENT_LOST);
     }
     while (h->Instance->TXEFS & FDCAN_TXEFS_EFFL)
     {
@@ -180,14 +210,16 @@ void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
         {
             sync_event_lost++;
             sync_stats.valid = false;
-            phase_fault(FEEDBACK);
+            phase_fault(FEEDBACK,CTO_EVENT_READ);
             return;
         }
         if(lost || hold.stage==H_FAIL) continue;
-        if(event.EventType!=FDCAN_TX_EVENT) {phase_fault(FEEDBACK);continue;}
+        trace(CT_TX_EVENT,(uint16_t)event.Identifier,(uint16_t)event.TxTimestamp,
+              (uint8_t)event.MessageMarker,event.EventType);
+        if(event.EventType!=FDCAN_TX_EVENT) {phase_fault(FEEDBACK,CTO_EVENT_TYPE);continue;}
         if(event.Identifier==0x300u+hold.node && event.DataLength==6) {
             if(!slot_rpdo(&sync_slot,(uint8_t)event.MessageMarker,(uint16_t)event.TxTimestamp))
-                phase_fault(FEEDBACK);
+                phase_fault(FEEDBACK,CTO_RPDO);
             else rpdo_count++;
             continue;
         }
@@ -195,7 +227,7 @@ void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
             uint32_t gap;
             bool paired=sync_slot.rpdo_required;
             if(!slot_complete(&sync_slot,(uint8_t)event.MessageMarker,(uint16_t)event.TxTimestamp,&gap)) {
-                phase_fault(FEEDBACK);continue;
+                phase_fault(FEEDBACK,CTO_SYNC);continue;
             }
             if(paired) {
                 last_paired_rpdo_stamp=sync_slot.rpdo_stamp;
@@ -218,9 +250,9 @@ void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
                     if(dt>*hi) *hi=dt;
                     (*n)++;
                 }
-                if(dt<SYNC_PERIOD_MIN_US || dt>SYNC_PERIOD_MAX_US) phase_fault(LATE);
-            } else if(before || sync_stats.excluded) phase_fault(FEEDBACK);
-        } else phase_fault(FEEDBACK);
+                if(dt<SYNC_PERIOD_MIN_US || dt>SYNC_PERIOD_MAX_US) phase_fault(LATE,CTO_PERIOD);
+            } else if(before || sync_stats.excluded) phase_fault(FEEDBACK,CTO_PERIOD_INVALID);
+        } else phase_fault(FEEDBACK,CTO_UNEXPECTED_TX);
     }
 }
 void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
@@ -251,6 +283,7 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *h, uint32_t flags)
             continue;
         Frame f = {.id = r.Identifier, .len = r.DataLength};
         memcpy(f.d, b, f.len);
+        trace(CT_RX,(uint16_t)f.id,(uint16_t)r.RxTimestamp,f.len,0);
         /* Inhibit a not-yet-fired compare if an immediate known interlock
          * arrives between the owner's check and the 700-us SYNC slot.
          * Owner still validates every queued frame and owns fault recovery. */
@@ -258,14 +291,14 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *h, uint32_t flags)
             bool foreign=f.id==0 || f.id==0x80 || (f.id>=0x601 && f.id<=0x606) ||
                 (f.id>=0x201 && f.id<=0x206) || (f.id>=0x301 && f.id<=0x306) ||
                 (f.id>=0x401 && f.id<=0x406);
-            if(foreign) phase_fault(INTERLOCK);
-            else if(f.id==0x700u+hold.node && (f.len!=1 || f.d[0]!=5)) phase_fault(DRIVE);
+            if(foreign) phase_fault(INTERLOCK,CTO_FOREIGN);
+            else if(f.id==0x700u+hold.node && (f.len!=1 || f.d[0]!=5)) phase_fault(DRIVE,CTO_DRIVE);
             else {
                 for(uint8_t node=1;node<=AXES;node++) {
                     if((f.id==0x80u+node && f.len==8 && getle(f.d,2)) ||
                        (node!=hold.node && (f.id==0x180u+node || f.id==0x280u+node ||
                          (f.id==0x700u+node && (f.len!=1 || f.d[0]!=127))))) {
-                        phase_fault(DRIVE);break;
+                        phase_fault(DRIVE,CTO_DRIVE);break;
                     }
                 }
             }
@@ -377,6 +410,7 @@ static void run(void *arg)
                 if (ticks != 1) hold_fail(&hold,LATE);
                 else hold_fail(&hold,FEEDBACK);
             }
+            trace_terminal();
             /* Cancel queued traffic before emergency disable voltage. */
             if (hold.stage == H_FAIL && !hold_abort_done) {
                 taskENTER_CRITICAL();
@@ -388,6 +422,7 @@ static void run(void *arg)
             const uint8_t oldstage=hold.stage;
             hold_tick(&hold,now,permit,live,preop_mask(),heartbeat_state[hold.node-1],
                 bus_error!=0,sync_slot.state==SLOT_IDLE && hfdcan1.Instance->TXBRP==0,sync_stats.events,port_send);
+            trace_terminal();
             if(hold.stage==H_FAIL && hold.recovery==R_UNCONFIRMED && !recovery_cancelled) {
                 taskENTER_CRITICAL();
                 phase_cancel();
@@ -566,6 +601,29 @@ uint8_t port_phase_report(uint8_t *out)
     taskEXIT_CRITICAL();
     return (uint8_t)(p-out);
 }
+/* Only frozen terminal history; no extra UART traffic during motion.
+ * Four records (84 bytes max) fit pc_link's 96-byte reply buffer. */
+uint8_t port_trace_page(uint8_t page,uint8_t *out)
+{
+    if(!can_trace.frozen || (hold.stage!=H_DONE && hold.stage!=H_FAIL)) return 0;
+    unsigned first=(unsigned)page*CAN_TRACE_PAGE;
+    if(first>=can_trace.count) return 0;
+    uint8_t *p=out;
+    unsigned n=can_trace.count-first;
+    if(n>CAN_TRACE_PAGE) n=CAN_TRACE_PAGE;
+    *p++=1;*p++=can_trace.count;*p++=page;*p++=(uint8_t)n;
+    for(unsigned i=0;i<n;i++) {
+        const CanTraceRecord *r=can_trace_at(&can_trace,first+i);
+        putle(p,r->tim2_us,4);p+=4;putle(p,r->cycle,4);p+=4;
+        putle(p,r->aux,4);p+=4;putle(p,r->id,2);p+=2;
+        putle(p,r->stamp,2);p+=2;putle(p,r->can_now,2);p+=2;
+        *p++=r->kind;*p++=r->detail;
+    }
+    return (uint8_t)(p-out);
+}
+_Static_assert(CAN_TRACE_HEADER_BYTES+CAN_TRACE_PAGE*CAN_TRACE_RECORD_BYTES<=96,
+               "trace page reply size");
+
 uint8_t port_report(uint8_t *p)
 {
     uint8_t *start = p;

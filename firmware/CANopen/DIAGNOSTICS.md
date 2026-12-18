@@ -357,3 +357,37 @@ hold_target_counts and endpoint_error relative to the retained target.
 When POST_RELEASE interrupts passive observation after at least one sample,
 consistent timing for the observed subset yields INCOMPLETE. Actual timing
 violations still fail. No partial record can pass the full test.
+
+## v0.2.1 — T07b bounded CAN history
+
+C0 and 0x08..0x0B unchanged. Version 0.2.1. Guard reads only at owner
+offset +3..4 ms (previously +3..5); normal response and guard freshness
+deadlines unchanged. No new CAN frames or changes to SYNC phase/limits.
+
+0x0C GET_TRACE, payload one page (0..11), terminal only. NACK if not frozen
+or invalid page. Response after status byte: `<4B` = schema 1, total records
+(1..48), page, number on page (1..4); followed by n * `<IIIHHHBB` records
+(20 bytes) in observation order, oldest first. Maximum payload 84 bytes
+excluding ACK status. Fields: TIM2 us, full selected cycle, aux, CAN ID,
+hardware SOF stamp, sampled CAN TSCV, event kind, detail.
+Kinds: 1 ARM (aux=TIM2 compare due, detail=marker), 2 REQUEST (aux=TXBRP
+before queue submission, detail=marker; no SOF stamp), 3 TX_EVENT
+(aux=event type, detail=marker), 4 RX (detail=length), 5 FAULT
+(aux=origin enum in can_trace.h, detail=error), 6 TERMINAL
+(aux=stage, detail=error). TERMINAL records full cycle matching 0x08.
+SOF stamp valid only for RX/TX_EVENT, 2-us ticks; TSCV sampled near TIM2,
+wrap 131.072 ms. Request-to-SOF delta includes software submission and
+bus access; TX callback time includes frame duration and ISR latency.
+CAN RX filters remain as configured, so not a complete wire capture.
+HAL invokes TX callback before RX, so observation order can differ from
+SOF order. First phase fault marker retained until owner freezes the ring
+after IRQ service and before recovery; at extreme rates old entries can
+be overwritten. Terminal marker always closes the trace. No trace paging
+during active motion, no added CAN load. No PSR reads.
+
+Tools validate schema, page length/order, terminal cycle/error/stage and
+report trace errors separately. Trace missing fails full session acceptance
+without overwriting a real MCU reason. NOT_RUN distinguishes unexecuted
+phase from FAIL; existing POST_RELEASE / INCOMPLETE timing stays unchanged.
+The synthetic 10,114-us replay checks classification and trace arithmetic;
+an example competing CAN ID in tests is fabricated, not an observed root cause.

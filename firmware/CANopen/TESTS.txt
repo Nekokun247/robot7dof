@@ -66,3 +66,9 @@ PASS HAL-header native syntax for locked (0,0), HOLD (1,0),
 NOT RUN: ARM cross-build/link (toolchain unavailable), actual compare IRQ,
   FDCAN event latency/arbitration, hardware T06b, loaded motor or cutoff.
   Simulated timing is not physical timing verification.
+
+v0.2.1 T07b — bounded CAN trace / narrower guard slot
+Native regression ASan/UBSan, ring wrap/fault/freeze, slot checks throughout
+all selected-node sessions, host trace pages and synthetic 10,114 us replay,
+early LATE at cycle 800 and unexecuted phase classification.
+Cross compile requires arm-none-eabi-gcc; physical timing not yet validated.

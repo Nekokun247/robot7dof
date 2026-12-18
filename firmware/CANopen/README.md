@@ -1,6 +1,28 @@
-# Robot_CANopen v0.2.0 — STM32G474VET6
+# Robot_CANopen v0.2.1 — STM32G474VET6
 
-## T07 — controlled session stop on one isolated, unloaded bench motor
+## T07b — CAN timing diagnosis with controlled stop (v0.2.1)
+
+T07 on v0.2.0: one complete PASS; one LATE at cycle 800 (10,114 us
+actual SYNC, compare lateness <=5 us); one POST_RELEASE (17 counts) after
+successful STOP/HOLD. The v0.2.1 change moves the guard SDO window from
++3..5 ms to +3..4 ms relative to each 10-ms owner cycle. No change to 10-ms
+guard cadence, 25-ms response timeout, 150-ms maximum guard age, 700-us
+SYNC phase, 9,900..10,100-us actual period limits, RPDO lead or recovery.
+External traffic can still delay CAN SOF, so this is not a proven fix for
+the 10,114-us event. No heartbeat, driver, CubeMX or wiring changes.
+
+The firmware keeps the most recent 48 CAN diagnostic records in statically
+allocated RAM (960 bytes plus ring metadata). They record local monotonic
+time, CAN clock, frame ID, request/actual TX event/RX SOF, cycle and fault
+origin. The owner freezes the ring before recovery or on normal DONE.
+GET_TRACE (0x0C) returns up to four records per page only after terminal.
+The Python session test adds `can_trace` (raw records + reconstructed recent
+SYNC periods and request-to-SOF delays) to its existing JSON. It never
+polls this RPC during motion. Full T07b PASS requires matching terminal trace.
+Early LATE leaves Controlled Stop, HOLD and Post Disable as NOT_RUN if
+those phases were never reached. Actual faults remain FAIL.
+
+## T07b — controlled session stop on one isolated, unloaded bench motor
 
 Read-only by default. No auto-enable, no multi-axis operation or arbitrary targets.
 Use only on a secured motor mechanically isolated from the arm with independent
@@ -11,11 +33,11 @@ guard violations or timeout can remove torque. PB12 is a test permit only.
 From firmware/CANopen, run native regression with `sh tests/run.sh`.
 Use a separate build directory to avoid leaving motion flags in the default cache.
 
-    cmake --preset Release -B build/T07 -DCO_HOLD_NODE=1 -DCO_MOTION_TEST=1
-    cmake --build build/T07
+    cmake --preset Release -B build/T07b -DCO_HOLD_NODE=1 -DCO_MOTION_TEST=1
+    cmake --build build/T07b
     py tools/motion_test.py COM5 --node 1 --direction -1 --session --stop-test --confirm-isolated-bench
 
-Flash the T07 image before the Python step. Hold physical START as prompted until
+Flash the T07b image before the Python step. Hold physical START as prompted until
 DONE. On unsafe behavior or fault use independent cutoff immediately. One run per boot.
 The script starts one full fixed quintic round trip, holds, requests NEXT, then
 requests BRAK during the second outbound ramp. The MCU slows the profile clock
@@ -71,7 +93,7 @@ restored on initial configure automatically.
 
     cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0
     cmake --build --preset Release
-    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.2.0.bin
+    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.2.1.bin
 
 Use your local Cube/VS Code settings and check USART1 = 460800 before flashing.
 Do not load a previous .elf/.bin. The current commit does not contain a new
@@ -233,7 +255,7 @@ after reviewing the first test and rebooting:
 
 Both profiles are fixed firmware-generated, one attempt per boot. Direction
 is raw encoder sign, not calibrated joint direction. HOLD still available
-using v0.2.0 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
+using v0.2.1 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
 
 | Phase | Linear cycles | Quintic cycles |
 |---|---:|---:|

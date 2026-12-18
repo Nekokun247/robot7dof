@@ -1,5 +1,6 @@
 #include "telemetry_diag.h"
 #include "sync_slot.h"
+#include "can_trace.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -49,6 +50,30 @@ static void test_fixed_phase(void)
     assert(slot_complete(&slot,5,284,&gap) && gap==640);
     puts("PASS fixed-phase slot: active/passive timing, actual RPDO gap, wraps, stale/duplicate markers, missing TX, late/busy/cancel");
 }
+static void test_trace(void)
+{
+    CanTrace t={0};
+    assert(!can_trace_at(&t,0));
+    for(unsigned i=0;i<2*CAN_TRACE_CAP+3;i++) {
+        CanTraceRecord r={.cycle=i,.stamp=(uint16_t)(65530u+i),
+                          .tim2_us=UINT32_MAX-10u+i,.id=0x701,.kind=CT_RX};
+        can_trace_add(&t,r);
+    }
+    assert(t.count==CAN_TRACE_CAP);
+    assert(can_trace_at(&t,0)->cycle==CAN_TRACE_CAP+3);
+    assert(can_trace_at(&t,CAN_TRACE_CAP-1)->cycle==2*CAN_TRACE_CAP+2);
+    assert(!can_trace_at(&t,CAN_TRACE_CAP));
+    /* Fault followed by RX FIFO service then owner terminal freeze. */
+    can_trace_add(&t,(CanTraceRecord){.kind=CT_FAULT,.detail=12,.aux=CTO_PERIOD});
+    can_trace_add(&t,(CanTraceRecord){.kind=CT_RX,.id=0x705,.stamp=65500});
+    can_trace_add(&t,(CanTraceRecord){.kind=CT_TERMINAL,.detail=12,.aux=25});
+    can_trace_freeze(&t);
+    can_trace_add(&t,(CanTraceRecord){.kind=CT_REQUEST,.id=0x601});
+    assert(can_trace_at(&t,CAN_TRACE_CAP-3)->kind==CT_FAULT);
+    assert(can_trace_at(&t,CAN_TRACE_CAP-2)->id==0x705);
+    assert(can_trace_at(&t,CAN_TRACE_CAP-1)->kind==CT_TERMINAL);
+    puts("PASS CAN trace: history wrap, fault, pending RX, immutable terminal pages");
+}
 int main(void)
 {
     uint32_t last = 0;
@@ -70,5 +95,6 @@ int main(void)
     sync_observe(&s, 5500, 210000);
     assert(s.periods == 2);
     test_fixed_phase();
+    test_trace();
     puts("PASS diagnostic scheduler, rollover, SYNC period and long-gap exclusion");
 }

@@ -29,6 +29,54 @@ PHASE_FIELDS = ("phase_error phase_us slot_count slot_misses slot_late_max_us "
                 "rpdo_count rpdo_gap_count rpdo_gap_min_us rpdo_gap_max_us last_paired_rpdo_stamp last_paired_sync_stamp").split()
 def decode_phase(payload):
     return dict(zip(PHASE_FIELDS, PHASE_STATUS.unpack(payload)))
+TRACE_RECORD = struct.Struct("<IIIHHHBB")
+TRACE_FIELDS = "tim2_us cycle aux can_id stamp can_now kind detail".split()
+TRACE_KINDS = ("INVALID","ARM","REQUEST","TX_EVENT","RX","FAULT","TERMINAL")
+TRACE_ORIGINS = ("NONE","ARM","COMPARE_ARM","PERMIT","COMPARE","EVENT_LOST","EVENT_READ",
+                 "EVENT_TYPE","RPDO","SYNC","PERIOD","PERIOD_INVALID","UNEXPECTED_TX","FOREIGN","DRIVE")
+def read_can_trace(rpc):
+    records=[]
+    total=None
+    for page in range(12):
+        payload=rpc(12,bytes([page]))
+        if len(payload)<4: raise ValueError("Short trace header")
+        version,count,index,n=payload[:4]
+        if (version!=1 or not 1<=count<=48 or index!=page or
+            (total is not None and count!=total) or n!=min(4,count-4*page)
+            or not 1<=n<=4 or len(payload)!=4+n*TRACE_RECORD.size):
+            raise ValueError("Invalid trace page")
+        total=count
+        for offset in range(4,len(payload),TRACE_RECORD.size):
+            r=dict(zip(TRACE_FIELDS,TRACE_RECORD.unpack_from(payload,offset)))
+            if not 1<=r["kind"]<=6: raise ValueError("Invalid trace event")
+            r["event"]=TRACE_KINDS[r["kind"]]
+            if r["event"]=="FAULT":
+                r["origin"]=TRACE_ORIGINS[r["aux"]] if r["aux"]<len(TRACE_ORIGINS) else "UNKNOWN"
+            records.append(r)
+        if len(records)==total: break
+    if len(records)!=total or records[-1]["event"]!="TERMINAL":
+        raise ValueError("Incomplete terminal trace")
+    # Match by full cycle, not wrapping 8-bit marker. Hardware CAN timestamp
+    # wraps at 131.072 ms. Bound on software elapsed excludes ambiguous wraps.
+    requests={}
+    intervals=[]
+    prev=None
+    for r in records:
+        if r["can_id"]!=0x80: continue
+        if r["event"]=="REQUEST":
+            requests[r["cycle"]]=r
+        elif r["event"]=="TX_EVENT":
+            q=requests.pop(r["cycle"],None)
+            row={"cycle":r["cycle"],"sof_stamp":r["stamp"]}
+            if q and ((r["tim2_us"]-q["tim2_us"])&0xffffffff)<120000:
+                row["request_to_sof_us"]=2*((r["stamp"]-q["can_now"])&0xffff)
+                row["request_to_event_us"]=(r["tim2_us"]-q["tim2_us"])&0xffffffff
+            if prev and r["cycle"]==prev["cycle"]+1 and ((r["tim2_us"]-prev["tim2_us"])&0xffffffff)<120000:
+                row["period_us"]=2*((r["stamp"]-prev["stamp"])&0xffff)
+            intervals.append(row)
+            prev=r
+    return {"records":records,"sync_events":intervals,
+            "fault":next((r for r in records if r["event"]=="FAULT"),None)}
 POST_CYCLES = 50
 def decode_post(payload):
     return dict(zip(POST_FIELDS, POST_STATUS.unpack(payload)))
@@ -53,7 +101,7 @@ class CommandRejected(ValueError):
 def output_paths(path, motion=False):
     """Choose fresh filenames; caller still opens both files exclusively."""
     if path is None:
-        path = Path(time.strftime(("capture_motion_v020_" if motion else "capture_hold_v020_")+"%Y%m%d_%H%M%S.csv"))
+        path = Path(time.strftime(("capture_motion_v021_" if motion else "capture_hold_v021_")+"%Y%m%d_%H%M%S.csv"))
     path = Path(path)
     if path.suffix.lower() != ".csv":
         raise ValueError("Use .csv output")
@@ -119,6 +167,8 @@ def run(args, link, log):
     post = None
     session_status = None
     phase_status = None
+    trace_data = None
+    trace_error = None
     next_sent = stop_sent = off_sent = False
     hold_groups = []
     profile_groups = []
@@ -218,8 +268,8 @@ def run(args, link, log):
         return status
 
     try:
-        if rpc(4) != b"0.2.0":
-            raise ValueError("Requires v0.2.0")
+        if rpc(4) != b"0.2.1":
+            raise ValueError("Requires v0.2.1")
         initial = decode_status(rpc(8))
         if initial["configured_node"] != args.node or initial["stage"] != 0:
             raise ValueError("Wrong build/node or previous run: reboot required")
@@ -328,6 +378,17 @@ def run(args, link, log):
         post = decode_post(rpc(9)) if motion else None
         session_status=decode_session(rpc(10)) if session else None
         phase_status=decode_phase(rpc(11)) if session else None
+        if session:
+            try:
+                trace_data=read_can_trace(rpc)
+                terminal=trace_data["records"][-1]
+                if (terminal["cycle"],terminal["detail"],terminal["aux"])!=(final["cycles"],final["error"],final["stage"]):
+                    raise ValueError("Trace terminal does not match status")
+            except Exception as exc:
+                trace_data=None
+                trace_error=str(exc)
+                print("CAN trace unavailable:",trace_error)
+
         peak_drift = max((abs(p-final["reference"]) for p in extrema), default=0)
         peak_tracking = final["peak_tracking"]
         excursion = max((direction*(p-final["reference"]) for p in extrema), default=0)
@@ -425,12 +486,16 @@ def run(args, link, log):
         driver_status_result=("DISABLED_STATUS_OBSERVED" if recovery_disabled or terminal_disabled
                               else "NOT_CONFIRMED")
         print(f"DRIVER_STATUS={driver_status_result} ({disable_evidence}); not a physical safety guarantee.")
+        hold_result=("PASS" if hold_ok else "NOT_RUN" if not hold_groups else "FAIL") if session else None
+        post_result=("PASS" if post_ok else "NOT_RUN" if session and not post["disabled_observed"] and not off_sent else "FAIL") if motion else None
+        brake_result=("PASS" if motion_ok and hold_ok else "NOT_RUN" if not stop_sent else "FAIL") if brake_test else None
         if session:
-            print(f"SESSION_HOLD={'PASS' if hold_ok else 'FAIL'} | ACTIVE_TIMING={'PASS' if active_timing_ok else 'FAIL'} | ALL_SYNC_TIMING={timing_result}")
+            print(f"SESSION_HOLD={hold_result} | ACTIVE_TIMING={'PASS' if active_timing_ok else 'FAIL'} | ALL_SYNC_TIMING={timing_result}")
         if motion:
-            print(f"MOTION={'PASS' if motion_ok else 'FAIL'} | SHUTDOWN={'PASS' if shutdown_ok else 'NOT_CONFIRMED'} | POST_DISABLE={'PASS' if post_ok else 'FAIL'}")
+            print(f"MOTION={'PASS' if motion_ok else 'FAIL'} | SHUTDOWN={'PASS' if shutdown_ok else 'NOT_CONFIRMED'} | POST_DISABLE={post_result}")
             if post["release_warning"]:
                 print("WARNING: release excursion observed after disabled Statusword; bench characterization only.")
+        if brake_test: print(f"CONTROLLED_STOP={brake_result}")
         changed = [k for k in COUNTERS if latest[k]!=baseline[k]]
         passed = (final["stage"] == 24 and not final["error"] and final["nmt"] == 127
                   and (not session or (hold_ok and active_timing_ok and session_status["session_stopped"]
@@ -445,12 +510,12 @@ def run(args, link, log):
                           and final[f"guard_age_ms{i}"] < 250
                           for i in range(1,7) if i != args.node)
                   and latest["sync_periods"] == latest["sync_events"]-1
-                  and timing_ok
+                  and timing_ok and (not session or trace_data is not None)
                   and not changed and (motion or peak_drift <= 64) and peak_velocity <= (MOTION_VELOCITY_RAW if motion else 2)
                   and before == (stats["crc_errors"], stats["discarded_bytes"], gaps, resets))
         reason = None if passed else (
             f"MCU {error_name(final['error'])}, guard_fault_node={final['guard_fault_node']}"
-            if final["error"] else "Terminal status or measured acceptance criterion failed")
+            if final["error"] else "CAN trace unavailable" if session and trace_data is None else "Terminal status or measured acceptance criterion failed")
         if reason:
             print(f"FAIL: {reason}")
             if final["stage"]!=24:
@@ -496,18 +561,19 @@ def run(args, link, log):
         after_outer=[x for x in response_samples if outer and x[0]>outer[-1][0] and x[1]==seed and x[5]==18]
         recovery_name=RECOVERY_NAMES[final["recovery"]] if final["recovery"]<len(RECOVERY_NAMES) else "UNKNOWN"
         return dict(result="PASS" if passed else "FAIL", reason=reason, start_state=start_state, status=final,
-                    session=session_status, phase=phase_status,
+                    session=session_status, phase=phase_status, can_trace=trace_data, can_trace_error=trace_error,
                     driver_status_result=driver_status_result, driver_status_evidence=disable_evidence,
                     disable_transition_observed=bool(post and post["disabled_observed"]),
                     shutdown_sequence_result="PASS" if shutdown_ok else "INCOMPLETE",
-                    session_hold_result=("PASS" if hold_ok else "FAIL") if session else None,
+                    session_hold_result=hold_result,
                     active_timing_result=("PASS" if active_timing_ok else "FAIL") if session else None,
                     all_sync_timing_result=timing_result, controlled_stop_test=brake_test, hold_target_counts=anchor,
                     session_profile_sample_counts=[len(g) for g in profile_groups] if session else None,
                     session_hold_sample_counts=[len(g) for g in hold_groups] if session else None,
                     motion_result=("PASS" if motion_ok else "FAIL") if motion else None,
                     shutdown_result="PASS" if shutdown_ok else "NOT_CONFIRMED",
-                    post_disable_result=("PASS" if post_ok else "FAIL") if motion else None,
+                    post_disable_result=post_result,
+                    controlled_stop_result=brake_result,
                     post_disable=post, release_warning=bool(post and post["release_warning"]),
                     active_endpoint_error=active_endpoint_error,
                     changed_counters=changed, direction=direction, peak_sampled_drift=peak_drift,
@@ -544,7 +610,7 @@ def run(args, link, log):
         else:
             print(f"Preflight refused; no {label} request sent by this script.")
         return dict(result="FAIL", reason=reason, start_state=start_state, status=final,
-                    session=session_status, phase=phase_status, post_disable=post, last_telemetry=latest, host_stats=stats, gaps=gaps, resets=resets)
+                    session=session_status, phase=phase_status, can_trace=trace_data, can_trace_error=trace_error, post_disable=post, last_telemetry=latest, host_stats=stats, gaps=gaps, resets=resets)
 
 def main(motion=False):
     import serial

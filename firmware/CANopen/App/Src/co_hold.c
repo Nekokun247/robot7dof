@@ -615,14 +615,14 @@ void hold_tick(Hold *h,uint32_t now,bool permit,uint8_t live,uint8_t preop,uint8
     if(h->stage<=H_NMT_START && now-h->started>5000) {hold_fail(h,TIMEOUT);return;}
     /* Initial guard checks must finish before any selected-node SDO or write.
      * During cyclic control, only use a spare slot after both PDOs have arrived,
-     * at +3..5 ms; never delay the next 10 ms RPDO/SYNC deadline. */
+     * at +3..4 ms, leave >=6 ms before the next RPDO; guard age and timeout unchanged. */
     bool cyclic_now=cyclic_stage(h);
     bool initial=h->guard_mask!=other_mask(h);
     bool due=now-h->guard_sent_at>=HOLD_GUARD_INTERVAL_MS;
     if(cyclic_now) {
         uint32_t offset=now-h->last_cycle;
         if(!h->guard_pending && due && tx_idle && h->cycle_pending && h->seen==3 &&
-            offset>=3 && offset<=5) {guard_send(h,now,send);return;}
+            offset>=HOLD_GUARD_SLOT_FIRST_MS && offset<=HOLD_GUARD_SLOT_LAST_MS) {guard_send(h,now,send);return;}
     } else {
         if(h->guard_pending) return;
         if(due && tx_idle) {guard_send(h,now,send);return;}
