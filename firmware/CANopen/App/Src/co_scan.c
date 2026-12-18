@@ -34,22 +34,34 @@ bool scan_start(Scan *s, uint32_t now)
     return true;
 }
 
-static void finish(Scan *s, uint8_t status, uint32_t value)
+uint16_t scan_ok_count(const Scan *s)
+{
+    uint16_t count=0;
+    for(unsigned j=0;j<AXES;j++)
+        for(unsigned i=0;i<SCAN_OBJECTS;i++)
+            if(s->result[j][i].status==SCAN_OK) count++;
+    return count;
+}
+
+static void finish(Scan *s, uint8_t status, uint32_t value, uint32_t now)
 {
     s->result[s->node][s->object] = (ScanEntry){value, status};
     s->pending = false;
     if (++s->object == SCAN_OBJECTS) {
         s->object = 0;
-        if (++s->node == AXES)
+        if (++s->node == AXES) {
             s->state = SCAN_DONE;
+            s->completed_at = now;
+        }
     }
 }
 
-static void halt(Scan *s)
+static void halt(Scan *s, uint32_t now)
 {
     s->result[s->node][s->object].status = SCAN_BUS;
     s->pending = false;
     s->state = SCAN_ABORTED;
+    s->completed_at = now;
 }
 
 void scan_tick(Scan *s, uint32_t now, bool bus_fault, bool (*send)(const Frame *, unsigned))
@@ -57,12 +69,12 @@ void scan_tick(Scan *s, uint32_t now, bool bus_fault, bool (*send)(const Frame *
     if (s->state != SCAN_RUNNING)
         return;
     if (bus_fault) {
-        halt(s);
+        halt(s, now);
         return;
     }
     if (s->pending) {
         if (now - s->sent_at >= SCAN_TIMEOUT_MS)
-            finish(s, SCAN_TIMEOUT, 0);
+            finish(s, SCAN_TIMEOUT, 0, now);
         return;
     }
     if (now - s->last_send < SCAN_INTERVAL_MS)
@@ -72,7 +84,7 @@ void scan_tick(Scan *s, uint32_t now, bool bus_fault, bool (*send)(const Frame *
     putle(f.d + 1, o->index, 2);
     f.d[3] = o->sub;
     if (!send(&f, 1)) {
-        halt(s);
+        halt(s, now);
         return;
     }
     s->last_send = s->sent_at = now;
@@ -89,9 +101,9 @@ void scan_rx(Scan *s, const Frame *f, uint32_t now)
     if (getle(f->d + 1, 2) != o->index || f->d[3] != o->sub)
         return;
     if (f->d[0] == 0x80)
-        finish(s, SCAN_SDO_ABORT, getle(f->d + 4, 4));
+        finish(s, SCAN_SDO_ABORT, getle(f->d + 4, 4), now);
     else if (f->d[0] == 0x43 + 4 * (4 - o->size))
-        finish(s, SCAN_OK, getle(f->d + 4, o->size));
+        finish(s, SCAN_OK, getle(f->d + 4, o->size), now);
     else
-        finish(s, SCAN_FORMAT, f->d[0]);
+        finish(s, SCAN_FORMAT, f->d[0], now);
 }

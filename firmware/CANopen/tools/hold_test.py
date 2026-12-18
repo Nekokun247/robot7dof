@@ -1,4 +1,4 @@
-"""T04a: six CAN nodes, ONE unloaded and mechanically isolated motor HOLD; never a joint trajectory."""
+"""T04b: six CAN nodes, ONE unloaded and mechanically isolated motor HOLD; never a joint trajectory."""
 import argparse
 import csv
 import json
@@ -7,13 +7,44 @@ import time
 from pathlib import Path
 from monitor import packet, frames, decode, sequence_gap, BASE_FIELDS, EXTRA_FIELDS, HOST_FIELDS
 
-STATUS = struct.Struct("<4BiII4B2BI6B6H6I")
+STATUS = struct.Struct("<4BiII4B2BI6B6H6I2BH8B")
 STATUS_FIELDS = ("configured_node stage error node reference hold_cycles cycles emergency_attempted "
                  "emergency_queued nmt seen guard_mask guard_fault_node guard_reads").split()
 STATUS_FIELDS += [f"nmt{i}" for i in range(1,7)]
 STATUS_FIELDS += [f"guard_sw{i}" for i in range(1,7)]
 STATUS_FIELDS += [f"guard_age_ms{i}" for i in range(1,7)]
+STATUS_FIELDS += "scan_state scan_pending scan_ok_count admission last_start_reason last_start_status permit live preop tx_idle bus_fault".split()
 ALL_NODES = 0x3f
+SCAN_NAMES = ("IDLE", "RUNNING", "DONE", "ABORTED")
+ADMISSION_NAMES = ("READY", "LOCKED build", "Previous HOLD attempt; reboot required",
+                   "Commissioning running / pending", "Commissioning aborted; inspect then reboot",
+                   "Commissioning completed with SDO errors; inspect then reboot",
+                   "Waiting for commissioning quiet interval", "CAN TX busy",
+                   "CAN bus fault", "Missing CAN heartbeat", "Expected all nodes PRE-OP",
+                   "START not active (PB12 LOW for >=1 s)", "Unknown scan state",
+                   "Master not idle / healthy")
+def admission_name(code):
+    return ADMISSION_NAMES[code] if 0<=code<len(ADMISSION_NAMES) else f"unknown({code})"
+
+class CommandRejected(ValueError):
+    def __init__(self, cmd, status, raw):
+        self.cmd, self.status = cmd, status
+        super().__init__(f"Rejected cmd 0x{cmd:02X}: {error_name(status)} (0x{status:02X}, reply={raw.hex()})")
+
+def output_paths(path):
+    """Choose fresh filenames; caller still opens both files exclusively."""
+    if path is None:
+        path = Path(time.strftime("capture_hold_v013b_%Y%m%d_%H%M%S.csv"))
+    path = Path(path)
+    if path.suffix.lower() != ".csv":
+        raise ValueError("Use .csv output")
+    candidate = path
+    for n in range(2,10000):
+        if not candidate.exists() and not candidate.with_suffix(".hold.json").exists():
+            return candidate,candidate.with_suffix(".hold.json")
+        candidate = path.with_name(f"{path.stem}_r{n:02d}{path.suffix}")
+    raise FileExistsError("No unused output filename")
+
 ERROR_NAMES = ("OK INVALID LOCKED BUSY LIMIT SEQUENCE SDO_ABORT TIMEOUT DRIVE BUS "
                "FEEDBACK INTERLOCK LATE FOLLOW MODE_ERROR").split()
 def error_name(code):
@@ -34,6 +65,8 @@ def wait_reason(latest, status):
     bad = [i for i in range(1,7) if status[f"nmt{i}"] != 127]
     if bad:
         return f"Expected NMT Pre-operational (127): nodes {bad}"
+    if status["admission"] != 0:
+        return admission_name(status["admission"])
     if not latest["permit"]:
         return "START not active (PB12 LOW for >=1 s)"
     return "Waiting for stable heartbeat / NMT"
@@ -49,7 +82,7 @@ def run(args, link, log):
     previous = latest = baseline = None
     received_at = 0
     gaps = resets = 0
-    started = False
+    start_state = "not_sent"
     final = None
     initial = None
     peak_drift = 0
@@ -91,14 +124,16 @@ def run(args, link, log):
             for msg in read():
                 if tuple(msg[:2]) != (cmd|0x80, seq):
                     continue
-                if len(msg) < 3 or msg[2]:
-                    raise ValueError(f"Rejected cmd {cmd:02x}: {msg.hex()}")
+                if len(msg) < 3:
+                    raise ValueError(f"Malformed ACK for cmd 0x{cmd:02X}: {msg.hex()}")
+                if msg[2]:
+                    raise CommandRejected(cmd,msg[2],msg)
                 return msg[3:]
         raise TimeoutError(f"UART response timeout: {cmd:02x}")
 
     try:
-        if rpc(4) != b"0.1.3a":
-            raise ValueError("Requires v0.1.3a")
+        if rpc(4) != b"0.1.3b":
+            raise ValueError("Requires v0.1.3b")
         initial = decode_status(rpc(8))
         if initial["configured_node"] != args.node or initial["stage"] != 0:
             raise ValueError("Wrong build/node or previous run: reboot required")
@@ -115,14 +150,19 @@ def run(args, link, log):
                 next_status = now + 0.5
                 print(f"WAIT: START={latest['permit'] if latest else '?'} "
                       f"live=0x{(latest['flags'] & ALL_NODES) if latest else 0:02X} "
-                      f"NMT={[initial[f'nmt{i}'] for i in range(1,7)]} | "
+                      f"NMT={[initial[f'nmt{i}'] for i in range(1,7)]} "
+                      f"SCAN={SCAN_NAMES[initial['scan_state']] if initial['scan_state']<len(SCAN_NAMES) else '?'} "
+                      f"SDO_OK={initial['scan_ok_count']}/216 | "
                       f"{wait_reason(latest, initial)}")
+                if initial["admission"] in (1,2,4,5,8,12,13):
+                    raise ValueError(admission_name(initial["admission"]))
             healthy = (latest and now-received_at < 0.25 and latest["flags"] == 0xbf
                        and latest["phase"] == 0 and not latest["error"] and not latest["bus_error"]
+                       and initial["admission"] in (0,11)
                        and all(initial[f"nmt{i}"]==127 for i in range(1,7)))
             if healthy:
                 stable = stable if stable is not None else now
-                if now-stable >= 3 and latest["permit"]:
+                if now-stable >= 3 and latest["permit"] and initial["admission"]==0:
                     break
             else:
                 stable = None
@@ -130,8 +170,14 @@ def run(args, link, log):
             raise TimeoutError(wait_reason(latest, initial))
         baseline = latest.copy()
         before = (stats["crc_errors"], stats["discarded_bytes"], gaps, resets)
-        started = True  # ambiguous START ACK is treated as potentially active
-        rpc(0x50, b"HOLD"+bytes([args.node]))
+        # Never auto-retry a rejected or ambiguous motion request.
+        start_state = "uncertain"
+        try:
+            rpc(0x50, b"HOLD"+bytes([args.node]))
+        except CommandRejected:
+            start_state = "rejected"
+            raise
+        start_state = "accepted"
         print("HOLD requested; maintain START until DONE. Independent cutoff on unsafe behavior.")
         deadline = time.monotonic()+115
         next_keep = time.monotonic()
@@ -155,7 +201,7 @@ def run(args, link, log):
             if now>=next_keep:
                 try:
                     rpc(0x57)
-                except ValueError:
+                except CommandRejected:
                     # KEEP may race automatic termination; accept only a terminal report.
                     final = decode_status(rpc(8))
                     if final["stage"] not in (24,25):
@@ -189,24 +235,30 @@ def run(args, link, log):
             print(f"FAIL: {reason}")
             if final["stage"]!=24:
                 print("Use independent cutoff; disabling is NOT confirmed.")
-        return dict(result="PASS" if passed else "FAIL", reason=reason, status=final,
+        return dict(result="PASS" if passed else "FAIL", reason=reason, start_state=start_state, status=final,
                     changed_counters=changed, peak_sampled_drift=peak_drift,
                     peak_sampled_velocity=peak_velocity, last_telemetry=latest,
                     host_stats=stats, gaps=gaps, resets=resets)
     except (Exception, KeyboardInterrupt) as exc:
-        if started and final is None:
+        if start_state in ("accepted","uncertain") and final is None:
             # Best-effort STOP; loss of KEEP also intentionally expires permit.
             try: rpc(0x55)
             except (Exception, KeyboardInterrupt): pass
         if initial is not None and final is None:
             try: final = decode_status(rpc(8))
             except (Exception, KeyboardInterrupt): pass
-        print(f"FAIL: {str(exc) or 'interrupted'}")
-        if started:
+        reason=str(exc) or "interrupted"
+        if start_state=="rejected" and final is not None:
+            # Firmware latches the admission reason at the actual START request.
+            reason += f"; MCU admission={admission_name(final['last_start_reason'])}"
+        print(f"FAIL: {reason}")
+        if start_state in ("accepted","uncertain"):
             print("ABORT: use independent power cutoff; do NOT assume drive disabled.")
+        elif start_state=="rejected":
+            print("HOLD explicitly rejected; no accepted HOLD in this script. Check hardware state before retry.")
         else:
             print("Preflight refused; no HOLD request sent by this script.")
-        return dict(result="FAIL", reason=str(exc) or "interrupted", status=final,
+        return dict(result="FAIL", reason=reason, start_state=start_state, status=final,
                     last_telemetry=latest, host_stats=stats, gaps=gaps, resets=resets)
 
 def main():
@@ -214,14 +266,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port")
     parser.add_argument("--node", required=True, type=int, choices=range(1,7))
-    parser.add_argument("--csv", required=True, type=Path)
+    parser.add_argument("--csv", type=Path, help="optional output path; existing files get an unused suffix")
     parser.add_argument("--confirm-isolated-bench", action="store_true", required=True)
     args = parser.parse_args()
-    if args.csv.suffix.lower() != ".csv":
-        parser.error("Use .csv output")
-    status_path = args.csv.with_suffix(".hold.json")
-    if args.csv.exists() or status_path.exists():
-        parser.error("Output already exists")
+    try:
+        args.csv,status_path=output_paths(args.csv)
+    except (ValueError,FileExistsError) as exc:
+        parser.error(str(exc))
+    print(f"Capture: {args.csv} | Report: {status_path}")
     with args.csv.open("x", newline="", encoding="utf-8", buffering=1) as f:
         log = csv.writer(f)
         log.writerow(["host_ns"]+BASE_FIELDS+EXTRA_FIELDS+HOST_FIELDS)

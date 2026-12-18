@@ -1,16 +1,17 @@
-v0.1.3a T04a — six-node CAN, one selected HOLD, default locked
-PASS sh tests/run.sh: existing lock, legacy simulation, EDS, framing/CRC,
-  telemetry layout/scheduler, read-only scan and host commissioning.
-PASS native ASan/UBSan T04a state machine: complete 10,000-cycle hold,
-  all six node choices with six online, controlled disable, STOP,
-  stale/missing TPDO, wrong interpolation readback, immutable target,
-  selected-only write whitelist, statusword-read whitelist for others,
-  drift, keepalive/physical permit loss, missing heartbeat, foreign
-  NMT state, PDO/SYNC, unsafe other-node status and guard timeout.
-PASS native GCC syntax checks against HAL headers (co_port/co_hold/pc_link/
+v0.1.3b T04b — clean Commissioning-to-HOLD handoff, default locked
+PASS sh tests/run.sh: legacy lock/simulation, EDS, framing/CRC, telemetry,
+  read-only scan and host commissioning regression.
+PASS native ASan/UBSan: 216 actual simulated SDO reads through scan_tick/
+  scan_rx, 100 ms quiet interval, production admission gate, full 10,000
+  cycle HOLD setup/disable, retained results, no second scan/HOLD per boot.
+  Block RUNNING/pending, ABORTED, DONE with failed SDO, TX busy, locked,
+  master/bus fault, missing heartbeat, incorrect NMT, no permit; quiet
+  interval rollover. Existing six-node guard/whitelist/fault tests pass.
+PASS native GCC syntax against HAL headers (co_port/co_hold/pc_link/
   co_scan, CO_HOLD_NODE 0,1,6); reject CO_ARM/CO_PROFILE/CO_AUX=1 and node 7.
-PASS Python syntax and status decoding / host preflight diagnostics.
-Not run: ARM cross-compile/link (toolchain, CMake, Ninja absent), real
-UART HOLD handshake, CAN arbitration/timing/guard response latency,
-hardware CAN trace, motor behavior, power cutoff. No target binary included.
+PASS Python: 80-byte status decoding, admission reasons, filename collisions,
+  mock UART run() explicit NACK vs missing ACK, no automatic retry and
+  failed scan blocked before START. No actual UART port opened.
+Not run: ARM cross-compile/link (toolchain unavailable), physical T04b,
+CAN arbitration, motor behavior or independent power cutoff. No binary.
 Host/native tests are not evidence of physical safety.

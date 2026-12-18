@@ -13,10 +13,11 @@ typedef struct { uint32_t value; uint8_t status; } ScanEntry;
 extern const ScanObject scan_objects[SCAN_OBJECTS];
 typedef struct {
     ScanEntry result[AXES][SCAN_OBJECTS];
-    uint32_t last_send, sent_at;
+    uint32_t last_send, sent_at, completed_at;
     uint8_t state, node, object;
     bool pending;
 } Scan;
+uint16_t scan_ok_count(const Scan *s);
 bool scan_start(Scan *s, uint32_t now);
 void scan_tick(Scan *s, uint32_t now, bool bus_fault, bool (*send)(const Frame *, unsigned));
 void scan_rx(Scan *s, const Frame *f, uint32_t now);

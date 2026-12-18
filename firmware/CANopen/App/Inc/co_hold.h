@@ -27,6 +27,17 @@ typedef struct {
     uint32_t guard_at[AXES], guard_sent_at, guard_reads;
     bool pending, cycle_pending, touched, stop, emergency_attempted, emergency_queued;
 } Hold;
+/* Shared by command admission and read-only diagnostics. */
+enum HoldAdmission {
+    HA_READY, HA_LOCKED, HA_PREVIOUS, HA_SCAN_RUNNING, HA_SCAN_ABORTED,
+    HA_SCAN_ERRORS, HA_SCAN_QUIET, HA_TX_BUSY, HA_BUS, HA_HEARTBEAT,
+    HA_PREOP, HA_PERMIT, HA_SCAN_UNKNOWN, HA_NOT_IDLE
+};
+#define HOLD_SCAN_QUIET_MS 100u
+uint8_t hold_admission(const Hold *h,const Scan *s,uint32_t now,bool configured,
+                       bool permit,uint8_t live,uint8_t preop,bool bus_fault,
+                       bool tx_idle,bool master_idle);
+uint8_t hold_admission_status(uint8_t reason);
 typedef bool (*HoldSend)(const Frame *, unsigned);
 uint8_t hold_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now);
 uint8_t hold_keep(Hold *h, uint8_t seq, uint32_t now);

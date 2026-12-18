@@ -44,6 +44,38 @@ static void guard_response(Hold *h,const Frame *f,uint32_t now)
 }
 
 
+uint8_t hold_admission(const Hold *h,const Scan *s,uint32_t now,bool configured,
+                       bool permit,uint8_t live,uint8_t preop,bool bus_fault,
+                       bool tx_idle,bool master_idle)
+{
+    if(!configured) return HA_LOCKED;
+    if(h->stage!=H_IDLE) return HA_PREVIOUS;
+    if(bus_fault) return HA_BUS;
+    if(!master_idle) return HA_NOT_IDLE;
+    if(s->state==SCAN_ABORTED) return HA_SCAN_ABORTED;
+    if(s->state==SCAN_RUNNING || s->pending) return HA_SCAN_RUNNING;
+    if(s->state==SCAN_DONE) {
+        /* DONE alone is not sufficient: a scan can finish with SDO errors. */
+        if(scan_ok_count(s)!=AXES*SCAN_OBJECTS) return HA_SCAN_ERRORS;
+        if(now-s->completed_at<HOLD_SCAN_QUIET_MS) return HA_SCAN_QUIET;
+    } else if(s->state!=SCAN_IDLE) return HA_SCAN_UNKNOWN;
+    if(!tx_idle) return HA_TX_BUSY;
+    if(live!=ALL_AXES) return HA_HEARTBEAT;
+    if(preop!=ALL_AXES) return HA_PREOP;
+    if(!permit) return HA_PERMIT;
+    return HA_READY;
+}
+uint8_t hold_admission_status(uint8_t reason)
+{
+    switch(reason) {
+    case HA_READY: return OK;
+    case HA_LOCKED: case HA_SCAN_ABORTED: case HA_SCAN_ERRORS: case HA_SCAN_UNKNOWN: return LOCKED;
+    case HA_PREVIOUS: case HA_SCAN_RUNNING: case HA_SCAN_QUIET: case HA_TX_BUSY: case HA_NOT_IDLE: return BUSY;
+    case HA_BUS: return BUS;
+    default: return INTERLOCK;
+    }
+}
+
 uint8_t hold_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now)
 {
     if (node < 1 || node > AXES) return INVALID;

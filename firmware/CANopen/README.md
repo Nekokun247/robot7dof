@@ -1,7 +1,7 @@
-# Robot_CANopen v0.1.3a — STM32G474VET6
+# Robot_CANopen v0.1.3b — STM32G474VET6
 
-**T04a — one motor CSP HOLD on six-node CAN (experimental)**. Default build is still locked.
-See T04a below before changing build flags.
+**T04b — one motor CSP HOLD on six-node CAN (experimental)**. Default build is still locked.
+See T04b below before changing build flags.
 
 ## T03 compatibility (both builds, before HOLD)
 
@@ -39,7 +39,7 @@ restored on initial configure automatically.
 
     cmake --preset Release -DCO_HOLD_NODE=0
     cmake --build --preset Release
-    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.1.3a.bin
+    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.1.3b.bin
 
 Use your local Cube/VS Code settings and check USART1 = 460800 before flashing.
 Do not load a previous .elf/.bin. The current commit does not contain a new
@@ -53,17 +53,17 @@ Host regression on Linux/WSL: `sh tests/run.sh`.
 2. Run from project root (adjust COM port, choose new filenames):
 
     python -m pip install pyserial
-    python tools/monitor.py COM5 --csv capture_locked_v013a.csv --commission commission_v013a.csv --duration 600 --quiet
+    python tools/monitor.py COM5 --csv capture_locked_v013b.csv --commission commission_v013b.csv --duration 600 --quiet
 
    This starts the one-shot scan, polls the results and continues recording
-   primary telemetry. It saves commission_v013a.csv and commission_v013a.uart.json
+   primary telemetry. It saves commission_v013b.csv and commission_v013b.uart.json
    (UART counters before and immediately after scan, not entire 600 s).
    Without --commission monitor remains passive. On communication failure
    inspect the console and retained capture; reboot before another scan.
 3. Offline check (capture duration is approximately 600 s; accept boundary
    sampling difference via min-samples if necessary):
 
-    python tools/analyze_capture.py capture_locked_v013a.csv --min-samples 59900
+    python tools/analyze_capture.py capture_locked_v013b.csv --min-samples 59900
 
 Send the three files and console errors if any. Do not enable motion.
 
@@ -87,7 +87,7 @@ Send the three files and console errors if any. Do not enable motion.
 
 See DIAGNOSTICS.md for protocol, fields and prior T02 baseline.
 
-## T04a — fixed position bench test
+## T04b — fixed position bench test
 
 **Do not use on the assembled arm or any gravity-loaded joint.** All six X42S remain connected
 to CAN exactly as in T03 (IDs 1–6, all PRE-OP and switch-on disabled);
@@ -108,7 +108,7 @@ TPDOs and a real SYNC TX event are required each cycle. Provisional raw
 guards: |position-reference| <=64 counts, |velocity| <=2 raw units.
 No PDO remapping, homing, parameter persistence or enable of other axes.
 Before any selected-node setup, SDO-read 6041 on all five unselected nodes
-and require switch-on disabled; repeat round-robin throughout T04a.
+and require switch-on disabled; repeat round-robin throughout T04b.
 One poll every ~10 ms: during cyclic operation use only +3..5 ms after
 RPDO/SYNC, once both selected TPDOs are received and TX idle. Timeout 25 ms,
 maximum age 150 ms, any unexpected other-node heartbeat, TPDO1/2, EMCY,
@@ -125,7 +125,7 @@ conservative 135 bits/frame; real arbitration/retries/driver latency untested.
 The period write changes runtime configuration; persistence across power
 cycles depends on driver behavior. Verify on the next read-only scan.
 
-T04a build example, only if node 1 is the isolated motor:
+T04b build example, only if node 1 is the isolated motor:
     
     cmake --preset Release -DCO_HOLD_NODE=1
     cmake --build --preset Release
@@ -136,10 +136,15 @@ do not proceed. For the default LOCKED image always explicitly configure
 -DCO_HOLD_NODE=0 (CMake cache persists across builds).
 Run (COM5 and node selected in the build must match):
 
-    python tools/hold_test.py COM5 --node 1 --csv capture_hold_v013a.csv --confirm-isolated-bench
+    python tools/hold_test.py COM5 --node 1 --csv capture_hold_v013b.csv --confirm-isolated-bench
 
-Read-only T03 is also supported on the bench build before HOLD; reboot MCU
-after scan before any HOLD request. An assembled or gravity-loaded arm
+Read-only T03 is supported on the bench build before HOLD. v0.1.3b permits
+HOLD after a completed scan with all 216 SDO replies OK, a 100 ms quiet
+interval following scan completion, idle CAN TX and all existing interlocks.
+SCAN_RUNNING, SCAN_ABORTED and SCAN_DONE with any failed SDO are blocked.
+Scan results remain available; no new scan or second HOLD attempt per boot.
+HOLD repeats independent selected-node checks and other-node status checks;
+216 successful reads alone do not establish correct values or safety. An assembled or gravity-loaded arm
 should use only read-only commissioning until physical risks are assessed.
 
 The host checks version/config, waits for stable six-node heartbeat and PRE-OP and
@@ -150,10 +155,14 @@ missing feedback, unexpected status, drift, EMCY, missed deadline latch
 FAULT. On STOP or completion, verify CiA 402 0x23 -> 0x21 -> 0x40, then
 targeted NMT Pre-operational and heartbeat 127. No restart without reboot.
 On any fault or uncertainty cut power independently and inspect logs,
-do not repeatedly retry. The host outputs capture_hold_v013a.csv and
-capture_hold_v013a.hold.json; Ctrl+C is an abort, not a verified shutdown.
+do not repeatedly retry. The host outputs capture_hold_v013b.csv and
+capture_hold_v013b.hold.json. If the name already exists, the script chooses
+an unused _r02, _r03, ... pair; --csv may be omitted for a timestamped name.
+Explicit HOLD NACK is reported with the latched admission reason; no automatic
+HOLD retry. Ambiguous ACK loss triggers the best-effort STOP/KEEP watchdog.
+Ctrl+C is an abort, not a verified shutdown.
 
-T04a PASS: 10,000 confirmed HOLD cycles, DONE, error=0, heartbeat 127,
+T04b PASS: 10,000 confirmed HOLD cycles, DONE, error=0, heartbeat 127,
 final statusword switched-on-disabled, all other nodes PRE-OP and guarded
 with fresh disabled status, no growing error/gap counters,
 one SYNC TX event per transmitted cycle, measured 9.9–10.1 ms SYNC
@@ -161,4 +170,4 @@ periods, no raw follow-limit violations. Host PASS is provisional:
 validate actual CAN frame order, period, target, TPDO correlation and
 disable on a CAN logger, and actual stationary motor behavior. A failed
 test must not be treated as proof of safe stop. Cross-build and hardware
-T04a not run in the development environment.
+T04b not run in the development environment.

@@ -84,8 +84,63 @@ static void reach(uint8_t target)
     for(unsigned i=0;i<1000&&h.stage!=target;i++)step(true,true,true,false);
     assert(h.stage==target);
 }
+static bool scan_send(const Frame *f,unsigned n)
+{
+    assert(n==1 && scan_read_frame(f));
+    sent[0]=f[0];nsend=n;return true;
+}
+static uint8_t gate(const Scan *s,uint32_t t)
+{
+    return hold_admission(&h,s,t,true,true,ALL_AXES,ALL_AXES,false,true,true);
+}
+static void commission_then_hold(void)
+{
+    Scan s={0};h=(Hold){0};now=epoch=0;nmt=127;guard_drop=guard_bad=false;
+    assert(gate(&s,0)==HA_READY);
+    assert(hold_admission(&h,&s,0,false,true,ALL_AXES,ALL_AXES,false,true,true)==HA_LOCKED);
+    assert(hold_admission(&h,&s,0,true,false,ALL_AXES,ALL_AXES,false,true,true)==HA_PERMIT);
+    assert(hold_admission(&h,&s,0,true,true,1,ALL_AXES,false,true,true)==HA_HEARTBEAT);
+    assert(hold_admission(&h,&s,0,true,true,ALL_AXES,1,false,true,true)==HA_PREOP);
+    assert(hold_admission(&h,&s,0,true,true,ALL_AXES,ALL_AXES,true,true,true)==HA_BUS);
+    assert(hold_admission(&h,&s,0,true,true,ALL_AXES,ALL_AXES,false,false,true)==HA_TX_BUSY);
+    assert(hold_admission(&h,&s,0,true,true,ALL_AXES,ALL_AXES,false,true,false)==HA_NOT_IDLE);
+    assert(scan_start(&s,0));
+    assert(gate(&s,0)==HA_SCAN_RUNNING);
+    for(unsigned j=0;j<AXES;j++) for(unsigned i=0;i<SCAN_OBJECTS;i++) {
+        now=(j*SCAN_OBJECTS+i)*SCAN_INTERVAL_MS;
+        nsend=0;scan_tick(&s,now,false,scan_send);
+        assert(nsend==1 && s.pending && gate(&s,now)==HA_SCAN_RUNNING);
+        Frame r=sent[0];r.id-=0x80;r.d[0]=0x43+4*(4-scan_objects[i].size);
+        h.node=j+1;
+        putle(r.d+4,value(scan_objects[i].index,scan_objects[i].sub),4);
+        scan_rx(&s,&r,now+1);
+    }
+    h=(Hold){0};
+    assert(s.state==SCAN_DONE && scan_ok_count(&s)==216);
+    assert(gate(&s,s.completed_at)==HA_SCAN_QUIET);
+    assert(gate(&s,s.completed_at+99)==HA_SCAN_QUIET);
+    assert(gate(&s,s.completed_at+100)==HA_READY);
+    Scan bad=s;bad.result[5][35].status=SCAN_TIMEOUT;
+    assert(gate(&bad,s.completed_at+100)==HA_SCAN_ERRORS);
+    bad=s;bad.state=SCAN_ABORTED;
+    assert(gate(&bad,s.completed_at+100)==HA_SCAN_ABORTED);
+    bad=s;bad.pending=true;assert(gate(&bad,s.completed_at+100)==HA_SCAN_RUNNING);
+    bad=s;bad.completed_at=UINT32_MAX-49;
+    assert(gate(&bad,49)==HA_SCAN_QUIET && gate(&bad,50)==HA_READY);
+    now=s.completed_at+100;
+    assert(hold_admission_status(gate(&s,now))==OK);
+    assert(hold_start(&h,1,0,now)==OK);
+    assert(gate(&s,now)==HA_PREVIOUS);
+    /* Preserve the scan results and repeat the full independent HOLD preflight. */
+    reach(H_HOLD);
+    while(h.stage!=H_DONE && h.stage!=H_FAIL && now<120000)step(true,true,true,false);
+    assert(h.stage==H_DONE&&h.hold_cycles==10000&&h.cycles==10006&&nmt==127&&h.guard_reads>=10000);
+    assert(scan_ok_count(&s)==216 && s.state==SCAN_DONE && !scan_start(&s,now));
+    puts("PASS commissioning -> quiet handoff -> full HOLD, scan result retention, blocked invalid states");
+}
 int main(void)
 {
+    commission_then_hold();
     init(1);reach(H_HOLD);
     while(h.stage!=H_DONE && h.stage!=H_FAIL && now<110000)step(true,true,true,false);
     assert(h.stage==H_DONE&&h.hold_cycles==10000&&h.cycles==10006&&nmt==127&&h.guard_reads>=10000);

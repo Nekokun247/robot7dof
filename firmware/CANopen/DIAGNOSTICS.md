@@ -149,21 +149,31 @@ C0 vẫn 42.97% tải TX. Không phải số đo thực tế.
 T02 baseline: 60,000 samples, zero CRC/sequence gaps, MCU period 9.989–10.011 ms.
 Các mục v0.1.1 phía trên chỉ là tài liệu lịch sử; thực hiện T03 theo README.
 
-## v0.1.3a — T04a
+## v0.1.3b — T04b
 
 C0 size/layout unchanged. Flags bit 7 = single-node bench build.
-In a T04a run, step is HoldStage (not legacy co.c step); cycle counts all
+In a T04b run, step is HoldStage (not legacy co.c step); cycle counts all
 scheduled RPDO2/SYNC batches, including enable and shutdown. Only selected
-axis is populated with T04a raw PDO position/velocity; the five unselected
+axis is populated with T04b raw PDO position/velocity; the five unselected
 statuswords reflect the latest guard SDO read (zero until observed). During setup the position is the
 SDO-captured value; only cyclic feedback is fresh during HOLD.
 
-GET_HOLD (0x08, empty request) response after OK: 68 bytes little endian; first 20 bytes unchanged
+GET_HOLD (0x08, empty request) response after OK: 80 bytes little endian; first 68 bytes unchanged from v0.1.3a
 `<4BiII4B`: configured_node, stage, error, node, reference (i32),
 hold_cycles (u32, confirmed HOLD only), cycles (u32, scheduled),
 emergency_attempted, emergency_queued, nmt, seen (bit 0 TPDO1, bit 1 TPDO2).
 Appended layout `<2BI6B6H6I`: guard_mask, guard_fault_node,
 guard_reads, nmt1..6, guard_sw1..6, guard_age_ms1..6 (UINT32_MAX if unread).
+New appended layout `<2BH8B`: scan_state, scan_pending, scan_ok_count,
+admission, last_start_reason, last_start_status, permit, live, preop,
+tx_idle, bus_fault. Scan states IDLE=0, RUNNING=1, DONE=2, ABORTED=3.
+Admission reason enum: 0 READY, 1 LOCKED, 2 PREVIOUS, 3 SCAN_RUNNING,
+4 SCAN_ABORTED, 5 SCAN_ERRORS, 6 SCAN_QUIET, 7 TX_BUSY, 8 BUS,
+9 HEARTBEAT, 10 PREOP, 11 PERMIT, 12 SCAN_UNKNOWN, 13 NOT_IDLE.
+Last-start reason/status are 255 until a syntactically valid matching
+HOLD request is evaluated; they latch the result at that request,
+whereas admission is the live gate. 216 SCAN_OK means transport-level
+success; HOLD still performs its previous independent semantic preflight.
 Selected-node guard status/age is unused; selected statusword via C0.
 Guard faults record culprit node, error enum, and abort code if applicable.
 Emergency queued is not a wire ACK or drive confirmation.
@@ -176,8 +186,9 @@ Error values follow co.h. 0x50 payload ASCII HOLD + configured node
 (5 bytes); 0x57 empty, sequence must increment modulo 256 from START or
 last KEEP; 0x55 empty STOP. All other motion commands rejected.
 Default build only supports read-only commissioning; bench build accepts
-read-only scan before HOLD but must reboot after a scan to allow HOLD.
-T04a requires all six heartbeats live (flags 0xbf), all PRE-OP at start.
+read-only scan before HOLD, with no reboot after all 216 reads OK and
+100 ms quiet interval. Failed/aborted scans and pending TX block HOLD.
+T04b requires all six heartbeats live (flags 0xbf), all PRE-OP at start.
 Unselected nodes remain PRE-OP and switch-on disabled.
 Guard SDO statusword 6041 round-robin at ~100 requests/s, 25 ms response
 timeout, 150 ms freshness limit, scheduled only in spare cyclic slots.

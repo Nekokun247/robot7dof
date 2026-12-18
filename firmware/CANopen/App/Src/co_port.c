@@ -16,6 +16,7 @@ static Master master;
 static Scan scan;
 static Hold hold;
 static bool hold_abort_done;
+static uint8_t last_start_reason=UINT8_MAX, last_start_status=UINT8_MAX;
 static uint8_t heartbeat_state[AXES];
 typedef struct { Frame frame; uint16_t stamp; } RxItem;
 static QueueHandle_t rx;
@@ -293,14 +294,21 @@ static void run(void *arg)
         }
     }
 }
+static uint8_t admission(void)
+{
+    return hold_admission(&hold,&scan,ms,CO_HOLD_NODE!=0,permit,live,preop_mask(),
+                          bus_error!=0,cursor==total && hfdcan1.Instance->TXBRP==0,
+                          master.phase==IDLE && master.error==OK);
+}
 uint8_t port_cmd(uint8_t job, uint8_t seq, const uint8_t *p, uint8_t len)
 {
     uint8_t ret=LOCKED;
     vTaskSuspendAll();
     if (CO_HOLD_NODE && job==TRACK && p && len==5 && !memcmp(p,"HOLD",4) && p[4]==CO_HOLD_NODE) {
-        if (scan.state!=SCAN_IDLE || hold.stage!=H_IDLE) ret=BUSY;
-        else if (bus_error || !permit || live!=ALL_AXES || preop_mask()!=ALL_AXES) ret=INTERLOCK;
-        else ret=hold_start(&hold,p[4],seq,ms);
+        last_start_reason=admission();
+        ret=hold_admission_status(last_start_reason);
+        if (ret==OK) ret=hold_start(&hold,p[4],seq,ms);
+        last_start_status=ret;
     } else if (CO_HOLD_NODE && job==KEEP && !len)
         ret=hold_keep(&hold,seq,ms);
     else if (CO_HOLD_NODE && job==STOP && !len && hold.stage>H_IDLE && hold.stage<H_DONE) {
@@ -363,6 +371,13 @@ uint8_t port_hold_report(uint8_t *out)
     for(unsigned j=0;j<AXES;j++) {
         putle(p,(hold.guard_mask&(1u<<j))?ms-hold.guard_at[j]:UINT32_MAX,4);p+=4;
     }
+    /* Append 12 bytes to the v0.1.3a status; C0 layout unchanged. */
+    *p++=scan.state; *p++=scan.pending;
+    putle(p,scan_ok_count(&scan),2);p+=2;
+    *p++=admission(); *p++=last_start_reason; *p++=last_start_status;
+    *p++=permit; *p++=live; *p++=preop_mask();
+    *p++=cursor==total && hfdcan1.Instance->TXBRP==0;
+    *p++=bus_error!=0;
     xTaskResumeAll();
     return (uint8_t)(p-out);
 }
