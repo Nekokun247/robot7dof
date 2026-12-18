@@ -2,9 +2,9 @@
 #include <stdlib.h>
 
 /* T04/T05 use a separate state machine; legacy multi-axis/profile code is not called. */
-bool hold_active(const Hold *h) { return (h->stage > H_IDLE && h->stage < H_DONE) || h->stage==H_POST_DISABLE; }
+bool hold_active(const Hold *h) { return (h->stage > H_IDLE && h->stage < H_DONE) || h->stage==H_POST_DISABLE || h->stage==H_SESSION_HOLD; }
 static bool cyclic_stage(const Hold *h) {
-    return (h->stage>=H_SHUT && h->stage<=H_VOLTAGE) || h->stage==H_POST_DISABLE;
+    return (h->stage>=H_SHUT && h->stage<=H_VOLTAGE) || h->stage==H_POST_DISABLE || h->stage==H_SESSION_HOLD;
 }
 static void stage(Hold *h, uint8_t next, uint32_t now) { h->stage = next; h->stage_at = now; }
 /* Preflight reserves the complete excursion plus feedback tolerance, using
@@ -88,6 +88,7 @@ static uint8_t feedback_error(Hold *h,uint64_t error)
         uint32_t k=h->hold_cycles;
         if((k>=MOTION_DWELL-MOTION_SETTLE) && error>MOTION_ENDPOINT_ERROR) return SETTLING_ERROR;
     }
+    if(h->stage==H_SESSION_HOLD && error>MOTION_ENDPOINT_ERROR) return SETTLING_ERROR;
     /* Stall only when moving with appreciable error in a consistent
      * direction. Require net progress toward the target, not jitter. */
     if(h->direction && h->sample_supervision==SUP_MOVING && error>MOTION_ENDPOINT_ERROR) {
@@ -142,6 +143,7 @@ static void position_sample(Hold *h,int32_t q,int32_t v)
     if(h->stage==H_POST_DISABLE) {hold_fail(h,DRIVE);return;}
     if(h->sample_delta>h->peak_delta) h->peak_delta=h->sample_delta;
     if(error>h->peak_tracking) h->peak_tracking=error;
+    if(h->stage==H_SESSION_HOLD && error>h->session_peak_hold_error) h->session_peak_hold_error=error;
     uint8_t cause=feedback_error(h,error);
     if(cause!=OK) hold_fail(h,cause);
 }
@@ -229,6 +231,39 @@ uint8_t motion_start_profile(Hold *h,uint8_t node,uint8_t seq,uint32_t now,int8_
     uint8_t ret=hold_start(h,node,seq,now);
     if(ret==OK) {h->direction=direction;h->profile=profile;}
     return ret;
+}
+uint8_t session_start(Hold *h,uint8_t node,uint8_t seq,uint32_t now,int8_t direction)
+{
+    uint8_t ret=motion_start_profile(h,node,seq,now,direction,PROFILE_QUINTIC);
+    if(ret==OK) h->session=true;
+    return ret;
+}
+uint8_t session_action(Hold *h,uint8_t action,uint8_t seq,uint32_t now)
+{
+    if(!h->session || !hold_active(h)) return LOCKED;
+    /* STOP outside the stationary session hold remains a latched abort.
+     * No unvalidated moving-stop trajectory or automatic restart. */
+    if(action==SESSION_STOP && (h->stage!=H_SESSION_HOLD || h->session_off)) {
+        h->stop=true;return OK;
+    }
+    if(h->stage!=H_SESSION_HOLD || h->session_off) return INTERLOCK;
+    if(seq!=(uint8_t)(h->seq+1)) return SEQUENCE;
+    if(action==SESSION_STOP) {
+        h->session_next=false;h->session_stopped=true;
+    } else {
+        if(h->session_hold_cycles<SESSION_MIN_HOLD || h->session_next ||
+           (h->sw&0x6f)!=0x27 || llabs((int64_t)h->position-h->ref)>MOTION_ENDPOINT_ERROR)
+            return INTERLOCK;
+        if(action==SESSION_NEXT) {
+            if(h->session_stopped || h->session_completed>=SESSION_MAX_PROFILES ||
+               !motion_reference_ok(h->node,h->ref,h->direction)) return LOCKED;
+            h->session_next=true;
+        } else if(action==SESSION_OFF) {
+            h->session_off=true;
+        } else return INVALID;
+    }
+    h->seq=seq;h->last_keep=now;
+    return OK;
 }
 uint8_t hold_keep(Hold *h, uint8_t seq, uint32_t now)
 {
@@ -377,7 +412,7 @@ static uint16_t cw_for(uint8_t st)
     switch(st) {
     case H_SHUT: case H_READY:return 6;
     case H_SWITCH: case H_DISABLE:return 7;
-    case H_ENABLE: case H_HOLD:return 15;
+    case H_ENABLE: case H_HOLD: case H_SESSION_HOLD:return 15;
     default:return 0;
     }
 }
@@ -385,7 +420,7 @@ static uint16_t cw_for(uint8_t st)
 bool hold_tx_allowed(const Hold *h,const Frame *f,unsigned n)
 {
     if(h->node<1||h->node>AXES) return false;
-    if(n==2 && h->stage>=H_SHUT && h->stage<=H_VOLTAGE)
+    if(n==2 && ((h->stage>=H_SHUT && h->stage<=H_VOLTAGE) || (h->session && h->stage==H_SESSION_HOLD)))
         return f[0].id==0x300u+h->node && f[0].len==6 && (int32_t)getle(f[0].d,4)==hold_target(h) &&
             (!h->direction || (h->profile<=PROFILE_QUINTIC &&
               motion_reference_ok(h->node,h->ref,h->direction) &&
@@ -432,8 +467,21 @@ static void cyclic(Hold *h,uint32_t now,uint32_t sync_count,HoldSend send)
             if(sw!=0x27) {hold_fail(h,DRIVE);break;}
             if(++h->hold_cycles>=(h->direction?motion_cycles(h):HOLD_CYCLES) || h->stop) {
                 h->profile_complete=h->direction && h->hold_cycles==motion_cycles(h);
-                stage(h,H_DISABLE,now);
+                if(h->session && h->profile_complete) {
+                    h->session_completed++;h->session_hold_cycles=0;
+                    stage(h,H_SESSION_HOLD,now);
+                } else stage(h,H_DISABLE,now);
             }
+            break;
+        case H_SESSION_HOLD:
+            if(!h->session || sw!=0x27) {hold_fail(h,DRIVE);break;}
+            h->session_total_hold++;
+            if(++h->session_hold_cycles==SESSION_MIN_HOLD) h->session_holds++;
+            if(h->session_off) stage(h,H_DISABLE,now);
+            else if(h->session_next) {
+                h->session_next=false;h->profile_complete=false;h->hold_cycles=0;
+                stage(h,H_HOLD,now);
+            } else if(h->session_hold_cycles>=SESSION_MAX_HOLD) hold_fail(h,TIMEOUT);
             break;
         case H_DISABLE: if(sw==0x23) stage(h,H_READY,now); else if(sw!=0x27) hold_fail(h,DRIVE);break;
         case H_READY: if(sw==0x21) stage(h,H_VOLTAGE,now); else if(sw!=0x23) hold_fail(h,DRIVE);break;
@@ -452,7 +500,7 @@ static void cyclic(Hold *h,uint32_t now,uint32_t sync_count,HoldSend send)
         }
     }
     if(!cyclic_stage(h)) return;
-    if(h->stage!=H_HOLD && now-h->stage_at>=(h->stage==H_POST_DISABLE?POST_CYCLES*10u+10u:100u)) {hold_fail(h,TIMEOUT);return;}
+    if(h->stage!=H_HOLD && h->stage!=H_SESSION_HOLD && now-h->stage_at>=(h->stage==H_POST_DISABLE?POST_CYCLES*10u+10u:100u)) {hold_fail(h,TIMEOUT);return;}
     Frame f[2]={{.id=0x300+h->node,.len=6},{.id=0x80,.len=0}};
     putle(f[0].d,(uint32_t)hold_target(h),4);putle(f[0].d+4,cw_for(h->stage),2);
     if(h->stage==H_VOLTAGE && h->direction) h->pre_disable_q=h->position;
@@ -466,6 +514,7 @@ void hold_tick(Hold *h,uint32_t now,bool permit,uint8_t live,uint8_t preop,uint8
     if(hold_active(h)) {
         if(bus_fault) hold_fail(h,BUS);
         else if(!permit || now-h->last_keep>=HOLD_KEEP_MS) hold_fail(h,INTERLOCK);
+        else if(h->session && now-h->started>=SESSION_TIMEOUT_MS) hold_fail(h,TIMEOUT);
         else if(live!=ALL_AXES) {
             for(uint8_t n=1;n<=AXES;n++) if(!(live&(1u<<(n-1)))) {
                 guard_fault(h,n,FEEDBACK);break;
@@ -477,7 +526,7 @@ void hold_tick(Hold *h,uint32_t now,bool permit,uint8_t live,uint8_t preop,uint8
             }
         }
         else if(h->stage<=H_NMT_START && nmt!=127) hold_fail(h,DRIVE);
-        else if(((h->stage>=H_SHUT && h->stage<=H_NMT_PREOP)||h->stage==H_POST_DISABLE) && nmt!=5) hold_fail(h,DRIVE);
+        else if(((h->stage>=H_SHUT && h->stage<=H_NMT_PREOP)||h->stage==H_POST_DISABLE||h->stage==H_SESSION_HOLD) && nmt!=5) hold_fail(h,DRIVE);
         else if(h->stop && (h->direction || h->stage<H_HOLD)) hold_fail(h,INTERLOCK);
         if(h->stage==H_FAIL) return; /* owner cancels queued traffic before next tick */
     }

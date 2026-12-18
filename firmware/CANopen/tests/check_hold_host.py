@@ -16,7 +16,7 @@ assert "Missing CAN heartbeat" in wait_reason(r,s)
 r["flags"]=0xbf
 s["nmt3"]=5
 assert "nodes [3]" in wait_reason(r,s)
-print("PASS v0.1.7 status decoding and host diagnostic reasons")
+print("PASS v0.1.8 status decoding and host diagnostic reasons")
 
 r["permit"]=1;s["nmt3"]=127;s["admission"]=5
 assert "SDO errors" in wait_reason(r,s)
@@ -56,7 +56,7 @@ class FakeLink:
         cmd,seq=wire[3:5]
         self.commands.append(cmd)
         if cmd==4:
-            tail=b"\0"+b"0.1.7"
+            tail=b"\0"+b"0.1.8"
         elif cmd==8:
             values=dict.fromkeys(STATUS_FIELDS,0)
             values.update(configured_node=1,scan_state=2,scan_ok_count=216,
@@ -117,7 +117,7 @@ class MotionLink(FakeLink):
         cmd,seq=wire[3:5]
         self.commands.append(cmd)
         if cmd==4:
-            tail=b"\0"+b"0.1.7"
+            tail=b"\0"+b"0.1.8"
         elif cmd==8:
             values=dict.fromkeys(STATUS_FIELDS,0)
             values.update(configured_node=1,permit=1,live=63,preop=63,tx_idle=1,
@@ -226,3 +226,104 @@ for drift,stable,want in ((12,10,"PASS"),(17,10,"FAIL"),(12,9,"FAIL")):
     assert result["result"]==want and result["motion_result"]=="PASS" and result["release_warning"],result
     assert result["post_disable_result"]==want
 print("PASS host separates active motion and post-disable acceptance including release warning and unstable/excess drift")
+
+from hold_test import SESSION_STATUS
+class SessionLink(FakeLink):
+    """Mock a timed UART session with two complete profiles and explicit OFF."""
+    def __init__(self, failure=None):
+        super().__init__("session")
+        self.failure=failure;self.cycle=0;self.stage=0;self.k=0;self.completed=0
+        self.hold_n=0;self.total_hold=0;self.holds=0;self.stop=False;self.off=False
+        self.post_n=0;self.q=123;self.target=123;self.sw=0;self.status_reads=0
+        self.sample_stage=0;self.sample_sup=0;self.delta=0
+    def write(self,wire):
+        cmd,seq=wire[3:5];self.commands.append(cmd)
+        if cmd==4: tail=b"\0"+b"0.1.8"
+        elif cmd==8:
+            v=dict.fromkeys(STATUS_FIELDS,0)
+            v.update(configured_node=1,permit=1,live=63,preop=63,tx_idle=1,motion_enabled=1,
+                     last_start_reason=255,last_start_status=255)
+            v.update({f"nmt{i}":127 for i in range(1,7)})
+            if self.after_start:
+                v.update(stage=self.stage,error=20 if self.stage==25 else 0,node=1,reference=123,
+                         hold_cycles=self.k,cycles=self.cycle,nmt=127 if self.stage==24 else 5,
+                         profile=1,guard_mask=62,guard_reads=self.cycle,direction_raw=255,
+                         recovery=5 if self.stage==25 else 0,recovery_sw_valid=int(self.stage==25),
+                         recovery_sw=64 if self.stage==25 else 0)
+                v.update({f"guard_sw{i}":64 for i in range(2,7)})
+                if self.stage!=24:v["nmt1"]=5
+            tail=b"\0"+STATUS.pack(*(v[k] for k in STATUS_FIELDS))
+        elif cmd==9:
+            tail=b"\0"+POST_STATUS.pack(1,1,int(self.failure=="release"),self.post_n,
+                self.post_n if self.failure!="release" else 0,123,123,0,0,0,0)
+        elif cmd==10:
+            tail=b"\0"+SESSION_STATUS.pack(1,self.completed,self.holds,int(self.stop),int(self.off),
+                self.hold_n,self.total_hold,0,9990,10010,self.cycle-self.post_n-1,
+                9784 if self.failure=="timing" else 10000,9990,10010,max(0,self.post_n-1))
+        elif cmd==0x50:
+            if not self.after_start:
+                assert wire[5:11]==b"SESS\x01\xff"
+                self.after_start=True;self.stage=15
+            else:
+                assert wire[5:10]==b"NEXT\x01" and self.stage==27 and self.hold_n>=100 and self.completed==1
+                self.stage=18;self.k=0
+            tail=b"\0"
+        elif cmd==0x55:
+            assert self.stage==27 and self.completed==2
+            self.stop=True;tail=b"\0"
+        elif cmd==0x56:
+            assert self.stop and self.stage==27
+            self.off=True;self.stage=19;tail=b"\0"
+        elif cmd==0x57:tail=b"\0"
+        else:raise AssertionError(cmd)
+        self.replies.append(packet(cmd|0x80,seq,tail));return len(wire)
+    def read(self,n):
+        self.clock+=0.01; self.counter+=1
+        base=dict.fromkeys(BASE_FIELDS,0);base.update(permit=1,flags=0xbf)
+        extra=dict.fromkeys(EXTRA_FIELDS,0)
+        extra.update(telemetry_seq=self.counter,mcu_tick_ms=self.counter*10,mcu_us=self.counter*10000)
+        sample=MOTION.pack(0,0,0,0,0,0,0)
+        if self.after_start:
+            if self.stage not in (24,25):
+                self.cycle+=1;self.sample_stage=self.stage;self.sample_sup=1;self.target=123;old=self.q
+                if self.stage in (15,16,17):
+                    self.sw={15:0x21,16:0x23,17:0x27}[self.stage];self.stage+=1
+                elif self.stage==18:
+                    self.k+=1;self.sw=0x27
+                    def offset(t):
+                        u=max(0,min(512,t))/512
+                        return round(256*(10*u**3-15*u**4+6*u**5))
+                    k=self.k
+                    d=offset(k-100) if k<=712 else 256-offset(k-712)
+                    self.target=123-d;self.sample_sup=2 if 100<k<=612 or 712<k<=1224 else 1
+                    if self.k==1324:self.completed+=1;self.stage=27;self.hold_n=0
+                elif self.stage==27:
+                    self.sw=0x27;self.hold_n+=1;self.total_hold+=1
+                    if self.hold_n==100:self.holds+=1
+                elif self.stage in (19,20,21):
+                    self.sw={19:0x23,20:0x21,21:0x40}[self.stage]
+                    if self.stage==21:self.stage=26;self.sample_sup=4
+                    else:self.stage+=1
+                elif self.stage==26:
+                    self.sw=0x40;self.sample_sup=4;self.post_n+=1
+                    if self.failure=="release":self.stage=25
+                    elif self.post_n==50:self.stage=24
+                self.q=self.target;self.delta=abs(self.q-old)
+            base.update(step=self.stage,cycle=self.cycle,pos1=self.q,sw1=self.sw,node=1,
+                        error=20 if self.stage==25 else 0)
+            extra.update(sync_events=self.cycle,sync_periods=self.cycle-1,
+                         sync_min_us=9784 if self.failure=="timing" and self.post_n else 9990,sync_max_us=10010)
+            sample=MOTION.pack(self.target,self.cycle,self.delta,self.sample_stage,self.sample_sup,0,0)
+        wire=packet(0xc0,self.counter&255,BASE.pack(*(base[k] for k in BASE_FIELDS))+EXTRA.pack(*(extra[k] for k in EXTRA_FIELDS))+sample)
+        wire+=b"".join(self.replies);self.replies.clear();return wire
+
+for issue,want in ((None,"PASS"),("release","FAIL"),("timing","FAIL")):
+    link=SessionLink(issue)
+    with patch("hold_test.time.monotonic",lambda:link.clock),redirect_stdout(io.StringIO()):
+        result=run(SimpleNamespace(node=1,direction=-1,profile="quintic",session=True),link,csv.writer(io.StringIO()))
+    assert result["result"]==want and result["motion_result"]=="PASS" and result["session_hold_result"]=="PASS",result
+    assert link.commands.count(0x50)==2 and link.commands.count(0x55)==1 and link.commands.count(0x56)==1
+    assert result["active_timing_result"]=="PASS"
+    if issue=="timing": assert result["all_sync_timing_result"]=="FAIL"
+    if issue=="release": assert result["post_disable_result"]=="FAIL"
+print("PASS host session: two continuous profiles, STOP then OFF, separate motion/HOLD/release/timing verdicts")

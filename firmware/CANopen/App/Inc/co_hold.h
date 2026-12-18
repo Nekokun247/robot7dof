@@ -33,6 +33,11 @@ enum Supervision { SUP_NONE, SUP_STANDSTILL, SUP_MOVING, SUP_SETTLING, SUP_PASSI
 #define POST_STABLE_CYCLES 10u
 #define POST_DRIFT_COUNTS MOTION_ENDPOINT_ERROR
 #define POST_TRAVEL_COUNTS 30u
+/* Bounded bench session only, no indefinite energization or arbitrary targets. */
+#define SESSION_MAX_PROFILES 2u
+#define SESSION_MIN_HOLD 100u
+#define SESSION_MAX_HOLD 500u
+#define SESSION_TIMEOUT_MS 45000u
 #define MOTION_QUINTIC_RAMP 512u
 #define MOTION_CYCLES (3u*MOTION_DWELL+2u*MOTION_COUNTS)
 #define MOTION_QUINTIC_CYCLES (3u*MOTION_DWELL+2u*MOTION_QUINTIC_RAMP)
@@ -41,7 +46,7 @@ enum HoldStage {
     H_IDLE, H_CHECK, H_CHECK_STATUS, H_MODE_W, H_MODE_R, H_PERIOD_W, H_PERIOD_R, H_EXP_R,
     H_POS_R, H_VEL_R, H_SEED_W, H_SEED_R, H_STATUS_R,
     H_NMT_START, H_WAIT_OPERATIONAL, H_SHUT, H_SWITCH, H_ENABLE,
-    H_HOLD, H_DISABLE, H_READY, H_VOLTAGE, H_NMT_PREOP, H_WAIT_PREOP, H_DONE, H_FAIL, H_POST_DISABLE
+    H_HOLD, H_DISABLE, H_READY, H_VOLTAGE, H_NMT_PREOP, H_WAIT_PREOP, H_DONE, H_FAIL, H_POST_DISABLE, H_SESSION_HOLD
 };
 typedef struct {
     uint8_t stage, node, check, error, seq, expected, sub, seen;
@@ -62,6 +67,10 @@ typedef struct {
     uint32_t post_peak_drift, post_peak_step, post_travel, post_peak_velocity;
     uint8_t post_samples, post_stable;
     bool profile_complete, disabled_observed, release_warning;
+    bool session, session_next, session_off, session_stopped;
+    uint8_t session_completed, session_holds;
+    uint16_t session_hold_cycles;
+    uint32_t session_total_hold, session_peak_hold_error;
     int8_t direction; /* 0: HOLD; +/-1: bounded motion */
     uint8_t mode;
     uint8_t guard_node, guard_mask, guard_fault_node;
@@ -85,6 +94,9 @@ typedef bool (*HoldSend)(const Frame *, unsigned);
 uint8_t hold_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now);
 uint8_t motion_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now, int8_t direction);
 uint8_t motion_start_profile(Hold *h,uint8_t node,uint8_t seq,uint32_t now,int8_t direction,uint8_t profile);
+enum SessionAction { SESSION_NEXT, SESSION_STOP, SESSION_OFF };
+uint8_t session_start(Hold *h,uint8_t node,uint8_t seq,uint32_t now,int8_t direction);
+uint8_t session_action(Hold *h,uint8_t action,uint8_t seq,uint32_t now);
 uint32_t motion_ramp(const Hold *h);
 uint32_t motion_cycles(const Hold *h);
 uint32_t motion_offset(uint8_t profile,uint32_t k);

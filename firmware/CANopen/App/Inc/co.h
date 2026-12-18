@@ -104,3 +104,4 @@ uint8_t port_scan_page(uint8_t node, uint8_t page, uint8_t *out);
 
 uint8_t port_hold_report(uint8_t *out);
 uint8_t port_post_report(uint8_t *out);
+uint8_t port_session_report(uint8_t *out);

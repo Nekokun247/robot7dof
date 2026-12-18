@@ -36,3 +36,18 @@ PASS native HAL-header syntax for locked (0,0), HOLD (1,0),
 NOT RUN: ARM cross-build/link (toolchain unavailable), physical T05f,
   driver TPDO behavior after disabling, actual passive settling, calibrated
   physical safety/limits. Do not run on assembled robot.
+
+v0.1.8 T06a — bounded persistent CSP session
+PASS native GCC ASan/UBSan + Python tests/run.sh:
+  all v0.1.7 regressions; two fixed quintic profiles, both directions,
+  single enable/disable, immutable seed, 100-sample HOLD qualification,
+  rejected early/duplicate/third NEXT, wrong sequence, explicit STOP
+  latch then OFF, hold timeout, session expiry, permit/KEEP loss,
+  moving STOP abort, HOLD error, no rearm.
+  Exact captured T05f release suffixes retain original failure cycles.
+  Mock host sends SESS/NEXT/STOP/OFF once; separate PASS/FAIL for
+  active trajectory, HOLD, release and SYNC timing, no false overall PASS
+  for 9784 us transition or release error.
+PASS native HAL header syntax for (0,0),(1,0),(1,1),(6,1).
+NOT RUN: ARM cross-build/link (toolchain unavailable), hardware T06a,
+  physical cutoff, driver torque/load validation, timing correction.

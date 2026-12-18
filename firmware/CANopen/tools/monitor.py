@@ -1,4 +1,4 @@
-"""Read-only CANopen telemetry (v0.1.0–v0.1.7; optional read-only SDO commissioning)."""
+"""Read-only CANopen telemetry (v0.1.0–v0.1.8; optional read-only SDO commissioning)."""
 import argparse
 import binascii
 import csv

@@ -1,4 +1,4 @@
-# Robot_CANopen v0.1.7 — STM32G474VET6
+# Robot_CANopen v0.1.8 — STM32G474VET6
 
 **T04b — one motor CSP HOLD on six-node CAN (experimental)**. Default build is still locked.
 T05c adds bounded quintic motion, multi-layer supervision and characterization; fault diagnostics retained. See below before changing build flags.
@@ -38,7 +38,7 @@ restored on initial configure automatically.
 
     cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0
     cmake --build --preset Release
-    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.1.7.bin
+    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.1.8.bin
 
 Use your local Cube/VS Code settings and check USART1 = 460800 before flashing.
 Do not load a previous .elf/.bin. The current commit does not contain a new
@@ -200,7 +200,7 @@ after reviewing the first test and rebooting:
 
 Both profiles are fixed firmware-generated, one attempt per boot. Direction
 is raw encoder sign, not calibrated joint direction. HOLD still available
-using v0.1.7 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
+using v0.1.8 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
 
 | Phase | Linear cycles | Quintic cycles |
 |---|---:|---:|
@@ -321,3 +321,52 @@ CSV captures passive samples, JSON separately records motion_result,
 shutdown_result, post_disable_result and release_warning. PASS is a
 bounded bench characterization, never certification of motor safety.
 If WARNING, inspect post-release drift and settling even with PASS.
+
+## T06a — v0.1.8 bounded persistent CSP session (opt-in)
+
+**Isolated secured unloaded single motor only; independent physical cutoff
+required. Not for an assembled, coupled or gravity-loaded robot.** Default
+build stays LOCKED. No wiring, PDO mapping, UART/CAN bitrate changes.
+T05f reproduced two release failures (cycle 1331: step 7 >4; cycle 1346:
+drift 17 >16). These still FAIL in v0.1.8. No release guard relaxation.
+
+Use the existing selected bench-node motion build. Example:
+
+    cmake --preset Release -DCO_HOLD_NODE=1 -DCO_MOTION_TEST=1
+    cmake --build --preset Release
+    py tools/motion_test.py COM5 --node 1 --direction -1 --profile quintic --session --confirm-isolated-bench
+
+SESS explicitly starts one fixed quintic excursion (256 counts, 1324 cycles).
+On completion, remain operation-enabled in H_SESSION_HOLD (27), sending
+the immutable original seed with CW=15. No NMT start/disable between
+profiles. After at least 100 completed correlated HOLD samples, NEXT is
+permitted once for the same seed/direction/profile. The selected-node
+TX whitelist, all existing motion guards, and five other nodes' pre-op
+and disabled guard checks remain active, plus endpoint error <=16 in HOLD.
+The host waits for 110 observed HOLD samples before NEXT/STOP, then at
+least 120 on the second HOLD before OFF. STOP in stationary HOLD latches
+no more profiles, keeps the current target and clears pending NEXT.
+OFF is allowed only in verified stationary session HOLD after 100 samples;
+it performs the existing H_DISABLE -> H_READY -> H_VOLTAGE -> H_POST_DISABLE
+-> NMT PREOP sequence. A normal moving deceleration STOP is NOT implemented:
+STOP outside session HOLD is the existing latched abort/recovery path,
+never a motion resume. OFF during motion is rejected.
+The ordinary T04 HOLD and T05 MOVE/QUIN paths remain unchanged.
+
+At most two fixed profiles, maximum 500 cycles per session HOLD and
+45 s per session (including admission), one session per boot.
+Lost START/KEEP, guard failure, incorrect status, unexpected CAN master,
+missed feedback or deadline, session/hold timeout: latched fault and
+existing bounded emergency disable/readback ONLY. No automatic retry,
+no indefinite torque, no arbitrary target or multiple selected nodes.
+Maintain independent cutoff access and continuous START throughout.
+
+T06a acceptance separates motion (both full profiles), session HOLD,
+shutdown/post-disable, active SYNC timing and all-SYNC timing. Full PASS
+requires ALL criteria. A release failure can coexist with motion/HOLD PASS;
+neither constitutes physical safety. Keep raw 9784 us transition visible:
+GET_SESSION logs active, first-passive transition, and subsequent passive
+hardware TX timestamp intervals. No artificial padding CAN frames or
+widening of timing tolerance. The timing-offset hypothesis must be
+verified on hardware before correcting the scheduler. If the same release
+failure persists, do not repeat to chase PASS; inspect the logs.

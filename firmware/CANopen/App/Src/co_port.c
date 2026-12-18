@@ -38,6 +38,9 @@ static uint32_t telemetry_seq, telemetry_skipped, missed_ticks, control_deadline
 static uint32_t telemetry_late_max_us;
 static volatile uint32_t sync_event_lost;
 static SyncStats sync_stats;
+static uint32_t active_sync_min,active_sync_max,active_sync_periods;
+static uint32_t passive_sync_min,passive_sync_max,passive_sync_periods,transition_sync_us;
+static bool passive_sync_seen;
 
 static void telemetry_report(uint32_t now, uint32_t timestamp_us)
 {
@@ -138,8 +141,23 @@ void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
             sync_stats.valid = false;
             return;
         }
-        if (event.Identifier == 0x80 && !lost)
-            sync_observe(&sync_stats, (uint16_t)event.TxTimestamp, TIM2->CNT);
+        if (event.Identifier == 0x80 && !lost) {
+            uint32_t before=sync_stats.periods;
+            uint32_t dt=(uint32_t)(uint16_t)((uint16_t)event.TxTimestamp-sync_stats.previous_stamp)*2u;
+            sync_observe(&sync_stats,(uint16_t)event.TxTimestamp,TIM2->CNT);
+            if(sync_stats.periods!=before) {
+                if(hold.stage==H_POST_DISABLE && !passive_sync_seen) {
+                    transition_sync_us=dt;passive_sync_seen=true;
+                } else {
+                    uint32_t *n=hold.stage==H_POST_DISABLE?&passive_sync_periods:&active_sync_periods;
+                    uint32_t *lo=hold.stage==H_POST_DISABLE?&passive_sync_min:&active_sync_min;
+                    uint32_t *hi=hold.stage==H_POST_DISABLE?&passive_sync_max:&active_sync_max;
+                    if(!*n || dt<*lo) *lo=dt;
+                    if(dt>*hi) *hi=dt;
+                    (*n)++;
+                }
+            }
+        }
     }
 }
 void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
@@ -324,6 +342,14 @@ uint8_t port_cmd(uint8_t job, uint8_t seq, const uint8_t *p, uint8_t len)
         if (ret==OK) ret=hold_start(&hold,p[4],seq,ms);
         last_start_status=ret;
     } else if (CO_MOTION_TEST && CO_HOLD_NODE && job==TRACK && p && len==6 &&
+               !memcmp(p,"SESS",4) && p[4]==CO_HOLD_NODE && (p[5]==1 || p[5]==255)) {
+        last_start_reason=admission();ret=hold_admission_status(last_start_reason);
+        if(ret==OK) ret=session_start(&hold,p[4],seq,ms,p[5]==1?1:-1);
+        last_start_status=ret;
+    } else if (CO_MOTION_TEST && CO_HOLD_NODE && hold.session && !bus_error && permit &&
+               job==TRACK && p && len==5 && !memcmp(p,"NEXT",4) && p[4]==CO_HOLD_NODE) {
+        ret=session_action(&hold,SESSION_NEXT,seq,ms);
+    } else if (CO_MOTION_TEST && CO_HOLD_NODE && job==TRACK && p && len==6 &&
                (!memcmp(p,"MOVE",4) || !memcmp(p,"QUIN",4)) && p[4]==CO_HOLD_NODE && (p[5]==1 || p[5]==255)) {
         last_start_reason=admission();
         ret=hold_admission_status(last_start_reason);
@@ -331,6 +357,8 @@ uint8_t port_cmd(uint8_t job, uint8_t seq, const uint8_t *p, uint8_t len)
         last_start_status=ret;
     } else if (CO_HOLD_NODE && job==KEEP && !len)
         ret=hold_keep(&hold,seq,ms);
+    else if (CO_MOTION_TEST && CO_HOLD_NODE && hold.session && !len && (job==STOP || job==OFF))
+        ret=session_action(&hold,job==STOP?SESSION_STOP:SESSION_OFF,seq,ms);
     else if (CO_HOLD_NODE && job==STOP && !len && hold_active(&hold)) {
         hold.stop=true;
         ret=OK;
@@ -424,6 +452,20 @@ uint8_t port_post_report(uint8_t *out)
     xTaskResumeAll();
     return (uint8_t)(p-out);
 }
+uint8_t port_session_report(uint8_t *out)
+{
+    uint8_t *p=out;
+    taskENTER_CRITICAL();
+    *p++=hold.session;*p++=hold.session_completed;*p++=hold.session_holds;
+    *p++=hold.session_stopped;*p++=hold.session_off;
+    putle(p,hold.session_hold_cycles,2);p+=2;
+    const uint32_t vals[]={hold.session_total_hold,hold.session_peak_hold_error,
+        active_sync_min,active_sync_max,active_sync_periods,
+        transition_sync_us,passive_sync_min,passive_sync_max,passive_sync_periods};
+    for(unsigned i=0;i<sizeof vals/sizeof vals[0];i++,p+=4) putle(p,vals[i],4);
+    taskEXIT_CRITICAL();
+    return (uint8_t)(p-out);
+}
 uint8_t port_report(uint8_t *p)
 {
     uint8_t *start = p;
@@ -431,7 +473,7 @@ uint8_t port_report(uint8_t *p)
     /* Hold has separate ownership; expose its state in the legacy C0 layout. */
     if (hold.stage != H_IDLE) {
         master.phase = hold.stage==H_FAIL?FAULT:hold.stage==H_DONE?IDLE:
-            hold.stage==H_HOLD?(hold.direction?RUN:HOLD):hold.stage>=H_DISABLE?DISARM:SETUP;
+            hold.stage==H_SESSION_HOLD?HOLD:hold.stage==H_HOLD?(hold.direction?RUN:HOLD):hold.stage>=H_DISABLE?DISARM:SETUP;
         master.error=hold.error;master.mode=8;master.mask=1u<<(hold.node-1);
         master.node=hold.node;master.step=hold.stage;master.cycles=hold.cycles;
         master.abort_code=hold.abort_code;master.index=hold.index;master.sub=hold.sub;master.seq=hold.seq;

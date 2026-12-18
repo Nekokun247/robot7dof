@@ -288,3 +288,26 @@ GET_HOLD authorizes motion. Host requests GET_POST after terminal status,
 not during the timed KEEP stream. Active profile completion is independent
 of post-release acceptance; shutdown PASS requires successful PRE-OP and
 disabled status, not a physical safety claim.
+
+## v0.1.8 — T06a bounded persistent session
+Version 0.1.8; C0 V3, 0x08 and 0x09 remain byte-identical layouts.
+New stage 27 H_SESSION_HOLD (phase HOLD), sample_supervision=1.
+TRACK 0x50 payload SESS + node u8 + direction i8 (fixed quintic only,
+same admission as QUIN), NEXT + node u8 (same immutable reference,
+direction and profile; once, only after 100 verified HOLD samples).
+STOP 0x55 empty: in stationary session HOLD latch no NEXT and keep torque
+only within the bounded session; elsewhere latch abort. OFF 0x56 empty:
+only in qualified session HOLD; then existing normal shutdown.
+NEXT/STOP-in-HOLD/OFF consume sequence and refresh KEEP on acceptance.
+Rejected/ambiguous commands are not retried. No arbitrary trajectory API.
+Read-only GET_SESSION 0x0A, empty request, 43 bytes LE:
+0 session u8, 1 session_completed u8, 2 session_holds u8 (100 samples),
+3 session_stopped u8, 4 session_off u8, 5 session_hold_cycles u16,
+7 session_total_hold u32, 11 session_peak_hold_error u32,
+15 active_sync_min u32, 19 active_sync_max u32, 23 active_sync_periods u32,
+27 transition_sync_us u32 (first SYNC-only interval),
+31 passive_sync_min u32, 35 passive_sync_max u32, 39 passive_sync_periods u32.
+Zero counts mean unobserved. Hardware TX event timestamps partition
+actual periods; global stats in C0 remain unchanged. No timing compensation
+or threshold relaxation in v0.1.8. Host queries 0x0A after terminal, not
+during timed KEEP stream. Terminal failure can retain profile/HOLD PASS.

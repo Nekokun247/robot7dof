@@ -17,6 +17,13 @@ STATUS_FIELDS += [f"guard_age_ms{i}" for i in range(1,7)]
 STATUS_FIELDS += "scan_state scan_pending scan_ok_count admission last_start_reason last_start_status permit live preop tx_idle bus_fault motion_enabled direction_raw peak_tracking recovery recovery_sw_valid recovery_sw peak_delta profile".split()
 POST_STATUS = struct.Struct("<5B2i4I")
 POST_FIELDS = "profile_complete disabled_observed release_warning post_samples post_stable pre_disable_q released_q post_peak_drift post_peak_step post_travel post_peak_velocity".split()
+SESSION_STATUS = struct.Struct("<5BH9I")
+SESSION_FIELDS = ("session session_completed session_holds session_stopped session_off "
+                  "session_hold_cycles session_total_hold session_peak_hold_error "
+                  "active_sync_min active_sync_max active_sync_periods transition_sync_us "
+                  "passive_sync_min passive_sync_max passive_sync_periods").split()
+def decode_session(payload):
+    return dict(zip(SESSION_FIELDS, SESSION_STATUS.unpack(payload)))
 POST_CYCLES = 50
 def decode_post(payload):
     return dict(zip(POST_FIELDS, POST_STATUS.unpack(payload)))
@@ -41,7 +48,7 @@ class CommandRejected(ValueError):
 def output_paths(path, motion=False):
     """Choose fresh filenames; caller still opens both files exclusively."""
     if path is None:
-        path = Path(time.strftime(("capture_motion_v017_" if motion else "capture_hold_v017_")+"%Y%m%d_%H%M%S.csv"))
+        path = Path(time.strftime(("capture_motion_v018_" if motion else "capture_hold_v018_")+"%Y%m%d_%H%M%S.csv"))
     path = Path(path)
     if path.suffix.lower() != ".csv":
         raise ValueError("Use .csv output")
@@ -105,6 +112,10 @@ def run(args, link, log):
     final = None
     initial = None
     post = None
+    session_status = None
+    next_sent = stop_sent = off_sent = False
+    hold_groups = []
+    profile_groups = []
     peak_drift = 0
     peak_velocity = 0
     extrema = []
@@ -114,11 +125,14 @@ def run(args, link, log):
     response_samples = []
     direction = getattr(args, "direction", 0)
     motion = direction != 0
+    session = getattr(args,"session",False)
     profile = getattr(args,"profile","linear")
     if profile not in ("linear","quintic"): raise ValueError("Invalid motion profile")
     profile_id = int(motion and profile=="quintic")
     expected_cycles = QUINTIC_CYCLES if profile_id else MOTION_CYCLES
-    label = ("QUIN" if profile_id else "MOVE") if motion else "HOLD"
+    if session and not (motion and profile_id):
+        raise ValueError("Session requires fixed quintic motion")
+    label = "SESS" if session else ("QUIN" if profile_id else "MOVE") if motion else "HOLD"
     def read():
         nonlocal previous, latest, received_at, gaps, resets, peak_drift, peak_velocity, peak_step
         buf.extend(link.read(1 + link.in_waiting))
@@ -150,6 +164,12 @@ def run(args, link, log):
                 peak_step=max(peak_step,latest["sample_delta"])
                 response_samples.append((latest["sample_cycle"], latest["sample_target"], latest[f"pos{args.node}"],
                                          latest["sample_supervision"],latest[f"vel{args.node}"],latest["sample_stage"]))
+                if session and latest["sample_stage"] in (18,27):
+                    groups=profile_groups if latest["sample_stage"]==18 else hold_groups
+                    cycle=latest["sample_cycle"]
+                    if not groups or groups[-1][-1][0]+1!=cycle:
+                        groups.append([])
+                    groups[-1].append(response_samples[-1])
                 if latest["sample_stage"]==18 and latest["sample_supervision"]==1:
                     settle_errors.append(abs(error))
                 extrema.append(latest[f"pos{args.node}"])
@@ -189,8 +209,8 @@ def run(args, link, log):
         return status
 
     try:
-        if rpc(4) != b"0.1.7":
-            raise ValueError("Requires v0.1.7")
+        if rpc(4) != b"0.1.8":
+            raise ValueError("Requires v0.1.8")
         initial = decode_status(rpc(8))
         if initial["configured_node"] != args.node or initial["stage"] != 0:
             raise ValueError("Wrong build/node or previous run: reboot required")
@@ -238,7 +258,7 @@ def run(args, link, log):
             raise
         start_state = "accepted"
         print(f"{label} requested; maintain START until DONE. Independent cutoff on unsafe behavior.")
-        deadline = time.monotonic()+(35 if motion else 115)
+        deadline = time.monotonic()+(48 if session else 35 if motion else 115)
         next_keep = time.monotonic()
         next_print = next_keep
         while time.monotonic() < deadline:
@@ -253,6 +273,26 @@ def run(args, link, log):
                 next_print = now+1
             if now-received_at>0.25:
                 raise TimeoutError("Telemetry stopped")
+            # Commands only from a verified stationary HOLD, never retry
+            # an ambiguous request. 110 visible samples leave a margin above
+            # the firmware's 100 completed-sample minimum.
+            if session and latest and latest["step"]==27 and hold_groups:
+                n=len(hold_groups[-1])
+                if len(hold_groups)==1 and n>=110 and not next_sent:
+                    next_sent=True
+                    rpc(0x50,b"NEXT"+bytes([args.node]))
+                    print("SESSION: NEXT requested; torque remains enabled.")
+                    next_keep=time.monotonic()+0.10
+                elif len(hold_groups)==2 and n>=110 and not stop_sent:
+                    stop_sent=True
+                    rpc(0x55)
+                    print("SESSION: STOP latched in HOLD; no further trajectories.")
+                    next_keep=time.monotonic()+0.10
+                elif len(hold_groups)==2 and n>=120 and stop_sent and not off_sent:
+                    off_sent=True
+                    rpc(0x56)
+                    print("SESSION: OFF requested; maintain START through shutdown.")
+                    next_keep=time.monotonic()+0.10
             if now>=next_keep:
                 try:
                     rpc(0x57)
@@ -268,6 +308,7 @@ def run(args, link, log):
         else:
             raise TimeoutError(f"{label} did not reach terminal state")
         post = decode_post(rpc(9)) if motion else None
+        session_status=decode_session(rpc(10)) if session else None
         peak_drift = max((abs(p-final["reference"]) for p in extrema), default=0)
         peak_tracking = final["peak_tracking"]
         excursion = max((direction*(p-final["reference"]) for p in extrema), default=0)
@@ -294,7 +335,30 @@ def run(args, link, log):
                       (not motion or (sampled_target_excursion == MOTION_COUNTS and MOTION_COUNTS-16 <= excursion <= MOTION_COUNTS+64 and
                        peak_drift <= MOTION_COUNTS+64 and peak_tracking <= 64 and active_endpoint_error is not None and active_endpoint_error <= 16 and
                        final["peak_delta"] <= MOTION_MAX_STEP_COUNTS and peak_step <= MOTION_MAX_STEP_COUNTS and peak_window is not None and peak_window<=MOTION_WINDOW_COUNTS)))
+        if session:
+            # Each trajectory independently observed, with immutable seed
+            # and fixed direction, no gaps within the 1324-sample group.
+            profile_ok = bool(profile_ok and session_status["session"]==1
+                and session_status["session_completed"]==2 and len(profile_groups)==2
+                and all(len(g)==expected_cycles
+                        and max(direction*(x[1]-final["reference"]) for x in g)==MOTION_COUNTS
+                        and MOTION_COUNTS-16<=max(direction*(x[2]-final["reference"]) for x in g)<=MOTION_COUNTS+64
+                        and abs(g[-1][2]-final["reference"])<=16 for g in profile_groups))
         motion_ok = bool(motion and profile_ok and post["profile_complete"])
+        hold_ok = bool(session and session_status["session_holds"]==2
+            and session_status["session_total_hold"]>=200 and session_status["session_peak_hold_error"]<=16
+            and len(hold_groups)==2 and all(len(g)>=100 and all(
+                abs(x[2]-final["reference"])<=16 and abs(x[4])<=2 and x[3]==1 for x in g)
+                for g in hold_groups))
+        active_timing_ok = bool(session and session_status["active_sync_periods"]>0
+            and 9900<=session_status["active_sync_min"]<=session_status["active_sync_max"]<=10100)
+        timing_ok = 9900<=latest["sync_min_us"]<=latest["sync_max_us"]<=10100
+        if session:
+            timing_ok = bool(timing_ok and active_timing_ok
+                and 9900<=session_status["transition_sync_us"]<=10100
+                and session_status["passive_sync_periods"]==POST_CYCLES-1
+                and 9900<=session_status["passive_sync_min"]<=session_status["passive_sync_max"]<=10100
+                and session_status["active_sync_periods"]+1+session_status["passive_sync_periods"]==latest["sync_periods"])
         shutdown_ok = bool(final["stage"]==24 and final["nmt"]==127 and
                            latest[f"sw{args.node}"] & 0x6f == 0x40 and
                            (not motion or post["disabled_observed"]))
@@ -304,12 +368,16 @@ def run(args, link, log):
                        and post["post_peak_step"]<=16 and post["post_travel"]<=30
                        and post["post_peak_velocity"]<=8 and endpoint_error<=16
                        and final["error"] not in (20,21))
+        if session:
+            print(f"SESSION_HOLD={'PASS' if hold_ok else 'FAIL'} | ACTIVE_TIMING={'PASS' if active_timing_ok else 'FAIL'} | ALL_SYNC_TIMING={'PASS' if timing_ok else 'FAIL'}")
         if motion:
             print(f"MOTION={'PASS' if motion_ok else 'FAIL'} | SHUTDOWN={'PASS' if shutdown_ok else 'NOT_CONFIRMED'} | POST_DISABLE={'PASS' if post_ok else 'FAIL'}")
             if post["release_warning"]:
                 print("WARNING: release excursion observed after disabled Statusword; bench characterization only.")
         changed = [k for k in COUNTERS if latest[k]!=baseline[k]]
         passed = (final["stage"] == 24 and not final["error"] and final["nmt"] == 127
+                  and (not session or (hold_ok and active_timing_ok and session_status["session_stopped"]
+                      and session_status["session_off"] and next_sent and stop_sent and off_sent))
                   and profile_ok and shutdown_ok and (not motion or (motion_ok and post_ok)) and latest["step"] == 24
                   and latest[f"sw{args.node}"] & 0x6f == 0x40
                   and final["cycles"] == latest["sync_events"]
@@ -320,7 +388,7 @@ def run(args, link, log):
                           and final[f"guard_age_ms{i}"] < 250
                           for i in range(1,7) if i != args.node)
                   and latest["sync_periods"] == latest["sync_events"]-1
-                  and 9900 <= latest["sync_min_us"] <= latest["sync_max_us"] <= 10100
+                  and timing_ok
                   and not changed and (motion or peak_drift <= 64) and peak_velocity <= (MOTION_VELOCITY_RAW if motion else 2)
                   and before == (stats["crc_errors"], stats["discarded_bytes"], gaps, resets))
         reason = None if passed else (
@@ -371,6 +439,11 @@ def run(args, link, log):
         after_outer=[x for x in response_samples if outer and x[0]>outer[-1][0] and x[1]==seed and x[5]==18]
         recovery_name=RECOVERY_NAMES[final["recovery"]] if final["recovery"]<len(RECOVERY_NAMES) else "UNKNOWN"
         return dict(result="PASS" if passed else "FAIL", reason=reason, start_state=start_state, status=final,
+                    session=session_status, session_hold_result=("PASS" if hold_ok else "FAIL") if session else None,
+                    active_timing_result=("PASS" if active_timing_ok else "FAIL") if session else None,
+                    all_sync_timing_result="PASS" if timing_ok else "FAIL",
+                    session_profile_sample_counts=[len(g) for g in profile_groups] if session else None,
+                    session_hold_sample_counts=[len(g) for g in hold_groups] if session else None,
                     motion_result=("PASS" if motion_ok else "FAIL") if motion else None,
                     shutdown_result="PASS" if shutdown_ok else "NOT_CONFIRMED",
                     post_disable_result=("PASS" if post_ok else "FAIL") if motion else None,
@@ -410,7 +483,7 @@ def run(args, link, log):
         else:
             print(f"Preflight refused; no {label} request sent by this script.")
         return dict(result="FAIL", reason=reason, start_state=start_state, status=final,
-                    post_disable=post, last_telemetry=latest, host_stats=stats, gaps=gaps, resets=resets)
+                    session=session_status, post_disable=post, last_telemetry=latest, host_stats=stats, gaps=gaps, resets=resets)
 
 def main(motion=False):
     import serial
@@ -422,7 +495,10 @@ def main(motion=False):
     if motion:
         parser.add_argument("--direction", required=True, type=int, choices=(-1,1), help="raw motor encoder direction")
         parser.add_argument("--profile", choices=("quintic","linear"), default="quintic", help="fixed profile, no arbitrary setpoints")
+        parser.add_argument("--session", action="store_true", help="T06a: two fixed quintic profiles with verified HOLD between")
     args = parser.parse_args()
+    if getattr(args,"session",False) and args.profile!="quintic":
+        parser.error("--session requires --profile quintic")
     try:
         args.csv,status_path=output_paths(args.csv, motion)
     except (ValueError,FileExistsError) as exc:

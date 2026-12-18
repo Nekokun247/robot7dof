@@ -335,6 +335,91 @@ static void test_release(void)
     assert(h.error==POST_UNSTABLE);
     puts("PASS T05e 9/12-count release replay, both PDO orders, passive whitelist, limits, unconfirmed state, missing feedback and permit");
 }
+/* Exact T05f release feedback suffixes from node 1, both trials. */
+static void test_t05f_replay(void)
+{
+    const int32_t q1[]={-6,-13},v1[]={-5,-8};
+    const int32_t q2[]={-5,-8,-9,-11,-11,-11,-13,-13,-13,-13,-13,-13,-13,-13,-13,-13,-14};
+    const int32_t v2[]={-4,-6,-3,-1,0,0,-1,-1,0,0,0,0,0,0,0,0,-1};
+    for(unsigned trial=0;trial<2;trial++) {
+        init(1);h=(Hold){0};assert(session_start(&h,1,0,0,-1)==OK);
+        h.stage=H_VOLTAGE;h.ref=h.position=h.pre_disable_q=3;h.profile_complete=true;
+        h.sample_cycle=1329;
+        const int32_t *q=trial?q2:q1,*v=trial?v2:v1;
+        unsigned n=trial?sizeof q2/sizeof q2[0]:sizeof q1/sizeof q1[0];
+        for(unsigned i=0;i<n;i++) {
+            h.stage=i?H_POST_DISABLE:H_VOLTAGE;h.cycles=h.sync_expected=1330+i;
+            h.seen=0;h.cycle_pending=true;
+            Frame a={.id=0x181,.len=3,.d={0x40,2,8}},b={.id=0x281,.len=8};
+            putle(b.d,(uint32_t)q[i],4);putle(b.d+4,(uint32_t)v[i],4);
+            hold_rx(&h,&a,i*10,h.cycles);hold_rx(&h,&b,i*10,h.cycles);
+            if(i+1<n)assert(h.error==OK);
+        }
+        assert(h.error==POST_RELEASE && h.stage==H_FAIL && h.profile_complete);
+        assert(h.cycles==(trial?1346:1331));
+    }
+    puts("PASS exact T05f release replay: cycle 1331/1346 failures preserved, no relaxed envelope");
+}
+static void test_session(void)
+{
+    /* One enable sequence, two fixed profiles using the same original seed,
+     * then explicit OFF. Every sample remains under the same watchdogs. */
+    for(int dir=-1;dir<=1;dir+=2) {
+        init(1);h=(Hold){0};assert(session_start(&h,1,0,now,dir)==OK);
+        reach(H_HOLD);
+        assert(session_action(&h,SESSION_NEXT,h.seq+1,now)==INTERLOCK);
+        assert(session_action(&h,SESSION_OFF,h.seq+1,now)==INTERLOCK);
+        unsigned enables=0, disables=0;
+        while(h.stage!=H_DONE && h.stage!=H_FAIL && now<40000) {
+            step(true,true,true,false);
+            if(nsend==2) {
+                uint16_t cw=getle(sent[0].d+4,2);
+                if(cw==15) enables++;
+                else disables++;
+            }
+            if(h.stage==H_SESSION_HOLD) {
+                assert(h.sw==0x27 && hold_target(&h)==seed);
+                if(h.session_hold_cycles==99) assert(session_action(&h,SESSION_NEXT,h.seq+1,now)==INTERLOCK);
+                if(h.session_hold_cycles==100 && h.session_completed==1 && !h.session_next) {
+                    assert(session_action(&h,SESSION_NEXT,h.seq+2,now)==SEQUENCE);
+                    assert(session_action(&h,SESSION_NEXT,h.seq+1,now)==OK);
+                    assert(session_action(&h,SESSION_NEXT,h.seq+1,now)==INTERLOCK);
+                }
+                if(h.session_hold_cycles==100 && h.session_completed==2 && !h.session_stopped) {
+                    assert(session_action(&h,SESSION_NEXT,h.seq+1,now)==LOCKED);
+                    assert(session_action(&h,SESSION_STOP,h.seq+1,now)==OK);
+                    assert(session_action(&h,SESSION_NEXT,h.seq+1,now)==LOCKED);
+                }
+                if(h.session_hold_cycles==110 && h.session_completed==2 && !h.session_off)
+                    assert(session_action(&h,SESSION_OFF,h.seq+1,now)==OK);
+            }
+            if(h.session_completed<2 || !h.session_off) assert(disables==0);
+        }
+        assert(h.stage==H_DONE && h.session_completed==2 && h.session_holds==2 && h.session_off);
+        assert(h.session_total_hold>=210 && h.post_samples==50 && h.session_peak_hold_error==0);
+        assert(h.cycles==2*MOTION_QUINTIC_CYCLES+h.session_total_hold+6+POST_CYCLES);
+        assert(disables==3 && enables>=2*MOTION_QUINTIC_CYCLES+210);
+        assert(h.ref==seed && h.position==seed && nmt==127);
+        assert(session_start(&h,1,0,now,dir)==BUSY);
+    }
+    /* Inject loss/stop/timeout at stationary HOLD without spending 13 s
+     * per fault case; drive status and guard state are explicit. */
+    for(unsigned scenario=0;scenario<7;scenario++) {
+        init(1);h=(Hold){0};assert(session_start(&h,1,0,0,1)==OK);
+        h.stage=H_SESSION_HOLD;h.ref=h.position=seed;h.sw=0x27;
+        h.session_completed=1;h.session_hold_cycles=100;h.guard_mask=62;nmt=5;
+        if(scenario==0) {hold_tick(&h,1,false,ALL_AXES,62,5,false,true,0,send);assert(h.error==INTERLOCK);}
+        if(scenario==1) {hold_tick(&h,500,true,ALL_AXES,62,5,false,true,0,send);assert(h.error==INTERLOCK);}
+        if(scenario==2) {h.last_keep=SESSION_TIMEOUT_MS;hold_tick(&h,SESSION_TIMEOUT_MS,true,ALL_AXES,62,5,false,true,0,send);assert(h.error==TIMEOUT);}
+        if(scenario==3) {h.stage=H_HOLD;assert(session_action(&h,SESSION_STOP,1,0)==OK);hold_tick(&h,1,true,ALL_AXES,62,5,false,true,0,send);assert(h.error==INTERLOCK);}
+        if(scenario==4) {h.session_hold_cycles=SESSION_MAX_HOLD-1;h.cycle_pending=true;h.seen=3;h.sync_expected=1;hold_tick(&h,10,true,ALL_AXES,62,5,false,true,1,send);assert(h.error==TIMEOUT);}
+        if(scenario==5) {h.cycle_pending=true;h.cycles=h.sync_expected=1;h.sample_cycle=0;
+            Frame b={.id=0x281,.len=8};putle(b.d,seed+17,4);hold_rx(&h,&b,0,1);assert(h.error==SETTLING_ERROR);}
+        if(scenario==6) {h.session_off=true;assert(session_action(&h,SESSION_STOP,1,0)==OK);hold_tick(&h,1,true,ALL_AXES,62,5,false,true,0,send);assert(h.error==INTERLOCK);}
+        assert(h.stage==H_FAIL);
+    }
+    puts("PASS bounded session: two profiles, no intermediate disable, STOP/OFF separation, HOLD bounds, expiry, permit, no rearm");
+}
 static void test_recovery(void)
 {
     for(unsigned scenario=0;scenario<7;scenario++) {
@@ -380,6 +465,8 @@ int main(void)
     test_t05b_capture();
     test_profiles_and_rate();
     test_release();
+    test_session();
+    test_t05f_replay();
     test_recovery();
     test_motion();
     commission_then_hold();
