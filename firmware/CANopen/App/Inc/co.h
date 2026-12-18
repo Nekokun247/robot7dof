@@ -40,7 +40,9 @@ enum Error
     MODE_ERROR,
     VELOCITY_LIMIT,
     SETTLING_ERROR,
-    POSITION_RATE
+    POSITION_RATE,
+    SUSTAINED_RATE,
+    NO_PROGRESS
 };
 enum Job
 {

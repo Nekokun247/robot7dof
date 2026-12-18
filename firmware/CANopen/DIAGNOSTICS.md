@@ -243,3 +243,25 @@ No automatic retry or rearm. Fault report remains FAIL in every case.
 Host prints independent cutoff instruction immediately, then polls only
 diagnostics for bounded recovery. Firmware does not depend on host for
 recovery. V3 monitor retains V1/V2 decode; motion/HOLD tool requires 0.1.5.
+
+## v0.1.6 — T05c
+Version 0.1.6; C0 V3 unchanged (207-byte payload, 214 wire, 46.44% UART
+TX utilization at 100 Hz / 460800 8N1). No new periodic CAN frames.
+0x50 command MOVE+node+direction is fixed linear baseline; QUIN+node+
+direction fixed quintic. Direction 0x01/0xff as before; both require
+compile-time CO_MOTION_TEST=1 and selected node admission. No host
+positions, speeds, durations or arbitrary trajectories.
+0x08 status is now 95 bytes: previous 94-byte prefix plus profile u8 at
+offset 94 (0 linear or HOLD; 1 quintic). ACK status+95 fits original
+96-byte reply payload exactly. C0 sample_stage still H_HOLD=18, sample
+supervision unchanged. Expected profile cycles: 812 linear, 1324 quintic.
+New fault codes 18 SUSTAINED_RATE, 19 NO_PROGRESS. Instantaneous position
+step <=8 for moving/settling and <=4 standstill, full 10 correlated steps
+absolute sum <=30, progress >=2 counts/25 intervals if |error|>16 in
+a consistent direction while moving. Raw velocity caps retained. No
+filtered sample may bypass hard cap or tracking/settling checks.
+Host reports fully observed window metrics only; firmware evaluates
+every correlated sample. Onset/RMS/settling are count-domain
+characterization, not calibrated physical delay. Quintic has no linear
+error/constant-speed lag estimate. Fault recovery status remains the
+v0.1.5 bounded readback, not safety acknowledgement.

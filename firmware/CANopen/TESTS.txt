@@ -1,17 +1,19 @@
-v0.1.5 T05b — separated CSP motion supervision and bounded fault status check
+v0.1.6 T05c — fixed quintic + linear baseline, multi-layer supervision
 PASS sh tests/run.sh (native GCC ASan/UBSan + Python):
-  HOLD 10,000 cycles; commissioning 216 reads; six-node guard and all
-  prior admission, framing, CRC, timing and fault regressions.
-  T05 profile 812 cycles in both directions on all 6 node selections, raw
-  velocity 3 during ramp; 148th-cycle T05 sample replay; standby raw=3,
-  over-limit raw, position step, settling error, frozen encoder rejected.
-  Fault path exact SDO ACK + selected 6041 read, stale read ignored,
-  unsafe status, abort, lost ACK/read, bus fault, no second START.
-  V3 207-byte payload and paired signed error; host mock normal MOVE,
-  frozen/locked refusal, confirmed/unconfirmed fault diagnostics, NACK
-  vs lost ACK, no automatic retry; no physical UART opened.
-PASS native HAL header syntax at CO_HOLD_NODE=0,1,6 with/without motion;
-  unsafe options rejected.
-NOT RUN: ARM cross-build/link, actual T05b, physical zero/position scale,
-  velocity raw scaling, actual drive response or physical cutoff. No binary.
-  Position-rate and raw velocity limits are experimental bench guards.
+  T03 216 reads, T04 10,000-cycle HOLD, prior guard, preflight, deadline,
+  interlock, communication and bounded fault confirmation tests.
+  24 complete simulated MOVE runs (6 nodes, 2 directions, 2 profiles):
+  812 linear or 1324 quintic cycles, endpoints, per-command step <=1,
+  monotonic rounded quintic full 512 samples and symmetry.
+  50 captured T05b ramp samples (cycle 104..153) replay through prior
+  5-count fault; no error with revised monitor. Standstill 5-count burst,
+  moving >8 count step, 10-step absolute-travel oscillation, frozen
+  encoder/progress fault, raw velocity and settling faults rejected.
+  Native simulated guard/whitelist and no-rearm fault paths retained.
+  V3 frame/CRC, host mocked linear and quintic directions, status/cycle
+  verification, frozen/locked handling, explicit NACK/lost ACK, recovery
+  confirmation and no linear lag estimate for quintic.
+PASS native HAL header syntax (locked, HOLD, selected motion builds).
+NOT RUN: ARM cross-build/link (toolchain unavailable), actual T05c,
+  physical zero/scale, 606C units, motion under load or independent cutoff.
+  No binary. Bench guards are not calibrated physical safety limits.

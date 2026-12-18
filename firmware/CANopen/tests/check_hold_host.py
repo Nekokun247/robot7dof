@@ -3,8 +3,8 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
 from hold_test import STATUS, decode_status, wait_reason, output_paths, CommandRejected, admission_name
 from tempfile import TemporaryDirectory
-payload=STATUS.pack(1,0,0,0,0,0,0,0,0,0,0,0,0,0,*([127]*6),*([0]*6),*([0xffffffff]*6),2,0,216,0,255,255,1,63,63,1,0,0,0,0,0,0,0,0)
-assert len(payload)==94
+payload=STATUS.pack(1,0,0,0,0,0,0,0,0,0,0,0,0,0,*([127]*6),*([0]*6),*([0xffffffff]*6),2,0,216,0,255,255,1,63,63,1,0,0,0,0,0,0,0,0,0)
+assert len(payload)==95
 s=decode_status(payload)
 assert s["configured_node"]==1 and s["guard_age_ms6"]==0xffffffff
 r=dict(flags=0xbf,phase=0,error=0,bus_error=0,permit=1)
@@ -16,7 +16,7 @@ assert "Missing CAN heartbeat" in wait_reason(r,s)
 r["flags"]=0xbf
 s["nmt3"]=5
 assert "nodes [3]" in wait_reason(r,s)
-print("PASS v0.1.5 status decoding and host diagnostic reasons")
+print("PASS v0.1.6 status decoding and host diagnostic reasons")
 
 r["permit"]=1;s["nmt3"]=127;s["admission"]=5
 assert "SDO errors" in wait_reason(r,s)
@@ -56,7 +56,7 @@ class FakeLink:
         cmd,seq=wire[3:5]
         self.commands.append(cmd)
         if cmd==4:
-            tail=b"\0"+b"0.1.5"
+            tail=b"\0"+b"0.1.6"
         elif cmd==8:
             values=dict.fromkeys(STATUS_FIELDS,0)
             values.update(configured_node=1,scan_state=2,scan_ok_count=216,
@@ -102,19 +102,22 @@ for behavior,expected,stops,starts in (("reject","rejected",0,1),("lost","uncert
 print("PASS host mocked UART: explicit NACK vs lost ACK, no automatic HOLD retry, failed scan blocks START")
 
 class MotionLink(FakeLink):
-    def __init__(self, direction, enabled=True, frozen=False, fault=None):
+    def __init__(self, direction, enabled=True, frozen=False, fault=None, profile="linear"):
         super().__init__("motion")
         self.direction=direction
         self.enabled=enabled
         self.frozen=frozen
         self.cycle=0
         self.fault=fault
+        self.profile=profile
+        self.ramp=512 if profile=="quintic" else 256
+        self.total=300+2*self.ramp
         self.status_reads=0
     def write(self, wire):
         cmd,seq=wire[3:5]
         self.commands.append(cmd)
         if cmd==4:
-            tail=b"\0"+b"0.1.5"
+            tail=b"\0"+b"0.1.6"
         elif cmd==8:
             values=dict.fromkeys(STATUS_FIELDS,0)
             values.update(configured_node=1,permit=1,live=63,preop=63,tx_idle=1,
@@ -127,13 +130,13 @@ class MotionLink(FakeLink):
                               recovery=2 if self.status_reads==1 else (5 if self.fault else 6),
                               recovery_sw_valid=int(self.status_reads>1 and self.fault),
                               recovery_sw=64 if self.status_reads>1 and self.fault else 0)
-            elif self.cycle>=818:
-                values.update(stage=24,node=1,reference=123,hold_cycles=812,cycles=818,nmt=127,
-                              guard_mask=62,guard_reads=818,direction_raw=self.direction&255)
+            elif self.cycle>=self.total+6:
+                values.update(stage=24,node=1,reference=123,hold_cycles=self.total,cycles=self.total+6,nmt=127,profile=int(self.profile=="quintic"),
+                              guard_mask=62,guard_reads=self.total+6,direction_raw=self.direction&255)
                 values.update({f"guard_sw{i}":64 for i in range(2,7)})
             tail=b"\0"+STATUS.pack(*(values[k] for k in STATUS_FIELDS))
         elif cmd==0x50:
-            assert wire[5:11]==b"MOVE"+bytes([1,self.direction&255])
+            assert wire[5:11]==(b"QUIN" if self.profile=="quintic" else b"MOVE")+bytes([1,self.direction&255])
             self.after_start=True
             tail=b"\0"
         elif cmd in (0x57,0x55):
@@ -150,12 +153,17 @@ class MotionLink(FakeLink):
         extra.update(telemetry_seq=self.counter,mcu_tick_ms=self.counter*10,mcu_us=self.counter*10000)
         sample=MOTION.pack(0,0,0,0,0,0,0)
         if self.after_start:
-            self.cycle=min(148 if self.fault is not None else 818,self.cycle+1)
+            self.cycle=min(148 if self.fault is not None else self.total+6,self.cycle+1)
             k=max(0,self.cycle-4)
-            offset=max(0,min(256,k-100,712-k))
-            base.update(step=25 if self.fault is not None and self.cycle==148 else 24 if self.cycle==818 else 18, cycle=self.cycle,
+            def excursion(t):
+                t=max(0,min(self.ramp,t))
+                if self.profile=="linear":return t
+                u=t/self.ramp
+                return round(256*(10*u**3-15*u**4+6*u**5))
+            offset=excursion(k-100) if k<100+self.ramp+100 else 256-excursion(k-200-self.ramp)
+            base.update(step=25 if self.fault is not None and self.cycle==148 else 24 if self.cycle==self.total+6 else 18, cycle=self.cycle,
                         pos1=123+(0 if self.frozen else self.direction*offset),
-                        sw1=64 if self.cycle==818 else 39)
+                        sw1=64 if self.cycle==self.total+6 else 39)
             sample=MOTION.pack(123+self.direction*offset,self.cycle,1,18,2,0,0)
             base["node"]=1
             base["vel1"]=3 if offset and not self.frozen else 0
@@ -185,3 +193,11 @@ for confirmed in (True,False):
     assert ("reported disabled Statusword" in output.getvalue())==confirmed
     assert "use independent cutoff immediately" in output.getvalue()
 print("PASS mocked T05 fault: wait for bounded recovery result, original failure retained, never claim physical safety")
+
+for direction in (1,-1):
+    link=MotionLink(direction,profile="quintic")
+    with patch("hold_test.time.monotonic",lambda:link.clock),redirect_stdout(io.StringIO()):
+        result=run(SimpleNamespace(node=1,direction=direction,profile="quintic"),link,csv.writer(io.StringIO()))
+    assert result["result"]=="PASS" and result["status"]["hold_cycles"]==1324,result
+    assert result["equivalent_peak_lag_ms"] is None and result["profile"]=="quintic"
+print("PASS mocked quintic host both directions, profile/cycle verification, no linear lag estimate")

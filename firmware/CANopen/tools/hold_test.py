@@ -2,18 +2,19 @@
 import argparse
 import csv
 import json
+import math
 import struct
 import time
 from pathlib import Path
 from monitor import packet, frames, decode, sequence_gap, BASE_FIELDS, EXTRA_FIELDS, MOTION_FIELDS, following_error, HOST_FIELDS
 
-STATUS = struct.Struct("<4BiII4B2BI6B6H6I2BH10BIBBHI")
+STATUS = struct.Struct("<4BiII4B2BI6B6H6I2BH10BIBBHIB")
 STATUS_FIELDS = ("configured_node stage error node reference hold_cycles cycles emergency_attempted "
                  "emergency_queued nmt seen guard_mask guard_fault_node guard_reads").split()
 STATUS_FIELDS += [f"nmt{i}" for i in range(1,7)]
 STATUS_FIELDS += [f"guard_sw{i}" for i in range(1,7)]
 STATUS_FIELDS += [f"guard_age_ms{i}" for i in range(1,7)]
-STATUS_FIELDS += "scan_state scan_pending scan_ok_count admission last_start_reason last_start_status permit live preop tx_idle bus_fault motion_enabled direction_raw peak_tracking recovery recovery_sw_valid recovery_sw peak_delta".split()
+STATUS_FIELDS += "scan_state scan_pending scan_ok_count admission last_start_reason last_start_status permit live preop tx_idle bus_fault motion_enabled direction_raw peak_tracking recovery recovery_sw_valid recovery_sw peak_delta profile".split()
 ALL_NODES = 0x3f
 SCAN_NAMES = ("IDLE", "RUNNING", "DONE", "ABORTED")
 ADMISSION_NAMES = ("READY", "LOCKED build", "Previous HOLD attempt; reboot required",
@@ -34,7 +35,7 @@ class CommandRejected(ValueError):
 def output_paths(path, motion=False):
     """Choose fresh filenames; caller still opens both files exclusively."""
     if path is None:
-        path = Path(time.strftime(("capture_motion_v015_" if motion else "capture_hold_v015_")+"%Y%m%d_%H%M%S.csv"))
+        path = Path(time.strftime(("capture_motion_v016_" if motion else "capture_hold_v016_")+"%Y%m%d_%H%M%S.csv"))
     path = Path(path)
     if path.suffix.lower() != ".csv":
         raise ValueError("Use .csv output")
@@ -47,7 +48,7 @@ def output_paths(path, motion=False):
     raise FileExistsError("No unused output filename")
 
 ERROR_NAMES = ("OK INVALID LOCKED BUSY LIMIT SEQUENCE SDO_ABORT TIMEOUT DRIVE BUS "
-               "FEEDBACK INTERLOCK LATE FOLLOW MODE_ERROR VELOCITY_LIMIT SETTLING_ERROR POSITION_RATE").split()
+               "FEEDBACK INTERLOCK LATE FOLLOW MODE_ERROR VELOCITY_LIMIT SETTLING_ERROR POSITION_RATE SUSTAINED_RATE NO_PROGRESS").split()
 def error_name(code):
     return ERROR_NAMES[code] if 0<=code<len(ERROR_NAMES) else str(code)
 
@@ -78,8 +79,11 @@ COUNTERS = ("telemetry_skipped", "missed_ticks", "can_rx_lost", "can_tx_errors",
 
 MOTION_COUNTS = 256
 MOTION_CYCLES = 812
+QUINTIC_CYCLES = 1324
 MOTION_VELOCITY_RAW = 8
-MOTION_MAX_STEP_COUNTS = 4
+MOTION_MAX_STEP_COUNTS = 8
+MOTION_WINDOW_COUNTS = 30
+MOTION_WINDOW_SAMPLES = 10
 RECOVERY_NAMES = ("NONE","WAIT_TX","WAIT_ACK","WAIT_READ","WAIT_STATUS",
                   "DISABLED_STATUS_OBSERVED","UNCONFIRMED","NO_SELECTED_WRITE")
 
@@ -103,7 +107,11 @@ def run(args, link, log):
     response_samples = []
     direction = getattr(args, "direction", 0)
     motion = direction != 0
-    label = "MOVE" if motion else "HOLD"
+    profile = getattr(args,"profile","linear")
+    if profile not in ("linear","quintic"): raise ValueError("Invalid motion profile")
+    profile_id = int(motion and profile=="quintic")
+    expected_cycles = QUINTIC_CYCLES if profile_id else MOTION_CYCLES
+    label = ("QUIN" if profile_id else "MOVE") if motion else "HOLD"
     def read():
         nonlocal previous, latest, received_at, gaps, resets, peak_drift, peak_velocity, peak_step
         buf.extend(link.read(1 + link.in_waiting))
@@ -171,8 +179,8 @@ def run(args, link, log):
         return status
 
     try:
-        if rpc(4) != b"0.1.5":
-            raise ValueError("Requires v0.1.5")
+        if rpc(4) != b"0.1.6":
+            raise ValueError("Requires v0.1.6")
         initial = decode_status(rpc(8))
         if initial["configured_node"] != args.node or initial["stage"] != 0:
             raise ValueError("Wrong build/node or previous run: reboot required")
@@ -214,13 +222,13 @@ def run(args, link, log):
         # Never auto-retry a rejected or ambiguous motion request.
         start_state = "uncertain"
         try:
-            rpc(0x50, b"MOVE"+bytes([args.node,direction&255]) if motion else b"HOLD"+bytes([args.node]))
+            rpc(0x50, label.encode()+bytes([args.node,direction&255]) if motion else b"HOLD"+bytes([args.node]))
         except CommandRejected:
             start_state = "rejected"
             raise
         start_state = "accepted"
         print(f"{label} requested; maintain START until DONE. Independent cutoff on unsafe behavior.")
-        deadline = time.monotonic()+(25 if motion else 115)
+        deadline = time.monotonic()+(35 if motion else 115)
         next_keep = time.monotonic()
         next_print = next_keep
         while time.monotonic() < deadline:
@@ -254,12 +262,26 @@ def run(args, link, log):
         excursion = max((direction*(p-final["reference"]) for p in extrema), default=0)
         endpoint_error = abs(latest[f"pos{args.node}"]-final["reference"])
         sampled_target_excursion=max((direction*(t-final["reference"]) for _,t,_,_,_,_ in response_samples),default=0)
-        profile_ok = (final["direction_raw"] == (direction&255) and
+        # Recompute absolute travel for every fully observed 10-interval
+        # window. MCU independently supervises all samples, including any
+        # samples not visible at the host. Never infer across a gap.
+        windows=[]
+        rate_errors=[]
+        for i in range(MOTION_WINDOW_SAMPLES,len(response_samples)):
+            w=response_samples[i-MOTION_WINDOW_SAMPLES:i+1]
+            if w[-1][0]-w[0][0]!=MOTION_WINDOW_SAMPLES or any(b[0]!=a[0]+1 for a,b in zip(w,w[1:])):
+                continue
+            travel=sum(abs(b[2]-a[2]) for a,b in zip(w,w[1:]))
+            windows.append(travel)
+            if all(x[3]==2 for x in w):
+                rate_errors.append(((w[-1][2]-w[0][2])-(w[-1][1]-w[0][1]))*10)
+        peak_window=max(windows,default=None)
+        profile_ok = (final["profile"]==profile_id and final["direction_raw"] == (direction&255) and
                       (not motion or final["motion_enabled"]==1) and
-                      final["hold_cycles"] == (MOTION_CYCLES if motion else 10000) and
+                      final["hold_cycles"] == (expected_cycles if motion else 10000) and
                       (not motion or (sampled_target_excursion == MOTION_COUNTS and MOTION_COUNTS-16 <= excursion <= MOTION_COUNTS+64 and
                        peak_drift <= MOTION_COUNTS+64 and peak_tracking <= 64 and endpoint_error <= 64 and
-                       final["peak_delta"] <= MOTION_MAX_STEP_COUNTS and peak_step <= MOTION_MAX_STEP_COUNTS)))
+                       final["peak_delta"] <= MOTION_MAX_STEP_COUNTS and peak_step <= MOTION_MAX_STEP_COUNTS and peak_window is not None and peak_window<=MOTION_WINDOW_COUNTS)))
         changed = [k for k in COUNTERS if latest[k]!=baseline[k]]
         passed = (final["stage"] == 24 and not final["error"] and final["nmt"] == 127
                   and profile_ok and latest["step"] == 24
@@ -288,9 +310,23 @@ def run(args, link, log):
         # Arrival-independent count-domain response estimate. Not actuator
         # delay calibration: includes quantization, friction, filtering.
         lag_ms=None
+        moving=[abs(t-p) for _,t,p,s,_,_ in response_samples if s==2]
+        if motion and not profile_id and moving: lag_ms=max(moving)*10
+        rms=math.sqrt(sum(x*x for x in moving)/len(moving)) if moving else None
+        rate_rms=math.sqrt(sum(x*x for x in rate_errors)/len(rate_errors)) if rate_errors else None
+        # Onset: first commanded nonzero offset to first observed >=2 counts
+        # in the requested direction, requiring contiguous samples in between.
+        onset_ms=None
         if motion:
-            moving=[abs(t-p) for _,t,p,s,_,_ in response_samples if s==2]
-            if moving: lag_ms=max(moving)*10
+            seed=final["reference"]
+            first=next((i for i,x in enumerate(response_samples) if x[3]==2 and x[1]!=seed),None)
+            if first is not None:
+                for i in range(first,len(response_samples)):
+                    x=response_samples[i]
+                    if x[3]!=2 or x[0]!=response_samples[first][0]+i-first: break
+                    if direction*(x[2]-seed)>=2:
+                        onset_ms=(x[0]-response_samples[first][0])*10
+                        break
         # Sampled settling time after target first reaches endpoint, requiring
         # a contiguous observable suffix within the endpoint/standstill band.
         # No result if the requested endpoint was not reached or coverage is
@@ -314,6 +350,10 @@ def run(args, link, log):
                     endpoint_error=endpoint_error, peak_sampled_step_counts=peak_step,
                     peak_sampled_standstill_error=max(settle_errors,default=None),
                     equivalent_peak_lag_ms=lag_ms, recovery_status=recovery_name,
+                    profile=profile if motion else "hold", expected_profile_cycles=expected_cycles if motion else 10000,
+                    sampled_motion_onset_ms=onset_ms, sampled_moving_tracking_rms_counts=rms,
+                    sampled_window_rate_error_rms_counts_per_s=rate_rms,
+                    peak_sampled_window_travel_counts=peak_window, sampled_rate_windows=len(windows),
                     sampled_target_excursion=sampled_target_excursion,
                     sampled_outer_settling_ms=settling_ms(outer) if motion else None,
                     sampled_return_settling_ms=settling_ms(after_outer) if motion else None,
@@ -350,6 +390,7 @@ def main(motion=False):
     parser.add_argument("--confirm-isolated-bench", action="store_true", required=True)
     if motion:
         parser.add_argument("--direction", required=True, type=int, choices=(-1,1), help="raw motor encoder direction")
+        parser.add_argument("--profile", choices=("quintic","linear"), default="quintic", help="fixed profile, no arbitrary setpoints")
     args = parser.parse_args()
     try:
         args.csv,status_path=output_paths(args.csv, motion)

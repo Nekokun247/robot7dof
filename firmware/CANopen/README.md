@@ -1,7 +1,7 @@
-# Robot_CANopen v0.1.5 — STM32G474VET6
+# Robot_CANopen v0.1.6 — STM32G474VET6
 
 **T04b — one motor CSP HOLD on six-node CAN (experimental)**. Default build is still locked.
-T05b corrects the supervision of the fixed single-motor CSP excursion and adds latched fault diagnostics. See below before changing build flags.
+T05c adds bounded quintic motion, multi-layer supervision and characterization; fault diagnostics retained. See below before changing build flags.
 
 ## T03 compatibility (both builds, before HOLD)
 
@@ -38,7 +38,7 @@ restored on initial configure automatically.
 
     cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0
     cmake --build --preset Release
-    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.1.5.bin
+    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.1.6.bin
 
 Use your local Cube/VS Code settings and check USART1 = 460800 before flashing.
 Do not load a previous .elf/.bin. The current commit does not contain a new
@@ -52,17 +52,17 @@ Host regression on Linux/WSL: `sh tests/run.sh`.
 2. Run from project root (adjust COM port, choose new filenames):
 
     python -m pip install pyserial
-    python tools/monitor.py COM5 --csv capture_locked_v015.csv --commission commission_v015.csv --duration 600 --quiet
+    python tools/monitor.py COM5 --csv capture_locked_v016.csv --commission commission_v016.csv --duration 600 --quiet
 
    This starts the one-shot scan, polls the results and continues recording
-   primary telemetry. It saves commission_v015.csv and commission_v015.uart.json
+   primary telemetry. It saves commission_v016.csv and commission_v016.uart.json
    (UART counters before and immediately after scan, not entire 600 s).
    Without --commission monitor remains passive. On communication failure
    inspect the console and retained capture; reboot before another scan.
 3. Offline check (capture duration is approximately 600 s; accept boundary
    sampling difference via min-samples if necessary):
 
-    python tools/analyze_capture.py capture_locked_v015.csv --min-samples 59900
+    python tools/analyze_capture.py capture_locked_v016.csv --min-samples 59900
 
 Send the three files and console errors if any. Do not enable motion.
 
@@ -135,7 +135,7 @@ do not proceed. For the default LOCKED image always explicitly configure
 -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0 (CMake cache persists across builds).
 Run (COM5 and node selected in the build must match):
 
-    python tools/hold_test.py COM5 --node 1 --csv capture_hold_v015.csv --confirm-isolated-bench
+    python tools/hold_test.py COM5 --node 1 --csv capture_hold_v016.csv --confirm-isolated-bench
 
 Read-only T03 is supported on the bench build before HOLD. v0.1.3b permits
 HOLD after a completed scan with all 216 SDO replies OK, a 100 ms quiet
@@ -154,8 +154,8 @@ missing feedback, unexpected status, drift, EMCY, missed deadline latch
 FAULT. On STOP or completion, verify CiA 402 0x23 -> 0x21 -> 0x40, then
 targeted NMT Pre-operational and heartbeat 127. No restart without reboot.
 On any fault or uncertainty cut power independently and inspect logs,
-do not repeatedly retry. The host outputs capture_hold_v015.csv and
-capture_hold_v015.hold.json. If the name already exists, the script chooses
+do not repeatedly retry. The host outputs capture_hold_v016.csv and
+capture_hold_v016.hold.json. If the name already exists, the script chooses
 an unused _r02, _r03, ... pair; --csv may be omitted for a timestamped name.
 Explicit HOLD NACK is reported with the latched admission reason; no automatic
 HOLD retry. Ambiguous ACK loss triggers the best-effort STOP/KEEP watchdog.
@@ -171,92 +171,107 @@ disable on a CAN logger, and actual stationary motor behavior. A failed
 test must not be treated as proof of safe stop. Cross-build and hardware
 T04b not run in the development environment.
 
-## T05b — v0.1.5 fixed micro-excursion (CSP only)
+## T05c — v0.1.6 CSP motion characterization
 
-The two later T04b hardware captures completed successfully; HOLD remains
-available unchanged (except extended status and firmware version). T05
-does **not** assume a verified joint zero, direction, load, homing or speed
-unit. It is a motor-level test only. **Do not use on the assembled arm,
-a coupled drivetrain or gravity-loaded joint.** No changes to electrical
-wiring, CubeMX, CANopen maps, I/O or other drives are required. If the
-selected motor cannot be mechanically isolated, stay with LOCKED T03 until
-a separate assembled-arm risk assessment and commissioning plan exists.
-Physical START (PB12) is not an E-stop. Keep an independent power cutoff
-and keep people clear of the motor and any moving components.
+**Isolated, secured, unloaded motor only.** All six CAN nodes remain connected
+and other nodes remain Pre-operational / switch-on disabled. Do not run on
+the assembled/coupled arm or gravity-loaded joint. If isolation is not
+possible, use the default LOCKED read-only build until a separate
+risk assessment and commissioning plan is established. Independent physical
+power cutoff must be accessible; PB12 START is not a safety-rated E-stop.
+Use independent cutoff immediately on a fault; do not wait for diagnostics.
+No wiring, CubeMX, PDO mapping, speed limit configuration, or CAN bitrate
+changes. No PP, PV, HM or external arbitrary targets.
 
-Build only for the already-isolated motor (example node 1):
+Build only for the isolated node (example node 1):
 
     cmake --preset Release -DCO_HOLD_NODE=1 -DCO_MOTION_TEST=1
     cmake --build --preset Release
 
-Both options must be explicitly set when changing builds; CMake caches
-them. Verify the new ELF and build flags before flashing. Reboot MCU and
-ensure all six drives are PRE-OP / switch-on disabled and no other master.
-Use the same 460800 UART connection. Run one direction per boot:
+Verify new ELF/build flags. Reboot with all six drives PRE-OP / disabled,
+no other master. T05c default quintic:
 
-    py tools/motion_test.py COM5 --node 1 --direction 1 --confirm-isolated-bench
+    py tools/motion_test.py COM5 --node 1 --direction 1 --profile quintic --confirm-isolated-bench
 
-Direction is a raw encoder-count sign, NOT a joint direction. Only run
-the opposite direction after reviewing the first result, confirming
-physical safe conditions, and rebooting. HOLD remains available using
-hold_test.py with the v0.1.5 firmware; CO_MOTION_TEST=0 rejects MOVE.
-The host never retries a START automatically.
+Linear baseline with identical v0.1.4/v0.1.5 command schedule, if needed
+after reviewing the first test and rebooting:
 
-Fixed schedule (100 Hz; position seed captured from 6064):
-- dwell seed for 100 cycles (1 s);
-- ramp one count per cycle for 256 cycles (2.56 s);
-- dwell at seed +/-256 for 100 cycles (1 s);
-- return one count per cycle for 256 cycles (2.56 s);
-- dwell seed for 100 cycles (1 s).
+    py tools/motion_test.py COM5 --node 1 --direction 1 --profile linear --confirm-isolated-bench
 
-812 confirmed profile cycles (8.12 s), plus CiA 402 setup/disable and
-NMT confirmation. One count per cycle is 100 counts/s; if the existing
-51200 counts/motor revolution convention is correct, excursion is 1.8
-motor degrees, nominal ramp speed 0.117 rpm. This is not calibrated
-joint travel or a general trajectory planner. In the v0.1.4 hardware T05
-capture (20261218_224211), cycle 148 returned raw 606C=3 with position
-30 counts and failed the old standstill guard. The supplied ZDT-X.eds
-specifies signed 32-bit 606C but no physical scaling, and the supplied
-X42S manual does not establish CANopen 606C units. Do NOT assume RPM.
-v0.1.5 retains raw <=2 during HOLD, initial dwell, last 50 cycles of both
-endpoint dwells and enable/disable. During ramps and the first 50 cycles
-of endpoint dwells raw <=8 is a provisional bench plausibility threshold
-(not a calibrated motor velocity limit). Separately require consecutive
-correlated 6064 positions to differ by <=4 counts per 10 ms throughout
-MOVE (400 counts/s in measured count space vs scheduled 100 counts/s).
-The latter is an explicit conservative bound, not an independent safety
-function and cannot detect inter-sample motion. Both thresholds are
-experimental; any violation latches a fault. Do not tune blindly.
-No change to commanded displacement, speed or test schedule.
+Both profiles are fixed firmware-generated, one attempt per boot. Direction
+is raw encoder sign, not calibrated joint direction. HOLD still available
+using v0.1.6 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
 
-The MCU reserves 64 counts of configured position margin at both
-endpoints before enabling. Exactly one target schedule is permitted by
-the second CAN TX gate; no arbitrary host position/velocity. Every
-correlated cycle requires mode 8, expected statusword, position error
-<=64 raw counts, encoder step <=4 counts during MOVE, and phase-specific
-velocity limit. Last 50 cycles of each dwell require error <=16 counts.
-Codes FOLLOW=13 (position tracking), VELOCITY_LIMIT=15 (raw plausibility),
-SETTLING_ERROR=16 (dwell), POSITION_RATE=17 (encoder step). A frozen encoder cannot pass the
-excursion. Five other nodes remain PRE-OP and are polled as in T04b.
-STOP, release of START, loss of KEEP, fault or deadline miss during MOVE
-latches FAIL, cancels pending traffic and attempts one selected-node
-disable (6040=0), then only after matching SDO ACK and 20 ms interval
-requests 6041 once. Overall diagnostic window 300 ms. No automatic
-return, no re-enable, no NMT start, no writes to other nodes. A fresh
-switch-on-disabled response is recorded separately; missing ACK, bad
-status, timeout or bus fault is UNCONFIRMED. Neither an ACK nor a status
-report establishes physical isolation/safe stop. Use independent cutoff
-immediately on fault; never wait for the diagnostic sequence.
-Normal completion returns to the seed then performs the T04b shutdown.
-A return failure is a fault, never a request to increase travel.
+| Phase | Linear cycles | Quintic cycles |
+|---|---:|---:|
+| Initial dwell | 100 | 100 |
+| Outward ramp | 256 | 512 |
+| Outer dwell | 100 | 100 |
+| Return ramp | 256 | 512 |
+| Final dwell | 100 | 100 |
+| Total | 812 (8.12 s) | 1324 (13.24 s) |
 
-T05 host PASS additionally requires 812 profile cycles, observed signed
-excursion 240..320 counts, firmware correlated peak tracking <=64,
-final sampled position within 64 counts of reference, observed commanded excursion 256 counts, peak encoder step <=4 counts, terminal DONE,
-confirmed disabled statusword and all NMT Pre-operational. Existing
-timing, guard and communication-counter checks remain mandatory. New CSV includes paired sample target, sample cycle and signed following error, delta counts, supervision and recovery state. JSON includes peak tracking, encoder step, equivalent ramp lag and sampled settling estimates when coverage is sufficient (not calibrated physical delay).
-Output: capture_motion_v015_<timestamp>.csv and matching .motion.json.
-Send both after the first attempt (PASS or FAIL). No need to repeat
-T04b unless investigating regression. T05b is a repeat of the same command profile, not a faster or larger excursion. After testing, restore LOCKED
-build using both flags =0. PP, PV, Homing, ROS2 commands and arbitrary
-CSP setpoints remain unavailable.
+Both use 256 counts excursion relative to the captured 6064 seed, period
+10 ms. Quintic p(s)=256*(10s^3-15s^4+6s^5), s=k/512, computed in uint64_t
+with nearest integer rounding (no FPU needed), ramp time 5.12 s.
+Continuous model peak speed = 1.875*256/5.12 = 93.75 counts/s;
+peak acceleration = (10/sqrt(3))*256/5.12^2 = 56.4 counts/s^2.
+Linear speed 100 counts/s. Firmware second TX gate checks exact fixed
+setpoint and at most 1 count change versus last correlated target.
+Discrete rounded setpoints have 0/1-count increments, are not a smooth
+physical velocity/acceleration guarantee. Native tests verify all 512
+quintic samples, symmetry to rounding precision and endpoints; no increase
+in commanded excursion or peak setpoint increment.
+
+T05b captured raw position steps: cycle 153, target 53, actual 42,
+previous actual 37, raw 606C=4. The old 4-count hard threshold tripped
+while tracking error decreased. v0.1.6 replay of cycles 104..153 passes.
+This is NOT proof of physical safety or full trajectory completion.
+
+Multi-layer supervision (experimental native-count bounds):
+- Keep tracking error <=64 counts every correlated cycle, endpoint error
+  <=16 in final 50 cycles of each dwell. Full travel + tolerance reserved
+  within configured position bounds before enabling.
+- Raw 606C plausibility <=8 in ramp/early endpoint settling, <=2 at
+  standstill, unchanged. No known CANopen 606C scaling for this drive.
+- Instantaneous absolute position step <=8 counts in ramp/settling and
+  <=4 counts at standstill (the latter unchanged).
+- Sliding 10 consecutive correlated sample steps: absolute travel sum
+  <=30 counts/100 ms, so oscillation cannot hide behind zero net velocity.
+- While moving, tracking error >16 counts in a consistent direction must
+  produce >=2 counts of net progress toward target within 25 subsequent
+  sample intervals (250 ms). Reset monitor when error enters band or sign
+  changes. Frozen encoder/continued tracking error still aborts.
+- Five other nodes: same read-only guarded PRE-OP and status checks,
+  KEEP, START, one SYNC then correlated TPDOs; no periodic CAN growth.
+
+The 8-count instantaneous and 30-count window bounds are provisional
+bench decisions based on observed 5-count short step and catch-up motion,
+not calibrated velocity/current limits. They deliberately remain bounded
+and independent of command profile. No automatic adjustment/retry.
+New codes SUSTAINED_RATE=18 and NO_PROGRESS=19; all prior error codes
+unchanged. Any violation latches FAIL. Fault recovery exactly as v0.1.5:
+cancel pending traffic, selected 6040=0 once, matching ACK, wait 20 ms,
+read selected 6041 once, timeout overall 300 ms. No automatic return
+on fault, no re-enable, no claim of mechanical safe stop. Normal completion
+returns to seed, then T04b shutdown with selected NMT Pre-operational.
+
+Host PASS requires matching selected profile and confirmed profile cycles,
+observed signed excursion 240..320 counts and target excursion 256,
+peak correlated tracking <=64, sampled final position within 64,
+peak step <=8 and fully observed 10-step travel <=30, DONE and all
+disabled/Pre-operational, existing timing/counter/guard checks.
+CSV layout V3 unchanged, with paired target/actual and sample cycle.
+JSON adds selected profile, observed onset (first nonzero command to
+>=2 counts in requested direction), moving tracking RMS, peak sampled
+100-ms absolute travel, RMS of 100-ms measured-vs-commanded velocity
+in counts/s, endpoint settling estimates. Metrics omit windows with
+missing samples. Equivalent peak lag is only reported for the linear
+ramp, where error/command speed can be computed; it is not actuator-delay
+calibration. No single value should be used as a CBF-QP delay model.
+
+Output capture_motion_v016_<timestamp>.csv and .motion.json.
+Review both before another run. No need to repeat T04b unless investigating
+regression. On completion restore explicitly locked flags:
+    cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0
+    cmake --build --preset Release

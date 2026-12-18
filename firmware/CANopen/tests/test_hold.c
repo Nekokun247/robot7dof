@@ -68,8 +68,8 @@ static void step(bool permit,bool keep,bool feedback,bool wrong)
             Frame b={.id=0x280+h.node,.len=8};
             putle(b.d,wrong?(uint32_t)(hold_target(&h)+77):freeze?(uint32_t)seed:getle(sent[0].d,4),4);
             if(h.direction && h.stage==H_HOLD &&
-               ((h.hold_cycles>=MOTION_DWELL && h.hold_cycles<MOTION_DWELL+MOTION_COUNTS) ||
-                (h.hold_cycles>=2u*MOTION_DWELL+MOTION_COUNTS && h.hold_cycles<2u*MOTION_DWELL+2u*MOTION_COUNTS)))
+               ((h.hold_cycles>=MOTION_DWELL && h.hold_cycles<MOTION_DWELL+motion_ramp(&h)) ||
+                (h.hold_cycles>=2u*MOTION_DWELL+motion_ramp(&h) && h.hold_cycles<2u*MOTION_DWELL+2u*motion_ramp(&h))))
                 putle(b.d+4,(uint32_t)moving_velocity,4);
             hold_rx(&h,&a,now,epoch-1);assert(h.seen==0);
             hold_rx(&h,&a,now,epoch);hold_rx(&h,&b,now,epoch);
@@ -146,10 +146,12 @@ static void commission_then_hold(void)
 }
 static void test_motion(void)
 {
+    for(uint8_t profile=PROFILE_LINEAR;profile<=PROFILE_QUINTIC;profile++)
     for(uint8_t node=1;node<=6;node++) for(int dir=-1;dir<=1;dir+=2) {
         init(node);h=(Hold){0};
         assert(motion_start(&h,node,0,now,0)==INVALID);
-        assert(motion_start(&h,node,0,now,dir)==OK);
+        assert(motion_start_profile(&h,node,0,now,dir,2)==INVALID);
+        assert(motion_start_profile(&h,node,0,now,dir,profile)==OK);
         moving_velocity=3*dir;
         reach(H_HOLD);
         int32_t prev=seed, peak=0;
@@ -164,7 +166,7 @@ static void test_motion(void)
                 prev=t;
             }
         }
-        assert(h.stage==H_DONE && h.hold_cycles==MOTION_CYCLES && h.cycles==MOTION_CYCLES+6 &&
+        assert(h.stage==H_DONE && h.hold_cycles==motion_cycles(&h) && h.cycles==motion_cycles(&h)+6 &&
                h.position==seed && peak==MOTION_COUNTS && nmt==127);
         assert(motion_start(&h,node,0,now,dir)==BUSY);
     }
@@ -176,7 +178,7 @@ static void test_motion(void)
     assert(motion_start(&h,1,0,now,1)==OK);
     reach(H_FAIL);assert(h.error==LIMIT);
     init(1);h=(Hold){0};assert(motion_start(&h,1,0,now,1)==OK);
-    reach(H_HOLD);freeze=true;for(unsigned i=0;i<3000 && h.stage!=H_FAIL;i++)step(true,true,true,false);assert(h.stage==H_FAIL);assert(h.error==FOLLOW);
+    reach(H_HOLD);freeze=true;for(unsigned i=0;i<3000 && h.stage!=H_FAIL;i++)step(true,true,true,false);assert(h.stage==H_FAIL);assert(h.error==NO_PROGRESS);
     init(1);h=(Hold){0};assert(motion_start(&h,1,0,now,-1)==OK);
     reach(H_HOLD);h.stop=true;step(true,true,true,false);
     assert(h.stage==H_FAIL&&h.error==INTERLOCK);
@@ -196,7 +198,7 @@ static void test_supervision(void)
         int32_t q=30,v=3;
         if(scenario==1)v=MOTION_VELOCITY_RAW+1;
         if(scenario==2){q=240;h.position=240;v=0;}
-        if(scenario==3)q=32;
+        if(scenario==3)q=36;
         if(scenario==4){h.hold_cycles=90;q=3;h.position=3;v=3;}
         putle(b.d,q,4);putle(b.d+4,v,4);
         hold_rx(&h,&b,10,148);
@@ -207,6 +209,58 @@ static void test_supervision(void)
         else assert(h.stage==H_FAIL);
     }
     puts("PASS T05 failure replay: raw 3 accepted during ramp; rate/velocity/settling and standstill violations latched");
+}
+/* Captured 50 ramp samples from T05b 20261218_225939, cycles 104..153.
+ * Replay the original paired position/raw velocity with exact target. */
+static void test_t05b_capture(void)
+{
+    const int32_t q[]={3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,
+        5,5,5,5,6,6,8,8,9,9,9,11,11,13,13,13,14,16,17,17,19,20,22,23,25,26,27,30,30,33,36,37,42};
+    const int32_t v[]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        1,1,0,0,0,0,0,0,0,0,0,1,1,1,1,0,0,2,2,1,0,2,2,2,1,0,1,3,2,2,4,2,4};
+    _Static_assert(sizeof(q)==sizeof(v),"replay length");
+    init(1);h=(Hold){0};assert(motion_start(&h,1,0,now,1)==OK);
+    h.stage=H_HOLD;h.ref=3;h.position=3;h.sample_cycle=103;
+    for(unsigned i=0;i<sizeof q/sizeof q[0];i++) {
+        h.hold_cycles=100+i;h.cycles=104+i;h.sync_expected=h.cycles;
+        h.seen=0;h.cycle_pending=true;
+        Frame b={.id=0x281,.len=8};putle(b.d,q[i],4);putle(b.d+4,v[i],4);
+        hold_rx(&h,&b,i*10,h.cycles);
+        assert(h.stage==H_HOLD && h.error==OK && h.sample_target==4+(int32_t)i);
+    }
+    assert(h.peak_delta==5 && h.peak_tracking==23 && h.rate_sum<=MOTION_WINDOW_COUNTS);
+    puts("PASS captured T05b 50-sample ramp replay through former POSITION_RATE fault (cycle 153)");
+}
+static void test_profiles_and_rate(void)
+{
+    assert(motion_offset(PROFILE_QUINTIC,0)==0);
+    assert(motion_offset(PROFILE_QUINTIC,256)==128);
+    assert(motion_offset(PROFILE_QUINTIC,512)==256);
+    assert(motion_offset(PROFILE_QUINTIC,UINT32_MAX)==256);
+    uint32_t prev=0;
+    for(uint32_t k=1;k<=512;k++) {
+        uint32_t x=motion_offset(PROFILE_QUINTIC,k);
+        assert(x>=prev && x-prev<=1 && x<=256);prev=x;
+        assert(x+motion_offset(PROFILE_QUINTIC,512-k)>=255 &&
+               x+motion_offset(PROFILE_QUINTIC,512-k)<=257);
+    }
+    assert(motion_offset(PROFILE_QUINTIC,1)==0 && motion_offset(PROFILE_QUINTIC,511)==256);
+    /* Oscillatory 4-count samples individually pass, absolute travel over
+     * 100 ms fails even though signed net displacement is near zero. */
+    init(1);h=(Hold){0};assert(motion_start(&h,1,0,now,1)==OK);
+    h.stage=H_HOLD;h.ref=0;h.position=0;h.sample_cycle=100;
+    for(unsigned i=0;i<10 && h.stage!=H_FAIL;i++) {
+        h.hold_cycles=100+i;h.cycles=101+i;h.sync_expected=h.cycles;h.seen=0;h.cycle_pending=true;
+        Frame b={.id=0x281,.len=8};putle(b.d,(i%2)?0:4,4);
+        hold_rx(&h,&b,i*10,h.cycles);
+    }
+    assert(h.error==SUSTAINED_RATE && h.rate_sum==40);
+    /* Standstill keeps original instantaneous position-step guard. */
+    init(1);h=(Hold){0};assert(motion_start(&h,1,0,now,1)==OK);
+    h.stage=H_HOLD;h.ref=0;h.sample_cycle=10;h.cycles=h.sync_expected=11;h.cycle_pending=true;
+    Frame b={.id=0x281,.len=8};putle(b.d,5,4);hold_rx(&h,&b,10,11);
+    assert(h.error==POSITION_RATE);
+    puts("PASS quintic monotonic/endpoints/quantized step; sustained oscillation and standstill burst fault");
 }
 static void test_recovery(void)
 {
@@ -250,6 +304,8 @@ static void test_recovery(void)
 int main(void)
 {
     test_supervision();
+    test_t05b_capture();
+    test_profiles_and_rate();
     test_recovery();
     test_motion();
     commission_then_hold();

@@ -8,10 +8,16 @@
 #define HOLD_CYCLES 10000u
 #define HOLD_DRIFT_COUNTS 64
 #define HOLD_VELOCITY_RAW 2
-/* Experimental raw guard, not calibrated RPM. Separate encoder displacement
- * bound: 4 counts per correlated 10 ms versus commanded 1 count. */
+/* Experimental raw-count guards, not calibrated physical safety limits.
+ * Raw 606C cap unchanged. A one-cycle excursion of 5 counts occurred while
+ * catching up in T05b. Keep hard cap and add an absolute-travel window. */
 #define MOTION_VELOCITY_RAW 8
-#define MOTION_MAX_STEP_COUNTS 4u
+#define MOTION_MAX_STEP_COUNTS 8u
+#define MOTION_STANDSTILL_STEP_COUNTS 4u
+#define MOTION_WINDOW_SAMPLES 10u
+#define MOTION_WINDOW_COUNTS 30u
+#define MOTION_PROGRESS_CYCLES 25u
+#define MOTION_PROGRESS_COUNTS 2
 #define RECOVERY_TIMEOUT_MS 300u
 #define RECOVERY_SETTLE_MS 20u
 enum RecoveryState { R_NONE, R_WAIT_TX, R_WAIT_ACK, R_WAIT_READ, R_WAIT_STATUS,
@@ -22,7 +28,10 @@ enum Supervision { SUP_NONE, SUP_STANDSTILL, SUP_MOVING, SUP_SETTLING };
 #define MOTION_DWELL 100u
 #define MOTION_SETTLE 50u
 #define MOTION_ENDPOINT_ERROR 16
+#define MOTION_QUINTIC_RAMP 512u
 #define MOTION_CYCLES (3u*MOTION_DWELL+2u*MOTION_COUNTS)
+#define MOTION_QUINTIC_CYCLES (3u*MOTION_DWELL+2u*MOTION_QUINTIC_RAMP)
+enum MotionProfile { PROFILE_LINEAR, PROFILE_QUINTIC };
 enum HoldStage {
     H_IDLE, H_CHECK, H_CHECK_STATUS, H_MODE_W, H_MODE_R, H_PERIOD_W, H_PERIOD_R, H_EXP_R,
     H_POS_R, H_VEL_R, H_SEED_W, H_SEED_R, H_STATUS_R,
@@ -35,6 +44,10 @@ typedef struct {
     uint32_t started, stage_at, last_keep, sent_at, last_cycle, sync_expected;
     uint32_t cycles, hold_cycles, abort_code, peak_tracking;
     uint32_t sample_cycle, sample_delta, peak_delta, recovery_started, recovery_at;
+    uint8_t profile, rate_ring[MOTION_WINDOW_SAMPLES], rate_at, rate_n, progress_age;
+    uint16_t rate_sum;
+    int8_t progress_sign;
+    int32_t progress_anchor;
     int32_t sample_target;
     uint16_t recovery_sw;
     uint8_t sample_stage, sample_supervision, recovery;
@@ -62,6 +75,10 @@ uint8_t hold_admission_status(uint8_t reason);
 typedef bool (*HoldSend)(const Frame *, unsigned);
 uint8_t hold_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now);
 uint8_t motion_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now, int8_t direction);
+uint8_t motion_start_profile(Hold *h,uint8_t node,uint8_t seq,uint32_t now,int8_t direction,uint8_t profile);
+uint32_t motion_ramp(const Hold *h);
+uint32_t motion_cycles(const Hold *h);
+uint32_t motion_offset(uint8_t profile,uint32_t k);
 int32_t hold_target(const Hold *h);
 bool motion_reference_ok(uint8_t node, int32_t ref, int8_t direction);
 uint8_t hold_keep(Hold *h, uint8_t seq, uint32_t now);

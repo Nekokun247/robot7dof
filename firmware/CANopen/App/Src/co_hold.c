@@ -17,45 +17,84 @@ bool motion_reference_ok(uint8_t node,int32_t ref,int8_t direction)
     return (int64_t)ref-HOLD_DRIFT_COUNTS>=lo && (int64_t)ref+HOLD_DRIFT_COUNTS<=hi &&
            end-HOLD_DRIFT_COUNTS>=lo && end+HOLD_DRIFT_COUNTS<=hi;
 }
+uint32_t motion_ramp(const Hold *h)
+{
+    return h->profile==PROFILE_QUINTIC?MOTION_QUINTIC_RAMP:MOTION_COUNTS;
+}
+uint32_t motion_cycles(const Hold *h) {return 3u*MOTION_DWELL+2u*motion_ramp(h);}
+/* Integer quintic, round to nearest count. All intermediate products fit
+ * uint64_t for N=512, D=256. k is clamped before polynomial evaluation.
+ * N=512 makes peak continuous slope 0.9375 count/tick, so rounded adjacent
+ * setpoints differ by <=1 count, including both transitions. */
+uint32_t motion_offset(uint8_t profile,uint32_t k)
+{
+    if(profile==PROFILE_LINEAR) return k>MOTION_COUNTS?MOTION_COUNTS:k;
+    if(profile!=PROFILE_QUINTIC) return 0;
+    const uint64_t n=MOTION_QUINTIC_RAMP;
+    if(k>=n) return MOTION_COUNTS;
+    uint64_t x=k, den=n*n*n*n*n;
+    /* Reorder positive terms so subtraction never underflows. */
+    uint64_t num=MOTION_COUNTS*x*x*x*(10u*n*n+6u*x*x-15u*n*x);
+    return (uint32_t)((num+den/2u)/den);
+}
 int32_t hold_target(const Hold *h)
 {
     if(!h->direction || h->stage!=H_HOLD) return h->ref;
-    uint32_t k=h->hold_cycles, offset=0;
+    uint32_t k=h->hold_cycles, offset=0, ramp=motion_ramp(h);
     if(k>=MOTION_DWELL) {
         k-=MOTION_DWELL;
-        if(k<MOTION_COUNTS) offset=k+1;
-        else if(k<MOTION_COUNTS+MOTION_DWELL) offset=MOTION_COUNTS;
-        else if(k<2u*MOTION_COUNTS+MOTION_DWELL) offset=2u*MOTION_COUNTS+MOTION_DWELL-k-1;
+        if(k<ramp) offset=motion_offset(h->profile,k+1);
+        else if(k<ramp+MOTION_DWELL) offset=MOTION_COUNTS;
+        else if(k<2u*ramp+MOTION_DWELL)
+            offset=MOTION_COUNTS-motion_offset(h->profile,k-ramp-MOTION_DWELL+1);
     }
-    /* motion_reference_ok() checked before any selected drive writes/enable
-     * except the existing mode/period setup. */
     return (int32_t)((int64_t)h->ref+h->direction*(int64_t)offset);
 }
 static uint8_t supervision(const Hold *h)
 {
     if(!h->direction || h->stage!=H_HOLD) return SUP_STANDSTILL;
-    uint32_t k=h->hold_cycles;
+    uint32_t k=h->hold_cycles, ramp=motion_ramp(h);
     if(k<MOTION_DWELL) return SUP_STANDSTILL;
-    if((k>=MOTION_DWELL+MOTION_COUNTS && k<2u*MOTION_DWELL+MOTION_COUNTS) ||
-       k>=2u*MOTION_DWELL+2u*MOTION_COUNTS) {
-        if((k>=2u*MOTION_DWELL+MOTION_COUNTS-MOTION_SETTLE && k<2u*MOTION_DWELL+MOTION_COUNTS) ||
-           k>=MOTION_CYCLES-MOTION_SETTLE) return SUP_STANDSTILL;
+    if((k>=MOTION_DWELL+ramp && k<2u*MOTION_DWELL+ramp) ||
+       k>=2u*MOTION_DWELL+2u*ramp) {
+        if((k>=2u*MOTION_DWELL+ramp-MOTION_SETTLE && k<2u*MOTION_DWELL+ramp) ||
+           k>=motion_cycles(h)-MOTION_SETTLE) return SUP_STANDSTILL;
         return SUP_SETTLING;
     }
     return SUP_MOVING;
 }
-static uint8_t feedback_error(const Hold *h,uint64_t error)
+static uint8_t feedback_error(Hold *h,uint64_t error)
 {
     if(error>HOLD_DRIFT_COUNTS) return FOLLOW;
-    /* Position derivative in native counts: no assumption about 606C scale.
-     * Only consecutive correlated samples are used; a lost cycle fails earlier. */
-    if(h->direction && h->sample_delta>MOTION_MAX_STEP_COUNTS) return POSITION_RATE;
+    /* Only correlated consecutive TPDO2 samples enter the window. No
+     * filtering of hard-limit violations; absolute travel catches oscillation. */
+    if(h->direction) {
+        uint32_t cap=h->sample_supervision==SUP_STANDSTILL?
+                     MOTION_STANDSTILL_STEP_COUNTS:MOTION_MAX_STEP_COUNTS;
+        if(h->sample_delta>cap) return POSITION_RATE;
+        h->rate_sum-=h->rate_ring[h->rate_at];
+        h->rate_ring[h->rate_at]=(uint8_t)h->sample_delta;
+        h->rate_sum+=(uint16_t)h->sample_delta;
+        h->rate_at=(h->rate_at+1u)%MOTION_WINDOW_SAMPLES;
+        if(h->rate_n<MOTION_WINDOW_SAMPLES) h->rate_n++;
+        if(h->rate_n==MOTION_WINDOW_SAMPLES && h->rate_sum>MOTION_WINDOW_COUNTS) return SUSTAINED_RATE;
+    }
     int32_t ceiling=h->sample_supervision==SUP_STANDSTILL?HOLD_VELOCITY_RAW:MOTION_VELOCITY_RAW;
     if(llabs((int64_t)h->velocity)>ceiling) return VELOCITY_LIMIT;
     if(h->direction && h->stage==H_HOLD && h->sample_supervision==SUP_STANDSTILL) {
         uint32_t k=h->hold_cycles;
         if((k>=MOTION_DWELL-MOTION_SETTLE) && error>MOTION_ENDPOINT_ERROR) return SETTLING_ERROR;
     }
+    /* Stall only when moving with appreciable error in a consistent
+     * direction. Require net progress toward the target, not jitter. */
+    if(h->direction && h->sample_supervision==SUP_MOVING && error>MOTION_ENDPOINT_ERROR) {
+        int8_t sign=h->sample_target>h->position?1:-1;
+        if(sign!=h->progress_sign) {
+            h->progress_sign=sign;h->progress_anchor=h->position;h->progress_age=0;
+        } else if(sign*((int64_t)h->position-h->progress_anchor)>=MOTION_PROGRESS_COUNTS) {
+            h->progress_anchor=h->position;h->progress_age=0;
+        } else if(++h->progress_age>=MOTION_PROGRESS_CYCLES) return NO_PROGRESS;
+    } else {h->progress_sign=0;h->progress_age=0;}
     return OK;
 }
 static uint16_t state(uint16_t sw) { return sw & 0x6f; }
@@ -135,9 +174,13 @@ uint8_t hold_start(Hold *h, uint8_t node, uint8_t seq, uint32_t now)
 }
 uint8_t motion_start(Hold *h,uint8_t node,uint8_t seq,uint32_t now,int8_t direction)
 {
-    if(direction!=1 && direction!=-1) return INVALID;
+    return motion_start_profile(h,node,seq,now,direction,PROFILE_LINEAR);
+}
+uint8_t motion_start_profile(Hold *h,uint8_t node,uint8_t seq,uint32_t now,int8_t direction,uint8_t profile)
+{
+    if((direction!=1 && direction!=-1) || profile>PROFILE_QUINTIC) return INVALID;
     uint8_t ret=hold_start(h,node,seq,now);
-    if(ret==OK) h->direction=direction;
+    if(ret==OK) {h->direction=direction;h->profile=profile;}
     return ret;
 }
 uint8_t hold_keep(Hold *h, uint8_t seq, uint32_t now)
@@ -300,7 +343,9 @@ bool hold_tx_allowed(const Hold *h,const Frame *f,unsigned n)
     if(h->node<1||h->node>AXES) return false;
     if(n==2 && h->stage>=H_SHUT && h->stage<=H_VOLTAGE)
         return f[0].id==0x300u+h->node && f[0].len==6 && (int32_t)getle(f[0].d,4)==hold_target(h) &&
-            (!h->direction || motion_reference_ok(h->node,h->ref,h->direction)) &&
+            (!h->direction || (h->profile<=PROFILE_QUINTIC &&
+              motion_reference_ok(h->node,h->ref,h->direction) &&
+              (!h->sample_cycle || llabs((int64_t)hold_target(h)-h->sample_target)<=1))) &&
             getle(f[0].d+4,2)==cw_for(h->stage) && f[1].id==0x80 && f[1].len==0;
     if(n!=1) return false;
     if(f->id==0 && f->len==2 && f->d[1]==h->node)
@@ -339,7 +384,7 @@ static void cyclic(Hold *h,uint32_t now,uint32_t sync_count,HoldSend send)
         case H_ENABLE: if(sw==0x27) stage(h,H_HOLD,now); else if(sw!=0x23) hold_fail(h,DRIVE);break;
         case H_HOLD:
             if(sw!=0x27) {hold_fail(h,DRIVE);break;}
-            if(++h->hold_cycles>=(h->direction?MOTION_CYCLES:HOLD_CYCLES) || h->stop) stage(h,H_DISABLE,now);
+            if(++h->hold_cycles>=(h->direction?motion_cycles(h):HOLD_CYCLES) || h->stop) stage(h,H_DISABLE,now);
             break;
         case H_DISABLE: if(sw==0x23) stage(h,H_READY,now); else if(sw!=0x27) hold_fail(h,DRIVE);break;
         case H_READY: if(sw==0x21) stage(h,H_VOLTAGE,now); else if(sw!=0x23) hold_fail(h,DRIVE);break;

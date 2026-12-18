@@ -324,10 +324,10 @@ uint8_t port_cmd(uint8_t job, uint8_t seq, const uint8_t *p, uint8_t len)
         if (ret==OK) ret=hold_start(&hold,p[4],seq,ms);
         last_start_status=ret;
     } else if (CO_MOTION_TEST && CO_HOLD_NODE && job==TRACK && p && len==6 &&
-               !memcmp(p,"MOVE",4) && p[4]==CO_HOLD_NODE && (p[5]==1 || p[5]==255)) {
+               (!memcmp(p,"MOVE",4) || !memcmp(p,"QUIN",4)) && p[4]==CO_HOLD_NODE && (p[5]==1 || p[5]==255)) {
         last_start_reason=admission();
         ret=hold_admission_status(last_start_reason);
-        if(ret==OK) ret=motion_start(&hold,p[4],seq,ms,p[5]==1?1:-1);
+        if(ret==OK) ret=motion_start_profile(&hold,p[4],seq,ms,p[5]==1?1:-1,p[0]=='Q'?PROFILE_QUINTIC:PROFILE_LINEAR);
         last_start_status=ret;
     } else if (CO_HOLD_NODE && job==KEEP && !len)
         ret=hold_keep(&hold,seq,ms);
@@ -403,6 +403,7 @@ uint8_t port_hold_report(uint8_t *out)
     *p++=hold.recovery;*p++=hold.recovery_sw_valid;
     putle(p,hold.recovery_sw,2);p+=2;
     putle(p,hold.peak_delta,4);p+=4;
+    *p++=hold.profile;
     xTaskResumeAll();
     return (uint8_t)(p-out);
 }
