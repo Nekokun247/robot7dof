@@ -1,4 +1,5 @@
 #include "home_audit.h"
+#include "co_hold.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -38,14 +39,14 @@ int main(void)
     assert(home_audit_page(&h,1,0,b)==76 && home_audit_page(&h,6,4,b)==40);
     assert(!home_audit_page(&h,0,0,b) && !home_audit_page(&h,1,5,b));
     reset(0);home_audit_tick(&h,0,true,true,send);home_audit_tick(&h,100,true,true,send);
-    assert(h.state==HA_FAIL && h.reason==HA_TIMEOUT && writes==1);
+    assert(h.state==HA_FAIL && h.reason==HOME_AUDIT_TIMEOUT && writes==1);
     Frame f=reply(0x40);home_audit_rx(&h,&f,101);assert(h.state==HA_FAIL);
     reset(0);home_audit_tick(&h,0,true,true,send);f=reply(0x27);home_audit_rx(&h,&f,1);
-    assert(h.state==HA_FAIL && h.reason==HA_MOTION);
+    assert(h.state==HA_FAIL && h.reason==HOME_AUDIT_MOTION);
     reset(0);home_audit_tick(&h,0,true,true,send);f=reply(0x40);f.id++;
-    home_audit_rx(&h,&f,1);assert(h.state==HA_FAIL && h.reason==HA_FORMAT);
+    home_audit_rx(&h,&f,1);assert(h.state==HA_FAIL && h.reason==HOME_AUDIT_FORMAT);
     reset(0);home_audit_tick(&h,0,true,true,send);f=reply(0x40);f.d[1]++;
-    home_audit_rx(&h,&f,1);assert(h.state==HA_FAIL && h.reason==HA_FORMAT);
+    home_audit_rx(&h,&f,1);assert(h.state==HA_FAIL && h.reason==HOME_AUDIT_FORMAT);
     reset(0);home_audit_tick(&h,0,true,true,send);f=reply(0x40);f.d[0]=0x80;
     home_audit_rx(&h,&f,1);assert(h.state==HA_FAIL && h.aborts==1);
     reset(0);h.object=9;home_audit_tick(&h,0,true,true,send);f=reply(0);f.d[0]=0x80;
@@ -53,7 +54,7 @@ int main(void)
     assert(h.state==HA_RUN && h.aborts==1 && h.result[0][9].status==SCAN_SDO_ABORT && h.node==1);
     reset(0);h.object=33;h.result[0][2].value=(uint32_t)INT32_MAX;
     home_audit_tick(&h,0,true,true,send);f=reply((uint32_t)INT32_MIN);home_audit_rx(&h,&f,1);
-    assert(h.state==HA_FAIL && h.reason==HA_MOTION);
+    assert(h.state==HA_FAIL && h.reason==HOME_AUDIT_MOTION);
     reset(0);home_audit_tick(&h,0,false,true,send);assert(h.state==HA_FAIL && !writes);
     reset(0);f=(Frame){.id=0x701,.len=1,.d={5}};home_audit_rx(&h,&f,1);assert(h.state==HA_FAIL);
     reset(0);f=(Frame){.id=0x301,.len=6};home_audit_rx(&h,&f,1);assert(h.state==HA_FAIL);

@@ -4,7 +4,7 @@
 #define HOME_AUDIT_COUNT 36u
 #define HOME_AUDIT_PAGE 8u
 enum HomeAuditState { HA_IDLE, HA_RUN, HA_DONE, HA_FAIL };
-enum HomeAuditReason { HA_NONE, HA_INTERLOCK, HA_TIMEOUT, HA_FORMAT, HA_BUS, HA_MOTION };
+enum HomeAuditReason { HOME_AUDIT_NONE, HOME_AUDIT_INTERLOCK, HOME_AUDIT_TIMEOUT, HOME_AUDIT_FORMAT, HOME_AUDIT_BUS, HOME_AUDIT_MOTION };
 typedef struct {
     ScanEntry result[AXES][HOME_AUDIT_COUNT];
     uint32_t started, completed, last_send, sent;

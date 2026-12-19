@@ -36,16 +36,16 @@ bool home_audit_allowed(const HomeAudit *s,const Frame *f)
 void home_audit_tick(HomeAudit *s,uint32_t now,bool healthy,bool idle,bool (*send)(const Frame *))
 {
     if(s->state!=HA_RUN) return;
-    if(!healthy){fail(s,HA_INTERLOCK,now);return;}
+    if(!healthy){fail(s,HOME_AUDIT_INTERLOCK,now);return;}
     if(now-s->started>=15000 || (s->pending && now-s->sent>=SCAN_TIMEOUT_MS)){
-        fail(s,HA_TIMEOUT,now);return;
+        fail(s,HOME_AUDIT_TIMEOUT,now);return;
     }
     if(s->pending || !idle || now-s->last_send<SCAN_INTERVAL_MS) return;
     const ScanObject *o=&home_audit_objects[s->object];
     Frame f={.id=0x601+s->node,.len=8,.d={0x40,0,0,o->sub}};
     putle(f.d+1,o->index,2);
     s->pending=true;s->sent=s->last_send=now;
-    if(!send(&f)) fail(s,HA_BUS,now);
+    if(!send(&f)) fail(s,HOME_AUDIT_BUS,now);
 }
 void home_audit_rx(HomeAudit *s,const Frame *f,uint32_t now)
 {
@@ -54,34 +54,34 @@ void home_audit_rx(HomeAudit *s,const Frame *f,uint32_t now)
         (f->id>=0x181 && f->id<=0x186) || (f->id>=0x281 && f->id<=0x286) ||
         (f->id>=0x201 && f->id<=0x206) || (f->id>=0x301 && f->id<=0x306) ||
         (f->id>=0x401 && f->id<=0x406) || (f->id>=0x81 && f->id<=0x86)) {
-        fail(s,HA_INTERLOCK,now);return;
+        fail(s,HOME_AUDIT_INTERLOCK,now);return;
     }
     if(f->id>=0x701 && f->id<=0x706) {
-        if(f->len!=1 || f->d[0]!=127) fail(s,HA_INTERLOCK,now);
+        if(f->len!=1 || f->d[0]!=127) fail(s,HOME_AUDIT_INTERLOCK,now);
         return;
     }
     if(f->id<0x581 || f->id>0x586) return;
     if(!s->pending || now-s->sent>=SCAN_TIMEOUT_MS || f->id!=0x581+s->node || f->len!=8){
-        fail(s,HA_FORMAT,now);return;
+        fail(s,HOME_AUDIT_FORMAT,now);return;
     }
     const ScanObject *o=&home_audit_objects[s->object];
-    if(getle(f->d+1,2)!=o->index || f->d[3]!=o->sub){fail(s,HA_FORMAT,now);return;}
+    if(getle(f->d+1,2)!=o->index || f->d[3]!=o->sub){fail(s,HOME_AUDIT_FORMAT,now);return;}
     ScanEntry *e=&s->result[s->node][s->object];
     if(f->d[0]==0x80){
         *e=(ScanEntry){getle(f->d+4,4),SCAN_SDO_ABORT};s->aborts++;
         /* Optional inventory objects may be unsupported; bracket evidence may not. */
-        if(s->object<=POS0 || s->object>=POS1){fail(s,HA_FORMAT,now);return;}
+        if(s->object<=POS0 || s->object>=POS1){fail(s,HOME_AUDIT_FORMAT,now);return;}
     } else if(f->d[0]==0x43+4*(4-o->size)) {
         *e=(ScanEntry){getle(f->d+4,o->size),SCAN_OK};
         if(((s->object==SW0 || s->object==SW1) && (e->value&0x6f)!=0x40) ||
            ((s->object==VEL0 || s->object==VEL1) && e->value)){
-            fail(s,HA_MOTION,now);return;
+            fail(s,HOME_AUDIT_MOTION,now);return;
         }
         if(s->object==POS1){
             int64_t diff=(int64_t)(int32_t)e->value-(int32_t)s->result[s->node][POS0].value;
-            if(diff>4 || diff< -4){fail(s,HA_MOTION,now);return;}
+            if(diff>4 || diff< -4){fail(s,HOME_AUDIT_MOTION,now);return;}
         }
-    } else { *e=(ScanEntry){f->d[0],SCAN_FORMAT};fail(s,HA_FORMAT,now);return; }
+    } else { *e=(ScanEntry){f->d[0],SCAN_FORMAT};fail(s,HOME_AUDIT_FORMAT,now);return; }
     s->replies++;s->pending=false;
     if(++s->node==AXES){
         s->node=0;
