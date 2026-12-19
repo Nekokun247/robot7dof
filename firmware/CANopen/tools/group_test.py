@@ -1,4 +1,4 @@
-"""T09. Locked STM32 only. No NMT, writes or motion commands."""
+"""T09 read-only scan, optionally followed by T10 disabled-drive PDO/SYNC."""
 import argparse
 import json
 import struct
@@ -27,9 +27,57 @@ def passed(r):
             and all(a["samples"] == 100 and a["statusword"] & 0x4f == 0x40 for a in r["axes"]))
 
 
-def run(link, log):
+PROBE = struct.Struct("<8B12I12H")
+
+
+def decode_probe(payload):
+    fields = ("state error failed_state phase restored rx1 rx2 heartbeat cycles paired rpdo "
+              "events periods min_us max_us min_gap_us max_span_us max_feedback_us "
+              "max_late_us fault_id").split()
+    values = PROBE.unpack(payload)
+    result = dict(zip(fields, values))
+    result["pairs"] = list(values[20::2])
+    result["statuswords"] = list(values[21::2])
+    return result
+
+
+def probe_passed(r):
+    return (r["state"] == 6 and not r["error"] and r["restored"] == 1
+            and r["rx1"] == r["rx2"] == r["heartbeat"] == 63
+            and r["cycles"] == r["paired"] == r["events"] == 1000
+            and r["rpdo"] == 6000 and r["periods"] == 999
+            and 9900 <= r["min_us"] <= r["max_us"] <= 10100
+            and 500 <= r["min_gap_us"] < r["max_span_us"] <= 2300
+            and 0 < r["max_feedback_us"] < 7800 and r["max_late_us"] <= 50
+            and r["pairs"] == [1000]*6 and all(sw & 0x4f == 0x40 for sw in r["statuswords"]))
+
+
+def live_probe(rpc, log):
+    rpc(0x38, b"T10")
+    end = time.monotonic() + 23
+    last = None
+    while time.monotonic() < end:
+        time.sleep(.05)
+        r = log["probe"] = decode_probe(rpc(0x39))
+        progress = (r["state"], r["cycles"]//100)
+        if progress != last:
+            print(f"T10 state={r['state']} paired={r['paired']} error={r['error']}")
+            last = progress
+        if r["state"] in (6, 7):
+            final = log["after_probe"] = decode_status(rpc(8))
+            if (not probe_passed(r) or final["preop"] != 63 or final["bus_fault"]
+                    or any(log["uart"][key] for key in ("gaps", "resets", "crc_errors"))
+                    or log["uart"]["samples"] - log["t09_uart_samples"] < 1000
+                    or log["last_telemetry"]["sync_events"] != 1000):
+                raise ValueError(f"T10 failed, PRE-OP confirmed mask={final['preop']:#04x}")
+            return
+    raise TimeoutError("T10 timeout, PRE-OP unconfirmed")
+
+
+def run(link, log, probe=False):
     buf = bytearray()
     stats = log["uart"] = dict(crc_errors=0, discarded_bytes=0, gaps=0, resets=0, samples=0)
+    probing = False
     seq = 0
     previous = None
 
@@ -53,8 +101,8 @@ def run(link, log):
                     stats["gaps"] += gaps
                     stats["resets"] += resets
                     log["last_telemetry"] = t
-                    if any(t[k] for k in ("error", "phase", "can_rx_lost", "bus_error", "can_tx_errors",
-                                          "missed_ticks", "sync_events", "telemetry_skipped",
+                    if (not probing and t["sync_events"]) or any(t[k] for k in ("error", "phase", "can_rx_lost", "bus_error", "can_tx_errors",
+                                          "missed_ticks", "sync_event_lost", "control_deadline_misses", "telemetry_skipped",
                                           "tx_queue_drop", "dma_tx_timeouts", "dma_tx_start_errors",
                                           "uart_hal_errors", "tx_failed_frames")):
                         raise ValueError("MCU counters or state failed")
@@ -66,8 +114,10 @@ def run(link, log):
                 return response
         raise TimeoutError(f"UART timeout on {cmd}")
 
-    if rpc(4) != b"0.3.0":
-        raise ValueError("Requires firmware 0.3.0")
+    version = rpc(4)
+    log["version"] = version.decode("ascii")
+    if version not in (b"0.3.0", b"0.3.1") or (probe and version != b"0.3.1"):
+        raise ValueError("Incompatible firmware version")
     deadline = time.monotonic() + 6
     while True:
         status = log["initial"] = decode_status(rpc(8))
@@ -97,6 +147,10 @@ def run(link, log):
                 or final["bus_fault"] or final["configured_node"] or final["stage"]
                 or stats["samples"] < 1200 or stats["crc_errors"] or stats["gaps"] or stats["resets"]):
             raise ValueError("Final scan, heartbeat or telemetry failed")
+        if probe:
+            log["t09_uart_samples"] = stats["samples"]
+            probing = True
+            live_probe(rpc, log)
         return
     raise TimeoutError("Group test timeout")
 
@@ -104,14 +158,19 @@ def run(link, log):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port")
-    parser.add_argument("--output", type=Path, default=Path(time.strftime("capture_group_v030_%Y%m%d_%H%M%S.json")))
+    parser.add_argument("--t10-disabled", action="store_true",
+                        help="After T09, start targeted NMT and PDO/SYNC with disabled drives")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    log = {"result": "FAIL"}
+    prefix = "capture_pdo" if args.t10_disabled else "capture_group"
+    if not args.output:
+        args.output = Path(time.strftime(prefix+"_v031_%Y%m%d_%H%M%S.json"))
+    log = {"result": "FAIL", "test": "T10" if args.t10_disabled else "T09"}
     with args.output.open("x", encoding="utf-8") as fp:
         try:
             import serial
             with serial.Serial(args.port, 460800, timeout=.02, write_timeout=.15) as link:
-                run(link, log)
+                run(link, log, args.t10_disabled)
             log["result"] = "PASS"
         except (Exception, KeyboardInterrupt) as exc:
             log["reason"] = str(exc) or type(exc).__name__

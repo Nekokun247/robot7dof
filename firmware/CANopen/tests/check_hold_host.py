@@ -16,7 +16,7 @@ assert "Missing CAN heartbeat" in wait_reason(r,s)
 r["flags"]=0xbf
 s["nmt3"]=5
 assert "nodes [3]" in wait_reason(r,s)
-print("PASS v0.3.0 status decoding and host diagnostic reasons")
+print("PASS v0.3.1 status decoding and host diagnostic reasons")
 
 r["permit"]=1;s["nmt3"]=127;s["admission"]=5
 assert "SDO errors" in wait_reason(r,s)
@@ -56,7 +56,7 @@ class FakeLink:
         cmd,seq=wire[3:5]
         self.commands.append(cmd)
         if cmd==4:
-            tail=b"\0"+b"0.3.0"
+            tail=b"\0"+b"0.3.1"
         elif cmd==8:
             values=dict.fromkeys(STATUS_FIELDS,0)
             values.update(configured_node=1,scan_state=2,scan_ok_count=216,
@@ -117,7 +117,7 @@ class MotionLink(FakeLink):
         cmd,seq=wire[3:5]
         self.commands.append(cmd)
         if cmd==4:
-            tail=b"\0"+b"0.3.0"
+            tail=b"\0"+b"0.3.1"
         elif cmd==8:
             values=dict.fromkeys(STATUS_FIELDS,0)
             values.update(configured_node=1,permit=1,live=63,preop=63,tx_idle=1,
@@ -266,7 +266,7 @@ class SessionLink(FakeLink):
         self.sample_stage=0;self.sample_sup=0;self.delta=0
     def write(self,wire):
         cmd,seq=wire[3:5];self.commands.append(cmd)
-        if cmd==4: tail=b"\0"+b"0.3.0"
+        if cmd==4: tail=b"\0"+b"0.3.1"
         elif cmd==8:
             v=dict.fromkeys(STATUS_FIELDS,0)
             v.update(configured_node=1,permit=1,live=63,preop=63,tx_idle=1,motion_enabled=1,

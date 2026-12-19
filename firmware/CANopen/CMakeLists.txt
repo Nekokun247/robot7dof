@@ -78,7 +78,14 @@ set(CO_MOTION_TEST "0" CACHE STRING "1: allow fixed T05 CSP excursion on selecte
 if(NOT CO_MOTION_TEST MATCHES "^[01]$" OR (CO_MOTION_TEST STREQUAL "1" AND CO_HOLD_NODE STREQUAL "0"))
     message(FATAL_ERROR "CO_MOTION_TEST must be 0 or 1; 1 requires CO_HOLD_NODE=1..6")
 endif()
+option(CO_PDO_PROBE "T10 disabled-drive PDO probe" OFF)
+option(CO_TRAJ_RX "Legacy trajectory receiver in RAM only" OFF)
+if((CO_PDO_PROBE AND CO_TRAJ_RX) OR ((CO_PDO_PROBE OR CO_TRAJ_RX) AND NOT CO_HOLD_NODE STREQUAL "0"))
+    message(FATAL_ERROR "Select only one of T10, trajectory RX or bench HOLD")
+endif()
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
+    CO_PDO_PROBE=$<BOOL:${CO_PDO_PROBE}>
+    CO_TRAJ_RX=$<BOOL:${CO_TRAJ_RX}>
     CO_MOTION_TEST=${CO_MOTION_TEST}
     CO_HOLD_NODE=${CO_HOLD_NODE}
 )

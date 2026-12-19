@@ -4,6 +4,7 @@
 #include "co_scan.h"
 #include "co_hold.h"
 #include "co_group.h"
+#include "pdo_probe.h"
 #if CO_ARM || CO_PROFILE || CO_AUX
 #error "Legacy motion modes must remain disabled"
 #endif
@@ -18,6 +19,14 @@
 static Master master;
 static Scan scan;
 static Group group;
+#if CO_PDO_PROBE
+static Probe probe;
+static uint32_t group_done_ms;
+static bool probe_active(void)
+{
+    return probe.state>P_IDLE && probe.state<P_DONE;
+}
+#endif
 static Hold hold;
 static bool hold_abort_done, recovery_cancelled;
 static uint8_t last_start_reason=UINT8_MAX, last_start_status=UINT8_MAX;
@@ -175,6 +184,14 @@ void TIM2_IRQHandler(void)
     bool compare=(TIM2->SR & TIM_SR_CC1IF)!=0;
     if(!compare) {portCLEAR_INTERRUPT_MASK_FROM_ISR(mask);return;}
     TIM2->SR=0;TIM2->DIER &= ~TIM_DIER_CC1IE;
+#if CO_PDO_PROBE
+    if (probe_active()) {
+        if (bus_error || sync_event_lost) probe_fault(&probe,BUS,0);
+        probe_compare(&probe,TIM2->CNT,hfdcan1.Instance->TXBRP==0,tx_frame);
+        portCLEAR_INTERRUPT_MASK_FROM_ISR(mask);
+        return;
+    }
+#endif
     if(sync_slot.state==SLOT_ARMED) {
         uint32_t now=TIM2->CNT,late=now-sync_slot.due;
         if(bus_error || phase_error || !hold_active(&hold) || !hold.cycle_pending ||
@@ -216,6 +233,16 @@ void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
             phase_fault(FEEDBACK,CTO_EVENT_READ);
             return;
         }
+#if CO_PDO_PROBE
+        if (probe_active()) {
+            if (lost || bus_error || event.EventType!=FDCAN_TX_EVENT)
+                probe_fault(&probe,FEEDBACK,event.Identifier);
+            else
+                probe_event(&probe,event.Identifier,event.DataLength,event.MessageMarker,
+                            event.TxTimestamp,TIM2->CNT,&sync_stats,tx_frame);
+            continue;
+        }
+#endif
         if(lost || hold.stage==H_FAIL) continue;
         trace(CT_TX_EVENT,(uint16_t)event.Identifier,(uint16_t)event.TxTimestamp,
               (uint8_t)event.MessageMarker,event.EventType);
@@ -307,6 +334,9 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *h, uint32_t flags)
                 }
             }
         }
+#if CO_PDO_PROBE
+        if (probe_active()) probe_rx(&probe,&f,(uint16_t)r.RxTimestamp);
+#endif
         RxItem item = {.frame=f, .stamp=(uint16_t)r.RxTimestamp};
         if (xQueueSendFromISR(rx, &item, NULL) != pdTRUE)
         {
@@ -349,6 +379,60 @@ static void tick_start(void)
     tick_anchor_us=TIM2->CNT;
     TIM7->CR1 = TIM_CR1_CEN;
 }
+#if CO_PDO_PROBE
+/* CAN owner and both IRQs share the same FreeRTOS priority mask. */
+static void probe_service(uint32_t now, bool healthy)
+{
+    taskENTER_CRITICAL();
+    uint16_t before=probe.cycles;
+    /* Cancel a stalled automatic retransmission before switching to NMT
+     * restoration. Never cancel the restoration messages on later ticks. */
+    if (probe.state<P_RESTORE && (probe.error || !healthy || bus_error ||
+        sync_event_lost || now-probe.keep>=500))
+        hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
+    probe_tick(&probe,now,tick_anchor_us,healthy && !bus_error && !sync_event_lost,
+               hfdcan1.Instance->TXBRP==0,tx_frame);
+    if (probe.cycles!=before && !probe.error) {
+        TIM2->CCR1=probe.due;
+        TIM2->SR=0;
+        uint32_t lead=probe.due-TIM2->CNT;
+        if (lead<GROUP_GUARD_US || lead>GROUP_LEAD_US) probe_fault(&probe,LATE,0);
+        else TIM2->DIER|=TIM_DIER_CC1IE;
+    }
+    if (probe.error) {
+        phase_cancel();
+        if (probe.state<P_RESTORE || probe.state==P_FAIL)
+            hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
+    }
+    taskEXIT_CRITICAL();
+}
+
+uint8_t port_probe_start(void)
+{
+    uint8_t result=LOCKED;
+    taskENTER_CRITICAL();
+    if (probe.state==P_IDLE && group.state==G_DONE && ms-group_done_ms<500 &&
+        !bus_error && !rx_lost && !tx_errors && !missed_ticks && !sync_stats.events &&
+        preop_mask()==ALL_AXES && !hfdcan1.Instance->TXBRP && master.phase==IDLE) {
+        for (unsigned j=0;j<AXES;j++) probe.target[j]=group.position[j];
+        probe.keep=probe.since=ms;
+        probe.state=P_START;
+        result=OK;
+    }
+    taskEXIT_CRITICAL();
+    return result;
+}
+
+uint8_t port_probe_report(uint8_t *out)
+{
+    taskENTER_CRITICAL();
+    probe.keep=ms;
+    uint8_t n=probe_pack(&probe,&sync_stats,out);
+    taskEXIT_CRITICAL();
+    return n;
+}
+#endif
+
 static void run(void *arg)
 {
     (void)arg;
@@ -414,6 +498,9 @@ static void run(void *arg)
         }
         if (testing) {
             group_tick(&group,&scan,now,healthy,port_send);
+#if CO_PDO_PROBE
+            if (group.state==G_DONE) group_done_ms=now;
+#endif
             if (group.state==G_FAIL)
                 hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
         }
@@ -451,6 +538,10 @@ static void run(void *arg)
             if (hold.stage==H_FAIL && hold.error==LATE && !control_deadline_misses)
                 control_deadline_misses++;
         }
+#if CO_PDO_PROBE
+        if (probe_active())
+            probe_service(now,ticks==1 && live==ALL_AXES && !rx_lost && !tx_errors);
+#endif
         uint32_t slots = telemetry_due(now, &last_telemetry, PERIOD_MS);
         if (slots)
         {
@@ -703,7 +794,7 @@ void port_init(void)
     FDCAN_FilterTypeDef filter = {.IdType = FDCAN_STANDARD_ID,
                                   .FilterType = FDCAN_FILTER_RANGE,
                                   .FilterConfig = FDCAN_FILTER_TO_RXFIFO0,
-                                  .FilterID1 = CO_HOLD_NODE ? 0 : 0x81,
+                                  .FilterID1 = (CO_HOLD_NODE || CO_PDO_PROBE) ? 0 : 0x81,
                                   .FilterID2 = 0x706};
     configASSERT(HAL_FDCAN_ConfigFilter(&hfdcan1, &filter) == HAL_OK);
     configASSERT(HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_REJECT, FDCAN_REJECT,

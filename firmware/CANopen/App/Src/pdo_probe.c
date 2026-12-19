@@ -1,0 +1,192 @@
+#include "pdo_probe.h"
+
+void probe_fault(Probe *p, uint8_t why, uint16_t id)
+{
+    if (!p->error) {
+        p->failed_state=p->state;
+        p->error=why;
+        p->fault_id=id;
+    }
+}
+
+static void send_axis(Probe *p, ProbeTx tx)
+{
+    /* At most one outstanding frame. Controlword bytes 4..5 always zero. */
+    Frame f={.id=0x301+p->sent,.len=6};
+    putle(f.d,(uint32_t)p->target[p->sent],4);
+    if (!tx(&f,true,(uint8_t)p->cycles)) probe_fault(p,BUS,f.id);
+}
+
+static void restore(Probe *p, uint32_t now)
+{
+    p->state=P_RESTORE;
+    p->since=now;
+    p->sent=0;
+    p->heartbeat=0;
+}
+
+void probe_tick(Probe *p, uint32_t now, uint32_t anchor, bool healthy, bool idle, ProbeTx tx)
+{
+    if (p->state==P_IDLE || p->state>=P_DONE) return;
+    if (!healthy) probe_fault(p,BUS,0);
+    if (p->state<P_RESTORE) {
+        if (now-p->keep>=500) probe_fault(p,TIMEOUT,0);
+        if (p->error) restore(p,now);
+    }
+    if (p->state!=P_RUN && now-p->since>=2500) {
+        probe_fault(p,TIMEOUT,0);
+        if (p->state>=P_RESTORE) { p->state=P_FAIL; return; }
+        restore(p,now);
+    }
+    if (p->state==P_START || p->state==P_RESTORE) {
+        if (!idle) return;
+        bool start=p->state==P_START;
+        if (p->sent<AXES) {
+            Frame nmt={.id=0,.len=2,.d={start?1:0x80,p->sent+1}};
+            if (tx(&nmt,false,0)) p->sent++;
+            else {
+                probe_fault(p,BUS,0);
+                if (!start) p->state=P_FAIL;
+            }
+        } else {
+            p->heartbeat=0;
+            p->state=start?P_OPERATIONAL:P_PREOP;
+            p->since=now;
+        }
+        return;
+    }
+    if (p->state==P_PREOP) {
+        if (p->heartbeat==ALL_AXES) {
+            p->restored=true;
+            p->state=p->error?P_FAIL:P_DONE;
+        }
+        return;
+    }
+    if (p->state==P_OPERATIONAL) {
+        if (p->heartbeat!=ALL_AXES) return;
+        p->state=P_RUN;
+        p->next=now;
+    }
+    if ((int32_t)(now-p->next)<0) return;
+    if (p->next!=now || !idle) { probe_fault(p,LATE,0); return; }
+    if (p->cycles) {
+        if (p->phase!=P_FEEDBACK || p->rx1!=ALL_AXES || p->rx2!=ALL_AXES) {
+            probe_fault(p,FEEDBACK,0);
+            return;
+        }
+        p->paired++;
+    }
+    if (p->cycles==PROBE_CYCLES) { restore(p,now); return; }
+    p->next+=PERIOD_MS;
+    p->cycles++;
+    p->sent=p->rx1=p->rx2=0;
+    p->phase=P_BURST;
+    p->due=anchor+GROUP_LEAD_US;
+    send_axis(p,tx);
+}
+
+void probe_compare(Probe *p, uint32_t us, bool idle, ProbeTx tx)
+{
+    if (p->state!=P_RUN || p->error) return;
+    uint32_t late=us-p->due;
+    if (p->phase!=P_BURST || p->sent!=AXES || !idle || late>SYNC_COMPARE_LATE_US) {
+        probe_fault(p,LATE,0x80);
+        return;
+    }
+    if (late>p->max_late) p->max_late=late;
+    p->phase=P_SYNC;
+    Frame sync={.id=0x80};
+    if (!tx(&sync,true,(uint8_t)p->cycles)) probe_fault(p,BUS,0x80);
+}
+
+void probe_event(Probe *p, uint16_t id, uint8_t len, uint8_t marker, uint16_t stamp,
+                 uint32_t us, SyncStats *stats, ProbeTx tx)
+{
+    if (p->error) return;
+    if (p->state!=P_RUN || marker!=(uint8_t)p->cycles) { probe_fault(p,SEQUENCE,id); return; }
+    if (p->phase==P_BURST && p->sent<AXES && id==0x301+p->sent && len==6) {
+        uint32_t remaining=p->due-us;
+        if (remaining<GROUP_GUARD_US || remaining>GROUP_LEAD_US) {
+            probe_fault(p,LATE,id);
+            return;
+        }
+        if (p->sent) {
+            uint32_t spacing=(uint16_t)(stamp-p->last)*2u;
+            if (!spacing || spacing>GROUP_LEAD_US) {
+                probe_fault(p,SEQUENCE,id);
+                return;
+            }
+        } else p->first=stamp;
+        p->last=stamp;
+        p->rpdo++;
+        if (++p->sent<AXES) send_axis(p,tx);
+        return;
+    }
+    if (p->phase!=P_SYNC || id!=0x80 || len) { probe_fault(p,FEEDBACK,id); return; }
+    sync_observe(stats,stamp,us);
+    uint32_t gap=(uint16_t)(stamp-p->last)*2u;
+    uint32_t span=(uint16_t)(stamp-p->first)*2u;
+    if (span>GROUP_LEAD_US+100 || gap<GROUP_GUARD_US || gap>=span ||
+        stats->excluded || (stats->periods && (stats->min_us<SYNC_PERIOD_MIN_US ||
+        stats->max_us>SYNC_PERIOD_MAX_US))) {
+        probe_fault(p,LATE,id);
+        return;
+    }
+    if (!p->min_gap || gap<p->min_gap) p->min_gap=gap;
+    if (span>p->max_span) p->max_span=span;
+    p->stamp=stamp;
+    p->phase=P_FEEDBACK;
+}
+
+void probe_rx(Probe *p, const Frame *f, uint16_t stamp)
+{
+    unsigned id=f->id, node=id & 127u, base=id-node;
+    if (id==0 || id==0x80) { probe_fault(p,INTERLOCK,id); return; }
+    if (!node || node>AXES) return;
+    unsigned j=node-1, bit=1u<<j;
+    if (base==0x700) {
+        if (f->len!=1 || (f->d[0]!=5 && f->d[0]!=127)) { probe_fault(p,DRIVE,id); return; }
+        if (p->state==P_RUN && f->d[0]!=5) probe_fault(p,DRIVE,id);
+        if (p->state==P_OPERATIONAL || p->state==P_PREOP) {
+            if (f->d[0]==(p->state==P_PREOP?127:5)) p->heartbeat|=bit;
+            else p->heartbeat&=~bit;
+        }
+        return;
+    }
+    if (base==0x80 || base==0x600 || base==0x200 || base==0x300 || base==0x400) {
+        probe_fault(p,INTERLOCK,id);
+        return;
+    }
+    if (base!=0x180 && base!=0x280) return;
+    uint32_t age=(uint16_t)(stamp-p->stamp)*2u;
+    if (p->state!=P_RUN || p->phase!=P_FEEDBACK || !age || age>=10000-GROUP_LEAD_US) {
+        probe_fault(p,FEEDBACK,id);
+        return;
+    }
+    if (age>p->max_feedback) p->max_feedback=age;
+    if (base==0x180) {
+        if (f->len!=3 || (p->rx1&bit)) { probe_fault(p,FEEDBACK,id); return; }
+        p->sw[j]=getle(f->d,2);
+        if ((p->sw[j]&0x4f)!=0x40) probe_fault(p,DRIVE,id);
+        p->rx1|=bit;
+    } else {
+        if (f->len!=8 || (p->rx2&bit)) { probe_fault(p,FEEDBACK,id); return; }
+        p->rx2|=bit;
+    }
+    if (p->rx1&p->rx2&bit) p->pairs[j]++;
+}
+
+uint8_t probe_pack(const Probe *p, const SyncStats *stats, uint8_t *out)
+{
+    uint8_t head[]={p->state,p->error,p->failed_state,p->phase,p->restored,p->rx1,p->rx2,p->heartbeat};
+    unsigned n=0;
+    for (unsigned i=0;i<sizeof head;i++) out[n++]=head[i];
+    uint32_t values[]={p->cycles,p->paired,p->rpdo,stats->events,stats->periods,stats->min_us,
+        stats->max_us,p->min_gap,p->max_span,p->max_feedback,p->max_late,p->fault_id};
+    for (unsigned i=0;i<sizeof values/sizeof values[0];i++,n+=4) putle(out+n,values[i],4);
+    for (unsigned j=0;j<AXES;j++,n+=4) {
+        putle(out+n,p->pairs[j],2);
+        putle(out+n+2,p->sw[j],2);
+    }
+    return n;
+}

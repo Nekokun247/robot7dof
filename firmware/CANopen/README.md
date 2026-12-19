@@ -1,4 +1,60 @@
-# Robot_CANopen v0.3.0 — STM32G474VET6
+# Robot_CANopen v0.3.1 — STM32G474VET6
+
+## T10 — physical PDO/SYNC timing with disabled drives
+
+Default build is LOCKED. T10 is a distinct opt-in build. Its script first
+runs T09 on the same boot. Only a fresh successful scan and read probe
+permit the T10 command within 500 ms. Use a single CAN master, exactly the
+six commissioned drives, independent cutoff, and mechanically supported,
+stationary axes with drives already disabled. Leave START released.
+NMT Operational permits PDO processing. The test sends actual targets
+equal to the last T09 raw readings and controlword 0 (disable voltage).
+Never depend on holding torque during this test. No SDO writes, enable,
+mode changes, arbitrary host targets or commands to the ZL servo bus.
+
+    cmake --preset Release -B build/T10 -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0 -DCO_PDO_PROBE=ON -DCO_TRAJ_RX=OFF
+    cmake --build build/T10
+    # Flash build/T10/Robot_CANopen.elf, then from firmware/CANopen
+    py tools/group_test.py COM5 --t10-disabled
+
+One run per fresh boot. Allow about 30 s. Save capture_pdo_v031_*.json.
+Command 0x38 with ASCII T10 starts targeted NMT 1..6. A fresh heartbeat
+from each node confirms Operational. Command 0x39 reads the 80-byte
+snapshot and renews a 500 ms lease. Polling stops on UART failure.
+The MCU attempts targeted PRE-OP on completion, fault or expiry. A missing
+restored flag or interrupted capture leaves recovery unconfirmed.
+Check all drive states before another trial. Do not retry on a live fault.
+
+STM32G4 hardware TX FIFO depth is three. Each matching TX event triggers
+the next frame, up to six. TIM2 compare at +2200 us requires all six TX
+events by +1700 us, an idle transmitter and <=50 us compare lateness.
+FDCAN SOF stamps use 2 us ticks. Each TPDO must arrive once per node
+and type with a SOF after SYNC and before the next burst. The timing
+test cannot establish drive-internal sampling simultaneity or accuracy
+under torque. State codes 1..7 are START, wait Operational, RUN, restore,
+wait PRE-OP, DONE, FAIL. Inspect failed_state, phase, fault_id (decimal
+CAN ID), rx1/rx2 masks, per-axis pairs and statuswords. min_gap_us is
+last RPDO SOF to SYNC SOF. max_span_us is first RPDO SOF to SYNC SOF.
+A passing run requires 6000 RPDO, 1000 SYNC, 999 intervals in 9900..10100 us,
+1000 paired sets per node, disabled status and fresh PRE-OP confirmation.
+The T09-only command below performs no NMT changes.
+
+## Legacy trajectory RX (independent optional RAM capture)
+
+    cmake --preset Release -B build/RX -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0 -DCO_PDO_PROBE=OFF -DCO_TRAJ_RX=ON
+    cmake --build build/RX
+
+460800 8N1, CO01 framing. This diagnostic build captures up to 64 points
+without playback. Legacy BEGIN 0x34 (5/8 bytes, dt 10..100 ms, prefill
+1..32), POINTS 0x35 (u32 first + 1..3 records of 7 signed i32 centidegrees
+and u16 gripper pulse, LE), END 0x36 and STATUS 0x37. Exact retries are
+idempotent. Conflicting duplicates, gaps and overflowing packets are rejected
+atomically. END freezes capture until BEGIN or STOP 0x12. Read back one
+point using 0x3a with a zero-based u8 index. STATUS stays FILL, played=0,
+tracking fields unused. Gain and mode are metadata only. No position,
+velocity or homing validation for execution. Never treat capture ACK as
+permission to send data to actuators. ROS 2 streaming, playback, J7 and
+gripper actuation remain pending. Never link this capture to the PDO probe.
 
 ## T09 — six-axis scheduler in RAM and live read-only commissioning
 
@@ -182,7 +238,7 @@ restored on initial configure automatically.
 
     cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0
     cmake --build --preset Release
-    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.3.0.bin
+    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.3.1.bin
 
 Use your local Cube/VS Code settings and check USART1 = 460800 before flashing.
 Do not load a previous .elf/.bin. The current commit does not contain a new
@@ -344,7 +400,7 @@ after reviewing the first test and rebooting:
 
 Both profiles are fixed firmware-generated, one attempt per boot. Direction
 is raw encoder sign, not calibrated joint direction. HOLD still available
-using v0.3.0 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
+using v0.3.1 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
 
 | Phase | Linear cycles | Quintic cycles |
 |---|---:|---:|

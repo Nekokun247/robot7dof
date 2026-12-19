@@ -24,7 +24,12 @@
 #define CO_AUX 0
 #endif
 
-/* v0.2.2 is read-only unless exactly one bench node is selected at build. */
+#ifndef CO_PDO_PROBE
+#define CO_PDO_PROBE 0
+#endif
+#ifndef CO_TRAJ_RX
+#define CO_TRAJ_RX 0
+#endif
 #ifndef CO_HOLD_NODE
 #define CO_HOLD_NODE 0
 #endif
@@ -37,4 +42,8 @@
 #endif
 #if (CO_MOTION_TEST != 0 && CO_MOTION_TEST != 1) || (CO_MOTION_TEST && !CO_HOLD_NODE)
 #error "CO_MOTION_TEST requires explicit bench node and 0/1 selection"
+#endif
+
+#if (CO_PDO_PROBE && CO_TRAJ_RX) || ((CO_PDO_PROBE || CO_TRAJ_RX) && CO_HOLD_NODE)
+#error "Conflicting test builds"
 #endif

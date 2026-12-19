@@ -1,6 +1,12 @@
 #include "pc_link.h"
 #include "app_main.h"
 #include "co.h"
+#include "commission.h"
+#include "traj_rx.h"
+#include "app_config.h"
+#define FW_STR_(x) #x
+#define FW_STR(x) FW_STR_(x)
+#define FW_TEXT FW_STR(FW_VERSION_MAJOR) "." FW_STR(FW_VERSION_MINOR) "." FW_STR(FW_VERSION_PATCH)
 #include "queue.h"
 #include "task.h"
 #include "uart_dma.h"
@@ -140,7 +146,7 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     else if (cmd == 3 && !len)
         reply(cmd, seq, OK, b, App_BuildDiag(b));
     else if (cmd == 4 && !len)
-        reply(cmd, seq, OK, (const uint8_t *)"0.3.0", 5);
+        reply(cmd, seq, OK, (const uint8_t *)FW_TEXT, sizeof(FW_TEXT)-1);
     else if (cmd == 5 && !len)
         reply(cmd, seq, port_scan_start(), NULL, 0);
     else if (cmd == 6 && len == 2) {
@@ -173,6 +179,22 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         uint8_t n=port_phase_report(b);
         reply(cmd,seq,OK,b,n);
     }
+#if CO_PDO_PROBE
+    else if (cmd==0x38 && len==3 && !memcmp(p,"T10",3))
+        reply(cmd,seq,port_probe_start(),NULL,0);
+    else if (cmd==0x39 && !len) {
+        uint8_t n=port_probe_report(b);
+        reply(cmd,seq,OK,b,n);
+    }
+#endif
+#if CO_TRAJ_RX
+    else if ((cmd>=0x34 && cmd<=0x37) || cmd==0x12 || cmd==0x3a) {
+        static TrajRx receiver;
+        uint8_t n=0;
+        uint8_t status=traj_receive(&receiver,cmd,p,len,b,&n);
+        reply(cmd,seq,status,b,n);
+    }
+#endif
     else if (cmd == 13 && len == 3 && !memcmp(p,"T09",3))
         reply(cmd,seq,port_group_start(),NULL,0);
     else if (cmd == 14 && !len) {

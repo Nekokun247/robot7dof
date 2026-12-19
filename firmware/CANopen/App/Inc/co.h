@@ -111,3 +111,6 @@ uint8_t port_trace_page(uint8_t page,uint8_t *out);
 
 uint8_t port_group_start(void);
 uint8_t port_group_report(uint8_t *out);
+
+uint8_t port_probe_start(void);
+uint8_t port_probe_report(uint8_t *out);

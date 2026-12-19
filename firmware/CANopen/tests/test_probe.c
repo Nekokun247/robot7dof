@@ -1,0 +1,137 @@
+#include "pdo_probe.h"
+#include "traj_rx.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static Frame last;
+static unsigned writes;
+static uint8_t marker;
+bool port_send(const Frame *f,unsigned n) { (void)f; (void)n; assert(0); return false; }
+static bool send_frame(const Frame *f,bool event,uint8_t tag)
+{
+    if (!f->id) {
+        assert(!event && f->len==2 && f->d[1]>=1 && f->d[1]<=6);
+        assert(f->d[0]==1 || f->d[0]==0x80);
+    } else if (f->id==0x80) assert(event && f->len==0);
+    else {
+        assert(event && f->id>=0x301 && f->id<=0x306 && f->len==6);
+        assert(getle(f->d+4,2)==0 && getle(f->d,4)==f->id);
+    }
+    last=*f;
+    marker=tag;
+    writes++;
+    return true;
+}
+static void heartbeats(Probe *p,uint8_t state)
+{
+    for(unsigned n=1;n<=6;n++){
+        Frame f={.id=0x700+n,.len=1,.d={state}};
+        probe_rx(p,&f,0);
+    }
+}
+static void test_bus(void)
+{
+    uint32_t t=UINT32_MAX-64;
+    Probe p={.state=P_START,.since=t,.keep=t};
+    SyncStats stats={0};
+    for(unsigned j=0;j<6;j++) p.target[j]=0x301+j;
+    for(unsigned i=0;i<7;i++) probe_tick(&p,t++,0,true,true,send_frame);
+    assert(p.state==P_OPERATIONAL && writes==6);
+    heartbeats(&p,5);
+    for(unsigned i=0;i<PROBE_CYCLES;i++,t+=10){
+        uint32_t us=t*1000u;
+        uint16_t stamp=(uint16_t)(65000+i*5000);
+        p.keep=t;
+        probe_tick(&p,t,us,true,true,send_frame);
+        assert(p.phase==P_BURST && !p.error);
+        if (!i) {
+            Probe bad=p;
+            probe_compare(&bad,us+2200,true,send_frame);
+            assert(bad.error==LATE && writes==7);
+            bad=p;
+            probe_event(&bad,0x301,6,marker+1,stamp,us,&stats,send_frame);
+            assert(bad.error==SEQUENCE);
+            bad=p;
+            probe_event(&bad,0x301,6,marker,stamp,us+1701,&stats,send_frame);
+            assert(bad.error==LATE);
+            bad=p;
+            Frame saved=last;
+            uint8_t tag=marker;
+            probe_tick(&bad,t+500,us,true,true,send_frame);
+            assert(bad.error==TIMEOUT && bad.state==P_RESTORE && last.d[0]==0x80);
+            for (unsigned q=1;q<=6;q++) probe_tick(&bad,t+500+q,us,true,true,send_frame);
+            assert(bad.state==P_PREOP);
+            probe_tick(&bad,t+3100,us,true,true,send_frame);
+            assert(bad.state==P_FAIL && !bad.restored && bad.error==TIMEOUT);
+            last=saved;
+            marker=tag;
+        }
+        for(unsigned j=0;j<6;j++){
+            assert(last.id==0x301+j);
+            probe_event(&p,last.id,6,marker,stamp+j*115,us+(j+1)*230,&stats,send_frame);
+        }
+        assert(p.sent==6 && !p.error);
+        probe_compare(&p,us+2200,true,send_frame);
+        assert(last.id==0x80);
+        probe_event(&p,0x80,0,marker,stamp+1100,us+2300,&stats,send_frame);
+        for(unsigned j=0;j<6;j++) {
+            Frame a={.id=0x181+j,.len=3,.d={0x40,2}}, b={.id=0x281+j,.len=8};
+            if(!i && !j){
+                Probe bad=p;
+                probe_rx(&bad,&a,stamp+1099);
+                assert(bad.error==FEEDBACK);
+                bad=p;
+                a.d[0]=0x27;
+                probe_rx(&bad,&a,stamp+1300);
+                assert(bad.error==DRIVE);
+                a.d[0]=0x40;
+                bad=p;
+                probe_tick(&bad,t+10,us+10000,true,true,send_frame);
+                assert(bad.error==FEEDBACK);
+            }
+            probe_rx(&p,&a,stamp+1300+j*200);
+            probe_rx(&p,&b,stamp+1400+j*200);
+            Probe bad=p;
+            probe_rx(&bad,&b,stamp+1400+j*200);
+            assert(bad.error==FEEDBACK);
+        }
+    }
+    for(unsigned i=0;i<8;i++) probe_tick(&p,t++,0,true,true,send_frame);
+    assert(p.state==P_PREOP && !p.restored && last.d[0]==0x80);
+    heartbeats(&p,127);
+    probe_tick(&p,t,0,true,true,send_frame);
+    uint8_t buf[80];
+    assert(probe_pack(&p,&stats,buf)==80 && p.state==P_DONE && p.restored);
+    assert(p.paired==1000 && p.rpdo==6000 && stats.periods==999 && stats.min_us==10000);
+    for(unsigned j=0;j<6;j++) assert(p.pairs[j]==1000);
+    puts("PASS T10 full IRQ sequence, stale/duplicate/missing TPDO, marker wrap, timeout and PRE-OP");
+}
+static void test_capture(void)
+{
+    TrajRx r={0};
+    uint8_t data[94]={20,0,4,0,0}, out[96], n;
+    assert(!traj_receive(&r,0x34,data,5,out,&n) && n==2 && out[0]==64);
+    memset(data,0,4);
+    putle(data+4,(uint32_t)-30,4);
+    putle(data+32,1500,2);
+    assert(!traj_receive(&r,0x35,data,94,out,&n) && n==10 && r.fill==3);
+    assert(!traj_receive(&r,0x35,data,94,out,&n) && r.fill==3);
+    data[4]++;
+    assert(traj_receive(&r,0x35,data,94,out,&n)==2 && r.fill==3);
+    data[4]--;
+    assert(!traj_receive(&r,0x3a,data,1,out,&n) && n==30 && !memcmp(data+4,out,30));
+    putle(data,UINT32_MAX,4);
+    assert(traj_receive(&r,0x35,data,94,out,&n)==2);
+    for(unsigned i=3;i<64;i++){
+        putle(data,i,4);
+        assert(!traj_receive(&r,0x35,data,34,out,&n));
+    }
+    putle(data,64,4);
+    assert(traj_receive(&r,0x35,data,34,out,&n)==4);
+    assert(!traj_receive(&r,0x36,data,0,out,&n) && r.ended);
+    assert(!traj_receive(&r,0x37,data,0,out,&n) && n==47 && !getle(out+9,4));
+    assert(!traj_receive(&r,0x12,data,0,out,&n) && !r.open);
+    puts("PASS legacy TRAJ bounded capture, exact readback, retry, gap, overflow and STOP");
+}
+int main(void) { test_bus(); test_capture(); }
