@@ -197,9 +197,9 @@ uint8_t port_home_audit(const uint8_t *p,uint8_t len,uint8_t *out,uint8_t *size)
     *size=0;
     uint8_t ret=INVALID;
     taskENTER_CRITICAL();
-    if(len==4 && !memcmp(p,"T14!",4)){
+    if(len==4 && (!memcmp(p,"T14!",4) || !memcmp(p,"T15!",4))){
         ret=audit_healthy() && !hfdcan1.Instance->TXBRP?
-            (home_audit_start(&home_audit,ms)?OK:BUSY):INTERLOCK;
+            ((p[2]=='5'?home_audit_start_repeat(&home_audit,ms):home_audit_start(&home_audit,ms))?OK:BUSY):INTERLOCK;
     } else if(len==1 && p[0]==0){
         *size=home_audit_report(&home_audit,out);ret=OK;
     } else if(len==3 && p[0]==1){
@@ -734,7 +734,7 @@ static void run(void *arg)
 #endif
 #if CO_HOME_AUDIT
         taskENTER_CRITICAL();
-        if(home_audit.state==HA_RUN)
+        if(home_audit.state==HA_RUN || (home_audit.state==HA_DONE && home_audit.repeatable))
             home_audit_tick(&home_audit,now,audit_healthy() && ticks==1,hfdcan1.Instance->TXBRP==0,audit_tx);
         if(home_audit.state==HA_FAIL && hfdcan1.Instance->TXBRP)
             hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
@@ -1006,8 +1006,8 @@ void port_init(void)
     FDCAN_FilterTypeDef filter = {.IdType = FDCAN_STANDARD_ID,
                                   .FilterType = FDCAN_FILTER_RANGE,
                                   .FilterConfig = FDCAN_FILTER_TO_RXFIFO0,
-                                  .FilterID1 = (CO_HOLD_NODE || CO_PDO_PROBE || CO_GROUP_BENCH) ? 0 : 0x81,
-                                  .FilterID2 = 0x706};
+                                  .FilterID1 = (CO_HOLD_NODE || CO_PDO_PROBE || CO_GROUP_BENCH || CO_HOME_AUDIT) ? 0 : 0x81,
+                                  .FilterID2 = CO_HOME_AUDIT ? 0x7ff : 0x706};
     configASSERT(HAL_FDCAN_ConfigFilter(&hfdcan1, &filter) == HAL_OK);
     configASSERT(HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_REJECT, FDCAN_REJECT,
                                               FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE) == HAL_OK);

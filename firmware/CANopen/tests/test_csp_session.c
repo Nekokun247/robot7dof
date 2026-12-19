@@ -79,5 +79,13 @@ int main(void)
     for(unsigned j=0;j<AXES;j++)q[j]=1;
     assert(!csp_session_tick(&s,&o,CS_START,q,&result) && s.reason==SR_REFERENCE);
     init();active();assert(tick(0x27,CS_START,5));assert(!tick(0x27,CS_SAMPLE,99999) && s.reason==SR_REFERENCE);
+    init();for(unsigned j=0;j<AXES;j++)o.feedback.sw[j]=0x27;
+    assert(csp_session_adopt_hold(&s,&a,&o));check_output(15);
+    for(unsigned i=0;i<9;i++){assert(tick(0x27,CS_KEEP,0));check_output(15);assert(s.state==SS_CHECK);}
+    assert(tick(0x27,CS_KEEP,0) && s.state==SS_ACTIVE);check_output(15);
+    init();assert(!csp_session_adopt_hold(&s,&a,&o));
+    init();for(unsigned j=0;j<AXES;j++)o.feedback.sw[j]=0x27;
+    assert(csp_session_adopt_hold(&s,&a,&o));
+    assert(!tick(0x40,CS_KEEP,0) && s.state==SS_FAULT);
     puts("PASS CSP group session full six-axis enable, indefinite HOLD, underrun brake, explicit OFF, interlocks, timeout, regression and atomic target gates");
 }

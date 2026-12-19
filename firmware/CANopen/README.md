@@ -812,3 +812,6 @@ if abnormal. Do not retry automatically. A phase fault must fail the test,
 even if the previous trajectory completed. Examine separate motion, HOLD,
 driver-status, shutdown, post-release and timing results; overall PASS
 still requires ALL original acceptance criteria plus phase diagnostics.
+
+### v0.3.6
+See [HOME_COORDINATES.md](HOME_COORDINATES.md) for the locked homing policy, CSP HOLD handoff and opt-in read-only T15 coordinate evidence. No motor actuation in T15.

@@ -34,7 +34,7 @@ int main(void)
         }
     }
     assert(h.state==HA_DONE && h.replies==216 && writes==216 && !h.aborts);
-    assert(!home_audit_start(&h,t));
+    assert(!home_audit_start(&h,t));assert(!home_audit_start_repeat(&h,t));
     uint8_t b[96];assert(home_audit_report(&h,b)==20 && getle(b+8,2)==216);
     assert(home_audit_page(&h,1,0,b)==76 && home_audit_page(&h,6,4,b)==40);
     assert(!home_audit_page(&h,0,0,b) && !home_audit_page(&h,1,5,b));
@@ -58,5 +58,27 @@ int main(void)
     reset(0);home_audit_tick(&h,0,false,true,send);assert(h.state==HA_FAIL && !writes);
     reset(0);f=(Frame){.id=0x701,.len=1,.d={5}};home_audit_rx(&h,&f,1);assert(h.state==HA_FAIL);
     reset(0);f=(Frame){.id=0x301,.len=6};home_audit_rx(&h,&f,1);assert(h.state==HA_FAIL);
+    h=(HomeAudit){0};assert(home_audit_start_repeat(&h,0));
+    assert(h.repeatable && !home_audit_start_repeat(&h,1));
+    t=0;
+    for(unsigned pass=0;pass<2;pass++){
+        for(unsigned i=0;i<HOME_AUDIT_COUNT;i++)for(unsigned j=0;j<AXES;j++){
+            home_audit_tick(&h,t,true,true,send);assert(h.pending);
+            Frame r=reply(i==0 || i==35?0x40:i==2 || i==33?pass*123:0);
+            home_audit_rx(&h,&r,t+1);t+=20;
+        }
+        assert(h.state==HA_DONE && h.replies==216 && h.repeatable);
+        home_audit_tick(&h,t,true,true,send);assert(h.state==HA_DONE);
+        if(!pass) assert(home_audit_start_repeat(&h,t));
+    }
+    f=(Frame){.id=0x701,.len=1,.d={0}};home_audit_rx(&h,&f,t);
+    assert(h.state==HA_FAIL && !home_audit_start_repeat(&h,t+1));
+    h=(HomeAudit){.state=HA_DONE,.repeatable=true};home_audit_tick(&h,t,false,true,send);
+    assert(h.state==HA_FAIL);
+    h=(HomeAudit){.state=HA_DONE,.repeatable=true};f=(Frame){.id=0x80,.len=0};
+    home_audit_rx(&h,&f,t);assert(h.state==HA_FAIL);
+    h=(HomeAudit){.state=HA_DONE,.repeatable=true};f=(Frame){.id=0x707,.len=1,.d={127}};
+    home_audit_rx(&h,&f,t);assert(h.state==HA_FAIL);
+    puts("PASS T15 two snapshot whitelist, reset/foreign SYNC/interlock continuity latch");
     puts("PASS T14 216 strictly read-only SDOs, signed/bracket checks, wrap, abort evidence, timeout, stale and foreign frames");
 }

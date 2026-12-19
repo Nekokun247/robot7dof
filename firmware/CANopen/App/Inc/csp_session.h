@@ -24,11 +24,16 @@ typedef struct {
     uint32_t epoch;
     uint16_t control;
     uint8_t state, reason, axis, age, reached;
+    bool adopt_hold;
 } CspSession;
 /* Legacy nominal mechanical ceilings expressed in calibrated raw counts per
  * epoch and raw counts per epoch squared. No inferred tracking limits. */
 bool csp_session_caps(const CspMap *m,unsigned j,uint32_t *step,uint32_t *accel);
 bool csp_session_open(CspSession *s,const CspAdmission *a,const CspObservation *o);
+/* Adopt an already enabled CSP HOLD after home, without cycling torque.
+ * Owner has read back every seed and retains transport ownership until
+ * 10 complete stationary epochs have passed. No enable/disable transition. */
+bool csp_session_adopt_hold(CspSession *s,const CspAdmission *a,const CspObservation *o);
 /* Returns true for a healthy epoch, including rejected actions. The optional
  * result conveys action acceptance separately from transport health. */
 bool csp_session_tick(CspSession *s,const CspObservation *o,uint8_t action,const int32_t cd[AXES],uint8_t *action_result);

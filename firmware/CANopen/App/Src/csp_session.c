@@ -29,7 +29,7 @@ bool csp_session_caps(const CspMap *m,unsigned j,uint32_t *step,uint32_t *accel)
     if(!v || !a || v>INT32_MAX || a>INT32_MAX) return false;
     *step=(uint32_t)v;*accel=(uint32_t)a;return true;
 }
-bool csp_session_open(CspSession *s,const CspAdmission *a,const CspObservation *o)
+static bool open_impl(CspSession *s,const CspAdmission *a,const CspObservation *o,bool adopt)
 {
     if(!s || s->state!=SS_IDLE) return false;
     if(!a || a->calibrated!=ALL_AXES || a->homed!=ALL_AXES || a->setup!=ALL_AXES || !live(o))
@@ -42,16 +42,32 @@ bool csp_session_open(CspSession *s,const CspAdmission *a,const CspObservation *
            !e->max_follow || e->max_follow>INT32_MAX || !e->max_feedback_step || e->max_feedback_step>INT32_MAX ||
            a->seed[j]<e->lo || a->seed[j]>e->hi)
             return fault(s,SR_ADMISSION,j+1);
-        if((o->feedback.sw[j]&0x6f)!=0x40 || o->feedback.mode[j]!=CSP || o->velocity[j] ||
-           q<e->lo || q>e->hi || diff(q,a->seed[j])>e->max_follow)
+        if((o->feedback.sw[j]&0x6f)!=(adopt?0x27:0x40) || o->feedback.mode[j]!=CSP || o->velocity[j] ||
+           q<e->lo || q>e->hi || diff(q,a->seed[j])>e->max_follow || (adopt && diff(q,a->seed[j])>4))
             return fault(s,SR_FEEDBACK,j+1);
     }
     s->admission=*a;
     memcpy(s->target,a->seed,sizeof s->target);
     memcpy(s->previous,o->feedback.actual,sizeof s->previous);
     s->epoch=o->feedback.epoch;
-    transition(s,SS_CHECK,0);
+    s->adopt_hold=adopt;
+    transition(s,SS_CHECK,adopt?15:0);
     return true;
+}
+bool csp_session_open(CspSession *s,const CspAdmission *a,const CspObservation *o)
+{
+    return open_impl(s,a,o,false);
+}
+bool csp_session_adopt_hold(CspSession *s,const CspAdmission *a,const CspObservation *o)
+{
+    return open_impl(s,a,o,true);
+}
+static bool finish_enable(CspSession *s,const CspFeedback *f)
+{
+    if(!csp_open(&s->ref,s->admission.map,s->admission.env,ALL_AXES,f))
+        return fault(s,SR_REFERENCE,s->ref.fault_axis);
+    memcpy(s->ref.ref,s->target,sizeof s->target);
+    transition(s,SS_ACTIVE,15);return true;
 }
 static bool tick_impl(CspSession *s,const CspObservation *o,uint8_t action,const int32_t sample[AXES],bool raw,uint8_t *action_result)
 {
@@ -79,7 +95,7 @@ static bool tick_impl(CspSession *s,const CspObservation *o,uint8_t action,const
     if(action_result) *action_result=CS_OK;
     uint16_t expected=0x40,previous=0x40;
     switch(s->state){
-        case SS_CHECK: break;
+        case SS_CHECK: if(s->adopt_hold) expected=previous=0x27;break;
         case SS_SHUT: expected=0x21;break;
         case SS_SWITCH: previous=0x21;expected=0x23;break;
         case SS_ENABLE: previous=0x23;expected=0x27;break;
@@ -93,6 +109,7 @@ static bool tick_impl(CspSession *s,const CspObservation *o,uint8_t action,const
         uint16_t sw=f->sw[j]&0x6f;unsigned bit=1u<<j;
         if(f->mode[j]!=CSP || o->velocity[j] || q<e->lo || q>e->hi ||
            diff(q,s->target[j])>e->max_follow || diff(q,s->previous[j])>e->max_feedback_step ||
+           (s->state==SS_CHECK && s->adopt_hold && diff(q,s->target[j])>4) ||
            (sw!=expected && (sw!=previous || (s->reached&bit))))
             return fault(s,SR_FEEDBACK,j+1);
         if(sw==expected) s->reached|=bit;
@@ -104,16 +121,15 @@ static bool tick_impl(CspSession *s,const CspObservation *o,uint8_t action,const
         return true;
     }
     switch(s->state){
-        case SS_CHECK:if(s->age>=10) transition(s,SS_SHUT,6);break;
+        case SS_CHECK:
+            if(s->age>=10){
+                if(s->adopt_hold) return finish_enable(s,f);
+                transition(s,SS_SHUT,6);
+            }
+            break;
         case SS_SHUT:transition(s,SS_SWITCH,7);break;
         case SS_SWITCH:transition(s,SS_ENABLE,15);break;
-        case SS_ENABLE:
-            if(!csp_open(&s->ref,s->admission.map,s->admission.env,ALL_AXES,f))
-                return fault(s,SR_REFERENCE,s->ref.fault_axis);
-            /* Keep exactly the already seeded and validated target. Reference
-             * feedback remains the actual measured vector, not fabricated seed. */
-            memcpy(s->ref.ref,s->target,sizeof s->target);
-            transition(s,SS_ACTIVE,15);break;
+        case SS_ENABLE:return finish_enable(s,f);
         case SS_DISABLE:transition(s,SS_READY,6);break;
         case SS_READY:transition(s,SS_VOLTAGE,0);break;
         case SS_VOLTAGE:

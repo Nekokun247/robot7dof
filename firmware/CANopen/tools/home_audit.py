@@ -88,12 +88,13 @@ def completed(r,rows):
     return True
 
 
-def run_inventory(rpc,log,decode_status):
+def run_inventory(rpc,log,decode_status,repeat=False):
     eds=load_eds()
     initial=log["home_initial"]=decode_report(rpc(0x3f,b"\0"))
-    if initial["state"] or initial["replies"]:
-        raise ValueError("T14 requires fresh exclusive HOME_AUDIT build")
-    rpc(0x3f,b"T14!")
+    if (initial["state"] not in ((0,2) if repeat else (0,)) or
+            (initial["state"]==0 and initial["replies"]) or initial["aborts"]):
+        raise ValueError("Requires fresh/continuous exclusive HOME_AUDIT build")
+    rpc(0x3f,b"T15!" if repeat else b"T14!")
     end=time.monotonic()+18
     while time.monotonic()<end:
         time.sleep(.08)

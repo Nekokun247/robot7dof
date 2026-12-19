@@ -157,3 +157,6 @@ execute trajectories, or prove actual ROS 2 connectivity.
 See the release section in README.md for the opt-in combined UART/PDO
 qualification. Shadow accepted/played/hold counters are virtual, not joint
 feedback. A legacy ROS motion node is not connected in this test.
+
+## v0.3.6
+Adds a transport-independent homing/coordinate policy and explicit already-enabled CSP HOLD adoption. No change to legacy ABI or host planner. T15 is read-only coordinate evidence; powered homing, physical calibration, verified stop path and actual ROS backend still pending. See HOME_COORDINATES.md.

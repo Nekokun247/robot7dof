@@ -442,3 +442,6 @@ py tools/motion_test.py COM5 --node 1 --direction -1 --profile quintic --session
 ```
 
 Gọi là T06b. Giữ START đến khi kết thúc; dùng ngắt nguồn độc lập ngay khi bất thường. Không tự retry. Lỗi pha phải làm bài thử FAIL, ngay cả khi quỹ đạo trước đó hoàn tất. Xem riêng kết quả motion, HOLD, trạng thái drive, shutdown, post-release và timing. PASS tổng thể vẫn cần **toàn bộ** tiêu chí chấp nhận gốc cộng chẩn đoán pha.
+
+### v0.3.6
+Xem [HOME_COORDINATES.md](HOME_COORDINATES.md): logic homing, gốc tọa độ phần mềm, chuyển HOLD sang CSP không ngắt moment và T15 đọc hai vị trí tĩnh. T15 không điều khiển động cơ; chưa cho phép homing thực.

@@ -25,6 +25,12 @@ bool home_audit_start(HomeAudit *s,uint32_t now)
     s->last_send=now-SCAN_INTERVAL_MS;
     return true;
 }
+bool home_audit_start_repeat(HomeAudit *s,uint32_t now)
+{
+    if(s->state!=HA_IDLE && (s->state!=HA_DONE || !s->repeatable || s->aborts)) return false;
+    memset(s,0,sizeof *s);s->state=HA_RUN;s->repeatable=true;s->started=now;
+    s->last_send=now-SCAN_INTERVAL_MS;return true;
+}
 bool home_audit_allowed(const HomeAudit *s,const Frame *f)
 {
     if(s->state!=HA_RUN || !s->pending || s->object>=HOME_AUDIT_COUNT || s->node>=AXES)
@@ -35,6 +41,7 @@ bool home_audit_allowed(const HomeAudit *s,const Frame *f)
 }
 void home_audit_tick(HomeAudit *s,uint32_t now,bool healthy,bool idle,bool (*send)(const Frame *))
 {
+    if(s->state==HA_DONE && s->repeatable){if(!healthy)fail(s,HOME_AUDIT_INTERLOCK,now);return;}
     if(s->state!=HA_RUN) return;
     if(!healthy){fail(s,HOME_AUDIT_INTERLOCK,now);return;}
     if(now-s->started>=15000 || (s->pending && now-s->sent>=SCAN_TIMEOUT_MS)){
@@ -49,7 +56,7 @@ void home_audit_tick(HomeAudit *s,uint32_t now,bool healthy,bool idle,bool (*sen
 }
 void home_audit_rx(HomeAudit *s,const Frame *f,uint32_t now)
 {
-    if(s->state!=HA_RUN) return;
+    if(s->state!=HA_RUN && !(s->state==HA_DONE && s->repeatable)) return;
     if(f->id==0 || f->id==0x80 || (f->id>=0x601 && f->id<=0x606) ||
         (f->id>=0x181 && f->id<=0x186) || (f->id>=0x281 && f->id<=0x286) ||
         (f->id>=0x201 && f->id<=0x206) || (f->id>=0x301 && f->id<=0x306) ||
@@ -60,7 +67,10 @@ void home_audit_rx(HomeAudit *s,const Frame *f,uint32_t now)
         if(f->len!=1 || f->d[0]!=127) fail(s,HOME_AUDIT_INTERLOCK,now);
         return;
     }
-    if(f->id<0x581 || f->id>0x586) return;
+    if(f->id<0x581 || f->id>0x586){
+        if(s->repeatable) fail(s,HOME_AUDIT_INTERLOCK,now);
+        return;
+    }
     if(!s->pending || now-s->sent>=SCAN_TIMEOUT_MS || f->id!=0x581+s->node || f->len!=8){
         fail(s,HOME_AUDIT_FORMAT,now);return;
     }

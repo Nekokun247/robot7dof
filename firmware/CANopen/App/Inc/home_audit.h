@@ -10,10 +10,12 @@ typedef struct {
     uint32_t started, completed, last_send, sent;
     uint16_t replies, aborts;
     uint8_t state, reason, node, object;
-    bool pending;
+    bool pending, repeatable;
 } HomeAudit;
 extern const ScanObject home_audit_objects[HOME_AUDIT_COUNT];
 bool home_audit_start(HomeAudit *s,uint32_t now);
+/* T15 only: explicitly start another stationary snapshot, never after FAIL. */
+bool home_audit_start_repeat(HomeAudit *s,uint32_t now);
 bool home_audit_allowed(const HomeAudit *s,const Frame *f);
 void home_audit_tick(HomeAudit *s,uint32_t now,bool healthy,bool idle,bool (*send)(const Frame *));
 void home_audit_rx(HomeAudit *s,const Frame *f,uint32_t now);
