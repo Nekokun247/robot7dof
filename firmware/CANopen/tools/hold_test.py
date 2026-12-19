@@ -281,8 +281,8 @@ def run(args, link, log):
         return status
 
     try:
-        if rpc(4) not in (b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4"):
-            raise ValueError("Requires v0.3.2, v0.3.2b v0.3.3 or v0.3.4")
+        if rpc(4) not in (b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a"):
+            raise ValueError("Requires v0.3.2, v0.3.2b, v0.3.3, v0.3.4 or v0.3.4a")
         initial = decode_status(rpc(8))
         if initial["configured_node"] != args.node or initial["stage"] != 0:
             raise ValueError("Wrong build/node or previous run: reboot required")

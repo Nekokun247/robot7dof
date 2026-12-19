@@ -8,6 +8,10 @@ void probe_fault(Probe *p, uint8_t why, uint16_t id)
         p->failed_state=p->state;
         p->error=why;
         p->fault_id=id;
+#if CO_CSP_MODEL
+        p->failed_phase=p->phase;
+        p->fault_cycle=p->cycles;
+#endif
     }
 }
 
@@ -160,12 +164,20 @@ void probe_event(Probe *p, uint16_t id, uint8_t len, uint8_t marker, uint16_t st
         return;
     }
     if (p->phase!=P_SYNC || id!=0x80 || len) { probe_fault(p,FEEDBACK,id); return; }
+#if CO_CSP_MODEL
+    uint32_t previous_periods=stats->periods;
+    uint16_t previous_stamp=stats->previous_stamp;
+#endif
     sync_observe(stats,stamp,us);
     uint32_t gap=(uint16_t)(stamp-p->last)*2u;
     uint32_t span=(uint16_t)(stamp-p->first)*2u;
     if (span>GROUP_LEAD_US+100 || gap<GROUP_GUARD_US || gap>=span ||
         stats->excluded || (stats->periods && (stats->min_us<SYNC_PERIOD_MIN_US ||
         stats->max_us>SYNC_PERIOD_MAX_US))) {
+#if CO_CSP_MODEL
+        if (stats->periods!=previous_periods)
+            p->fault_period_us=(uint32_t)(uint16_t)(stamp-previous_stamp)*2u;
+#endif
         probe_fault(p,LATE,id);
         return;
     }

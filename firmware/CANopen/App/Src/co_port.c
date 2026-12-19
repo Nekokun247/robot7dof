@@ -74,6 +74,37 @@ static bool passive_sync_seen;
 static CanTrace can_trace;
 static PeakTrace peak_trace;
 
+#if CO_CSP_MODEL
+/* T13-only bounded history: no formatting, UART or OD reads in IRQ.
+ * Capture before recovery overwrites the live phase/masks. Same serialized
+ * owner/IRQ mask as Probe; page reads allowed only after terminal state. */
+static CanTrace probe_trace;
+static void probe_trace_add(uint8_t kind,uint16_t id,uint16_t stamp,uint8_t detail,uint32_t aux)
+{
+    if (probe_trace.frozen || probe.state==P_IDLE || probe.state>=P_RESTORE) return;
+    CanTraceRecord r={.tim2_us=TIM2->CNT,.cycle=probe.cycles,.aux=aux,
+        .id=id,.stamp=stamp,.can_now=(uint16_t)hfdcan1.Instance->TSCV,
+        .kind=kind,.detail=detail};
+    can_trace_add(&probe_trace,r);
+}
+static void probe_trace_finish(void)
+{
+    if (probe_trace.frozen || (!probe.error && probe.state<P_RESTORE)) return;
+    uint32_t now=TIM2->CNT;
+    uint16_t can_now=(uint16_t)hfdcan1.Instance->TSCV;
+    if (probe.error)
+        can_trace_add(&probe_trace,(CanTraceRecord){.tim2_us=now,.can_now=can_now,
+            .cycle=probe.fault_cycle,.id=probe.fault_id,.kind=CT_FAULT,.detail=probe.error,
+            .aux=((uint32_t)probe.failed_state<<8)|probe.failed_phase});
+    /* Terminal here means end of the timing capture, not PRE-OP confirmation.
+     * stamp is unused, aux holds the exact failing SYNC interval if measured. */
+    can_trace_add(&probe_trace,(CanTraceRecord){.tim2_us=now,.can_now=can_now,
+        .cycle=probe.cycles,.kind=CT_TERMINAL,.detail=probe.error,
+        .aux=probe.fault_period_us});
+    can_trace_freeze(&probe_trace);
+}
+#endif
+
 /* stamp is a hardware SOF timestamp only for CT_RX / CT_TX_EVENT.
  * can_now is sampled from the same clock near TIM2. No PSR read (LEC side effect).
  * aux carries due time, expected interval, TX pending mask or fault origin. */
@@ -134,6 +165,9 @@ static bool tx_frame(const Frame *f,bool event,uint8_t marker)
         .TxEventFifoControl=event?FDCAN_STORE_TX_EVENTS:FDCAN_NO_TX_EVENTS,
         .MessageMarker=marker};
     trace(CT_REQUEST,(uint16_t)f->id,0,marker,hfdcan1.Instance->TXBRP);
+#if CO_CSP_MODEL
+    probe_trace_add(CT_REQUEST,(uint16_t)f->id,0,marker,hfdcan1.Instance->TXBRP);
+#endif
     if(HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1,&h,f->d)!=HAL_OK) {
         tx_errors++;bus_error=1;return false;
     }
@@ -251,6 +285,10 @@ void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
         }
 #if CO_PDO_PROBE || CO_GROUP_BENCH
         if (probe_active()) {
+#if CO_CSP_MODEL
+            probe_trace_add(CT_TX_EVENT,(uint16_t)event.Identifier,(uint16_t)event.TxTimestamp,
+                            (uint8_t)event.MessageMarker,event.EventType);
+#endif
 #if CO_GROUP_BENCH
             drive_interlock();
 #endif
@@ -355,6 +393,9 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *h, uint32_t flags)
         }
 #if CO_PDO_PROBE || CO_GROUP_BENCH
         if (probe_active()) {
+#if CO_CSP_MODEL
+            probe_trace_add(CT_RX,(uint16_t)f.id,(uint16_t)r.RxTimestamp,f.len,0);
+#endif
 #if CO_GROUP_BENCH
             if (f.id>=0x581 && f.id<=0x586) drive_sdo(&bench,&probe,&f,ms);
             else
@@ -423,15 +464,24 @@ static void probe_service(uint32_t now, bool healthy)
         (probe.error || !healthy || bus_error ||
         sync_event_lost || now-probe.keep>=500))
         hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
+#if CO_CSP_MODEL
+    probe_trace_finish(); /* preserve the failing epoch before NMT recovery */
+#endif
     probe_tick(&probe,now,tick_anchor_us,healthy && !bus_error && !sync_event_lost,
                hfdcan1.Instance->TXBRP==0,tx_frame);
     if (probe.cycles!=before && !probe.error) {
         TIM2->CCR1=probe.due;
         TIM2->SR=0;
         uint32_t lead=probe.due-TIM2->CNT;
+#if CO_CSP_MODEL
+        probe_trace_add(CT_ARM,0x80,0,(uint8_t)probe.cycles,probe.due);
+#endif
         if (lead<GROUP_GUARD_US || lead>GROUP_LEAD_US) probe_fault(&probe,LATE,0);
         else TIM2->DIER|=TIM_DIER_CC1IE;
     }
+#if CO_CSP_MODEL
+    probe_trace_finish();
+#endif
     if (probe.error) {
 #if CO_TRAJ_SHADOW
         shadow_abort(&shadow,SH_TRANSPORT);
@@ -810,12 +860,9 @@ uint8_t port_phase_report(uint8_t *out)
 }
 /* Only frozen terminal history; no extra UART traffic during motion.
  * Four records (84 bytes max) fit pc_link's 96-byte reply buffer. */
-uint8_t port_trace_page(uint8_t page,uint8_t *out)
+static uint8_t trace_page(const CanTrace *source,uint8_t page,uint8_t *out)
 {
-    if(!can_trace.frozen || (hold.stage!=H_DONE && hold.stage!=H_FAIL)) return 0;
-    const CanTrace *source=(page&0x80u)?&peak_trace.history:&can_trace;
     if(!source->frozen) return 0;
-    page&=0x7fu;
     unsigned first=(unsigned)page*CAN_TRACE_PAGE;
     if(first>=source->count) return 0;
     uint8_t *p=out;
@@ -831,6 +878,23 @@ uint8_t port_trace_page(uint8_t page,uint8_t *out)
     }
     return (uint8_t)(p-out);
 }
+uint8_t port_trace_page(uint8_t page,uint8_t *out)
+{
+    if(!can_trace.frozen || (hold.stage!=H_DONE && hold.stage!=H_FAIL)) return 0;
+    const CanTrace *source=(page&0x80u)?&peak_trace.history:&can_trace;
+    return trace_page(source,page&0x7fu,out);
+}
+#if CO_CSP_MODEL
+uint8_t port_probe_trace_page(uint8_t page,uint8_t *out)
+{
+    taskENTER_CRITICAL();
+    uint8_t n=0;
+    if (probe.state==P_DONE || probe.state==P_FAIL)
+        n=trace_page(&probe_trace,page,out);
+    taskEXIT_CRITICAL();
+    return n;
+}
+#endif
 _Static_assert(CAN_TRACE_HEADER_BYTES+CAN_TRACE_PAGE*CAN_TRACE_RECORD_BYTES<=96,
                "trace page reply size");
 

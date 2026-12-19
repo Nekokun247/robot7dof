@@ -196,6 +196,12 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         reply(cmd,seq,OK,b,n);
     }
 #endif
+#if CO_CSP_MODEL
+    else if (cmd==0x3e && len==1) {
+        uint8_t n=port_probe_trace_page(p[0],b);
+        reply(cmd,seq,n?OK:LOCKED,b,n);
+    }
+#endif
 #if CO_TRAJ_SHADOW
     else if (cmd==0x34 || cmd==0x35 || cmd==0x36 || cmd==0x3c || (CO_CSP_MODEL && cmd==0x3d) || cmd==0x12) {
         uint8_t n=0;

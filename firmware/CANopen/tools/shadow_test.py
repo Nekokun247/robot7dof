@@ -1,6 +1,10 @@
 """T12 deterministic synthetic legacy trajectory. No motor reference generated."""
 import struct
 
+class ShadowFault(ValueError):
+    """Semantic validation failure; not an RPC/framing failure."""
+
+
 REPORT = struct.Struct("<4B7I")
 SHORT = struct.Struct("<BBII")
 POINT = struct.Struct("<7iH")
@@ -35,16 +39,16 @@ def push(rpc, first, count):
                                 b"".join(point(i) for i in range(first, first+count))))
     if (response[0] not in (1, 2) or response[2] != first+count or response[3] > response[2]
             or response[1] != response[2]-response[3] or response[1] > 64):
-        raise ValueError("T12 invalid acknowledgement")
+        raise ShadowFault("T12 invalid acknowledgement")
     return response[2]
 
 
 def prepare(rpc, log):
     initial = log["shadow_initial"] = decode(rpc(0x3c))
     if initial["state"] != 0 or initial["accepted"] or initial["played"]:
-        raise ValueError("T12 needs fresh shadow build")
+        raise ShadowFault("T12 needs fresh shadow build")
     if rpc(0x34, struct.pack("<HBHBBB", 10, PREFILL, 0, 3, 0, 60)) != bytes([64, 3]):
-        raise ValueError("T12 unexpected capacity")
+        raise ShadowFault("T12 unexpected capacity")
     first = 0
     while first < HIGH_WATER:
         first = push(rpc, first, min(3, HIGH_WATER-first))
@@ -55,16 +59,16 @@ def service(rpc, log, r, ended):
     previous = log.get("shadow")
     s = log["shadow"] = decode(rpc(0x3c))
     if s["error"] or s["state"] == 5 or r["error"]:
-        raise ValueError(f"T12 shadow/CAN fault: shadow={s}, probe_error={r['error']}")
+        raise ShadowFault(f"T12 shadow/CAN fault: shadow={s}, probe_error={r['error']}")
     if s["state"] not in (1, 2, 4) or s["dt"] != 10 or s["prefill"] != PREFILL:
-        raise ValueError("T12 invalid state/configuration")
+        raise ShadowFault("T12 invalid state/configuration")
     if previous and any(s[k] < previous[k] for k in ("accepted", "played", "ticks")):
-        raise ValueError("T12 counters regressed")
+        raise ShadowFault("T12 counters regressed")
     if s["ticks"] > 1000 or s["played"] > s["ticks"]:
-        raise ValueError("T12 invalid epoch counters")
+        raise ShadowFault("T12 invalid epoch counters")
     first = s["accepted"]
     if not 0 <= s["played"] <= first <= TOTAL or first-s["played"] > 64:
-        raise ValueError("T12 invalid ring counters")
+        raise ShadowFault("T12 invalid ring counters")
     if r["state"] == 3 and first < TOTAL:
         # At most ten point RPCs each iteration. All slots are bounded;
         # consumption between report and reply can only free capacity.
@@ -76,7 +80,7 @@ def service(rpc, log, r, ended):
     if first == TOTAL and not ended:
         st, fill, nxt, played = SHORT.unpack(rpc(0x36))
         if nxt != TOTAL or played > TOTAL or fill != nxt-played:
-            raise ValueError("T12 END mismatch")
+            raise ShadowFault("T12 END mismatch")
         ended = True
     return ended
 

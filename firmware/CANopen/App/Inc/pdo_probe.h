@@ -12,6 +12,11 @@ enum ProbePhase { P_READY, P_BURST, P_SYNC, P_FEEDBACK };
 typedef struct {
     uint8_t state, phase, error, failed_state, sent, heartbeat, rx1, rx2;
     uint16_t cycles, paired, rpdo, stamp, first, last, fault_id;
+#if CO_CSP_MODEL
+    uint8_t failed_phase;
+    uint16_t fault_cycle;
+    uint32_t fault_period_us; /* actual interval on SYNC gate failure */
+#endif
     uint16_t min_gap, max_span, max_feedback, max_late;
     uint16_t sw[AXES], pairs[AXES];
     int32_t target[AXES];

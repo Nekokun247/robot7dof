@@ -1,9 +1,22 @@
-# Robot_CANopen v0.3.4 — STM32G474VET6
+# Robot_CANopen v0.3.4a — STM32G474VET6
 
 Xem [Hợp đồng tương thích ROS 2 và tiêu chí nghiệm thu](ROS2_COMPATIBILITY.md) để biết các phần cần hoàn thiện và kiểm thử hồi quy offline. Bổ sung này không yêu cầu nạp lại firmware.
 
 > **Bản Việt hóa README.** Giữ nguyên tên lệnh, cờ cấu hình, tên biến/trạng thái, mã lỗi, giá trị số và điều kiện an toàn để đối chiếu với mã nguồn. **LOCKED** = khóa không cho chuyển động; **PRE-OP** = Pre-operational; **PASS/FAIL** = đạt/không đạt; **HOLD** = giữ vị trí.
 
+
+## v0.3.4a — Bản vá chẩn đoán lỗi SYNC cuối T13
+
+Log T13 v0.3.4: 900/900 điểm, hash 3029160592, 999 tick shadow,
+1000 SYNC phát, chu kỳ SOF cuối 10114 µs (>10100 µs).
+Giữ nguyên ngưỡng 9900..10100 µs, pha SYNC +2200 µs,
+guard 500 µs, compare late 50 µs, lõi CSP, mapping PDO và
+UART. Chưa đủ căn cứ quy lỗi cho MCU hoặc thay đổi pha phát.
+Bản vá bổ sung trace 48 sự kiện T13-only, chốt lỗi đầu tiên,
+thu báo cáo terminal và PRE-OP, model, UART ngay cả khi shadow FAIL.
+Đọc [T13_TIMING.md](T13_TIMING.md) trước khi chạy lại.
+Đây là bản vá chẩn đoán và phục hồi báo cáo, không khẳng định
+đã loại bỏ jitter vật lý trên bus. Không mở khóa chuyển động.
 
 ## v0.3.4 — Lõi tham chiếu CSP 100 Hz và ánh xạ tọa độ
 

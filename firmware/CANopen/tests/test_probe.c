@@ -102,6 +102,21 @@ static void test_bus(void)
         assert(p.sent==6 && !p.error);
         probe_compare(&p,us+2200,true,send_frame);
         assert(last.id==0x80);
+#if CO_CSP_MODEL
+        if (i==999) {
+            Probe bad=p;
+            SyncStats ss=stats;
+            bad.first+=57; bad.last+=57; /* isolate period gate, valid RPDO span/gap */
+            /* At compare on time, actual SOF 114 us late. Reproduce T13. */
+            probe_event(&bad,0x80,0,marker,stamp+1157,us+2414,&ss,send_frame);
+            assert(bad.error==LATE && bad.fault_id==0x80 && bad.fault_cycle==1000);
+            assert(bad.failed_phase==P_SYNC && bad.fault_period_us==10114 && ss.max_us==10114);
+            assert(bad.paired==999 && bad.rpdo==6000);
+            probe_fault(&bad,FEEDBACK,0x281);
+            assert(bad.error==LATE && bad.fault_id==0x80 && bad.fault_period_us==10114);
+            puts("PASS T13 reproduced final 10114 us SOF interval: first fault latched, threshold unchanged");
+        }
+#endif
         probe_event(&p,0x80,0,marker,stamp+1100,us+2300,&stats,send_frame);
         for(unsigned j=0;j<6;j++) {
             Frame a={.id=0x181+j,.len=3,.d={0x40,2}}, b={.id=0x281+j,.len=8};

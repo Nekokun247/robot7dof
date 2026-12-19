@@ -42,3 +42,4 @@ cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc -DCO_PDO_PROBE=1 -DCO_TRAJ_SHADOW=1 -DCO_CSP_MODEL=1 -DMODEL_EXPECTED_HASH=3766415542u tests/test_shadow.c App/Src/traj_shadow.c App/Src/co.c App/Src/csp_reference.c App/Src/csp_model.c -o "$d/model_stream"
 "$d/model_stream"
 python3 -B tests/check_csp_host.py
+python3 -B tests/check_t13_patch.py

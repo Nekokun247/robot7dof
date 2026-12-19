@@ -5,13 +5,17 @@ import struct
 import time
 import shadow_test
 from pathlib import Path
-from hold_test import decode_status
+from hold_test import decode_status, TRACE_RECORD, TRACE_FIELDS, TRACE_KINDS
 from commission import DIAG, DIAG_FIELDS
 from monitor import packet, frames, decode, BASE_FIELDS, EXTRA_FIELDS, sequence_gap
 
 HEADER = struct.Struct("<4B4H")
 AXIS = struct.Struct("<HHiI")
-HOST_VERSION = "0.3.4"
+class RpcRejected(ValueError):
+    """CRC-valid matched response with nonzero MCU result."""
+
+
+HOST_VERSION = "0.3.4a"
 STARTUP_FRAMES = 100       # 1 s of consecutive 100 Hz telemetry
 STARTUP_TIMEOUT_S = 5
 UART_ERRORS = ("crc_errors", "discarded_bytes", "gaps", "resets")
@@ -171,20 +175,104 @@ def drive_passed(d, bench, stop_test, cycles):
     return 66 <= overhead <= 120
 
 
+def read_probe_trace(rpc):
+    """Read frozen T13 trace only after terminal; never renew the lease."""
+    records = []
+    total = None
+    for page in range(12):
+        data = rpc(0x3e, bytes([page]))
+        if len(data) < 4:
+            raise ValueError("Short T13 trace header")
+        version, count, index, n = data[:4]
+        if (version != 1 or not 1 <= count <= 48 or index != page
+                or (total is not None and total != count)
+                or n != min(4, count-4*page) or not 1 <= n <= 4
+                or len(data) != 4 + n*TRACE_RECORD.size):
+            raise ValueError("Invalid T13 trace page")
+        total = count
+        for offset in range(4, len(data), TRACE_RECORD.size):
+            rec = dict(zip(TRACE_FIELDS, TRACE_RECORD.unpack_from(data, offset)))
+            if not 1 <= rec["kind"] <= 6:
+                raise ValueError("Invalid T13 trace event")
+            rec["event"] = TRACE_KINDS[rec["kind"]]
+            records.append(rec)
+        if len(records) == total:
+            break
+    if len(records) != total or records[-1]["event"] != "TERMINAL":
+        raise ValueError("Incomplete T13 trace")
+    fault = next((r for r in records if r["event"] == "FAULT"), None)
+    if fault:
+        fault["failed_state"] = fault["aux"] >> 8
+        fault["failed_phase"] = fault["aux"] & 255
+    # Compare timer-domain request spacing separately from CAN SOF spacing.
+    # can_now at REQUEST precedes HAL queueing; not a hardware TX-request stamp.
+    requests = {r["cycle"]: r for r in records if r["event"] == "REQUEST" and r["can_id"] == 0x80}
+    arms = {r["cycle"]: r for r in records if r["event"] == "ARM" and r["can_id"] == 0x80}
+    syncs = []
+    prev = None
+    for r in records:
+        if r["event"] != "TX_EVENT" or r["can_id"] != 0x80:
+            continue
+        q = requests.get(r["cycle"])
+        arm = arms.get(r["cycle"])
+        info = {"cycle": r["cycle"], "sof_stamp": r["stamp"]}
+        if q and ((r["tim2_us"]-q["tim2_us"]) & 0xffffffff) < 120000:
+            info["request_to_sof_us"] = ((r["stamp"]-q["can_now"]) & 0xffff)*2
+            info["request_to_event_us"] = (r["tim2_us"]-q["tim2_us"]) & 0xffffffff
+            if arm:
+                info["request_late_us"] = (q["tim2_us"]-arm["aux"]) & 0xffffffff
+        if prev and r["cycle"] == prev["cycle"]+1:
+            info["sof_period_us"] = ((r["stamp"]-prev["stamp"]) & 0xffff)*2
+            pq = requests.get(prev["cycle"])
+            if q and pq:
+                info["request_period_us"] = (q["tim2_us"]-pq["tim2_us"]) & 0xffffffff
+        syncs.append(info)
+        prev = r
+    return {"records": records, "fault": fault, "fault_period_us": records[-1]["aux"],
+            "syncs": syncs}
+
+
 def live_probe(rpc, log, bench=0, stop_test=False, shadow=False, model=False):
     name = "T13" if model else "T12" if shadow else ("T10", "T11A", "T11B")[bench]
     rpc(0x38, name.encode("ascii"))
     end = time.monotonic() + (40 if bench else 23)
     last = None
     warned = sent = ended = False
+    shadow_failure = None
     while time.monotonic() < end:
         time.sleep(.02 if shadow else .05)
         r = log["probe"] = decode_probe(rpc(0x39))
         if bench and r["error"] and not warned:
             print("FAULT: use independent cutoff immediately. Reading diagnostics only.", flush=True)
             warned = True
-        if shadow and r["state"] not in (6, 7):
-            ended = shadow_test.service(rpc, log, r, ended)
+        if shadow and r["state"] not in (6, 7) and shadow_failure is None:
+            try:
+                ended = shadow_test.service(rpc, log, r, ended)
+            except (shadow_test.ShadowFault, RpcRejected) as exc:
+                shadow_failure = str(exc)
+                log["first_shadow_failure"] = {"reason": shadow_failure, "probe": r,
+                                               "shadow": log.get("shadow")}
+                print(f"{name} fault; no further points. Awaiting PRE-OP diagnostics.", flush=True)
+                # If only the host detects invalid semantic data, actively abort.
+                # For an already-aborted shadow/transport, let firmware restore.
+                if not r["error"] and log.get("shadow", {}).get("state") != 5:
+                    try:
+                        rpc(0x12)
+                    except RpcRejected as stop_exc:
+                        # A rejected STOP can mean restoration already began.
+                        # Do not renew any potentially live lease for >500 ms.
+                        log["abort_error"] = str(stop_exc)
+                        expires = time.monotonic() + .55
+                        while time.monotonic() < expires:
+                            # Drain telemetry with read-only shadow RPC; 0x3c
+                            # does not renew the 500 ms transport lease.
+                            time.sleep(.05)
+                            log["shadow"] = shadow_test.decode(rpc(0x3c))
+                    except (ValueError, TimeoutError, OSError) as stop_exc:
+                        log["abort_error"] = str(stop_exc)
+                        # No more polls that might extend the lease on unknown state.
+                        raise
+
         stage = 0
         if bench:
             d = log["drive"] = decode_drive(rpc(0x3b))
@@ -199,16 +287,51 @@ def live_probe(rpc, log, bench=0, stop_test=False, shadow=False, model=False):
             print(f"{name} state={r['state']} stage={stage} paired={r['paired']} error={r['error']}")
             last = progress
         if r["state"] in (6, 7):
-            final = log["after_probe"] = decode_status(rpc(8))
+            status_error = None
+            try:
+                final = log["after_probe"] = decode_status(rpc(8))
+            except (ValueError, TimeoutError, OSError, struct.error) as exc:
+                if not shadow:
+                    raise
+                status_error = str(exc)
+                final = {}
             cycles = r["cycles"] if bench else 1000
             if shadow:
-                s = log["shadow"] = shadow_test.decode(rpc(0x3c))
-                if not ended or not shadow_test.passed(s):
-                    raise ValueError(f"T12 shadow terminal criteria failed: {s}")
-            if model:
-                m = log["model"] = shadow_test.model_decode(rpc(0x3d))
-                if not shadow_test.model_passed(m):
-                    raise ValueError(f"T13 reference model criteria failed: {m}")
+                errors = [f"after_probe: {status_error}"] if status_error else []
+                # All reads attempted after terminal, even when a prior criterion failed.
+                for key, cmd, decoder in (
+                        ("shadow", 0x3c, shadow_test.decode),
+                        *((("model", 0x3d, shadow_test.model_decode),) if model else ())):
+                    try:
+                        log[key] = decoder(rpc(cmd))
+                    except (ValueError, TimeoutError, OSError, struct.error) as exc:
+                        errors.append(f"{key}: {exc}")
+                if model and log.get("version") == "0.3.4a":
+                    try:
+                        log["probe_trace"] = read_probe_trace(rpc)
+                        fault = log["probe_trace"]["fault"]
+                        if (fault and (fault["detail"] != r["error"] or fault["can_id"] != r["fault_id"]
+                                       or fault["failed_state"] != r["failed_state"])):
+                            errors.append("T13 frozen trace disagrees with first probe fault")
+                        if r["state"] == 6 and log["probe_trace"]["records"][-1]["detail"]:
+                            errors.append("T13 success report disagrees with frozen trace")
+                    except (ValueError, TimeoutError, OSError, struct.error) as exc:
+                        errors.append(f"probe_trace: {exc}")
+                if shadow_failure:
+                    errors.append(shadow_failure)
+                if not ended or "shadow" not in log or not shadow_test.passed(log["shadow"]):
+                    errors.append(f"{name} shadow terminal criteria failed")
+                if model and ("model" not in log or not shadow_test.model_passed(log["model"])):
+                    errors.append("T13 reference model criteria failed")
+                if errors or not probe_passed(r, cycles):
+                    # Preserve final status and raw diagnostics despite failed gates.
+                    try:
+                        mcu_uart(rpc, log, "mcu_uart_after")
+                    except (ValueError, TimeoutError, OSError, struct.error) as exc:
+                        errors.append(f"mcu_uart_after: {exc}")
+                    log["terminal_errors"] = errors
+                    raise ValueError(f"{name} FAIL: probe_error={r['error']} fault_id=0x{r['fault_id']:03x}; "
+                                     + "; ".join(errors))
             if (not probe_passed(r, cycles) or final["preop"] != 63 or final["bus_fault"]
                     or final["live"] != 63
                     or (bench and (not final["permit"] or sent != stop_test
@@ -265,8 +388,10 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=Fa
                         log["unexpected_response"] = dict(expected_cmd=cmd | 128, expected_seq=seq,
                                                           received_hex=msg.hex())
                         raise ValueError("Duplicate UART response")
-                    if len(msg) < 3 or msg[2]:
-                        raise ValueError(f"Rejected command {cmd}: {msg.hex()}")
+                    if len(msg) < 3:
+                        raise ValueError(f"Short response for command {cmd}")
+                    if msg[2]:
+                        raise RpcRejected(f"Rejected command {cmd}: {msg.hex()}")
                     response = msg[3:]
                 else:
                     log["unexpected_response"] = dict(expected_cmd=cmd | 128, expected_seq=seq,
@@ -279,12 +404,12 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=Fa
 
     version = rpc(4)
     log["version"] = version.decode("ascii")
-    if model and version != b"0.3.4":
-        raise ValueError("T13 requires firmware 0.3.4")
-    if shadow and version not in (b"0.3.3", b"0.3.4"):
+    if model and version not in (b"0.3.4", b"0.3.4a"):
+        raise ValueError("T13 requires firmware 0.3.4/0.3.4a")
+    if shadow and version not in (b"0.3.3", b"0.3.4", b"0.3.4a"):
         raise ValueError("T12 requires firmware 0.3.3")
-    if (version not in (b"0.3.0", b"0.3.1", b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4") or (probe and version == b"0.3.0")
-            or (bench and version not in (b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4"))):
+    if (version not in (b"0.3.0", b"0.3.1", b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a") or (probe and version == b"0.3.0")
+            or (bench and version not in (b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a"))):
         raise ValueError("Incompatible firmware version")
     deadline = time.monotonic() + 6
     while True:
@@ -366,7 +491,7 @@ def main():
     prefix = {"T09": "capture_group", "T10": "capture_pdo",
               "T11A": "capture_t11a", "T11B": "capture_t11b", "T12": "capture_t12", "T13": "capture_t13"}[test]
     if not args.output:
-        args.output = Path(time.strftime(prefix+"_v034_%Y%m%d_%H%M%S.json"))
+        args.output = Path(time.strftime(prefix+"_v034a_%Y%m%d_%H%M%S.json"))
     log = {"result": "FAIL", "stop_test": args.stop_test, "test": test}
     with args.output.open("x", encoding="utf-8") as fp:
         try:

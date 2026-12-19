@@ -117,8 +117,8 @@ class Commission:
         self.pending=None
         payload=msg[3:]
         if self.stage=="version":
-            if payload not in (b"0.1.2", b"0.1.3", b"0.1.3a", b"0.1.3b", b"0.1.4", b"0.1.5", b"0.1.6", b"0.1.7", b"0.1.8", b"0.1.9", b"0.2.0", b"0.2.1", b"0.2.2", b"0.3.0", b"0.3.1", b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4"):
-                raise ValueError("Commissioning requires compatible locked firmware 0.1.2/0.1.3/0.1.3a/0.1.3b/0.1.4/0.1.5/0.1.6/0.1.7/0.1.8/0.1.9/0.2.0/0.2.1/0.2.2/0.3.0/0.3.1/0.3.2/0.3.2b/0.3.3/0.3.4")
+            if payload not in (b"0.1.2", b"0.1.3", b"0.1.3a", b"0.1.3b", b"0.1.4", b"0.1.5", b"0.1.6", b"0.1.7", b"0.1.8", b"0.1.9", b"0.2.0", b"0.2.1", b"0.2.2", b"0.3.0", b"0.3.1", b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a"):
+                raise ValueError("Commissioning requires compatible locked firmware 0.1.2/0.1.3/0.1.3a/0.1.3b/0.1.4/0.1.5/0.1.6/0.1.7/0.1.8/0.1.9/0.2.0/0.2.1/0.2.2/0.3.0/0.3.1/0.3.2/0.3.2b/0.3.3/0.3.4/0.3.4a")
             self.stage="diag_before"
         elif self.stage.startswith("diag_"):
             self.diag[self.stage]=dict(zip(DIAG_FIELDS,DIAG.unpack(payload)))

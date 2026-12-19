@@ -175,7 +175,7 @@ with patch("group_test.time.sleep"):
     link = Link(initial=initial)
     log = {}
     run(link, log, probe=True)
-    assert log["host_version"] == "0.3.4" and log["version"] == "0.3.2b"
+    assert log["host_version"] == "0.3.4a" and log["version"] == "0.3.2b"
     assert log["uart_startup"]["qualified"] and log["uart_startup"]["crc_errors"] >= 1
     assert log["uart_startup"]["discarded_bytes"] > 0
     assert log["uart"]["crc_errors"] == log["uart"]["discarded_bytes"] == 0
@@ -267,9 +267,10 @@ class ShadowLink(Link):
         self.hash = sh.HASH_INIT
         self.ended = False
         self.state = 0
+        self.aborted = False
 
     def consume(self):
-        if not self.active:
+        if not self.active or self.aborted:
             return
         for _ in range(min(2, 1000-self.ticks)):
             self.ticks += 1
@@ -290,7 +291,7 @@ class ShadowLink(Link):
     def write(self,wire):
         cmd,seq=wire[3:5]
         p=wire[5:-2]
-        if cmd not in (4,0x34,0x35,0x36,0x38,0x39,0x3c):
+        if cmd not in (4,0x12,0x34,0x35,0x36,0x38,0x39,0x3c):
             return super().write(wire)
         self.writes.append(cmd)
         self.consume()
@@ -316,9 +317,13 @@ class ShadowLink(Link):
             assert p==b"T12" and self.polls==240 and self.head==60
             self.active=True
             data=b""
+        elif cmd==0x12:
+            self.aborted=True
+            self.state=5
+            data=b""
         elif cmd==0x39:
-            done=int(self.ticks==1000)
-            data=PROBE.pack(6 if done else 3,0,0,3,done,63,63,63,
+            done=int(self.ticks==1000 or self.aborted)
+            data=PROBE.pack(7 if self.aborted else 6 if done else 3,15 if self.aborted else 0,3 if self.aborted else 0,3,done,63,63,63,
                 self.ticks,self.ticks,6*self.ticks,self.ticks,max(0,self.ticks-1),
                 9998,10002,900,2200,3500,5,0,*([self.ticks,0x240]*6))
         else:
@@ -336,7 +341,13 @@ with patch("group_test.time.sleep"):
     assert sh.passed(log["shadow"]) and probe_passed(log["probe"])
     for fault, reason in (("underflow","shadow/CAN fault"),("hash","shadow terminal")):
         with patch("builtins.print"):
-            expect_fail(ShadowLink(fault),reason,probe=True,shadow=True)
+            link=ShadowLink(fault)
+            badlog=expect_fail(link,reason,probe=True,shadow=True)
+            assert badlog["after_probe"]["preop"]==63 and "mcu_uart_after" in badlog
+            if fault=="underflow":
+                assert "first_shadow_failure" in badlog and 0x12 in link.writes
+                assert not set(link.writes[link.writes.index(0x12)+1:]) & {0x34,0x35,0x36}
+
     with patch("builtins.print"):
         expect_fail(Link(),"requires firmware 0.3.3",probe=True,shadow=True)
 print("PASS T12 host concurrent streaming, credit, version, hash and error gates")

@@ -1,7 +1,16 @@
-# Robot_CANopen v0.3.4 — STM32G474VET6
+# Robot_CANopen v0.3.4a — STM32G474VET6
 
 See [ROS 2 compatibility and acceptance gates](ROS2_COMPATIBILITY.md) for the offline migration audit and regression test. The historical v0.3.2b audit did not require a reflash.
 
+
+## v0.3.4a — T13 terminal timing fault diagnostics
+
+The first hardware T13 reached 900/900 points but failed at the
+1000th SYNC (10114 us actual SOF period). Preserve all timing gates
+and motion locks. T13-only bounded trace captures the last 48 events
+before recovery; the host stops refilling on semantic/MCU faults
+and collects final reports even on FAIL. See [T13_TIMING.md](T13_TIMING.md).
+No claim of physical jitter elimination or ARM timing verification.
 
 ## v0.3.4 — CSP reference core and coordinate calibration
 
