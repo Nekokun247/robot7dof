@@ -56,7 +56,27 @@ def build_frame(cmd: int, seq: int, payload: bytes = b"") -> bytes:
     return b"\xAA\x55" + body + struct.pack("<H", crc16_ccitt(body))
 
 
+class ProtocolMismatchError(RuntimeError):
+    """The connected firmware is not a supported legacy UART endpoint."""
+
+
+def parse_legacy_ping(p: bytes) -> dict:
+    # CANopen commissioning firmware shares the UART frame envelope, not the
+    # legacy ABI. Never infer identity from a partial reply or telemetry alone.
+    if p == b"CO01":
+        raise ProtocolMismatchError(
+            "CANopen CO01 firmware: legacy RobotLink cannot control this endpoint")
+    if len(p) != 14:
+        raise ProtocolMismatchError(f"Invalid legacy PING payload length: {len(p)}")
+    drv = struct.unpack_from("<6H", p, 2)
+    return dict(fw=f"{p[0]}.{p[1]}", drivers=[v if v else None for v in drv])
+
+
 def parse_telemetry(p: bytes) -> dict:
+    # Legacy firmware uses a 64-byte base, 80-byte v0.14 extension, or
+    # 84-byte v0.18 extension. CO01 GET_STATE/C0 uses a different layout.
+    if len(p) not in (64, 80, 84):
+        raise ProtocolMismatchError(f"Unsupported legacy telemetry length: {len(p)}")
     tick, online, sysf, reached, homed = struct.unpack_from("<IBBBB", p, 0)
     off, joints = 8, []
     for _ in range(6):
@@ -94,6 +114,16 @@ class RobotLink:
         self.on_event = None
         self._run = True
         threading.Thread(target=self._reader, daemon=True).start()
+        # PING is the only request sent before identifying the endpoint.
+        # No telemetry configuration, home, movement or STOP command on a
+        # foreign/unknown protocol. A failure must release the UART port.
+        try:
+            st, _ = self.ping()
+            if st != "OK":
+                raise ProtocolMismatchError(f"Legacy PING rejected: {st}")
+        except Exception:
+            self.close()
+            raise
 
     def close(self):
         self._run = False
@@ -165,6 +195,8 @@ class RobotLink:
                 cmd, p = self.replies.pop(seq)
             finally:
                 self._waiting.discard(seq)
+        if cmd != (CMD[name] | 0x80) or not p:
+            raise ProtocolMismatchError(f"{name}: invalid response command or empty status")
         status = STATUS.get(p[0], hex(p[0]))
         return status, p[1:]
 
@@ -177,8 +209,7 @@ class RobotLink:
         st, p = self.request("PING")
         if st != "OK":
             return st, None
-        drv = struct.unpack_from("<6H", p, 2)
-        return st, dict(fw=f"{p[0]}.{p[1]}", drivers=[v if v else None for v in drv])   # giá trị FW_Ver thô của lệnh 0x1F
+        return st, parse_legacy_ping(p)
     def state(self):
         st, p = self.request("GET_STATE")
         return st, parse_telemetry(p) if st == "OK" else None

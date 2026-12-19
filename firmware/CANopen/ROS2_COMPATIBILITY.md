@@ -35,14 +35,59 @@ App/Src/robot.c (Robot_BuildState), and App/Src/traj.c (v0.23 protocol):
 | STOP 0x12 | Stop/abort trajectory | Mode-specific bench/capture behavior | Production normal stop must be distinct from explicit drive OFF and faults |
 | Home, limits, J7, gripper | Existing protocol and calibration | Full integration not commissioned | Validate sign, ratio, origin, travel, servo timing and feedback before allowing movement |
 
-Audit is of the firmware source. The actual ROS 2 host node/version and
-its complete command use must be checked before claiming drop-in compatibility.
+Host audit completed against gpt/main at
+4976c271358386f72ed3dbc102792a0d6ad5a3df. The actual host sources are in
+`robot7dof_bridge/robot7dof_bridge/`. See the host contract below.
+Hardware execution is still unverified.
 Some legacy payloads are already supported in the optional capture image,
 but ACK means RAM acceptance only. Gain validation differs from legacy
 (legacy gain defaults to 110 for 0 and requires 100..200); capture stores
 metadata. BEGIN replay while open is rejected BUSY; POINTS replay after
 END is rejected. Neither should be mistaken for a host-wide retry policy.
 The capture build is mutually exclusive with powered tests.
+
+## Actual ROS 2 host contract (gpt/main)
+
+| Host source | Actual behavior | Migration implication |
+|---|---|---|
+| `config/bridge.yaml` | UART 921600, published joint states 50 Hz; buffered path sampled at 20 ms, online source points at 10 ms | Keep legacy defaults; explicit CANopen transport configuration and independent source/drive/telemetry rates |
+| `pc_tool.py` | Legacy PING, telemetry, command/status codecs and UART RPC | Distinguish CO01 from legacy before any non-PING request; use separate versioned decoder |
+| `robot_bridge.py` | Converts timed trajectory to degree-valued samples; both buffered `execute()` and online `servo_push()` | Keep high-level API, preserve timing/path; no second arbitrary trajectory law |
+| `bridge_node.py` | FollowJointTrajectory, measured JointState, homed/freshness gating, gripper, home/park, cancel, trim/scale/handoff | Only publish validated measured data; never synthesize J7 or homed status |
+| `traj_runner.py` | Mode 3 STREAM_SETUP then TRAJ_BEGIN, batches up to three indexed points, uses next_index/played and DONE; online sends SAFETY_CFG with 150 ms watchdog | Preserve flow control and distinct accepted/committed/completed state; online watchdog and limits mandatory for new backend |
+| `online_exec.py`, `online_worker.py` | Online CBF/trajectory control through bridge's position setpoints | Existing online path is position-based, so CSP can preserve it; CSV can be a future explicit velocity API |
+
+The legacy parser formerly accepted a 95/191/207-byte CANopen state as
+a legacy state because it only required a minimum length. In combination
+with the identical framing and overlapping command IDs, this is unsafe
+for integration. The legacy RobotLink now sends PING first, checks the
+known 14-byte legacy reply and rejects the CO01 identifier, unexpected
+length, wrong reply command, missing status or unsuccessful PING.
+It closes the port on startup failure and does not send other commands.
+The legacy telemetry parser accepts only the documented 64/80/84-byte
+layouts (including the 80-byte SimLink layout). These guards are not an
+automatic protocol switch or a complete ROS hardware backend. They do not
+guarantee safety if the device is replaced or reflashed mid-session.
+The independent CANopen tools remain unchanged.
+
+Host-only test (no ROS, serial hardware, or pyserial installation required):
+
+    python3 robot7dof_bridge/test/test_uart_protocol_guard.py
+
+The next implementation work targets a separate explicit CANopen backend:
+first a read-only diagnostic/identity path, then the validated group state
+and conversion contract, then buffered CSP execution. A capability flag
+must remain false until real playback, calibrated seven-axis feedback,
+valid homing, limits, HOLD/STOP and watchdog are implemented. No fallback
+from a failed new backend to legacy motion commands.
+
+The user confirmed all motors are mounted on the arm (2026-12-19).
+The existing T11A/B build remains for isolated unloaded motors only.
+A revised assembled-arm qualification requires a separate review of
+mechanical support, behavior on drive faults/reset/loss of torque,
+per-joint limits and explicit admission. It is not sufficient to change
+the confirmation flag, START, lease, or disable a guard. No additional
+powered trial or reflash is requested by this checkpoint.
 
 ## Budget at 100 Hz
 
