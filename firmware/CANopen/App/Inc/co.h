@@ -114,4 +114,6 @@ uint8_t port_group_report(uint8_t *out);
 
 uint8_t port_probe_start(void);
 uint8_t port_probe_report(uint8_t *out);
+uint8_t port_shadow_receive(uint8_t cmd, const uint8_t *p, uint8_t len,
+                            uint8_t *out, uint8_t *size);
 uint8_t port_drive_report(uint8_t *out, bool stop);

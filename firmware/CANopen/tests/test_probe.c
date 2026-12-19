@@ -1,5 +1,6 @@
 #include "pdo_probe.h"
 #include "traj_rx.h"
+#include "traj_shadow.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -30,8 +31,32 @@ static void heartbeats(Probe *p,uint8_t state)
         probe_rx(p,&f,0);
     }
 }
+#if CO_TRAJ_SHADOW
+static void preload_shadow(void)
+{
+    uint8_t p[94]={10,0,10,0,0},out[32],n;
+    assert(!shadow_receive(&shadow,0x34,p,5,out,&n));
+    memset(p,0,sizeof p);
+    for (unsigned i=0;i<30;i+=3) {
+        putle(p,i,4);
+        assert(!shadow_receive(&shadow,0x35,p,94,out,&n));
+    }
+}
+static void refill_shadow(void)
+{
+    uint8_t p[94]={0},out[32],n;
+    if (shadow.head<900 && shadow.head-shadow.tail<=27) {
+        putle(p,shadow.head,4);
+        assert(!shadow_receive(&shadow,0x35,p,94,out,&n));
+        if (shadow.head==900) assert(!shadow_receive(&shadow,0x36,NULL,0,out,&n));
+    }
+}
+#endif
 static void test_bus(void)
 {
+#if CO_TRAJ_SHADOW
+    preload_shadow();
+#endif
     uint32_t t=UINT32_MAX-64;
     Probe p={.state=P_START,.since=t,.keep=t};
     SyncStats stats={0};
@@ -45,6 +70,9 @@ static void test_bus(void)
         p.keep=t;
         probe_tick(&p,t,us,true,true,send_frame);
         assert(p.phase==P_BURST && !p.error);
+#if CO_TRAJ_SHADOW
+        refill_shadow();
+#endif
         if (!i) {
             Probe bad=p;
             probe_compare(&bad,us+2200,true,send_frame);
@@ -105,6 +133,10 @@ static void test_bus(void)
     assert(probe_pack(&p,&stats,buf)==80 && p.state==P_DONE && p.restored);
     assert(p.paired==1000 && p.rpdo==6000 && stats.periods==999 && stats.min_us==10000);
     for(unsigned j=0;j<6;j++) assert(p.pairs[j]==1000);
+#if CO_TRAJ_SHADOW
+    assert(shadow.ticks==1000 && shadow.tail==900 && shadow.hold==100 && shadow.state==SH_DONE);
+    puts("PASS T12 full PDO transport + ring consumer, all RPDO targets unchanged and controlword zero");
+#endif
     puts("PASS T10 full IRQ sequence, stale/duplicate/missing TPDO, marker wrap, timeout and PRE-OP");
 }
 static void test_capture(void)

@@ -1,6 +1,54 @@
-# Robot_CANopen v0.3.2b — STM32G474VET6
+# Robot_CANopen v0.3.3 — STM32G474VET6
 
 See [ROS 2 compatibility and acceptance gates](ROS2_COMPATIBILITY.md) for the offline migration audit and regression test. This checkpoint does not require a reflash.
+
+## v0.3.3 — T12 simultaneous UART trajectory and CANopen shadow execution
+
+Default remains LOCKED. Existing T09/T10/T11A/T11B and isolated single-node
+builds retain their previous behavior. T12 is a separate opt-in **disabled-drive**
+qualification, based on the T10 physical transport baseline. It preloads a
+64-record indexed ring, then streams 900 synthetic seven-joint points and
+gripper markers during 1000 verified 10 ms PDO epochs. The consumer is
+called only on validated complete paired feedback; the source period can
+be 10..100 ms in multiples of 10. It validates the carried-forward legacy
+angle bounds, packet lengths, replay identity and ring capacity atomically;
+it hashes the actual consumed bytes and reports queue occupancy, virtual
+played count and errors. There is **no interpolation, setpoint conversion,
+actuation, or ROS goal-success feedback** in this build. The synthetic
+trajectory never reaches a motor. T10 RPDO targets remain the initial
+measured raw values, controlword remains zero, and the servo bus is not used
+for movement. This is not a powered group-motion qualification.
+
+Test T12 only under the same disabled-drive conditions as T10: one CAN
+master, all joints stationary and mechanically supported independently
+of motor holding torque, drive disabled, independent cutoff, START released.
+Do not run if support or disabled state cannot be established. No components
+need to be removed to use this test if those conditions are already met.
+
+    cmake --preset Release -B build/T12 -DCO_PDO_PROBE=ON -DCO_TRAJ_SHADOW=ON -DCO_GROUP_BENCH=0 -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0 -DCO_TRAJ_RX=OFF
+    cmake --build build/T12
+    # Flash build/T12/Robot_CANopen.elf; fresh boot.
+    py tools/group_test.py COM5 --t12-shadow
+
+One T12 run includes T09 and the existing T10 timing/continuity gates; do
+not rerun T10 first for this release. Save the automatically named
+`capture_t12_v033_*.json`. Run once initially; if it fails, send the JSON
+rather than retry. A full PASS additionally requires 900 accepted and
+consumed records, 1000 shadow epochs, 100 post-completion epochs, exact
+FNV-1a byte hash, no shadow error, and peak fill 60. The shadow lease is
+still 500 ms via probe polling; shadow requests cannot renew it. The
+legacy ROS bridge cannot connect to CO01 as a motion endpoint.
+
+T12 RPC: 0x34 BEGIN (legacy 5/8-byte shape), 0x35 POINTS (1..3
+legacy records), 0x36 END, 0x3c diagnostic report (32 bytes, <4B7I:
+state,error,dt,prefill,accepted,played,ticks,hold,peak_fill,min_fill,hash),
+0x12 abort (empty). 0x38 token T12 starts only after prefill and fresh
+T09, 0x39 renews the transport lease. A fresh boot is required for each
+session; all counters are virtual except the separate PDO timing report.
+The 64-slot ring rejects stale replay outside retained history, conflicting
+duplicates, gaps, bad lengths, out-of-range position fields and overflow.
+Invalid writes never partially append. Starvation fails the run; no
+automatic resume. T12 cannot coexist with the powered-test build flags.
 
 ## v0.3.2b — STM32 circular UART RX fix
 
@@ -359,7 +407,7 @@ restored on initial configure automatically.
 
     cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0 -DCO_GROUP_BENCH=0 -DCO_PDO_PROBE=OFF -DCO_TRAJ_RX=OFF
     cmake --build --preset Release
-    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.3.2b.bin
+    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.3.3.bin
 
 Use your local Cube/VS Code settings and check USART1 = 460800 before flashing.
 Do not load a previous .elf/.bin. The current commit does not contain a new

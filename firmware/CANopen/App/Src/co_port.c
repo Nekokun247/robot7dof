@@ -6,6 +6,7 @@
 #include "co_group.h"
 #include "pdo_probe.h"
 #include "group_drive.h"
+#include "traj_shadow.h"
 #if CO_ARM || CO_PROFILE || CO_AUX
 #error "Legacy motion modes must remain disabled"
 #endif
@@ -432,6 +433,9 @@ static void probe_service(uint32_t now, bool healthy)
         else TIM2->DIER|=TIM_DIER_CC1IE;
     }
     if (probe.error) {
+#if CO_TRAJ_SHADOW
+        shadow_abort(&shadow,SH_TRANSPORT);
+#endif
         phase_cancel();
         if (probe.state==P_FAIL ||
 #if CO_GROUP_BENCH
@@ -450,6 +454,10 @@ uint8_t port_probe_start(void)
     uint8_t result=LOCKED;
     taskENTER_CRITICAL();
     if (probe.state==P_IDLE && group.state==G_DONE && ms-group_done_ms<500 &&
+#if CO_TRAJ_SHADOW
+        shadow_ready(&shadow) && !permit &&
+        HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)==GPIO_PIN_SET &&
+#endif
         !bus_error && !rx_lost && !tx_errors && !missed_ticks && !sync_stats.events &&
         preop_mask()==ALL_AXES && !hfdcan1.Instance->TXBRP && master.phase==IDLE) {
         for (unsigned j=0;j<AXES;j++) probe.target[j]=group.position[j];
@@ -492,10 +500,28 @@ uint8_t port_drive_report(uint8_t *out, bool stop)
     return n;
 }
 #endif
+#if CO_TRAJ_SHADOW
+/* PC task and CAN epoch consumer share the same critical-section owner.
+ * Never route these bytes to Probe.target, the servo bus or a drive. */
+uint8_t port_shadow_receive(uint8_t cmd, const uint8_t *p, uint8_t len,
+                            uint8_t *out, uint8_t *size)
+{
+    taskENTER_CRITICAL();
+    *size=0;
+    uint8_t result=LOCKED;
+    if (cmd==0x3c || (probe.state<P_RESTORE && !probe.error &&
+        (cmd!=0x34 || probe.state==P_IDLE))) {
+        result=shadow_receive(&shadow,cmd,p,len,out,size);
+        if (cmd==0x12 && result==OK && probe_active()) probe_fault(&probe,INTERLOCK,0);
+    }
+    taskEXIT_CRITICAL();
+    return result;
+}
+#endif
 uint8_t port_probe_report(uint8_t *out)
 {
     taskENTER_CRITICAL();
-#if CO_GROUP_BENCH
+#if CO_GROUP_BENCH || CO_TRAJ_SHADOW
     if (probe_active() && ms-probe.keep>=HOLD_KEEP_MS && probe.state<P_RESTORE)
         probe_fault(&probe,TIMEOUT,0);
 #endif

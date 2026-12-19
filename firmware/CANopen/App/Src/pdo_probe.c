@@ -1,5 +1,6 @@
 #include "pdo_probe.h"
 #include "group_drive.h"
+#include "traj_shadow.h"
 
 void probe_fault(Probe *p, uint8_t why, uint16_t id)
 {
@@ -92,6 +93,9 @@ void probe_tick(Probe *p, uint32_t now, uint32_t anchor, bool healthy, bool idle
             return;
         }
         p->paired++;
+#if CO_TRAJ_SHADOW
+        if (!shadow_tick(&shadow)) { probe_fault(p,SEQUENCE,0); return; }
+#endif
     }
 #if CO_GROUP_BENCH
     if (drive_step(&bench,p)) {
@@ -99,7 +103,16 @@ void probe_tick(Probe *p, uint32_t now, uint32_t anchor, bool healthy, bool idle
         return;
     }
 #else
-    if (p->cycles==PROBE_CYCLES) { restore(p,now); return; }
+    if (p->cycles==PROBE_CYCLES) {
+#if CO_TRAJ_SHADOW
+        if (shadow.state!=SH_DONE) {
+            shadow_abort(&shadow,SH_INCOMPLETE);
+            probe_fault(p,SEQUENCE,0);
+        }
+#endif
+        restore(p,now);
+        return;
+    }
 #endif
     p->next+=PERIOD_MS;
     p->cycles++;

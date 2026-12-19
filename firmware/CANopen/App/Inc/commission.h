@@ -33,6 +33,12 @@
 #ifndef CO_TRAJ_RX
 #define CO_TRAJ_RX 0
 #endif
+#ifndef CO_TRAJ_SHADOW
+#define CO_TRAJ_SHADOW 0
+#endif
+#if (CO_TRAJ_SHADOW != 0 && CO_TRAJ_SHADOW != 1) || (CO_TRAJ_SHADOW && !CO_PDO_PROBE)
+#error "T12 shadow requires disabled-drive PDO probe"
+#endif
 #ifndef CO_HOLD_NODE
 #define CO_HOLD_NODE 0
 #endif

@@ -1,9 +1,9 @@
 # CANopen migration — ROS 2 compatibility and acceptance gates
 
 Baseline: STM32 v0.3.2b, commit 39f3a56b032d9451b39934b1ac91a6fe7e8ad694.
-This is an offline development checkpoint. No change to the firmware image,
-CAN scheduling, commission flags, pin assignments, or powered-test behavior.
-It is not a declaration of ROS 2 or loaded-arm readiness.
+The v0.3.2b baseline audit was an offline checkpoint. v0.3.3 adds an
+opt-in disabled-drive shadow test without changing the baseline powered
+test behavior. This is not a declaration of ROS 2 or loaded-arm readiness.
 
 ## Architecture to preserve
 
@@ -74,9 +74,10 @@ Host-only test (no ROS, serial hardware, or pyserial installation required):
 
     python3 robot7dof_bridge/test/test_uart_protocol_guard.py
 
-The next implementation work targets a separate explicit CANopen backend:
-first a read-only diagnostic/identity path, then the validated group state
-and conversion contract, then buffered CSP execution. A capability flag
+v0.3.3 implements T12, an explicit CO01 diagnostic shadow backend running
+with the T10 disabled PDO transport. This validates indexed buffered
+consumption at 100 Hz, not physical execution. Next: calibrated group
+state and conversion contract, then buffered powered CSP execution. A capability flag
 must remain false until real playback, calibrated seven-axis feedback,
 valid homing, limits, HOLD/STOP and watchdog are implemented. No fallback
 from a failed new backend to legacy motion commands.
@@ -145,3 +146,9 @@ capacity, retry, conflicting overlap, atomic capacity rejection,
 malformed lengths and metadata boundaries, END/status/STOP, no CAN
 transmission, and readback byte equality. It does not measure timing,
 execute trajectories, or prove actual ROS 2 connectivity.
+
+## v0.3.3 T12
+
+See the release section in README.md for the opt-in combined UART/PDO
+qualification. Shadow accepted/played/hold counters are virtual, not joint
+feedback. A legacy ROS motion node is not connected in this test.

@@ -1,8 +1,43 @@
-# Robot_CANopen v0.3.2b — STM32G474VET6
+# Robot_CANopen v0.3.3 — STM32G474VET6
 
 Xem [Hợp đồng tương thích ROS 2 và tiêu chí nghiệm thu](ROS2_COMPATIBILITY.md) để biết các phần cần hoàn thiện và kiểm thử hồi quy offline. Bổ sung này không yêu cầu nạp lại firmware.
 
 > **Bản Việt hóa README.** Giữ nguyên tên lệnh, cờ cấu hình, tên biến/trạng thái, mã lỗi, giá trị số và điều kiện an toàn để đối chiếu với mã nguồn. **LOCKED** = khóa không cho chuyển động; **PRE-OP** = Pre-operational; **PASS/FAIL** = đạt/không đạt; **HOLD** = giữ vị trí.
+
+## v0.3.3 — T12 truyền quỹ đạo UART song song CANopen 100 Hz (shadow)
+
+Bản dựng mặc định vẫn LOCKED. T12 là bản dựng riêng, dựa trên T10 đã PASS:
+bộ đệm vòng 64 điểm nhận dữ liệu 7 khớp và gripper theo định dạng legacy,
+tiêu thụ 900 điểm giả lập trong 1000 epoch PDO 10 ms hoàn chỉnh. Kiểm tra
+thứ tự, số điểm, giá trị giới hạn góc legacy, dữ liệu trùng, tràn bộ đệm,
+thiếu điểm, hash chính xác trên byte đã tiêu thụ. Thời gian nguồn 10..100 ms
+theo bội số 10, không nội suy hay chuyển đổi sang lệnh motor trong bản này.
+
+**T12 không điều khiển chuyển động:** không bật mô-men, không gửi vị trí
+quỹ đạo thử đến driver, không phát lệnh J7/gripper. RPDO vẫn dùng vị trí
+raw đo ban đầu của T09 và controlword 0 như T10. Trạng thái DONE của shadow
+chỉ là tiêu thụ dữ liệu, tuyệt đối không phải robot hoàn thành quỹ đạo.
+Đây chưa phải xác nhận điều khiển đa trục có mô-men.
+
+Chỉ chạy nếu đáp ứng điều kiện của T10: một CAN master, các khớp đứng yên
+và có hỗ trợ cơ khí độc lập với mô-men giữ, drive disabled, bộ ngắt nguồn
+độc lập, START nhả. Không chạy nếu không xác nhận được. Không cần tháo
+động cơ nếu cấu hình hiện tại đã đáp ứng điều kiện này.
+
+```powershell
+cmake --preset Release -B build/T12 -DCO_PDO_PROBE=ON -DCO_TRAJ_SHADOW=ON -DCO_GROUP_BENCH=0 -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0 -DCO_TRAJ_RX=OFF
+cmake --build build/T12
+# Nạp build/T12/Robot_CANopen.elf, khởi động mới
+py tools/group_test.py COM5 --t12-shadow
+```
+
+T12 đã bao gồm T09 và các tiêu chí thời gian/độ toàn vẹn T10; không cần
+chạy lại T10 trước. Gửi `capture_t12_v033_*.json` sau một lần chạy đầu.
+Nếu FAIL, gửi JSON để chẩn đoán, không tự động chạy lại. PASS yêu cầu 900
+điểm nhận và tiêu thụ, 1000 epoch shadow, 100 epoch sau hoàn tất, hash
+FNV-1a khớp, không lỗi shadow, đỉnh bộ đệm 60 và toàn bộ cổng T10 PASS.
+Timeout lease 500 ms vẫn do 0x39 gia hạn, không do lệnh quỹ đạo gia hạn.
+Không chạy ROS 2 thật với bản này; bridge legacy vẫn chặn CO01.
 
 ## v0.3.2b — sửa DMA RX vòng trên STM32
 

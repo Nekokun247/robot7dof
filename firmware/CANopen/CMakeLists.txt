@@ -84,6 +84,10 @@ if(NOT CO_GROUP_BENCH MATCHES "^[012]$")
 endif()
 option(CO_PDO_PROBE "T10 disabled-drive PDO probe" OFF)
 option(CO_TRAJ_RX "Legacy trajectory receiver in RAM only" OFF)
+option(CO_TRAJ_SHADOW "T12 trajectory shadow on disabled-drive PDO probe" OFF)
+if(CO_TRAJ_SHADOW AND NOT CO_PDO_PROBE)
+    message(FATAL_ERROR "T12 shadow requires CO_PDO_PROBE=ON")
+endif()
 if(NOT CO_GROUP_BENCH STREQUAL "0" AND (CO_PDO_PROBE OR CO_TRAJ_RX OR NOT CO_HOLD_NODE STREQUAL "0"))
     message(FATAL_ERROR "T11 requires an exclusive build")
 endif()
@@ -94,6 +98,7 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     CO_GROUP_BENCH=${CO_GROUP_BENCH}
     CO_PDO_PROBE=$<BOOL:${CO_PDO_PROBE}>
     CO_TRAJ_RX=$<BOOL:${CO_TRAJ_RX}>
+    CO_TRAJ_SHADOW=$<BOOL:${CO_TRAJ_SHADOW}>
     CO_MOTION_TEST=${CO_MOTION_TEST}
     CO_HOLD_NODE=${CO_HOLD_NODE}
 )

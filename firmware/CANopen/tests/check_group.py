@@ -175,7 +175,7 @@ with patch("group_test.time.sleep"):
     link = Link(initial=initial)
     log = {}
     run(link, log, probe=True)
-    assert log["host_version"] == "0.3.2b" and log["version"] == "0.3.2b"
+    assert log["host_version"] == "0.3.3" and log["version"] == "0.3.2b"
     assert log["uart_startup"]["qualified"] and log["uart_startup"]["crc_errors"] >= 1
     assert log["uart_startup"]["discarded_bytes"] > 0
     assert log["uart"]["crc_errors"] == log["uart"]["discarded_bytes"] == 0
@@ -251,3 +251,92 @@ with patch("group_test.time.sleep"):
     assert link.writes == [4] and log["last_rpc"] == dict(command=4, seq=1, count=1, tx_bytes=7)
     assert log["unexpected_response"] == dict(expected_cmd=0x84, expected_seq=1, received_hex="8eff00")
 print("PASS stale CRC-valid response still fails, exact RPC and received bytes logged")
+
+# Full T12 UART host flow, modeling 20 ms/active RPC and all 1000 real
+# epoch notifications. The native C tests independently cover the same ring.
+import struct
+import shadow_test as sh
+
+class ShadowLink(Link):
+    def __init__(self, fault=None):
+        super().__init__()
+        self.shadow_fault = fault
+        self.active = False
+        self.head = self.tail = self.held = self.ticks = self.peak = 0
+        self.low = 64
+        self.hash = sh.HASH_INIT
+        self.ended = False
+        self.state = 0
+
+    def consume(self):
+        if not self.active:
+            return
+        for _ in range(min(2, 1000-self.ticks)):
+            self.ticks += 1
+            if self.state == 4:
+                self.held += 1
+            elif self.tail == self.head:
+                self.state = 5
+            else:
+                self.state = 2
+                for b in sh.point(self.tail):
+                    self.hash = ((self.hash ^ b)*16777619) & 0xffffffff
+                self.tail += 1
+                self.low = min(self.low,self.head-self.tail)
+                if self.ended and self.tail==self.head:
+                    self.state=4
+            self.buf += telem(STARTUP_FRAMES+1200+self.ticks,self.ticks)
+
+    def write(self,wire):
+        cmd,seq=wire[3:5]
+        p=wire[5:-2]
+        if cmd not in (4,0x34,0x35,0x36,0x38,0x39,0x3c):
+            return super().write(wire)
+        self.writes.append(cmd)
+        self.consume()
+        if cmd==4:
+            data=b"0.3.3"
+        elif cmd==0x34:
+            assert p==struct.pack("<HBHBBB",10,32,0,3,0,60)
+            self.state=1
+            data=bytes([64,3])
+        elif cmd==0x35:
+            first,=struct.unpack_from("<I",p)
+            assert first==self.head and 1<=len(p[4:])//30<=3
+            n=len(p[4:])//30
+            assert p[4:]==b"".join(sh.point(i) for i in range(first,first+n))
+            self.head+=n
+            self.peak=max(self.peak,self.head-self.tail)
+            assert self.head-self.tail<=64
+            data=sh.SHORT.pack(self.state,self.head-self.tail,self.head,self.tail)
+        elif cmd==0x36:
+            self.ended=True
+            data=sh.SHORT.pack(self.state,self.head-self.tail,self.head,self.tail)
+        elif cmd==0x38:
+            assert p==b"T12" and self.polls==240 and self.head==60
+            self.active=True
+            data=b""
+        elif cmd==0x39:
+            done=int(self.ticks==1000)
+            data=PROBE.pack(6 if done else 3,0,0,3,done,63,63,63,
+                self.ticks,self.ticks,6*self.ticks,self.ticks,max(0,self.ticks-1),
+                9998,10002,900,2200,3500,5,0,*([self.ticks,0x240]*6))
+        else:
+            err=int(self.state==5 or (self.shadow_fault=="underflow" and self.active))
+            digest=self.hash ^ int(self.shadow_fault=="hash" and self.ticks==1000)
+            data=sh.REPORT.pack(self.state,err,10 if self.state else 0,32 if self.state else 0,
+                               self.head,self.tail,self.ticks,self.held,self.peak,self.low,digest)
+        self.buf += packet(cmd|128,seq,b"\0"+data)
+        return len(wire)
+
+with patch("group_test.time.sleep"):
+    log={}
+    with patch("builtins.print"):
+        run(ShadowLink(),log,probe=True,shadow=True)
+    assert sh.passed(log["shadow"]) and probe_passed(log["probe"])
+    for fault, reason in (("underflow","shadow/CAN fault"),("hash","shadow terminal")):
+        with patch("builtins.print"):
+            expect_fail(ShadowLink(fault),reason,probe=True,shadow=True)
+    with patch("builtins.print"):
+        expect_fail(Link(),"requires firmware 0.3.3",probe=True,shadow=True)
+print("PASS T12 host concurrent streaming, credit, version, hash and error gates")

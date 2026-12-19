@@ -77,3 +77,16 @@ v0.2.2 T08: opt-in CONT, 3 round trips, 6 s holds, explicit OFF, both
 directions, timeout and late NEXT refusal. Peak history survives rollover
 and shutdown traffic. Host tests cover a bad peak and passive release fault.
 Target build and powered timing still require hardware validation.
+
+
+v0.3.3 T12 — disabled CANopen transport + trajectory shadow
+Native C ASan/UBSan and Python regressions: existing modes plus
+900 legacy records / 1000 epochs, 20 ms source period, ring rollover,
+replay, stale/atomic rejection, bounds, underrun, STOP and byte hash.
+Full probe simulation asserts unchanged raw targets and zero controlwords.
+Host mock: mixed UART stream, 20 ms per active RPC, exact negotiated
+version, flow control, terminal hash, and fail-closed shadow fault.
+Native HAL-header syntax: LOCKED, single-node, T10, T11A/B, RX, T12;
+conflicting shadow configurations rejected by compile guard.
+NOT RUN: ARM cross-build/link, physical T12 timing, powered motion,
+homing, real ROS2 tracking. No claims of production readiness.

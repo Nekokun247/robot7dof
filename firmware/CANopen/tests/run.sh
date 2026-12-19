@@ -30,3 +30,8 @@ cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/
 "$d/uart_rx"
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_ros_contract.c App/Src/traj_rx.c App/Src/co.c -o "$d/ros_contract"
 "$d/ros_contract"
+# T12 shadow and actual passive PDO transport regression.
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc -DCO_PDO_PROBE=1 -DCO_TRAJ_SHADOW=1 tests/test_shadow.c App/Src/traj_shadow.c App/Src/co.c -o "$d/shadow"
+"$d/shadow"
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc -DCO_PDO_PROBE=1 -DCO_TRAJ_SHADOW=1 tests/test_probe.c App/Src/pdo_probe.c App/Src/traj_shadow.c App/Src/traj_rx.c App/Src/co.c -o "$d/shadow_probe"
+"$d/shadow_probe"
