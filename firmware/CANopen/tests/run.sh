@@ -28,3 +28,5 @@ for mode in 1 2; do
 done
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_uart_rx.c -o "$d/uart_rx"
 "$d/uart_rx"
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_ros_contract.c App/Src/traj_rx.c App/Src/co.c -o "$d/ros_contract"
+"$d/ros_contract"

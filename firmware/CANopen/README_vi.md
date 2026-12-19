@@ -1,5 +1,7 @@
 # Robot_CANopen v0.3.2b — STM32G474VET6
 
+Xem [Hợp đồng tương thích ROS 2 và tiêu chí nghiệm thu](ROS2_COMPATIBILITY.md) để biết các phần cần hoàn thiện và kiểm thử hồi quy offline. Bổ sung này không yêu cầu nạp lại firmware.
+
 > **Bản Việt hóa README.** Giữ nguyên tên lệnh, cờ cấu hình, tên biến/trạng thái, mã lỗi, giá trị số và điều kiện an toàn để đối chiếu với mã nguồn. **LOCKED** = khóa không cho chuyển động; **PRE-OP** = Pre-operational; **PASS/FAIL** = đạt/không đạt; **HOLD** = giữ vị trí.
 
 ## v0.3.2b — sửa DMA RX vòng trên STM32

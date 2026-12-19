@@ -1,5 +1,7 @@
 # Robot_CANopen v0.3.2b — STM32G474VET6
 
+See [ROS 2 compatibility and acceptance gates](ROS2_COMPATIBILITY.md) for the offline migration audit and regression test. This checkpoint does not require a reflash.
+
 ## v0.3.2b — STM32 circular UART RX fix
 
 Both T10 captures on host v0.3.2a ended at T09 cycle 1010 with
