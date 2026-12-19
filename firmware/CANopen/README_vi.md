@@ -2,11 +2,41 @@
 
 > **Bản Việt hóa README.** Giữ nguyên tên lệnh, cờ cấu hình, tên biến/trạng thái, mã lỗi, giá trị số và điều kiện an toàn để đối chiếu với mã nguồn. **LOCKED** = khóa không cho chuyển động; **PRE-OP** = Pre-operational; **PASS/FAIL** = đạt/không đạt; **HOLD** = giữ vị trí.
 
+## v0.3.2a — bản vá khởi tạo UART phía PC
+
+Firmware STM32 giữ nguyên phiên bản **0.3.2**. Chỉ cập nhật script
+`tools/group_test.py`, không cần build hay nạp lại firmware hoặc thay đổi
+phần cứng.
+
+Trước lệnh đầu tiên, script nhận telemetry thụ động và yêu cầu 100 mẫu
+hợp lệ liên tiếp (khoảng 1 giây), với thời hạn tối đa 5 giây. CRC sai hoặc
+byte bị loại bỏ trước khung telemetry hợp lệ đầu tiên được ghi riêng
+trong `uart_startup`. Sau khi đã đồng bộ, mọi lỗi CRC, byte bị loại bỏ,
+thiếu/trùng mẫu hoặc gián đoạn số thứ tự đều làm phép thử FAIL.
+Bộ đệm và số thứ tự được duy trì xuyên suốt phiên chạy; không xóa bộ đệm
+hoặc tự thử lại để che lỗi.
+
+- `host_version`: 0.3.2a; `version`: phiên bản STM32 (thông thường 0.3.2).
+- `uart_startup`: số lỗi lúc bắt đầu nhận, thông tin mẫu đầu/cuối và
+  `qualified` xác nhận đã đủ chuỗi mẫu hợp lệ.
+- `uart`: bộ đếm từ lệnh đầu tiên đến cuối phép thử; tất cả bộ đếm lỗi
+  phải bằng 0 để PASS. `first_crc` ghi lệnh đang chờ khi phát hiện CRC sai.
+- `mcu_uart_before` / `mcu_uart_after`: chẩn đoán UART phía MCU qua lệnh
+  0x07 trước T09 và sau khi hoàn thành; lỗi khác 0 khiến phép thử FAIL.
+- Khi có lỗi UART sau đồng bộ, script dừng truy vấn. Cơ chế timeout MCU
+  vẫn giữ nguyên. Với thử nghiệm có cấp mô-men, phải dùng ngắt nguồn
+  độc lập theo các điều kiện bên dưới.
+
+CRC phát sinh lúc bắt đầu nhận chỉ cho biết có ứng viên khung không hợp lệ;
+chưa xác định được nguyên nhân vật lý. Bản vá không sửa nhiễu UART phần cứng.
+
+Chạy T10 bằng lệnh cũ và lưu các tệp `capture_pdo_v032a_*.json`.
+
 ## T11 — kiểm định sáu bộ truyền động có cấp nguồn trên bàn thử
 
 Bản dựng mặc định luôn ở trạng thái **LOCKED**. T11A và T11B là hai ảnh firmware riêng, phải chủ động bật khi dựng. Không có thực thi quỹ đạo ROS, homing, điều khiển J7 hay kẹp gắp. T11 ngắt mô-men khi kết thúc. **Không chạy trên cánh tay đã lắp ráp hoặc các khớp chịu tải trọng lực.** Chỉ dùng sáu động cơ không tải, được cố định chắc chắn, cách ly cơ khí, có bộ ngắt nguồn độc lập và chỉ một CAN master. Nếu không đáp ứng, không bật T11. Chỉ dùng T09/T10 đúng các điều kiện được nêu. Không cần đi lại dây hay thay đổi PB12.
 
-Trước tiên chạy lại T10 trên v0.3.2 khi START đang nhả. Xử lý mọi lỗi CRC, mất khung hoặc lỗi thời gian trước khi thử có cấp nguồn. Nhật ký ghi CRC sai đầu tiên quan sát được, kèm lệnh UART đang chờ và số mẫu. Điều đó không xác định được khung bị hỏng hoặc nguyên nhân vật lý.
+Trước tiên chạy lại T10 trên v0.3.2 khi START đang nhả. Xử lý mọi lỗi UART sau đồng bộ, lỗi UART phía MCU hoặc lỗi timing trước khi thử có cấp nguồn.
 
 Mỗi lượt chạy có cấp nguồn phải bắt đầu sau một lần khởi động mới, với các drive đang disable và ở PRE-OP. Giữ START ở trạng thái nhả cho đến khi script yêu cầu trong T09. Giữ PB12 ở mức LOW liên tục cho đến PASS. Sau khi quét thành công, script tự động yêu cầu bài thử có cấp nguồn đã chọn. Khi có lỗi, hành vi bất thường hoặc mất kết nối máy chủ, **ngắt nguồn độc lập ngay lập tức**. Không chờ chẩn đoán UART và không mặc định PRE-OP sẽ loại bỏ mô-men.
 
@@ -54,7 +84,7 @@ cmake --build build/T10
 py tools/group_test.py COM5 --t10-disabled
 ```
 
-Mỗi lần khởi động chỉ chạy một lượt. Dự kiến khoảng 30 s. Lưu `capture_pdo_v032_*.json`. Lệnh `0x38` với chuỗi ASCII `T10` khởi động targeted NMT cho node 1..6. Heartbeat mới từ từng node xác nhận Operational. Lệnh `0x39` đọc snapshot 80 byte và gia hạn lease 500 ms. Ngừng poll khi UART lỗi. MCU cố chuyển từng node về PRE-OP khi kết thúc, lỗi hoặc lease hết hạn. Thiếu cờ restored hoặc capture bị ngắt nghĩa là chưa xác nhận phục hồi. Kiểm tra trạng thái toàn bộ drive trước lượt khác. Không thử lại khi lỗi vẫn đang diễn ra.
+Mỗi lần khởi động chỉ chạy một lượt. Dự kiến khoảng 30 s. Lưu `capture_pdo_v032a_*.json`. Lệnh `0x38` với chuỗi ASCII `T10` khởi động targeted NMT cho node 1..6. Heartbeat mới từ từng node xác nhận Operational. Lệnh `0x39` đọc snapshot 80 byte và gia hạn lease 500 ms. Ngừng poll khi UART lỗi. MCU cố chuyển từng node về PRE-OP khi kết thúc, lỗi hoặc lease hết hạn. Thiếu cờ restored hoặc capture bị ngắt nghĩa là chưa xác nhận phục hồi. Kiểm tra trạng thái toàn bộ drive trước lượt khác. Không thử lại khi lỗi vẫn đang diễn ra.
 
 FIFO TX phần cứng STM32G4 sâu ba phần tử. Mỗi TX event khớp sẽ kích hoạt khung tiếp theo, tối đa sáu khung. TIM2 compare tại +2200 µs yêu cầu đủ sáu TX event trước +1700 µs, bộ phát rỗi và compare trễ ≤50 µs. Dấu thời gian SOF FDCAN có bước 2 µs. Mỗi TPDO phải đến đúng một lần cho từng node và loại, với SOF sau SYNC và trước burst tiếp theo. Bài thử không chứng minh việc lấy mẫu đồng thời bên trong drive hoặc độ chính xác khi có mô-men. Mã trạng thái 1..7: START, chờ Operational, RUN, phục hồi, chờ PRE-OP, DONE, FAIL. Kiểm tra `failed_state`, `phase`, `fault_id` (CAN ID thập phân), mask `rx1/rx2`, các cặp của từng trục và statusword. `min_gap_us` là từ SOF của RPDO cuối đến SOF SYNC; `max_span_us` là từ SOF RPDO đầu đến SOF SYNC. PASS yêu cầu 6000 RPDO, 1000 SYNC, 999 khoảng chu kỳ trong 9900..10100 µs, 1000 bộ cặp/node, trạng thái disabled và xác nhận PRE-OP mới. Lệnh chỉ chạy T09 bên dưới không thay đổi NMT.
 

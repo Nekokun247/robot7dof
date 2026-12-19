@@ -5,10 +5,102 @@ import struct
 import time
 from pathlib import Path
 from hold_test import decode_status
+from commission import DIAG, DIAG_FIELDS
 from monitor import packet, frames, decode, BASE_FIELDS, EXTRA_FIELDS, sequence_gap
 
 HEADER = struct.Struct("<4B4H")
 AXIS = struct.Struct("<HHiI")
+HOST_VERSION = "0.3.2a"
+STARTUP_FRAMES = 100       # 1 s of consecutive 100 Hz telemetry
+STARTUP_TIMEOUT_S = 5
+UART_ERRORS = ("crc_errors", "discarded_bytes", "gaps", "resets")
+MCU_ERRORS = ("error", "phase", "can_rx_lost", "bus_error", "can_tx_errors",
+              "missed_ticks", "sync_event_lost", "control_deadline_misses",
+              "telemetry_skipped", "tx_queue_drop", "dma_tx_timeouts",
+              "dma_tx_start_errors", "uart_hal_errors", "tx_failed_frames")
+
+
+def uart_stats():
+    return dict(crc_errors=0, discarded_bytes=0, gaps=0, resets=0, samples=0)
+
+
+def telemetry(msg, probing=False):
+    t = dict(zip(BASE_FIELDS + EXTRA_FIELDS, decode(msg[2:])))
+    if "telemetry_seq" not in t or msg[1] != (t["telemetry_seq"] & 255):
+        raise ValueError("Invalid extended telemetry sequence")
+    if (not probing and t["sync_events"]) or any(t[k] for k in MCU_ERRORS):
+        raise ValueError("MCU counters or state failed")
+    return t
+
+
+def sample(t, previous, stats):
+    current = (t["telemetry_seq"], t["mcu_tick_ms"])
+    gaps, resets = sequence_gap(previous, current)
+    # A duplicate MCU tick is not a fresh sample even if the sequence advances.
+    if previous is not None and current[1] == previous[1]:
+        resets += 1
+    stats["gaps"] += gaps
+    stats["resets"] += resets
+    stats["samples"] += 1
+    return current
+
+
+def synchronize(link, buf, log):
+    """Acquire framing passively; qualify the same stream before sending any RPC.
+
+    Only bytes before the first valid telemetry frame are treated as unaligned.
+    Errors after that boundary fail immediately, including errors in the same read.
+    No buffer flush, retry or reset of the telemetry sequence at the handoff.
+    """
+    startup = log["uart_startup"] = dict(uart_stats(), qualified=False,
+                                        required_frames=STARTUP_FRAMES, ignored_frames=0)
+    previous = None
+    baseline = None
+    deadline = time.monotonic() + STARTUP_TIMEOUT_S
+
+    def check_framing():
+        if baseline is not None and (startup["crc_errors"], startup["discarded_bytes"]) != baseline:
+            raise ValueError("UART framing failed after initial alignment")
+
+    while time.monotonic() < deadline:
+        buf.extend(link.read(512))
+        for msg in frames(buf, startup):
+            check_framing()
+            if msg[0] != 0xc0:
+                if previous is not None:
+                    raise ValueError("Unexpected UART response during passive qualification")
+                startup["ignored_frames"] += 1
+                continue
+            t = telemetry(msg)
+            log["last_telemetry"] = t
+            if previous is None:
+                baseline = (startup["crc_errors"], startup["discarded_bytes"])
+                startup["first_seq"] = t["telemetry_seq"]
+                startup["first_tick_ms"] = t["mcu_tick_ms"]
+                startup["alignment_crc_errors"], startup["alignment_discarded_bytes"] = baseline
+            previous = sample(t, previous, startup)
+            startup["last_seq"], startup["last_tick_ms"] = previous
+            if startup["gaps"] or startup["resets"]:
+                raise ValueError("UART sequence failed during qualification")
+        # frames() may discard trailing corrupt bytes without yielding a frame.
+        check_framing()
+        if startup["samples"] >= STARTUP_FRAMES:
+            startup["qualified"] = True
+            print(f"UART ready: {startup['samples']} consecutive frames, "
+                  f"initial CRC={startup['crc_errors']} discarded={startup['discarded_bytes']}", flush=True)
+            return previous
+    raise TimeoutError("UART qualification timed out before 100 consecutive frames")
+
+
+def uart_integrity(stats):
+    return any(stats[k] for k in UART_ERRORS)
+
+
+def mcu_uart(rpc, log, key):
+    d = log[key] = dict(zip(DIAG_FIELDS, DIAG.unpack(rpc(7))))
+    if any(d[k] for k in DIAG_FIELDS[:-1]):
+        raise ValueError("MCU UART diagnostic errors")
+    return d
 
 
 def unpack(data):
@@ -110,7 +202,7 @@ def live_probe(rpc, log, bench=0, stop_test=False):
                     or final["live"] != 63
                     or (bench and (not final["permit"] or sent != stop_test
                                    or not drive_passed(d, bench, stop_test, cycles)))
-                    or any(log["uart"][key] for key in ("gaps", "resets", "crc_errors"))
+                    or uart_integrity(log["uart"])
                     or log["uart"]["samples"] - log["t09_uart_samples"] < cycles
                     or log["last_telemetry"]["sync_events"] != cycles):
                 raise ValueError(f"{name} failed, PRE-OP confirmed mask={final['preop']:#04x}")
@@ -122,10 +214,11 @@ def run(link, log, probe=False, bench=0, stop_test=False):
     if bench not in (0, 1, 2) or (probe and bench) or (stop_test and bench != 2):
         raise ValueError("Incompatible test options")
     buf = bytearray()
-    stats = log["uart"] = dict(crc_errors=0, discarded_bytes=0, gaps=0, resets=0, samples=0)
+    log["host_version"] = HOST_VERSION
+    stats = log["uart"] = uart_stats()
     probing = False
     seq = 0
-    previous = None
+    previous = synchronize(link, buf, log)
 
     def rpc(cmd, data=b""):
         nonlocal seq, previous
@@ -134,33 +227,32 @@ def run(link, log, probe=False, bench=0, stop_test=False):
         if link.write(wire) != len(wire):
             raise IOError("Short UART write")
         end = time.monotonic() + 1
+        def check_integrity():
+            if stats["crc_errors"]:
+                log.setdefault("first_crc", dict(command=cmd, samples=stats["samples"],
+                                                 phase="probe" if probing else "preflight"))
+            if uart_integrity(stats):
+                raise ValueError("UART integrity failed after qualification")
+
         while time.monotonic() < end:
             buf.extend(link.read(512))
             response = None
             for msg in frames(buf, stats):
+                check_integrity()
                 if msg[0] == 0xc0:
-                    t = dict(zip(BASE_FIELDS + EXTRA_FIELDS, decode(msg[2:])))
-                    current = (t["telemetry_seq"], t["mcu_tick_ms"])
-                    gaps, resets = sequence_gap(previous, current)
-                    previous = current
-                    stats["samples"] += 1
-                    stats["gaps"] += gaps
-                    stats["resets"] += resets
+                    t = telemetry(msg, probing)
+                    previous = sample(t, previous, stats)
                     log["last_telemetry"] = t
-                    if (not probing and t["sync_events"]) or any(t[k] for k in ("error", "phase", "can_rx_lost", "bus_error", "can_tx_errors",
-                                          "missed_ticks", "sync_event_lost", "control_deadline_misses", "telemetry_skipped",
-                                          "tx_queue_drop", "dma_tx_timeouts", "dma_tx_start_errors",
-                                          "uart_hal_errors", "tx_failed_frames")):
-                        raise ValueError("MCU counters or state failed")
+                    check_integrity()
                 elif msg[:2] == bytes([cmd | 128, seq]):
+                    if response is not None:
+                        raise ValueError("Duplicate UART response")
                     if len(msg) < 3 or msg[2]:
                         raise ValueError(f"Rejected command {cmd}: {msg.hex()}")
                     response = msg[3:]
-            if stats["crc_errors"]:
-                log.setdefault("first_crc", dict(command=cmd, samples=stats["samples"],
-                                                 phase="probe" if probing else "preflight"))
-            if bench and any(stats[k] for k in ("crc_errors", "gaps", "resets")):
-                raise ValueError("UART integrity failed")
+                else:
+                    raise ValueError("Unexpected UART response")
+            check_integrity()
             if response is not None:
                 return response
         raise TimeoutError(f"UART timeout on {cmd}")
@@ -184,6 +276,7 @@ def run(link, log, probe=False, bench=0, stop_test=False):
         build = log["initial_drive"] = decode_drive(rpc(0x3b))
         if build["build"] != bench or build["stage"] or status["permit"]:
             raise ValueError("Check T11 build and release START before launching")
+    mcu_uart(rpc, log, "mcu_uart_before")
     rpc(13, b"T09")
     if bench:
         print("Hold START now through DONE. All six drives will enable after T09.", flush=True)
@@ -203,7 +296,7 @@ def run(link, log, probe=False, bench=0, stop_test=False):
         final = log["final"] = decode_status(rpc(8))
         if (final["scan_state"] != 2 or final["scan_ok_count"] != 216 or final["preop"] != 63
                 or final["bus_fault"] or final["configured_node"] or final["stage"]
-                or stats["samples"] < 1200 or stats["crc_errors"] or stats["gaps"] or stats["resets"]):
+                or stats["samples"] < 1200 or uart_integrity(stats)):
             raise ValueError("Final scan, heartbeat or telemetry failed")
         if bench and any(a["peak_drift"] > 4 for a in r["axes"]):
             raise ValueError("Preflight position drift exceeded 4 counts")
@@ -213,6 +306,7 @@ def run(link, log, probe=False, bench=0, stop_test=False):
             log["t09_uart_samples"] = stats["samples"]
             probing = True
             live_probe(rpc, log, bench, stop_test)
+        mcu_uart(rpc, log, "mcu_uart_after")
         return
     raise TimeoutError("Group test timeout")
 
@@ -238,7 +332,7 @@ def main():
     prefix = {"T09": "capture_group", "T10": "capture_pdo",
               "T11A": "capture_t11a", "T11B": "capture_t11b"}[test]
     if not args.output:
-        args.output = Path(time.strftime(prefix+"_v032_%Y%m%d_%H%M%S.json"))
+        args.output = Path(time.strftime(prefix+"_v032a_%Y%m%d_%H%M%S.json"))
     log = {"result": "FAIL", "stop_test": args.stop_test, "test": test}
     with args.output.open("x", encoding="utf-8") as fp:
         try:

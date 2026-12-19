@@ -2,27 +2,56 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from group_test import run, HEADER, AXIS, PROBE, DRIVE, drive_passed, passed, unpack, probe_passed
+from group_test import (run, HEADER, AXIS, PROBE, DRIVE, drive_passed, passed, unpack, probe_passed,
+                        STARTUP_FRAMES, synchronize)
+from commission import DIAG
 from hold_test import STATUS_FIELDS, STATUS
-from monitor import packet, BASE, EXTRA
+from monitor import packet, BASE, EXTRA, MOTION
+
+
+def telem(k, sync=0, tick=None, fault=0, extended=True):
+    extra = [k & 0xffffffff, (k*10 if tick is None else tick) & 0xffffffff] + [0]*22
+    extra[9] = sync
+    extra[6] = fault
+    return packet(0xc0, k % 256, bytes(BASE.size) + EXTRA.pack(*extra) + (bytes(MOTION.size) if extended else b""))
+
+
+def corrupt(wire):
+    return wire[:-1] + bytes([wire[-1] ^ 0x80])
 
 
 class Link:
-    def __init__(self, powered=False, bench=0, stop=False):
+    def __init__(self, powered=False, bench=0, stop=False, initial=None, fault=None):
         self.bench = bench
         self.stop = stop
         self.stopped = False
         self.probe_count = 0
         self.total = 787 if stop else (1000, 366, 1890)[bench]
-        self.buf = bytearray()
+        self.buf = bytearray(b"".join(telem(k) for k in range(1, STARTUP_FRAMES+1))
+                             if initial is None else initial)
+        self.writes = []
+        self.fault = fault
+        self.diag_reads = 0
         self.started = False
         self.powered = powered
         self.polls = 0
 
     def write(self, wire):
         cmd, seq = wire[3:5]
+        self.writes.append(cmd)
         if cmd == 4:
             payload = b"0.3.2"
+            if self.fault == "handoff_crc":
+                self.buf += corrupt(telem(STARTUP_FRAMES+1))
+            if self.fault == "handoff_gap":
+                self.buf += telem(STARTUP_FRAMES+2)
+            if self.fault == "handoff_noise":
+                self.buf += b"noise!"
+        elif cmd == 7:
+            self.diag_reads += 1
+            error = int(self.fault == "mcu_before" or
+                        (self.fault == "mcu_after" and self.diag_reads == 2))
+            payload = DIAG.pack(*([0]*7), error, len(self.writes))
         elif cmd == 8:
             status = dict(permit=int(self.started and bool(self.bench)), configured_node=int(self.powered), live=63, preop=63,
                           scan_state=2 if self.started else 0, scan_ok_count=216 if self.started else 0)
@@ -44,10 +73,9 @@ class Link:
         elif cmd == 0x39:
             for i in range(min(5, self.total-self.probe_count)):
                 self.probe_count += 1
-                k = 1200 + self.probe_count
-                extra = [k, k*10] + [0]*22
-                extra[9] = self.probe_count
-                self.buf += packet(0xc0, k % 256, bytes(BASE.size) + EXTRA.pack(*extra))
+                k = STARTUP_FRAMES + 1200 + self.probe_count
+                frame = telem(k, self.probe_count)
+                self.buf += corrupt(frame) if self.fault == "probe_crc" and self.probe_count == 3 else frame
             done = int(self.probe_count == self.total)
             payload = PROBE.pack(6 if done else 3, 0, 0, 3, done, 63, 63, 63,
                                  self.total, self.total, 6*self.total, self.total, self.total-1, 9998, 10002, 900, 2200, 3500, 5, 0,
@@ -61,7 +89,8 @@ class Link:
             self.polls += 1
             for i in range(5):
                 k = (self.polls - 1) * 5 + i + 1
-                self.buf += packet(0xc0, k % 256, bytes(BASE.size) + EXTRA.pack(k, k*10, *([0]*22)))
+                frame = telem(STARTUP_FRAMES+k)
+                self.buf += corrupt(frame) if self.fault == "scan_crc" and k == 3 else frame
             state = 3 if self.polls == 240 else 2
             payload = HEADER.pack(state, 0, 6, 0, 0x6064, k, k, 2) + AXIS.pack(0x240, 100, -12, 1)*6 + bytes(4)
         self.buf += packet(cmd | 128, seq, b"\0" + payload)
@@ -117,8 +146,7 @@ with patch("group_test.time.sleep"):
         raise AssertionError("wrong image")
     except ValueError:
         assert not wrong.started
-    bad = Link(bench=1)
-    bad.buf += packet(4, 1, b"bad")[:-1] + b"x"
+    bad = Link(bench=1, fault="handoff_crc")
     log = {}
     try:
         run(bad, log, bench=1)
@@ -126,3 +154,91 @@ with patch("group_test.time.sleep"):
     except ValueError:
         assert not bad.started and log["first_crc"]["command"] == 4
 print("PASS T11 host: HOLD, motion, STOP, build mismatch, CRC, release masks and thresholds")
+
+
+def expect_fail(link, reason, **options):
+    log = {}
+    try:
+        run(link, log, **options)
+        raise AssertionError(f"Unexpected PASS: {reason}")
+    except (ValueError, TimeoutError) as exc:
+        assert reason in str(exc), str(exc)
+    return log
+
+
+with patch("group_test.time.sleep"):
+    # Start in the middle of a telemetry frame, then find a CRC-bad candidate.
+    # These bytes precede the first valid telemetry and remain visible in the log.
+    initial = telem(0)[83:] + corrupt(telem(0)) + b"".join(telem(k) for k in range(1, 101))
+    link = Link(initial=initial)
+    log = {}
+    run(link, log, probe=True)
+    assert log["host_version"] == "0.3.2a" and log["version"] == "0.3.2"
+    assert log["uart_startup"]["qualified"] and log["uart_startup"]["crc_errors"] >= 1
+    assert log["uart_startup"]["discarded_bytes"] > 0
+    assert log["uart"]["crc_errors"] == log["uart"]["discarded_bytes"] == 0
+    assert all(log["mcu_uart_before"][k] == log["mcu_uart_after"][k] == 0
+               for k in ("rx_crc_errors", "rx_overflow"))
+    assert probe_passed(log["probe"])
+
+    # Every possible initial offset of the 207-byte V3 payload frame.
+    for extended in (False, True):
+        clean = b"".join(telem(k, extended=extended) for k in range(1, 101))
+        prior = telem(0, extended=extended)
+        for offset in range(1, len(prior)):
+            link = Link(initial=prior[offset:]+clean)
+            log = {}
+            with patch("builtins.print"):
+                assert synchronize(link, bytearray(), log)[0] == 100
+            assert log["uart_startup"]["qualified"] and not link.writes
+    # Every fault after the first valid frame fails, even in the same serial read.
+    for wire, reason in (
+        (telem(1)+corrupt(telem(2))+telem(3), "framing failed"),
+        (telem(1)+b"garbage!"+telem(2), "framing failed"),
+        (telem(1)+telem(3), "sequence failed"),
+        (telem(1)+telem(1), "sequence failed"),
+        (telem(1)+telem(2, tick=10), "sequence failed"),
+        (telem(1)+telem(2, fault=1), "MCU counters"),
+        (telem(1)+packet(0x84, 1, b"stale"), "Unexpected UART response"),
+    ):
+        link = Link(initial=wire)
+        log = expect_fail(link, reason, probe=True)
+        assert not link.writes and not log["uart_startup"]["qualified"]
+
+    # All 100 clean samples are required; a silent link cannot send an RPC.
+    from itertools import count
+    link = Link(initial=telem(1))
+    ticks = count(step=.1)
+    with patch("group_test.time.monotonic", side_effect=lambda: next(ticks)):
+        log = expect_fail(link, "qualification timed out", probe=True)
+    assert not link.writes and not log["uart_startup"]["qualified"]
+
+    # 32-bit rollover in both timestamp and sequence, plus partial next frame.
+    link = Link(initial=b"".join(telem(k, tick=0xfffffff0+10*(k-0xfffffffe))
+                                 for k in range(0xfffffffe, 0xfffffffe+100)) + telem(98)[:4])
+    buf = bytearray()
+    log = {}
+    assert synchronize(link, buf, log)[0] == 97
+    assert buf == telem(98)[:4]
+    assert log["uart_startup"]["qualified"]
+
+    # No CRC/gap/garbage exemption after qualification (including first RPC).
+    for fault in ("handoff_crc", "handoff_gap", "handoff_noise", "scan_crc", "probe_crc"):
+        for bench in (0, 1):
+            link = Link(bench=bench, fault=fault)
+            log = expect_fail(link, "UART integrity failed", probe=not bench, bench=bench)
+            assert log["uart_startup"]["qualified"]
+            if fault.startswith("handoff"):
+                assert link.writes == [4]
+            elif fault == "scan_crc":
+                assert 0x38 not in link.writes
+            else:
+                assert link.writes.count(0x39) == 1
+
+    for fault in ("mcu_before", "mcu_after"):
+        link = Link(fault=fault)
+        log = expect_fail(link, "MCU UART diagnostic errors", probe=True)
+        assert log["mcu_uart_before" if fault == "mcu_before" else "mcu_uart_after"]["rx_crc_errors"]
+        assert (0x38 in link.writes) == (fault == "mcu_after")
+
+print("PASS v0.3.2a passive UART qualification, startup-only CRC separation, continuity, rollover, fail-closed T09/T10/T11 and MCU diagnostics")

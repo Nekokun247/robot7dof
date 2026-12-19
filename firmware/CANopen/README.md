@@ -1,5 +1,37 @@
 # Robot_CANopen v0.3.2 — STM32G474VET6
 
+## v0.3.2a — host UART qualification patch
+
+The STM32 image and reported firmware version remain **0.3.2**. Updating
+`tools/group_test.py` is sufficient; no rebuild, reflash or wiring change.
+This patch also accepts the previously supported T09/T10 firmware versions.
+
+Before sending the first RPC, the script passively acquires the streaming
+telemetry, then requires 100 consecutive valid samples (about 1 s) within
+a 5 s deadline. Bytes rejected before the first valid telemetry frame are
+recorded separately as acquisition diagnostics. Once aligned, any CRC
+failure, discarded byte, missing/duplicate sample or sequence reset fails
+qualification or aborts the test. The same parser buffer and sequence
+continue through the first RPC and the entire run; nothing is flushed or
+silently retried. Existing motion, timing and START gates stay unchanged.
+
+- `host_version`: 0.3.2a; `version`: device firmware, normally 0.3.2.
+- `uart_startup`: acquisition counters, alignment boundary, qualification
+  result and first/last MCU sample sequence/tick.
+- `uart`: counters from the first RPC onward; a PASS requires all error
+  counters to be zero. `first_crc` identifies the pending command on bad CRC.
+- `mcu_uart_before` and `mcu_uart_after`: command 0x07 MCU receive
+  diagnostics, checked before starting T09 and after successful completion.
+  Nonzero MCU error counters fail the run. They are not cleared by the host.
+- A UART fault after acquisition stops polling immediately. The existing
+  MCU lease policy remains active; on powered tests use the independent
+  cutoff as documented below.
+
+A startup CRC count is evidence of a rejected candidate, not proof of
+electrical corruption or a partial frame. The patch does not repair
+physical UART noise. Run T10 using the same command and save the new
+`capture_pdo_v032a_*.json` files.
+
 ## T11 — powered six-drive bench qualification
 
 Default builds stay LOCKED. T11A and T11B are separate opt-in images.
@@ -10,10 +42,8 @@ unloaded motors with independent power cutoff and a single CAN master.
 If this is not your setup, keep T11 off. Use T09 or T10 only under
 their stated conditions. No rewiring or change to PB12 is required.
 
-First repeat T10 on v0.3.2 with START released. Resolve any CRC, lost
-frames or timing fault before powered work. The log records the first
-observed bad CRC with the pending UART command and sample count. This
-does not identify the damaged frame or establish a physical cause.
+First repeat T10 on v0.3.2 with START released. Resolve any UART faults
+after initial alignment, MCU UART errors or timing faults before powered work.
 
 For each powered run start from a fresh boot, drives disabled and PRE-OP.
 Keep START released until the script prompts during T09. Hold PB12 LOW
@@ -88,7 +118,7 @@ mode changes, arbitrary host targets or commands to the ZL servo bus.
     # Flash build/T10/Robot_CANopen.elf, then from firmware/CANopen
     py tools/group_test.py COM5 --t10-disabled
 
-One run per fresh boot. Allow about 30 s. Save capture_pdo_v032_*.json.
+One run per fresh boot. Allow about 30 s. Save capture_pdo_v032a_*.json.
 Command 0x38 with ASCII T10 starts targeted NMT 1..6. A fresh heartbeat
 from each node confirms Operational. Command 0x39 reads the 80-byte
 snapshot and renews a 500 ms lease. Polling stops on UART failure.
