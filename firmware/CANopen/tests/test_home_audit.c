@@ -14,7 +14,7 @@ static bool send(const Frame *f)
 static void reset(uint32_t t){h=(HomeAudit){0};writes=0;assert(home_audit_start(&h,t));}
 static Frame reply(uint32_t val)
 {
-    const ScanObject *o=&home_audit_objects[h.object];
+    const ScanObject *o=h.direction?&home_direction_objects[h.object]:&home_audit_objects[h.object];
     Frame f={.id=(uint16_t)(request.id-0x80),.len=8,.d={0x43+4*(4-o->size),request.d[1],request.d[2],request.d[3]}};
     putle(f.d+4,val,o->size);return f;
 }
@@ -79,6 +79,38 @@ int main(void)
     home_audit_rx(&h,&f,t);assert(h.state==HA_FAIL);
     h=(HomeAudit){.state=HA_DONE,.repeatable=true};f=(Frame){.id=0x707,.len=1,.d={127}};
     home_audit_rx(&h,&f,t);assert(h.state==HA_FAIL);
+    h=(HomeAudit){0};assert(home_direction_start(&h,100));assert(!home_direction_start(&h,100));
+    t=100;writes=0;
+    for(unsigned pass=0;pass<2;pass++){
+        for(unsigned i=0;i<HOME_DIRECTION_COUNT;i++)for(unsigned j=0;j<AXES;j++){
+            home_audit_tick(&h,t,true,true,send);assert(h.pending);
+            Frame bad=request;bad.d[0]=0x23;assert(!home_audit_allowed(&h,&bad));
+            bad=request;bad.d[4]=1;assert(!home_audit_allowed(&h,&bad));
+            uint32_t val=i==0 || i==11?0x40:i==2 || i==9?pass*100:0;
+            Frame r=reply(val);
+            if(i==6 && j==0){r.d[0]=0x80;putle(r.d+4,0x06020000,4);}
+            home_audit_rx(&h,&r,t+1);t+=20;
+        }
+        assert(h.state==HA_DONE && h.replies==72 && h.aborts==1 && h.direction);
+        assert(home_audit_report(&h,b)==20 && b[0]==2 && b[6]==12);
+        assert(home_audit_page(&h,1,0,b)==76 && b[0]==2);
+        assert(home_audit_page(&h,1,1,b)==40 && !home_audit_page(&h,1,2,b));
+        assert(!home_audit_start_repeat(&h,t) && !home_audit_start(&h,t));
+        if(!pass)assert(home_direction_start(&h,t));
+    }
+    assert(writes==144);
+    f=(Frame){.id=0x703,.len=1,.d={0}};home_audit_rx(&h,&f,t);
+    assert(h.state==HA_FAIL && !home_direction_start(&h,t));
+    h=(HomeAudit){0};assert(home_direction_start(&h,0));h.object=3;
+    home_audit_tick(&h,0,true,true,send);f=reply(1);home_audit_rx(&h,&f,1);
+    assert(h.state==HA_FAIL && h.reason==HOME_AUDIT_INTERLOCK);
+    h=(HomeAudit){0};assert(home_direction_start(&h,0));h.object=5;
+    home_audit_tick(&h,0,true,true,send);f=reply(0);f.d[0]=0x80;home_audit_rx(&h,&f,1);
+    assert(h.state==HA_FAIL && h.reason==HOME_AUDIT_FORMAT);
+    h=(HomeAudit){0};assert(home_direction_start(&h,0));h.object=9;
+    home_audit_tick(&h,0,true,true,send);f=reply(5);home_audit_rx(&h,&f,1);
+    assert(h.state==HA_FAIL && h.reason==HOME_AUDIT_MOTION);
+    puts("PASS T15A 72-upload whitelist, repeated snapshot, optional abort, profile exclusion, reset/drift/fault gate");
     puts("PASS T15 two snapshot whitelist, reset/foreign SYNC/interlock continuity latch");
     puts("PASS T14 216 strictly read-only SDOs, signed/bracket checks, wrap, abort evidence, timeout, stale and foreign frames");
 }

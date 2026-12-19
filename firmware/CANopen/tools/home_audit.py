@@ -21,28 +21,28 @@ GEAR=[50,50,50,30,15,15]
 TIMEOUT_S=[60,60,60,45,30,30]
 
 
-def decode_report(payload):
+def decode_report(payload, objects=OBJECTS, version=1):
     r=dict(zip("version state reason node object pending count axes replies aborts started completed".split(),
                REPORT.unpack(payload)))
-    if (r["version"]!=1 or r["state"] not in range(4) or r["count"]!=len(OBJECTS)
-            or r["axes"]!=6 or not 1<=r["node"]<=6 or not 0<=r["object"]<=len(OBJECTS)
-            or not 0<=r["aborts"]<=len(OBJECTS)*6 or not 0<=r["replies"]<=len(OBJECTS)*6
+    if (r["version"]!=version or r["state"] not in range(4) or r["count"]!=len(objects)
+            or r["axes"]!=6 or not 1<=r["node"]<=6 or not 0<=r["object"]<=len(objects)
+            or not 0<=r["aborts"]<=len(objects)*6 or not 0<=r["replies"]<=len(objects)*6
             or r["pending"] not in (0,1)):
         raise ValueError("Invalid T14 report")
     return r
 
 
-def decode_page(payload,node,page,eds):
+def decode_page(payload,node,page,eds,objects=OBJECTS,version=1):
     first=page*8
-    if len(payload)<4 or first>=len(OBJECTS):
+    if len(payload)<4 or first>=len(objects):
         raise ValueError("Invalid T14 page")
-    n=min(8,len(OBJECTS)-first)
-    if payload[:4]!=bytes([1,node,page,n]) or len(payload)!=4+n*ENTRY.size:
+    n=min(8,len(objects)-first)
+    if payload[:4]!=bytes([version,node,page,n]) or len(payload)!=4+n*ENTRY.size:
         raise ValueError("Invalid T14 page metadata")
     rows=[]
     for i in range(n):
         index,sub,size,status,raw=ENTRY.unpack_from(payload,4+i*ENTRY.size)
-        if (index,sub,size)!=OBJECTS[first+i] or status>=len(STATUS):
+        if (index,sub,size)!=objects[first+i] or status>=len(STATUS):
             raise ValueError("Unexpected T14 object or status")
         name=f"{index:04X}"+(f"sub{sub:X}" if sub else "")
         # EDS keys preserve original capitalization; map case-insensitively.

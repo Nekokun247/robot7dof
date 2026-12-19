@@ -445,3 +445,6 @@ Gọi là T06b. Giữ START đến khi kết thúc; dùng ngắt nguồn độc 
 
 ### v0.3.6
 Xem [HOME_COORDINATES.md](HOME_COORDINATES.md): logic homing, gốc tọa độ phần mềm, chuyển HOLD sang CSP không ngắt moment và T15 đọc hai vị trí tĩnh. T15 không điều khiển động cơ; chưa cho phép homing thực.
+
+### v0.3.6a
+Ưu tiên [T15A](T15A_DIRECTION.md) thay T15 nếu không đo được góc khớp. Không cần nhập góc hoặc tháo động cơ; có thể kiểm tra riêng khớp còn thiếu. Chỉ đọc SDO, chưa cho phép chuyển động.

@@ -197,9 +197,9 @@ uint8_t port_home_audit(const uint8_t *p,uint8_t len,uint8_t *out,uint8_t *size)
     *size=0;
     uint8_t ret=INVALID;
     taskENTER_CRITICAL();
-    if(len==4 && (!memcmp(p,"T14!",4) || !memcmp(p,"T15!",4))){
+    if(len==4 && (!memcmp(p,"T14!",4) || !memcmp(p,"T15!",4) || !memcmp(p,"T15A",4))){
         ret=audit_healthy() && !hfdcan1.Instance->TXBRP?
-            ((p[2]=='5'?home_audit_start_repeat(&home_audit,ms):home_audit_start(&home_audit,ms))?OK:BUSY):INTERLOCK;
+            ((p[3]=='A'?home_direction_start(&home_audit,ms):p[2]=='5'?home_audit_start_repeat(&home_audit,ms):home_audit_start(&home_audit,ms))?OK:BUSY):INTERLOCK;
     } else if(len==1 && p[0]==0){
         *size=home_audit_report(&home_audit,out);ret=OK;
     } else if(len==3 && p[0]==1){

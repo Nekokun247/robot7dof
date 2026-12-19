@@ -56,3 +56,4 @@ echo "PASS T14 exclusive build guard"
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_home_sequence.c App/Src/home_sequence.c App/Src/csp_session.c App/Src/csp_reference.c App/Src/co.c -o "$d/home_sequence"
 "$d/home_sequence"
 python3 -B tests/check_coordinate.py
+python3 -B tests/check_direction.py

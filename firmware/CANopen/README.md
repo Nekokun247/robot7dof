@@ -815,3 +815,6 @@ still requires ALL original acceptance criteria plus phase diagnostics.
 
 ### v0.3.6
 See [HOME_COORDINATES.md](HOME_COORDINATES.md) for the locked homing policy, CSP HOLD handoff and opt-in read-only T15 coordinate evidence. No motor actuation in T15.
+
+### v0.3.6a
+Use [T15A direction verification](T15A_DIRECTION.md) on installed arms without independent angular metrology. Short, read-only snapshots, selective retest, no actuation.

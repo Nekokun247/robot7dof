@@ -75,6 +75,8 @@ and gripper, and preserve the ROS packet contract.
 
 ## T15 — optional two-pose read-only coordinate evidence
 
+**For v0.3.6a, prefer [T15A](T15A_DIRECTION.md): no angle measurements are required.** The original measured-angle test remains available only when independent angle data already exist.
+
 Only run if two independently measured stationary poses can already
 be established with the arm independently supported and drives disabled,
 without unsafe manual manipulation or hardware alteration. If that is
