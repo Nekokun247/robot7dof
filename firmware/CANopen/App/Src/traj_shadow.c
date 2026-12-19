@@ -40,6 +40,9 @@ uint8_t shadow_receive(Shadow *s, uint8_t cmd, const uint8_t *p, uint8_t len,
         if (dt<10 || dt>100 || dt%10 || !p[2] || p[2]>SHADOW_CAP/2 ||
             (gain && (gain<100 || gain>200)) ||
             (len==8 && (p[5]>3 || p[6]>16 || p[7]>100))) return RX_PARAM;
+#if CO_CSP_MODEL
+        if (dt!=10) return RX_PARAM;
+#endif
         s->dt=dt;
         s->prefill=p[2];
         s->state=SH_FILL;
@@ -50,6 +53,13 @@ uint8_t shadow_receive(Shadow *s, uint8_t cmd, const uint8_t *p, uint8_t len,
         *size=2;
         return RX_OK;
     }
+#if CO_CSP_MODEL
+    if (cmd==0x3d) {
+        if (len) return RX_LEN;
+        *size=csp_model_report(&s->model,out);
+        return RX_OK;
+    }
+#endif
     if (cmd==0x3c) {
         if (len) return RX_LEN;
         *size=shadow_report(s,out);
@@ -106,6 +116,9 @@ void shadow_abort(Shadow *s, uint8_t reason)
     if (s->state!=SH_ABORT) {
         s->state=SH_ABORT;
         s->error=reason;
+#if CO_CSP_MODEL
+        csp_fault(&s->model.ref,CS_EXTERNAL_FAULT,0);
+#endif
     }
 }
 
@@ -120,11 +133,18 @@ bool shadow_tick(Shadow *s)
     }
     if (s->state!=SH_RUN && s->state!=SH_DONE) return false;
     s->ticks++;
-    if (s->state==SH_DONE) { s->hold++; return true; }
-    if (s->ended && !fill(s)) { s->state=SH_DONE; s->hold++; return true; }
+    if (s->state==SH_DONE || (s->ended && !fill(s))) {
+#if CO_CSP_MODEL
+        if (!csp_model_tick(&s->model,NULL)) { shadow_abort(s,SH_MODEL); return false; }
+#endif
+        s->state=SH_DONE; s->hold++; return true;
+    }
     if (s->skip) { s->skip--; return true; }
     if (!fill(s)) { shadow_abort(s,SH_UNDERRUN); return false; }
     const uint8_t *p=s->point[s->tail%SHADOW_CAP];
+#if CO_CSP_MODEL
+    if (!csp_model_tick(&s->model,p)) { shadow_abort(s,SH_MODEL); return false; }
+#endif
     for (unsigned i=0;i<SHADOW_BYTES;i++) s->hash=(s->hash^p[i])*16777619u;
     s->tail++;
     if (fill(s)<s->min_fill) s->min_fill=fill(s);

@@ -509,7 +509,7 @@ uint8_t port_shadow_receive(uint8_t cmd, const uint8_t *p, uint8_t len,
     taskENTER_CRITICAL();
     *size=0;
     uint8_t result=LOCKED;
-    if (cmd==0x3c || (probe.state<P_RESTORE && !probe.error &&
+    if (cmd==0x3c || (CO_CSP_MODEL && cmd==0x3d) || (probe.state<P_RESTORE && !probe.error &&
         (cmd!=0x34 || probe.state==P_IDLE))) {
         result=shadow_receive(&shadow,cmd,p,len,out,size);
         if (cmd==0x12 && result==OK && probe_active()) probe_fault(&probe,INTERLOCK,0);

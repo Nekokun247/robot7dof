@@ -11,7 +11,7 @@ from monitor import packet, frames, decode, BASE_FIELDS, EXTRA_FIELDS, sequence_
 
 HEADER = struct.Struct("<4B4H")
 AXIS = struct.Struct("<HHiI")
-HOST_VERSION = "0.3.3"
+HOST_VERSION = "0.3.4"
 STARTUP_FRAMES = 100       # 1 s of consecutive 100 Hz telemetry
 STARTUP_TIMEOUT_S = 5
 UART_ERRORS = ("crc_errors", "discarded_bytes", "gaps", "resets")
@@ -171,8 +171,8 @@ def drive_passed(d, bench, stop_test, cycles):
     return 66 <= overhead <= 120
 
 
-def live_probe(rpc, log, bench=0, stop_test=False, shadow=False):
-    name = "T12" if shadow else ("T10", "T11A", "T11B")[bench]
+def live_probe(rpc, log, bench=0, stop_test=False, shadow=False, model=False):
+    name = "T13" if model else "T12" if shadow else ("T10", "T11A", "T11B")[bench]
     rpc(0x38, name.encode("ascii"))
     end = time.monotonic() + (40 if bench else 23)
     last = None
@@ -205,6 +205,10 @@ def live_probe(rpc, log, bench=0, stop_test=False, shadow=False):
                 s = log["shadow"] = shadow_test.decode(rpc(0x3c))
                 if not ended or not shadow_test.passed(s):
                     raise ValueError(f"T12 shadow terminal criteria failed: {s}")
+            if model:
+                m = log["model"] = shadow_test.model_decode(rpc(0x3d))
+                if not shadow_test.model_passed(m):
+                    raise ValueError(f"T13 reference model criteria failed: {m}")
             if (not probe_passed(r, cycles) or final["preop"] != 63 or final["bus_fault"]
                     or final["live"] != 63
                     or (bench and (not final["permit"] or sent != stop_test
@@ -217,8 +221,8 @@ def live_probe(rpc, log, bench=0, stop_test=False, shadow=False):
     raise TimeoutError(f"{name} timeout, PRE-OP unconfirmed")
 
 
-def run(link, log, probe=False, bench=0, stop_test=False, shadow=False):
-    if bench not in (0, 1, 2) or (probe and bench) or (stop_test and bench != 2) or (shadow and not probe):
+def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=False):
+    if bench not in (0, 1, 2) or (probe and bench) or (stop_test and bench != 2) or (shadow and not probe) or (model and not shadow):
         raise ValueError("Incompatible test options")
     buf = bytearray()
     log["host_version"] = HOST_VERSION
@@ -275,10 +279,12 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False):
 
     version = rpc(4)
     log["version"] = version.decode("ascii")
-    if shadow and version != b"0.3.3":
+    if model and version != b"0.3.4":
+        raise ValueError("T13 requires firmware 0.3.4")
+    if shadow and version not in (b"0.3.3", b"0.3.4"):
         raise ValueError("T12 requires firmware 0.3.3")
-    if (version not in (b"0.3.0", b"0.3.1", b"0.3.2", b"0.3.2b", b"0.3.3") or (probe and version == b"0.3.0")
-            or (bench and version not in (b"0.3.2", b"0.3.2b", b"0.3.3"))):
+    if (version not in (b"0.3.0", b"0.3.1", b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4") or (probe and version == b"0.3.0")
+            or (bench and version not in (b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4"))):
         raise ValueError("Incompatible firmware version")
     deadline = time.monotonic() + 6
     while True:
@@ -298,6 +304,10 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False):
     if shadow:
         if status["permit"]:
             raise ValueError("Release START for T12")
+        if model:
+            initial_model = log["model_initial"] = shadow_test.model_decode(rpc(0x3d))
+            if initial_model["synthetic"] != 1 or initial_model["state"] or initial_model["ticks"]:
+                raise ValueError("Requires fresh T13 model build")
         shadow_test.prepare(rpc, log)
     rpc(13, b"T09")
     if bench:
@@ -327,7 +337,7 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False):
         if probe or bench:
             log["t09_uart_samples"] = stats["samples"]
             probing = True
-            live_probe(rpc, log, bench, stop_test, shadow)
+            live_probe(rpc, log, bench, stop_test, shadow, model)
         mcu_uart(rpc, log, "mcu_uart_after")
         return
     raise TimeoutError("Group test timeout")
@@ -344,6 +354,7 @@ def main():
     mode.add_argument("--t10-disabled", action="store_true",
                         help="After T09, start targeted NMT and PDO/SYNC with disabled drives")
     mode.add_argument("--t12-shadow", action="store_true", help="T12 disabled PDO + shadow trajectory (no actuation)")
+    mode.add_argument("--t13-model", action="store_true", help="T13 disabled PDO + synthetic CSP reference (no actuation)")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     bench = int(args.t11_hold) + 2*int(args.t11_move)
@@ -351,17 +362,17 @@ def main():
         parser.error("Requires --confirm-isolated-bench: six unloaded, isolated drives and independent cutoff")
     if args.stop_test and bench != 2:
         parser.error("--stop-test requires --t11-move")
-    test = "T12" if args.t12_shadow else ("T10" if args.t10_disabled else "T09", "T11A", "T11B")[bench]
+    test = "T13" if args.t13_model else "T12" if args.t12_shadow else ("T10" if args.t10_disabled else "T09", "T11A", "T11B")[bench]
     prefix = {"T09": "capture_group", "T10": "capture_pdo",
-              "T11A": "capture_t11a", "T11B": "capture_t11b", "T12": "capture_t12"}[test]
+              "T11A": "capture_t11a", "T11B": "capture_t11b", "T12": "capture_t12", "T13": "capture_t13"}[test]
     if not args.output:
-        args.output = Path(time.strftime(prefix+"_v033_%Y%m%d_%H%M%S.json"))
+        args.output = Path(time.strftime(prefix+"_v034_%Y%m%d_%H%M%S.json"))
     log = {"result": "FAIL", "stop_test": args.stop_test, "test": test}
     with args.output.open("x", encoding="utf-8") as fp:
         try:
             import serial
             with serial.Serial(args.port, 460800, timeout=.02, write_timeout=.15) as link:
-                run(link, log, args.t10_disabled or args.t12_shadow, bench, args.stop_test, args.t12_shadow)
+                run(link, log, args.t10_disabled or args.t12_shadow or args.t13_model, bench, args.stop_test, args.t12_shadow or args.t13_model, args.t13_model)
             log["result"] = "PASS"
         except (Exception, KeyboardInterrupt) as exc:
             if bench:

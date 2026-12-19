@@ -87,3 +87,31 @@ def passed(s):
             and s["ticks"] == 1000 and s["hold"] == 1000-TOTAL
             and s["peak_fill"] == HIGH_WATER and s["min_fill"] == 0
             and s["hash"] == digest(TOTAL))
+
+MODEL = struct.Struct("<4B4I6i")
+
+
+def model_raw(index):
+    return [1000 + 100*j + (1 if j % 2 == 0 else -1)*(10+j)*(index % 41 - 20)*(j+1)
+            for j in range(6)]
+
+
+def model_digest():
+    h = HASH_INIT
+    for tick in range(1000):
+        for b in struct.pack("<6i", *model_raw(min(tick, TOTAL-1))):
+            h = ((h ^ b) * 16777619) & 0xffffffff
+    return h
+
+
+def model_decode(payload):
+    values = MODEL.unpack(payload)
+    r = dict(zip("state reason axis synthetic ticks samples hold hash".split(), values))
+    r["last_raw"] = list(values[8:])
+    return r
+
+
+def model_passed(m):
+    return (m["state"] == 1 and m["reason"] == m["axis"] == 0 and m["synthetic"] == 1
+            and m["ticks"] == 1000 and m["samples"] == TOTAL and m["hold"] == 100
+            and m["hash"] == model_digest() and m["last_raw"] == model_raw(TOTAL-1))

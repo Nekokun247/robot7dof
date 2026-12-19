@@ -1,8 +1,27 @@
-# Robot_CANopen v0.3.3 — STM32G474VET6
+# Robot_CANopen v0.3.4 — STM32G474VET6
 
 Xem [Hợp đồng tương thích ROS 2 và tiêu chí nghiệm thu](ROS2_COMPATIBILITY.md) để biết các phần cần hoàn thiện và kiểm thử hồi quy offline. Bổ sung này không yêu cầu nạp lại firmware.
 
 > **Bản Việt hóa README.** Giữ nguyên tên lệnh, cờ cấu hình, tên biến/trạng thái, mã lỗi, giá trị số và điều kiện an toàn để đối chiếu với mã nguồn. **LOCKED** = khóa không cho chuyển động; **PRE-OP** = Pre-operational; **PASS/FAIL** = đạt/không đạt; **HOLD** = giữ vị trí.
+
+
+## v0.3.4 — Lõi tham chiếu CSP 100 Hz và ánh xạ tọa độ
+
+- T12 v0.3.3 đã PASS 3/3 trên thiết bị; không sửa PDO mapping, SYNC,
+  UART DMA, cấu trúc gói quỹ đạo cũ hay mã ROS 2 bridge.
+- Lõi `csp_reference` xử lý sáu trục đồng thời, chuyển cdeg sang raw
+  bằng hệ số hữu tỉ có dấu và mốc đo độc lập. Kiểm tra giới hạn, delta
+  và gia tốc từng 10 ms, dự trữ quãng dừng, tính mới của feedback và
+  trạng thái CSP. Toàn bộ điểm được chấp nhận hoặc từ chối cùng lúc.
+- END giữ nguyên đích; STOP/thiếu điểm thực hiện giảm delta có giới hạn
+  tới HOLD. OFF_PENDING khác OFF; FAULT được chốt. Đây là mô hình
+  tham chiếu, **chưa điều khiển mô-men hay drive thực**.
+- T13 là tùy chọn kiểm chứng model với feedback và hệ số **giả lập**,
+  trên transport disabled của T12. Không thay đổi RPDO target/Controlword,
+  không chạy J7/gripper. Mặc định LOCKED.
+
+Chi tiết điều kiện hiệu chuẩn và T13 xem [CSP_REFERENCE.md](CSP_REFERENCE.md).
+Không cần lặp lại T12; chỉ chạy T13 nếu có điều kiện disabled an toàn như T12.
 
 ## v0.3.3 — T12 truyền quỹ đạo UART song song CANopen 100 Hz (shadow)
 

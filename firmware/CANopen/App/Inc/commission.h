@@ -59,3 +59,10 @@
 #if (CO_PDO_PROBE && CO_TRAJ_RX) || ((CO_PDO_PROBE || CO_TRAJ_RX) && CO_HOLD_NODE)
 #error "Conflicting test builds"
 #endif
+
+#ifndef CO_CSP_MODEL
+#define CO_CSP_MODEL 0
+#endif
+#if (CO_CSP_MODEL != 0 && CO_CSP_MODEL != 1) || (CO_CSP_MODEL && (!CO_TRAJ_SHADOW || !CO_PDO_PROBE || CO_ARM || CO_AUX || CO_GROUP_BENCH || CO_HOLD_NODE || CO_TRAJ_RX))
+#error "T13 CSP model requires exclusive disabled-drive shadow"
+#endif

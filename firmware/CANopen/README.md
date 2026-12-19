@@ -1,6 +1,17 @@
-# Robot_CANopen v0.3.3 — STM32G474VET6
+# Robot_CANopen v0.3.4 — STM32G474VET6
 
-See [ROS 2 compatibility and acceptance gates](ROS2_COMPATIBILITY.md) for the offline migration audit and regression test. This checkpoint does not require a reflash.
+See [ROS 2 compatibility and acceptance gates](ROS2_COMPATIBILITY.md) for the offline migration audit and regression test. The historical v0.3.2b audit did not require a reflash.
+
+
+## v0.3.4 — CSP reference core and coordinate calibration
+
+Separate 10 ms six-axis reference engine, signed rational calibration,
+atomic setpoint validation, discrete acceleration/braking checks,
+HOLD/STOP/OFF_PENDING/FAULT semantics. T13 is an optional synthetic
+reference consumer on the existing disabled-drive T12 transport.
+Default remains LOCKED and no synthetic reference reaches hardware.
+No ROS bridge, UART framing, CAN mapping, or servo changes.
+See [CSP_REFERENCE.md](CSP_REFERENCE.md) for scope, calibration, and test.
 
 ## v0.3.3 — T12 simultaneous UART trajectory and CANopen shadow execution
 

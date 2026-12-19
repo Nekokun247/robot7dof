@@ -180,7 +180,7 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         reply(cmd,seq,OK,b,n);
     }
 #if CO_PDO_PROBE
-    else if (cmd==0x38 && len==3 && !memcmp(p,CO_TRAJ_SHADOW?"T12":"T10",3))
+    else if (cmd==0x38 && len==3 && !memcmp(p,CO_CSP_MODEL?"T13":CO_TRAJ_SHADOW?"T12":"T10",3))
         reply(cmd,seq,port_probe_start(),NULL,0);
 #elif CO_GROUP_BENCH
     else if (cmd==0x38 && len==4 && !memcmp(p,CO_GROUP_BENCH==1?"T11A":"T11B",4))
@@ -197,7 +197,7 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     }
 #endif
 #if CO_TRAJ_SHADOW
-    else if (cmd==0x34 || cmd==0x35 || cmd==0x36 || cmd==0x3c || cmd==0x12) {
+    else if (cmd==0x34 || cmd==0x35 || cmd==0x36 || cmd==0x3c || (CO_CSP_MODEL && cmd==0x3d) || cmd==0x12) {
         uint8_t n=0;
         uint8_t status=port_shadow_receive(cmd,p,len,b,&n);
         reply(cmd,seq,status,b,n);

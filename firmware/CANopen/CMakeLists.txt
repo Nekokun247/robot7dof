@@ -85,6 +85,10 @@ endif()
 option(CO_PDO_PROBE "T10 disabled-drive PDO probe" OFF)
 option(CO_TRAJ_RX "Legacy trajectory receiver in RAM only" OFF)
 option(CO_TRAJ_SHADOW "T12 trajectory shadow on disabled-drive PDO probe" OFF)
+option(CO_CSP_MODEL "T13 synthetic reference model, no actuation" OFF)
+if(CO_CSP_MODEL AND NOT CO_TRAJ_SHADOW)
+    message(FATAL_ERROR "T13 requires CO_TRAJ_SHADOW=ON")
+endif()
 if(CO_TRAJ_SHADOW AND NOT CO_PDO_PROBE)
     message(FATAL_ERROR "T12 shadow requires CO_PDO_PROBE=ON")
 endif()
@@ -99,6 +103,7 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     CO_PDO_PROBE=$<BOOL:${CO_PDO_PROBE}>
     CO_TRAJ_RX=$<BOOL:${CO_TRAJ_RX}>
     CO_TRAJ_SHADOW=$<BOOL:${CO_TRAJ_SHADOW}>
+    CO_CSP_MODEL=$<BOOL:${CO_CSP_MODEL}>
     CO_MOTION_TEST=${CO_MOTION_TEST}
     CO_HOLD_NODE=${CO_HOLD_NODE}
 )

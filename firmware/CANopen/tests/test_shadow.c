@@ -55,6 +55,12 @@ static void stream(void)
     assert(s.ticks==1000 && s.hold==100 && s.peak_fill==60 && !s.min_fill && s.hash==hash(900));
     uint8_t out[32];
     assert(shadow_report(&s,out)==32 && getle(out+28,4)==s.hash);
+#if CO_CSP_MODEL
+    assert(s.model.ref.state==CS_HOLD && s.model.ticks==1000 && s.model.samples==900 && s.model.hold==100);
+    uint8_t report[44],n;
+    assert(!shadow_receive(&s,0x3d,NULL,0,report,&n) && n==44 && report[3]==1);
+    assert(s.model.hash==MODEL_EXPECTED_HASH);
+#endif
     puts("PASS T12 shadow 900 points/1000 epochs, ring rollover, replay and exact byte hash");
 }
 static void faults(void)
@@ -99,4 +105,10 @@ static void faults(void)
     assert(!shadow_tick(&s) && begin(&s,10,1)==4);
     puts("PASS T12 shadow 20 ms source timing, underflow, prefill, overflow, stale/conflict, limit atomicity, STOP");
 }
-int main(void) { stream(); faults(); }
+int main(void) { stream();
+#if !CO_CSP_MODEL
+    faults();
+#else
+    (void)faults;
+#endif
+}

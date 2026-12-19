@@ -135,6 +135,9 @@ static void test_bus(void)
     for(unsigned j=0;j<6;j++) assert(p.pairs[j]==1000);
 #if CO_TRAJ_SHADOW
     assert(shadow.ticks==1000 && shadow.tail==900 && shadow.hold==100 && shadow.state==SH_DONE);
+#if CO_CSP_MODEL
+    assert(shadow.model.ticks==1000 && shadow.model.samples==900 && shadow.model.hold==100 && shadow.model.ref.state==CS_HOLD);
+#endif
     puts("PASS T12 full PDO transport + ring consumer, all RPDO targets unchanged and controlword zero");
 #endif
     puts("PASS T10 full IRQ sequence, stale/duplicate/missing TPDO, marker wrap, timeout and PRE-OP");
