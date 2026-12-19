@@ -1,4 +1,4 @@
-"""T09 read-only scan, optionally followed by T10 disabled-drive PDO/SYNC."""
+"""T09 read-only scan, optional T10 disabled or T11 isolated six-drive bench."""
 import argparse
 import json
 import struct
@@ -41,40 +41,86 @@ def decode_probe(payload):
     return result
 
 
-def probe_passed(r):
+def probe_passed(r, cycles=1000):
     return (r["state"] == 6 and not r["error"] and r["restored"] == 1
             and r["rx1"] == r["rx2"] == r["heartbeat"] == 63
-            and r["cycles"] == r["paired"] == r["events"] == 1000
-            and r["rpdo"] == 6000 and r["periods"] == 999
+            and r["cycles"] == r["paired"] == r["events"] == cycles
+            and r["rpdo"] == 6*cycles and r["periods"] == cycles-1
             and 9900 <= r["min_us"] <= r["max_us"] <= 10100
             and 500 <= r["min_gap_us"] < r["max_span_us"] <= 2300
             and 0 < r["max_feedback_us"] < 7800 and r["max_late_us"] <= 50
-            and r["pairs"] == [1000]*6 and all(sw & 0x4f == 0x40 for sw in r["statuswords"]))
+            and r["pairs"] == [cycles]*6 and all(sw & 0x4f == 0x40 for sw in r["statuswords"]))
 
 
-def live_probe(rpc, log):
-    rpc(0x38, b"T10")
-    end = time.monotonic() + 23
+DRIVE = struct.Struct("<8B2H18I2B")
+
+
+def decode_drive(payload):
+    v = DRIVE.unpack(payload)
+    d = dict(zip("build stage node step disabled ack finished fault_stage held moved".split(), v))
+    d["axes"] = [dict(zip(("tracking", "hold", "drift"), v[i:i+3])) for i in range(10, 28, 3)]
+    d["stop"], d["control"] = v[-2:]
+    return d
+
+
+def drive_passed(d, bench, stop_test, cycles):
+    if (d["stage"] != 25 or d["build"] != bench or d["disabled"] != 63 or d["finished"] != 1
+            or d["fault_stage"] or d["control"] or d["stop"] != int(stop_test)
+            or any(a["tracking"] > 64 or a["hold"] > 16 or a["drift"] > 16 for a in d["axes"])):
+        return False
+    if stop_test:
+        if bench != 2 or d["held"] != 300 or not 300 <= d["moved"] < 612:
+            return False
+    elif (d["held"], d["moved"]) != ((300, 0) if bench == 1 else (500, 1324)):
+        return False
+    # 10 disabled + six transitions of 1..10 ticks + 50 post-release.
+    overhead = cycles - d["held"] - d["moved"] - (121 if stop_test else 0)
+    return 66 <= overhead <= 120
+
+
+def live_probe(rpc, log, bench=0, stop_test=False):
+    name = ("T10", "T11A", "T11B")[bench]
+    rpc(0x38, name.encode("ascii"))
+    end = time.monotonic() + (40 if bench else 23)
     last = None
+    warned = sent = False
     while time.monotonic() < end:
         time.sleep(.05)
         r = log["probe"] = decode_probe(rpc(0x39))
-        progress = (r["state"], r["cycles"]//100)
+        if bench and r["error"] and not warned:
+            print("FAULT: use independent cutoff immediately. Reading diagnostics only.", flush=True)
+            warned = True
+        stage = 0
+        if bench:
+            d = log["drive"] = decode_drive(rpc(0x3b))
+            stage = d["stage"]
+            if stop_test and not sent and not warned and r["state"] == 3 and d["moved"] >= 300:
+                sent = True
+                log["stop_reply"] = decode_drive(rpc(0x12))
+                if not log["stop_reply"]["stop"]:
+                    raise ValueError("STOP not acknowledged")
+        progress = (r["state"], stage, r["cycles"]//100)
         if progress != last:
-            print(f"T10 state={r['state']} paired={r['paired']} error={r['error']}")
+            print(f"{name} state={r['state']} stage={stage} paired={r['paired']} error={r['error']}")
             last = progress
         if r["state"] in (6, 7):
             final = log["after_probe"] = decode_status(rpc(8))
-            if (not probe_passed(r) or final["preop"] != 63 or final["bus_fault"]
+            cycles = r["cycles"] if bench else 1000
+            if (not probe_passed(r, cycles) or final["preop"] != 63 or final["bus_fault"]
+                    or final["live"] != 63
+                    or (bench and (not final["permit"] or sent != stop_test
+                                   or not drive_passed(d, bench, stop_test, cycles)))
                     or any(log["uart"][key] for key in ("gaps", "resets", "crc_errors"))
-                    or log["uart"]["samples"] - log["t09_uart_samples"] < 1000
-                    or log["last_telemetry"]["sync_events"] != 1000):
-                raise ValueError(f"T10 failed, PRE-OP confirmed mask={final['preop']:#04x}")
+                    or log["uart"]["samples"] - log["t09_uart_samples"] < cycles
+                    or log["last_telemetry"]["sync_events"] != cycles):
+                raise ValueError(f"{name} failed, PRE-OP confirmed mask={final['preop']:#04x}")
             return
-    raise TimeoutError("T10 timeout, PRE-OP unconfirmed")
+    raise TimeoutError(f"{name} timeout, PRE-OP unconfirmed")
 
 
-def run(link, log, probe=False):
+def run(link, log, probe=False, bench=0, stop_test=False):
+    if bench not in (0, 1, 2) or (probe and bench) or (stop_test and bench != 2):
+        raise ValueError("Incompatible test options")
     buf = bytearray()
     stats = log["uart"] = dict(crc_errors=0, discarded_bytes=0, gaps=0, resets=0, samples=0)
     probing = False
@@ -110,13 +156,19 @@ def run(link, log, probe=False):
                     if len(msg) < 3 or msg[2]:
                         raise ValueError(f"Rejected command {cmd}: {msg.hex()}")
                     response = msg[3:]
+            if stats["crc_errors"]:
+                log.setdefault("first_crc", dict(command=cmd, samples=stats["samples"],
+                                                 phase="probe" if probing else "preflight"))
+            if bench and any(stats[k] for k in ("crc_errors", "gaps", "resets")):
+                raise ValueError("UART integrity failed")
             if response is not None:
                 return response
         raise TimeoutError(f"UART timeout on {cmd}")
 
     version = rpc(4)
     log["version"] = version.decode("ascii")
-    if version not in (b"0.3.0", b"0.3.1") or (probe and version != b"0.3.1"):
+    if (version not in (b"0.3.0", b"0.3.1", b"0.3.2") or (probe and version == b"0.3.0")
+            or (bench and version != b"0.3.2")):
         raise ValueError("Incompatible firmware version")
     deadline = time.monotonic() + 6
     while True:
@@ -128,7 +180,13 @@ def run(link, log, probe=False):
         if time.monotonic() >= deadline:
             raise TimeoutError("Expected PRE-OP heartbeat from nodes 1..6")
         time.sleep(.15)
+    if bench:
+        build = log["initial_drive"] = decode_drive(rpc(0x3b))
+        if build["build"] != bench or build["stage"] or status["permit"]:
+            raise ValueError("Check T11 build and release START before launching")
     rpc(13, b"T09")
+    if bench:
+        print("Hold START now through DONE. All six drives will enable after T09.", flush=True)
     deadline = time.monotonic() + 25
     last = None
     while time.monotonic() < deadline:
@@ -147,10 +205,14 @@ def run(link, log, probe=False):
                 or final["bus_fault"] or final["configured_node"] or final["stage"]
                 or stats["samples"] < 1200 or stats["crc_errors"] or stats["gaps"] or stats["resets"]):
             raise ValueError("Final scan, heartbeat or telemetry failed")
-        if probe:
+        if bench and any(a["peak_drift"] > 4 for a in r["axes"]):
+            raise ValueError("Preflight position drift exceeded 4 counts")
+        if bench and not final["permit"]:
+            raise ValueError("START not held during preflight")
+        if probe or bench:
             log["t09_uart_samples"] = stats["samples"]
             probing = True
-            live_probe(rpc, log)
+            live_probe(rpc, log, bench, stop_test)
         return
     raise TimeoutError("Group test timeout")
 
@@ -158,21 +220,35 @@ def run(link, log, probe=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port")
-    parser.add_argument("--t10-disabled", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--t11-hold", action="store_true", help="Enable all six unloaded drives and hold")
+    mode.add_argument("--t11-move", action="store_true", help="Move all six unloaded drives -256 counts and return")
+    parser.add_argument("--confirm-isolated-bench", action="store_true")
+    parser.add_argument("--stop-test", action="store_true", help="Interrupt T11B outbound ramp")
+    mode.add_argument("--t10-disabled", action="store_true",
                         help="After T09, start targeted NMT and PDO/SYNC with disabled drives")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    prefix = "capture_pdo" if args.t10_disabled else "capture_group"
+    bench = int(args.t11_hold) + 2*int(args.t11_move)
+    if bench and not args.confirm_isolated_bench:
+        parser.error("Requires --confirm-isolated-bench: six unloaded, isolated drives and independent cutoff")
+    if args.stop_test and bench != 2:
+        parser.error("--stop-test requires --t11-move")
+    test = ("T10" if args.t10_disabled else "T09", "T11A", "T11B")[bench]
+    prefix = {"T09": "capture_group", "T10": "capture_pdo",
+              "T11A": "capture_t11a", "T11B": "capture_t11b"}[test]
     if not args.output:
-        args.output = Path(time.strftime(prefix+"_v031_%Y%m%d_%H%M%S.json"))
-    log = {"result": "FAIL", "test": "T10" if args.t10_disabled else "T09"}
+        args.output = Path(time.strftime(prefix+"_v032_%Y%m%d_%H%M%S.json"))
+    log = {"result": "FAIL", "stop_test": args.stop_test, "test": test}
     with args.output.open("x", encoding="utf-8") as fp:
         try:
             import serial
             with serial.Serial(args.port, 460800, timeout=.02, write_timeout=.15) as link:
-                run(link, log, args.t10_disabled)
+                run(link, log, args.t10_disabled, bench, args.stop_test)
             log["result"] = "PASS"
         except (Exception, KeyboardInterrupt) as exc:
+            if bench:
+                print("Use independent cutoff. Do not assume torque is off.", flush=True)
             log["reason"] = str(exc) or type(exc).__name__
             print(log["reason"])
         finally:

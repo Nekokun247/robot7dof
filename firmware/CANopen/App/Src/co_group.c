@@ -1,3 +1,4 @@
+#include "commission.h"
 #include "co_group.h"
 #include "co_hold.h"
 
@@ -46,6 +47,15 @@ static void fail(Group *g, uint8_t why)
 void group_rx(Group *g, const Frame *f, uint32_t now)
 {
     if (g->state!=G_RUN && g->state!=G_SCAN) return;
+#if CO_GROUP_BENCH
+    /* No other NMT/SYNC producer or live PDO traffic during preflight. */
+    unsigned base=f->id & ~127u;
+    if (f->id==0 || f->id==0x80 || (base>=0x180 && base<=0x500)) {
+        g->detail=f->id;
+        fail(g,INTERLOCK);
+        return;
+    }
+#endif
     if ((f->id>=0x601 && f->id<=0x606) ||
         (f->id>=0x701 && f->id<=0x706 && (f->len!=1 || f->d[0]!=127))) {
         g->node=f->id & 127u;

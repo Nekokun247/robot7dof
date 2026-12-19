@@ -114,3 +114,4 @@ uint8_t port_group_report(uint8_t *out);
 
 uint8_t port_probe_start(void);
 uint8_t port_probe_report(uint8_t *out);
+uint8_t port_drive_report(uint8_t *out, bool stop);

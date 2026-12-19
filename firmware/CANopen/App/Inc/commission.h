@@ -24,6 +24,9 @@
 #define CO_AUX 0
 #endif
 
+#ifndef CO_GROUP_BENCH
+#define CO_GROUP_BENCH 0
+#endif
 #ifndef CO_PDO_PROBE
 #define CO_PDO_PROBE 0
 #endif
@@ -44,6 +47,9 @@
 #error "CO_MOTION_TEST requires explicit bench node and 0/1 selection"
 #endif
 
+#if CO_GROUP_BENCH < 0 || CO_GROUP_BENCH > 2 || (CO_GROUP_BENCH && (CO_HOLD_NODE || CO_PDO_PROBE || CO_TRAJ_RX))
+#error "Invalid six-drive bench configuration"
+#endif
 #if (CO_PDO_PROBE && CO_TRAJ_RX) || ((CO_PDO_PROBE || CO_TRAJ_RX) && CO_HOLD_NODE)
 #error "Conflicting test builds"
 #endif

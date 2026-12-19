@@ -62,7 +62,7 @@ int32_t hold_target(const Hold *h)
 /* Advance the original quintic clock at linearly decreasing rate.
  * Round integral(t) = t - t*t/(2*N). Clamp at the current ramp end
  * so a STOP during dwell never starts or reverses motion. */
-static void brake_next(Hold *h,uint32_t now)
+void hold_brake_next(Hold *h,uint32_t now)
 {
     if(h->brake_tick==BRAKE_TOTAL) {
         h->session_hold_cycles=0;
@@ -146,7 +146,7 @@ static bool release_pair(const Hold *h)
 {
     return h->direction && (h->stage==H_VOLTAGE || h->stage==H_POST_DISABLE);
 }
-static void position_sample(Hold *h,int32_t q,int32_t v)
+void hold_sample(Hold *h,int32_t q,int32_t v)
 {
     h->sample_delta=h->sample_cycle?(uint32_t)llabs((int64_t)q-h->position):0;
     h->position=q;h->velocity=v;
@@ -458,11 +458,11 @@ void hold_rx(Hold *h,const Frame *f,uint32_t now,uint32_t sync_count)
         int32_t q=(int32_t)getle(f->d,4),v=(int32_t)getle(f->d+4,4);
         h->seen|=2;
         if(release_pair(h)) {h->pair_q=q;h->pair_v=v;}
-        else position_sample(h,q,v);
+        else hold_sample(h,q,v);
     }
     if(hold_active(h) && release_pair(h) && h->seen==3 &&
        (f->id==0x180u+h->node || f->id==0x280u+h->node))
-        position_sample(h,h->pair_q,h->pair_v);
+        hold_sample(h,h->pair_q,h->pair_v);
 }
 static uint16_t cw_for(uint8_t st)
 {
@@ -522,7 +522,7 @@ static void cyclic(Hold *h,uint32_t now,uint32_t sync_count,HoldSend send)
         case H_ENABLE: if(sw==0x27) stage(h,H_HOLD,now); else if(sw!=0x23) hold_fail(h,DRIVE);break;
         case H_HOLD:
             if(sw!=0x27) {hold_fail(h,DRIVE);break;}
-            if(h->brake_requested) {brake_next(h,now);break;}
+            if(h->brake_requested) {hold_brake_next(h,now);break;}
             if(++h->hold_cycles>=(h->direction?motion_cycles(h):HOLD_CYCLES) || h->stop) {
                 h->profile_complete=h->direction && h->hold_cycles==motion_cycles(h);
                 if(h->session && h->profile_complete) {

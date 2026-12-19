@@ -1,4 +1,75 @@
-# Robot_CANopen v0.3.1 — STM32G474VET6
+# Robot_CANopen v0.3.2 — STM32G474VET6
+
+## T11 — powered six-drive bench qualification
+
+Default builds stay LOCKED. T11A and T11B are separate opt-in images.
+There is no ROS trajectory execution, homing, J7 or gripper actuation.
+T11 disables torque at the end. Do not run it on an assembled arm or
+gravity-loaded joints. Use only six mechanically isolated, secured,
+unloaded motors with independent power cutoff and a single CAN master.
+If this is not your setup, keep T11 off. Use T09 or T10 only under
+their stated conditions. No rewiring or change to PB12 is required.
+
+First repeat T10 on v0.3.2 with START released. Resolve any CRC, lost
+frames or timing fault before powered work. The log records the first
+observed bad CRC with the pending UART command and sample count. This
+does not identify the damaged frame or establish a physical cause.
+
+For each powered run start from a fresh boot, drives disabled and PRE-OP.
+Keep START released until the script prompts during T09. Hold PB12 LOW
+continuously until PASS. After a successful scan the script automatically
+requests the selected powered test. On a fault, unexpected behavior or
+loss of the host, use the independent cutoff immediately. Do not wait
+for UART diagnostics or assume that PRE-OP removes torque.
+
+    cmake --preset Release -B build/T11A -DCO_GROUP_BENCH=1 -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0 -DCO_PDO_PROBE=OFF -DCO_TRAJ_RX=OFF
+    cmake --build build/T11A
+    # Flash build/T11A/Robot_CANopen.elf. T11A enables all six at measured position.
+    py tools/group_test.py COM5 --t11-hold --confirm-isolated-bench
+
+Review the T11A JSON before considering T11B. Only proceed after repeatable
+HOLD and release on every motor. Check raw sign and travel for every node.
+The test uses a fixed -256 encoder counts per motor, not joint angles.
+
+    cmake --preset Release -B build/T11B -DCO_GROUP_BENCH=2 -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0 -DCO_PDO_PROBE=OFF -DCO_TRAJ_RX=OFF
+    cmake --build build/T11B
+    # Flash build/T11B/Robot_CANopen.elf. Run separately with a fresh boot each time.
+    py tools/group_test.py COM5 --t11-move --confirm-isolated-bench
+    # Optional separate STOP trial. Stops short and does not return to origin.
+    py tools/group_test.py COM5 --t11-move --stop-test --confirm-isolated-bench
+
+### Timing, acceptance and failure handling
+
+- T09 validates 216 objects and 1200 reads. T11 requires drift <=4 counts,
+  START held >=1 s, a fresh scan (<500 ms after completion), and no MCU
+  receive CRC increment. Command 0x38 requires the matching T11A/T11B token.
+- Each drive gets 11 SDO transactions including CSP, 10 ms period, zero
+  velocity, seed and status verification. These settings are not restored.
+  After NMT Operational, 10 disabled cycles precede controlwords 6, 7, 15.
+  Each transition waits for all six statuswords, up to 10 cycles.
+- The T10 schedule and timing gates apply at 100 Hz. RPDO transmission
+  type 255 permits asynchronous application. Sending six frames before
+  one SYNC does not guarantee simultaneous actuation. An interrupted
+  burst may already have affected some motors.
+- T11A holds for 300 ticks. T11B holds 200 ticks, executes the 1324-tick
+  T08 quintic round trip and holds another 300 ticks. STOP (0x12) during
+  motion uses T08 braking then 100 hold ticks. Normal shutdown uses
+  7, 6, 0, then 50 observation ticks with at least 10 stable at the end.
+- Poll 0x39 to renew the 500 ms lease. Command 0x3B reads the 86-byte
+  drive report without renewal. See tools/group_test.py for the layout.
+  Legacy telemetry phase is not the T11 state. Inspect probe.error,
+  fault_id, drive.fault_stage, node/step (SDO setup), held/moved, and
+  per-axis peak tracking, hold and release drift in raw counts.
+- Failure inhibits subsequent scheduled bursts. Firmware attempts 6040=0
+  on every node, reads 6041 and requests PRE-OP. The ack and disabled
+  masks on fault reflect replies, not physical torque. A stalled bus,
+  reset or power loss can prevent recovery. Never rely on software STOP
+  or the lease as an independent safety function. No automatic retries.
+- PASS requires complete paired feedback, T10 timing limits, disabled
+  mask 0x3F, fresh PRE-OP, clean telemetry and the selected test counts.
+  Run sh tests/run.sh for native tests. These do not verify physical
+  timing, electrical integrity, mechanical limits or watchdog behavior
+  during MCU reset.
 
 ## T10 — physical PDO/SYNC timing with disabled drives
 
@@ -12,12 +83,12 @@ equal to the last T09 raw readings and controlword 0 (disable voltage).
 Never depend on holding torque during this test. No SDO writes, enable,
 mode changes, arbitrary host targets or commands to the ZL servo bus.
 
-    cmake --preset Release -B build/T10 -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0 -DCO_PDO_PROBE=ON -DCO_TRAJ_RX=OFF
+    cmake --preset Release -B build/T10 -DCO_GROUP_BENCH=0 -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0 -DCO_PDO_PROBE=ON -DCO_TRAJ_RX=OFF
     cmake --build build/T10
     # Flash build/T10/Robot_CANopen.elf, then from firmware/CANopen
     py tools/group_test.py COM5 --t10-disabled
 
-One run per fresh boot. Allow about 30 s. Save capture_pdo_v031_*.json.
+One run per fresh boot. Allow about 30 s. Save capture_pdo_v032_*.json.
 Command 0x38 with ASCII T10 starts targeted NMT 1..6. A fresh heartbeat
 from each node confirms Operational. Command 0x39 reads the 80-byte
 snapshot and renews a 500 ms lease. Polling stops on UART failure.
@@ -236,9 +307,9 @@ CMake >=3.22, Ninja, arm-none-eabi-gcc + newlib nano.
 The checked-in vendor archives contain necessary CubeMX libraries and are
 restored on initial configure automatically.
 
-    cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0
+    cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0 -DCO_GROUP_BENCH=0 -DCO_PDO_PROBE=OFF -DCO_TRAJ_RX=OFF
     cmake --build --preset Release
-    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.3.1.bin
+    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.3.2.bin
 
 Use your local Cube/VS Code settings and check USART1 = 460800 before flashing.
 Do not load a previous .elf/.bin. The current commit does not contain a new
@@ -400,7 +471,7 @@ after reviewing the first test and rebooting:
 
 Both profiles are fixed firmware-generated, one attempt per boot. Direction
 is raw encoder sign, not calibrated joint direction. HOLD still available
-using v0.3.1 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
+using v0.3.2 hold_test.py. CO_MOTION_TEST=0 rejects MOVE and QUIN.
 
 | Phase | Linear cycles | Quintic cycles |
 |---|---:|---:|
@@ -473,7 +544,7 @@ calibration. No single value should be used as a CBF-QP delay model.
 Output capture_motion_v016_<timestamp>.csv and .motion.json.
 Review both before another run. No need to repeat T04b unless investigating
 regression. On completion restore explicitly locked flags:
-    cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0
+    cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0 -DCO_GROUP_BENCH=0 -DCO_PDO_PROBE=OFF -DCO_TRAJ_RX=OFF
     cmake --build --preset Release
 
 ## T05f — v0.1.7 state-aware release characterization

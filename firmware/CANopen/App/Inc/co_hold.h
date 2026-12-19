@@ -121,3 +121,6 @@ void hold_tick(Hold *h, uint32_t now, bool permit, uint8_t live, uint8_t preop, 
                bool bus_fault, bool tx_idle, uint32_t sync_count, HoldSend send);
 bool hold_tx_allowed(const Hold *h, const Frame *f, unsigned n);
 bool hold_preflight_value(uint8_t node, unsigned object, uint32_t value);
+
+void hold_sample(Hold *h,int32_t q,int32_t v);
+void hold_brake_next(Hold *h,uint32_t now);

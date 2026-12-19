@@ -1,4 +1,5 @@
 #include "pdo_probe.h"
+#include "group_drive.h"
 
 void probe_fault(Probe *p, uint8_t why, uint16_t id)
 {
@@ -11,9 +12,19 @@ void probe_fault(Probe *p, uint8_t why, uint16_t id)
 
 static void send_axis(Probe *p, ProbeTx tx)
 {
-    /* At most one outstanding frame. Controlword bytes 4..5 always zero. */
+    /* At most one outstanding frame. T10 always leaves both controlword bytes zero. */
+    if (p->sent>=AXES) { probe_fault(p,SEQUENCE,0); return; }
     Frame f={.id=0x301+p->sent,.len=6};
     putle(f.d,(uint32_t)p->target[p->sent],4);
+#if CO_GROUP_BENCH
+    if (!bench.configured || p->error || p->control!=drive_control(bench.stage) ||
+        (CO_GROUP_BENCH==1 && p->target[p->sent]!=bench.axis[p->sent].ref) ||
+        p->target[p->sent]!=hold_target(&bench.axis[p->sent])) {
+        probe_fault(p,INTERLOCK,f.id);
+        return;
+    }
+    f.d[4]=p->control;
+#endif
     if (!tx(&f,true,(uint8_t)p->cycles)) probe_fault(p,BUS,f.id);
 }
 
@@ -29,6 +40,9 @@ void probe_tick(Probe *p, uint32_t now, uint32_t anchor, bool healthy, bool idle
 {
     if (p->state==P_IDLE || p->state>=P_DONE) return;
     if (!healthy) probe_fault(p,BUS,0);
+#if CO_GROUP_BENCH
+    if (drive_service(&bench,p,now,idle,tx)) return;
+#endif
     if (p->state<P_RESTORE) {
         if (now-p->keep>=500) probe_fault(p,TIMEOUT,0);
         if (p->error) restore(p,now);
@@ -36,6 +50,9 @@ void probe_tick(Probe *p, uint32_t now, uint32_t anchor, bool healthy, bool idle
     if (p->state!=P_RUN && now-p->since>=2500) {
         probe_fault(p,TIMEOUT,0);
         if (p->state>=P_RESTORE) { p->state=P_FAIL; return; }
+#if CO_GROUP_BENCH
+        return;
+#endif
         restore(p,now);
     }
     if (p->state==P_START || p->state==P_RESTORE) {
@@ -76,7 +93,14 @@ void probe_tick(Probe *p, uint32_t now, uint32_t anchor, bool healthy, bool idle
         }
         p->paired++;
     }
+#if CO_GROUP_BENCH
+    if (drive_step(&bench,p)) {
+        if (!p->error && bench.finished) restore(p,now);
+        return;
+    }
+#else
     if (p->cycles==PROBE_CYCLES) { restore(p,now); return; }
+#endif
     p->next+=PERIOD_MS;
     p->cycles++;
     p->sent=p->rx1=p->rx2=0;
@@ -153,6 +177,12 @@ void probe_rx(Probe *p, const Frame *f, uint16_t stamp)
         }
         return;
     }
+#if CO_GROUP_BENCH
+    if (base==0x500 || base==0x380 || base==0x480) {
+        probe_fault(p,INTERLOCK,id);
+        return;
+    }
+#endif
     if (base==0x80 || base==0x600 || base==0x200 || base==0x300 || base==0x400) {
         probe_fault(p,INTERLOCK,id);
         return;
@@ -167,10 +197,18 @@ void probe_rx(Probe *p, const Frame *f, uint16_t stamp)
     if (base==0x180) {
         if (f->len!=3 || (p->rx1&bit)) { probe_fault(p,FEEDBACK,id); return; }
         p->sw[j]=getle(f->d,2);
+#if CO_GROUP_BENCH
+        if (f->d[2]!=CSP || (p->sw[j]&8)) probe_fault(p,DRIVE,id);
+#else
         if ((p->sw[j]&0x4f)!=0x40) probe_fault(p,DRIVE,id);
+#endif
         p->rx1|=bit;
     } else {
         if (f->len!=8 || (p->rx2&bit)) { probe_fault(p,FEEDBACK,id); return; }
+#if CO_GROUP_BENCH
+        p->actual[j]=(int32_t)getle(f->d,4);
+        p->velocity[j]=(int32_t)getle(f->d+4,4);
+#endif
         p->rx2|=bit;
     }
     if (p->rx1&p->rx2&bit) p->pairs[j]++;

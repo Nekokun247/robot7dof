@@ -5,6 +5,7 @@
 #include "co_hold.h"
 #include "co_group.h"
 #include "pdo_probe.h"
+#include "group_drive.h"
 #if CO_ARM || CO_PROFILE || CO_AUX
 #error "Legacy motion modes must remain disabled"
 #endif
@@ -19,7 +20,7 @@
 static Master master;
 static Scan scan;
 static Group group;
-#if CO_PDO_PROBE
+#if CO_PDO_PROBE || CO_GROUP_BENCH
 static Probe probe;
 static uint32_t group_done_ms;
 static bool probe_active(void)
@@ -41,7 +42,18 @@ static volatile uint8_t phase_error;
 static volatile uint32_t slot_count, slot_misses, slot_late_max_us;
 static uint32_t rpdo_count, rpdo_gap_count, rpdo_gap_min_us, rpdo_gap_max_us;
 static uint16_t last_paired_rpdo_stamp,last_paired_sync_stamp;
-static bool permit;
+static volatile bool permit;
+#if CO_GROUP_BENCH
+static uint32_t crc_at_start;
+static void drive_interlock(void)
+{
+    if (probe.state>=P_RESTORE || probe.error) return;
+    if (!permit || HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)!=GPIO_PIN_RESET ||
+        ms-probe.keep>=HOLD_KEEP_MS || PcLink_CrcErrors()!=crc_at_start)
+        probe_fault(&probe,INTERLOCK,0);
+}
+#endif
+
 static uint32_t heartbeat[6];
 static uint8_t live;
 static uint8_t preop_mask(void)
@@ -184,8 +196,11 @@ void TIM2_IRQHandler(void)
     bool compare=(TIM2->SR & TIM_SR_CC1IF)!=0;
     if(!compare) {portCLEAR_INTERRUPT_MASK_FROM_ISR(mask);return;}
     TIM2->SR=0;TIM2->DIER &= ~TIM_DIER_CC1IE;
-#if CO_PDO_PROBE
+#if CO_PDO_PROBE || CO_GROUP_BENCH
     if (probe_active()) {
+#if CO_GROUP_BENCH
+        drive_interlock();
+#endif
         if (bus_error || sync_event_lost) probe_fault(&probe,BUS,0);
         probe_compare(&probe,TIM2->CNT,hfdcan1.Instance->TXBRP==0,tx_frame);
         portCLEAR_INTERRUPT_MASK_FROM_ISR(mask);
@@ -233,8 +248,11 @@ void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *h, uint32_t flags)
             phase_fault(FEEDBACK,CTO_EVENT_READ);
             return;
         }
-#if CO_PDO_PROBE
+#if CO_PDO_PROBE || CO_GROUP_BENCH
         if (probe_active()) {
+#if CO_GROUP_BENCH
+            drive_interlock();
+#endif
             if (lost || bus_error || event.EventType!=FDCAN_TX_EVENT)
                 probe_fault(&probe,FEEDBACK,event.Identifier);
             else
@@ -334,8 +352,14 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *h, uint32_t flags)
                 }
             }
         }
-#if CO_PDO_PROBE
-        if (probe_active()) probe_rx(&probe,&f,(uint16_t)r.RxTimestamp);
+#if CO_PDO_PROBE || CO_GROUP_BENCH
+        if (probe_active()) {
+#if CO_GROUP_BENCH
+            if (f.id>=0x581 && f.id<=0x586) drive_sdo(&bench,&probe,&f,ms);
+            else
+#endif
+                probe_rx(&probe,&f,(uint16_t)r.RxTimestamp);
+        }
 #endif
         RxItem item = {.frame=f, .stamp=(uint16_t)r.RxTimestamp};
         if (xQueueSendFromISR(rx, &item, NULL) != pdTRUE)
@@ -379,15 +403,23 @@ static void tick_start(void)
     tick_anchor_us=TIM2->CNT;
     TIM7->CR1 = TIM_CR1_CEN;
 }
-#if CO_PDO_PROBE
+#if CO_PDO_PROBE || CO_GROUP_BENCH
 /* CAN owner and both IRQs share the same FreeRTOS priority mask. */
 static void probe_service(uint32_t now, bool healthy)
 {
     taskENTER_CRITICAL();
     uint16_t before=probe.cycles;
+#if CO_GROUP_BENCH
+    drive_interlock();
+    if (!bench.configured && preop_mask()!=ALL_AXES) probe_fault(&probe,INTERLOCK,0);
+#endif
     /* Cancel a stalled automatic retransmission before switching to NMT
      * restoration. Never cancel the restoration messages on later ticks. */
-    if (probe.state<P_RESTORE && (probe.error || !healthy || bus_error ||
+    if (probe.state<P_RESTORE &&
+#if CO_GROUP_BENCH
+        !bench.recovery &&
+#endif
+        (probe.error || !healthy || bus_error ||
         sync_event_lost || now-probe.keep>=500))
         hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
     probe_tick(&probe,now,tick_anchor_us,healthy && !bus_error && !sync_event_lost,
@@ -401,7 +433,13 @@ static void probe_service(uint32_t now, bool healthy)
     }
     if (probe.error) {
         phase_cancel();
-        if (probe.state<P_RESTORE || probe.state==P_FAIL)
+        if (probe.state==P_FAIL ||
+#if CO_GROUP_BENCH
+            (!bench.recovery && probe.state<P_RESTORE)
+#else
+            probe.state<P_RESTORE
+#endif
+        )
             hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
     }
     taskEXIT_CRITICAL();
@@ -415,18 +453,53 @@ uint8_t port_probe_start(void)
         !bus_error && !rx_lost && !tx_errors && !missed_ticks && !sync_stats.events &&
         preop_mask()==ALL_AXES && !hfdcan1.Instance->TXBRP && master.phase==IDLE) {
         for (unsigned j=0;j<AXES;j++) probe.target[j]=group.position[j];
+#if CO_GROUP_BENCH
+        if (!permit || HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)!=GPIO_PIN_RESET) {
+            taskEXIT_CRITICAL();
+            return INTERLOCK;
+        }
+        if (PcLink_CrcErrors()!=crc_at_start) {
+            taskEXIT_CRITICAL();
+            return INTERLOCK;
+        }
+        for (unsigned j=0;j<AXES;j++) {
+            if (group.drift[j]>MOTION_STANDSTILL_STEP_COUNTS) {
+                taskEXIT_CRITICAL();
+                return FOLLOW;
+            }
+        }
+        drive_start(&bench,&probe,ms);
+#else
         probe.keep=probe.since=ms;
         probe.state=P_START;
+#endif
         result=OK;
     }
     taskEXIT_CRITICAL();
     return result;
 }
 
+#if CO_GROUP_BENCH
+uint8_t port_drive_report(uint8_t *out, bool stop)
+{
+    taskENTER_CRITICAL();
+    if (stop && probe_active()) {
+        if (bench.stage==H_HOLD || bench.stage==H_SESSION_HOLD) bench.stop=true;
+        else if (probe.state<P_RESTORE) probe_fault(&probe,INTERLOCK,0);
+    }
+    uint8_t n=drive_report(&bench,&probe,out);
+    taskEXIT_CRITICAL();
+    return n;
+}
+#endif
 uint8_t port_probe_report(uint8_t *out)
 {
     taskENTER_CRITICAL();
-    probe.keep=ms;
+#if CO_GROUP_BENCH
+    if (probe_active() && ms-probe.keep>=HOLD_KEEP_MS && probe.state<P_RESTORE)
+        probe_fault(&probe,TIMEOUT,0);
+#endif
+    if (probe.state<P_RESTORE && !probe.error) probe.keep=ms;
     uint8_t n=probe_pack(&probe,&sync_stats,out);
     taskEXIT_CRITICAL();
     return n;
@@ -498,7 +571,7 @@ static void run(void *arg)
         }
         if (testing) {
             group_tick(&group,&scan,now,healthy,port_send);
-#if CO_PDO_PROBE
+#if CO_PDO_PROBE || CO_GROUP_BENCH
             if (group.state==G_DONE) group_done_ms=now;
 #endif
             if (group.state==G_FAIL)
@@ -538,7 +611,7 @@ static void run(void *arg)
             if (hold.stage==H_FAIL && hold.error==LATE && !control_deadline_misses)
                 control_deadline_misses++;
         }
-#if CO_PDO_PROBE
+#if CO_PDO_PROBE || CO_GROUP_BENCH
         if (probe_active())
             probe_service(now,ticks==1 && live==ALL_AXES && !rx_lost && !tx_errors);
 #endif
@@ -794,7 +867,7 @@ void port_init(void)
     FDCAN_FilterTypeDef filter = {.IdType = FDCAN_STANDARD_ID,
                                   .FilterType = FDCAN_FILTER_RANGE,
                                   .FilterConfig = FDCAN_FILTER_TO_RXFIFO0,
-                                  .FilterID1 = (CO_HOLD_NODE || CO_PDO_PROBE) ? 0 : 0x81,
+                                  .FilterID1 = (CO_HOLD_NODE || CO_PDO_PROBE || CO_GROUP_BENCH) ? 0 : 0x81,
                                   .FilterID2 = 0x706};
     configASSERT(HAL_FDCAN_ConfigFilter(&hfdcan1, &filter) == HAL_OK);
     configASSERT(HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_REJECT, FDCAN_REJECT,
@@ -817,9 +890,18 @@ uint8_t port_group_start(void)
 {
     vTaskSuspendAll();
     uint8_t result = LOCKED;
+#if CO_GROUP_BENCH
+    if (HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)!=GPIO_PIN_SET) {
+        xTaskResumeAll();
+        return INTERLOCK;
+    }
+#endif
     if (!CO_HOLD_NODE && !CO_MOTION_TEST && hold.stage==H_IDLE &&
         master.phase==IDLE && !bus_error && !rx_lost && !tx_errors &&
         preop_mask()==ALL_AXES && group.state==G_IDLE && scan_start(&scan,ms)) {
+#if CO_GROUP_BENCH
+        crc_at_start=PcLink_CrcErrors();
+#endif
         group.state=G_SCAN;
         result=OK;
     }

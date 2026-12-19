@@ -182,6 +182,15 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
 #if CO_PDO_PROBE
     else if (cmd==0x38 && len==3 && !memcmp(p,"T10",3))
         reply(cmd,seq,port_probe_start(),NULL,0);
+#elif CO_GROUP_BENCH
+    else if (cmd==0x38 && len==4 && !memcmp(p,CO_GROUP_BENCH==1?"T11A":"T11B",4))
+        reply(cmd,seq,port_probe_start(),NULL,0);
+    else if ((cmd==0x3b || cmd==0x12) && !len) {
+        uint8_t n=port_drive_report(b,cmd==0x12);
+        reply(cmd,seq,OK,b,n);
+    }
+#endif
+#if CO_PDO_PROBE || CO_GROUP_BENCH
     else if (cmd==0x39 && !len) {
         uint8_t n=port_probe_report(b);
         reply(cmd,seq,OK,b,n);

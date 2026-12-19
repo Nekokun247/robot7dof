@@ -22,3 +22,7 @@ python3 -B tests/check_hold_host.py
 python3 -B tests/check_group.py
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_probe.c App/Src/pdo_probe.c App/Src/traj_rx.c App/Src/co.c -o "$d/probe"
 "$d/probe"
+for mode in 1 2; do
+    cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc -DCO_GROUP_BENCH=$mode tests/test_drive.c App/Src/group_drive.c App/Src/pdo_probe.c App/Src/co_hold.c App/Src/co_scan.c App/Src/co.c -o "$d/drive"
+    "$d/drive"
+done

@@ -1,5 +1,6 @@
 #pragma once
 #include "co.h"
+#include "commission.h"
 #include "sync_slot.h"
 #include "telemetry_diag.h"
 #include "co_group.h"
@@ -16,6 +17,10 @@ typedef struct {
     int32_t target[AXES];
     uint32_t since, next, keep, due;
     bool restored;
+#if CO_GROUP_BENCH
+    int32_t actual[AXES], velocity[AXES];
+    uint8_t control;
+#endif
 } Probe;
 
 /* All callbacks serialized by BASEPRI. Only probe.c constructs wire frames. */
