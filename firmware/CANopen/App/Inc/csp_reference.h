@@ -41,6 +41,9 @@ bool csp_open(CspReference *s, const CspMap map[AXES], const CspEnvelope env[AXE
               uint8_t calibrated, const CspFeedback *f);
 uint8_t csp_step(CspReference *s, const CspFeedback *f, uint8_t action,
                  const int32_t joint_cd[AXES]);
+/* Raw samples already converted by commissioned resampler; same envelope,
+ * feedback and group-atomic guards as centidegree input. */
+uint8_t csp_step_raw(CspReference *s,const CspFeedback *f,uint8_t action,const int32_t raw[AXES]);
 bool csp_get_reference(const CspReference *s, int32_t raw[AXES]);
 bool csp_off_confirm(CspReference *s, const CspFeedback *f);
 void csp_fault(CspReference *s, uint8_t reason, uint8_t axis);

@@ -66,3 +66,10 @@
 #if (CO_CSP_MODEL != 0 && CO_CSP_MODEL != 1) || (CO_CSP_MODEL && (!CO_TRAJ_SHADOW || !CO_PDO_PROBE || CO_ARM || CO_AUX || CO_GROUP_BENCH || CO_HOLD_NODE || CO_TRAJ_RX))
 #error "T13 CSP model requires exclusive disabled-drive shadow"
 #endif
+
+#ifndef CO_HOME_AUDIT
+#define CO_HOME_AUDIT 0
+#endif
+#if (CO_HOME_AUDIT != 0 && CO_HOME_AUDIT != 1) || (CO_HOME_AUDIT && (CO_ARM || CO_AUX || CO_PROFILE || CO_GROUP_BENCH || CO_PDO_PROBE || CO_TRAJ_RX || CO_HOLD_NODE || CO_MOTION_TEST))
+#error "T14 home audit must be exclusive read-only build"
+#endif

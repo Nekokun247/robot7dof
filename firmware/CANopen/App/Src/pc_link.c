@@ -217,6 +217,13 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         reply(cmd,seq,status,b,n);
     }
 #endif
+#if CO_HOME_AUDIT
+    else if (cmd==0x3f) {
+        uint8_t n=0;
+        uint8_t status=port_home_audit(p,len,b,&n);
+        reply(cmd,seq,status,b,n);
+    }
+#endif
     else if (cmd == 13 && len == 3 && !memcmp(p,"T09",3))
         reply(cmd,seq,port_group_start(),NULL,0);
     else if (cmd == 14 && !len) {

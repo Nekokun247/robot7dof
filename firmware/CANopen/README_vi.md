@@ -1,9 +1,20 @@
-# Robot_CANopen v0.3.4a — STM32G474VET6
+# Robot_CANopen v0.3.5 — STM32G474VET6
 
 Xem [Hợp đồng tương thích ROS 2 và tiêu chí nghiệm thu](ROS2_COMPATIBILITY.md) để biết các phần cần hoàn thiện và kiểm thử hồi quy offline. Bổ sung này không yêu cầu nạp lại firmware.
 
 > **Bản Việt hóa README.** Giữ nguyên tên lệnh, cờ cấu hình, tên biến/trạng thái, mã lỗi, giá trị số và điều kiện an toàn để đối chiếu với mã nguồn. **LOCKED** = khóa không cho chuyển động; **PRE-OP** = Pre-operational; **PASS/FAIL** = đạt/không đạt; **HOLD** = giữ vị trí.
 
+
+## v0.3.5 — Kiểm chứng Homing và quản lý phiên CSP sáu khớp
+
+T13 v0.3.4a PASS trên STM32, 900/900 điểm, reference hash 3766415542,
+1000 chu kỳ 10 ms. Không thay đổi UART/CAN/PDO/SYNC đã kiểm chứng.
+Bổ sung lõi trạng thái CSP với kiểm tra đủ sáu khớp, mốc tọa độ và
+seed đã xác nhận, enable/hold/STOP/OFF và fault lock. Lõi chưa nối
+với điều khiển drive thực. T14 đọc 216 tham số từ driver lắp trên
+robot, không ghi SDO, không chạy motor, không đổi NMT.
+Không mặc định mã Homing CANopen hay gốc tọa độ.
+Xem [HOME_CSP_SESSION.md](HOME_CSP_SESSION.md) để build và chạy T14 một lần.
 
 ## v0.3.4a — Bản vá chẩn đoán lỗi SYNC cuối T13
 

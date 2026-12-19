@@ -122,8 +122,8 @@ static bool feedback(CspReference *s,const CspFeedback *f)
     memcpy(s->actual,f->actual,sizeof s->actual);
     return true;
 }
-uint8_t csp_step(CspReference *s,const CspFeedback *f,uint8_t action,
-                 const int32_t joint_cd[AXES])
+static uint8_t csp_step_impl(CspReference *s,const CspFeedback *f,uint8_t action,
+                             const int32_t sample[AXES],bool raw)
 {
     if (s->state==CS_FAULT) return CS_FAILED;
     if (s->state<CS_HOLD || s->state>=CS_OFF_PENDING) return CS_REJECTED;
@@ -145,9 +145,13 @@ uint8_t csp_step(CspReference *s,const CspFeedback *f,uint8_t action,
         }
     } else if ((action==CS_START && s->state==CS_HOLD) ||
                (action==CS_SAMPLE && s->state==CS_RUN)) {
-        if (!joint_cd) { csp_fault(s,CS_BAD_TARGET,0); return CS_FAILED; }
+        if (!sample) { csp_fault(s,CS_BAD_TARGET,0); return CS_FAILED; }
         for (unsigned j=0;j<AXES;j++) {
-            if (!csp_map_forward(&s->map[j],j,joint_cd[j],&q[j]) || !candidate(s,j,q[j])) {
+            if(raw) q[j]=sample[j];
+            else if(!csp_map_forward(&s->map[j],j,sample[j],&q[j])) {
+                csp_fault(s,CS_BAD_TARGET,j+1); return CS_FAILED;
+            }
+            if (!candidate(s,j,q[j])) {
                 csp_fault(s,CS_BAD_TARGET,j+1); return CS_FAILED;
             }
         }
@@ -176,6 +180,14 @@ uint8_t csp_step(CspReference *s,const CspFeedback *f,uint8_t action,
     }
     s->state=next; s->reason=reason;
     return result;
+}
+uint8_t csp_step(CspReference *s,const CspFeedback *f,uint8_t action,const int32_t cd[AXES])
+{
+    return csp_step_impl(s,f,action,cd,false);
+}
+uint8_t csp_step_raw(CspReference *s,const CspFeedback *f,uint8_t action,const int32_t raw[AXES])
+{
+    return csp_step_impl(s,f,action,raw,true);
 }
 bool csp_get_reference(const CspReference *s,int32_t raw[AXES])
 {

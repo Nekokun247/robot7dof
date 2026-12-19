@@ -1,7 +1,15 @@
-# Robot_CANopen v0.3.4a — STM32G474VET6
+# Robot_CANopen v0.3.5 — STM32G474VET6
 
 See [ROS 2 compatibility and acceptance gates](ROS2_COMPATIBILITY.md) for the offline migration audit and regression test. The historical v0.3.2b audit did not require a reflash.
 
+
+## v0.3.5 — Installed drive homing inventory and calibrated CSP session
+
+T13 v0.3.4a PASS on target. Preserve verified UART/CAN/PDO/SYNC.
+Add independent six-axis session supervisor and high-resolution raw
+reference API, plus T14 exclusive read-only installed-drive inventory.
+No powered command path or automatic homing introduced. See
+[HOME_CSP_SESSION.md](HOME_CSP_SESSION.md) for build, evidence, limits.
 
 ## v0.3.4a — T13 terminal timing fault diagnostics
 

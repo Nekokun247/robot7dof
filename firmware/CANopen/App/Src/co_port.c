@@ -2,6 +2,7 @@
 #include "co.h"
 #include "commission.h"
 #include "co_scan.h"
+#include "home_audit.h"
 #include "co_hold.h"
 #include "co_group.h"
 #include "pdo_probe.h"
@@ -21,6 +22,9 @@
 static Master master;
 static Scan scan;
 static Group group;
+#if CO_HOME_AUDIT
+static HomeAudit home_audit;
+#endif
 #if CO_PDO_PROBE || CO_GROUP_BENCH
 static Probe probe;
 static uint32_t group_done_ms;
@@ -173,6 +177,38 @@ static bool tx_frame(const Frame *f,bool event,uint8_t marker)
     }
     return true;
 }
+#if CO_HOME_AUDIT
+static bool audit_healthy(void)
+{
+    return preop_mask()==ALL_AXES && master.phase==IDLE && !master.error && !phase_error && !bus_error && !rx_lost &&
+        !tx_errors && !missed_ticks && hold.stage==H_IDLE && scan.state==SCAN_IDLE &&
+        group.state==G_IDLE && HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)==GPIO_PIN_SET;
+}
+static bool audit_tx(const Frame *f)
+{
+    taskENTER_CRITICAL();
+    bool ok=audit_healthy() && home_audit_allowed(&home_audit,f) &&
+        hfdcan1.Instance->TXBRP==0 && tx_frame(f,false,0);
+    taskEXIT_CRITICAL();
+    return ok;
+}
+uint8_t port_home_audit(const uint8_t *p,uint8_t len,uint8_t *out,uint8_t *size)
+{
+    *size=0;
+    uint8_t ret=INVALID;
+    taskENTER_CRITICAL();
+    if(len==4 && !memcmp(p,"T14!",4)){
+        ret=audit_healthy() && !hfdcan1.Instance->TXBRP?
+            (home_audit_start(&home_audit,ms)?OK:BUSY):INTERLOCK;
+    } else if(len==1 && p[0]==0){
+        *size=home_audit_report(&home_audit,out);ret=OK;
+    } else if(len==3 && p[0]==1){
+        *size=home_audit_page(&home_audit,p[1],p[2],out);ret=*size?OK:LOCKED;
+    }
+    taskEXIT_CRITICAL();
+    return ret;
+}
+#endif
 static void phase_cancel(void)
 {
     TIM2->DIER &= ~TIM_DIER_CC1IE;
@@ -617,6 +653,11 @@ static void run(void *arg)
                 heartbeat_state[j] = f.d[0];
                 live |= 1u << j;
             }
+#if CO_HOME_AUDIT
+            taskENTER_CRITICAL();
+            home_audit_rx(&home_audit,&f,now);
+            taskEXIT_CRITICAL();
+#endif
             scan_rx(&scan, &f, now);
             if (testing) group_rx(&group,&f,now);
             if (hold.stage != H_IDLE) {
@@ -691,6 +732,14 @@ static void run(void *arg)
         if (probe_active())
             probe_service(now,ticks==1 && live==ALL_AXES && !rx_lost && !tx_errors);
 #endif
+#if CO_HOME_AUDIT
+        taskENTER_CRITICAL();
+        if(home_audit.state==HA_RUN)
+            home_audit_tick(&home_audit,now,audit_healthy() && ticks==1,hfdcan1.Instance->TXBRP==0,audit_tx);
+        if(home_audit.state==HA_FAIL && hfdcan1.Instance->TXBRP)
+            hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
+        taskEXIT_CRITICAL();
+#endif
         uint32_t slots = telemetry_due(now, &last_telemetry, PERIOD_MS);
         if (slots)
         {
@@ -750,7 +799,7 @@ uint8_t port_cmd(uint8_t job, uint8_t seq, const uint8_t *p, uint8_t len)
 uint8_t port_scan_start(void)
 {
     vTaskSuspendAll();
-    uint8_t ret = hold.stage != H_IDLE ? LOCKED :
+    uint8_t ret = CO_HOME_AUDIT || hold.stage != H_IDLE ? LOCKED :
                   master.phase != IDLE || bus_error ? BUS :
                   scan_start(&scan, ms) ? OK : BUSY;
     xTaskResumeAll();
@@ -986,7 +1035,7 @@ uint8_t port_group_start(void)
         return INTERLOCK;
     }
 #endif
-    if (!CO_HOLD_NODE && !CO_MOTION_TEST && hold.stage==H_IDLE &&
+    if (!CO_HOME_AUDIT && !CO_HOLD_NODE && !CO_MOTION_TEST && hold.stage==H_IDLE &&
         master.phase==IDLE && !bus_error && !rx_lost && !tx_errors &&
         preop_mask()==ALL_AXES && group.state==G_IDLE && scan_start(&scan,ms)) {
 #if CO_GROUP_BENCH

@@ -1,0 +1,111 @@
+#include "home_audit.h"
+#include <string.h>
+/* First and last three objects bracket the group inventory. Read by object,
+ * across all six nodes, no write, no NMT change, no retries. All OD widths
+ * taken from checked-in ZDT-X.eds. Vendor flags are observations only. */
+enum { SW0, VEL0, POS0, POS1=33, VEL1, SW1 };
+const ScanObject home_audit_objects[HOME_AUDIT_COUNT]={
+    {0x6041,0,2},{0x606c,0,4},{0x6064,0,4},
+    {0x1018,1,4},{0x1018,2,4},{0x1018,3,4},{0x1018,4,4},
+    {0x6502,0,4},{0x6061,0,1},{0x6098,0,1},{0x6099,1,4},{0x6099,2,4},
+    {0x2001,5,1},{0x2001,6,1},{0x2001,7,1},{0x2001,8,1},{0x2001,9,1},
+    {0x2004,2,1},{0x2004,3,1},{0x2004,4,2},{0x2004,5,4},{0x2004,10,1},
+    {0x60fd,0,4},{0x2009,5,1},{0x2009,6,1},{0x605a,0,2},{0x603f,0,2},
+    {0x607a,0,4},{0x6080,0,4},{0x2002,5,2},{0x60c2,1,1},{0x60c2,2,1},{0x2004,11,4},
+    {0x6064,0,4},{0x606c,0,4},{0x6041,0,2}
+};
+static void fail(HomeAudit *s,uint8_t why,uint32_t now)
+{
+    s->state=HA_FAIL;s->reason=why;s->pending=false;s->completed=now;
+}
+bool home_audit_start(HomeAudit *s,uint32_t now)
+{
+    if(s->state!=HA_IDLE) return false;
+    memset(s,0,sizeof *s);s->state=HA_RUN;s->started=now;
+    s->last_send=now-SCAN_INTERVAL_MS;
+    return true;
+}
+bool home_audit_allowed(const HomeAudit *s,const Frame *f)
+{
+    if(s->state!=HA_RUN || !s->pending || s->object>=HOME_AUDIT_COUNT || s->node>=AXES)
+        return false;
+    const ScanObject *o=&home_audit_objects[s->object];
+    return f->id==0x601+s->node && f->len==8 && f->d[0]==0x40 &&
+        getle(f->d+1,2)==o->index && f->d[3]==o->sub && !getle(f->d+4,4);
+}
+void home_audit_tick(HomeAudit *s,uint32_t now,bool healthy,bool idle,bool (*send)(const Frame *))
+{
+    if(s->state!=HA_RUN) return;
+    if(!healthy){fail(s,HA_INTERLOCK,now);return;}
+    if(now-s->started>=15000 || (s->pending && now-s->sent>=SCAN_TIMEOUT_MS)){
+        fail(s,HA_TIMEOUT,now);return;
+    }
+    if(s->pending || !idle || now-s->last_send<SCAN_INTERVAL_MS) return;
+    const ScanObject *o=&home_audit_objects[s->object];
+    Frame f={.id=0x601+s->node,.len=8,.d={0x40,0,0,o->sub}};
+    putle(f.d+1,o->index,2);
+    s->pending=true;s->sent=s->last_send=now;
+    if(!send(&f)) fail(s,HA_BUS,now);
+}
+void home_audit_rx(HomeAudit *s,const Frame *f,uint32_t now)
+{
+    if(s->state!=HA_RUN) return;
+    if(f->id==0 || f->id==0x80 || (f->id>=0x601 && f->id<=0x606) ||
+        (f->id>=0x181 && f->id<=0x186) || (f->id>=0x281 && f->id<=0x286) ||
+        (f->id>=0x201 && f->id<=0x206) || (f->id>=0x301 && f->id<=0x306) ||
+        (f->id>=0x401 && f->id<=0x406) || (f->id>=0x81 && f->id<=0x86)) {
+        fail(s,HA_INTERLOCK,now);return;
+    }
+    if(f->id>=0x701 && f->id<=0x706) {
+        if(f->len!=1 || f->d[0]!=127) fail(s,HA_INTERLOCK,now);
+        return;
+    }
+    if(f->id<0x581 || f->id>0x586) return;
+    if(!s->pending || now-s->sent>=SCAN_TIMEOUT_MS || f->id!=0x581+s->node || f->len!=8){
+        fail(s,HA_FORMAT,now);return;
+    }
+    const ScanObject *o=&home_audit_objects[s->object];
+    if(getle(f->d+1,2)!=o->index || f->d[3]!=o->sub){fail(s,HA_FORMAT,now);return;}
+    ScanEntry *e=&s->result[s->node][s->object];
+    if(f->d[0]==0x80){
+        *e=(ScanEntry){getle(f->d+4,4),SCAN_SDO_ABORT};s->aborts++;
+        /* Optional inventory objects may be unsupported; bracket evidence may not. */
+        if(s->object<=POS0 || s->object>=POS1){fail(s,HA_FORMAT,now);return;}
+    } else if(f->d[0]==0x43+4*(4-o->size)) {
+        *e=(ScanEntry){getle(f->d+4,o->size),SCAN_OK};
+        if(((s->object==SW0 || s->object==SW1) && (e->value&0x6f)!=0x40) ||
+           ((s->object==VEL0 || s->object==VEL1) && e->value)){
+            fail(s,HA_MOTION,now);return;
+        }
+        if(s->object==POS1){
+            int64_t diff=(int64_t)(int32_t)e->value-(int32_t)s->result[s->node][POS0].value;
+            if(diff>4 || diff< -4){fail(s,HA_MOTION,now);return;}
+        }
+    } else { *e=(ScanEntry){f->d[0],SCAN_FORMAT};fail(s,HA_FORMAT,now);return; }
+    s->replies++;s->pending=false;
+    if(++s->node==AXES){
+        s->node=0;
+        if(++s->object==HOME_AUDIT_COUNT){s->state=HA_DONE;s->completed=now;}
+    }
+}
+uint8_t home_audit_report(const HomeAudit *s,uint8_t *out)
+{
+    out[0]=1;out[1]=s->state;out[2]=s->reason;out[3]=s->node+1;out[4]=s->object;
+    out[5]=s->pending;out[6]=HOME_AUDIT_COUNT;out[7]=AXES;
+    putle(out+8,s->replies,2);putle(out+10,s->aborts,2);
+    putle(out+12,s->started,4);putle(out+16,s->completed,4);
+    return 20;
+}
+uint8_t home_audit_page(const HomeAudit *s,uint8_t node,uint8_t page,uint8_t *out)
+{
+    unsigned first=(unsigned)page*HOME_AUDIT_PAGE;
+    if((s->state!=HA_DONE && s->state!=HA_FAIL) || node<1 || node>AXES || first>=HOME_AUDIT_COUNT) return 0;
+    unsigned n=HOME_AUDIT_COUNT-first;
+    if(n>HOME_AUDIT_PAGE) n=HOME_AUDIT_PAGE;
+    out[0]=1;out[1]=node;out[2]=page;out[3]=(uint8_t)n;
+    for(unsigned i=0;i<n;i++){
+        const ScanObject *o=&home_audit_objects[first+i];const ScanEntry *e=&s->result[node-1][first+i];
+        uint8_t *p=out+4+9*i;putle(p,o->index,2);p[2]=o->sub;p[3]=o->size;p[4]=e->status;putle(p+5,e->value,4);
+    }
+    return (uint8_t)(4+9*n);
+}

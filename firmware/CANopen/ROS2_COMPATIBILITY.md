@@ -5,6 +5,9 @@ The v0.3.2b baseline audit was an offline checkpoint. v0.3.3 adds an
 opt-in disabled-drive shadow test without changing the baseline powered
 test behavior. v0.3.4 adds a calibrated reference core and a synthetic
 T13 consumer; legacy ROS bridge is still not a production motion endpoint.
+v0.3.5 provides a transport-independent session supervisor and raw-count
+reference interface, plus T14 read-only homing evidence. Resampling,
+real feedback adapter and hardware owner are still pending.
 This is not a declaration of ROS 2 or loaded-arm readiness.
 
 ## Architecture to preserve

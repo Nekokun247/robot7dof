@@ -43,3 +43,13 @@ cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/
 "$d/model_stream"
 python3 -B tests/check_csp_host.py
 python3 -B tests/check_t13_patch.py
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_home_audit.c App/Src/home_audit.c App/Src/co.c -o "$d/home_audit"
+"$d/home_audit"
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_csp_session.c App/Src/csp_session.c App/Src/csp_reference.c App/Src/co.c -o "$d/session"
+"$d/session"
+python3 -B tests/check_home_audit.py
+printf '#include "commission.h"\n' | cc -E -x c -IApp/Inc -DCO_HOME_AUDIT=1 - >/dev/null
+if printf '#include "commission.h"\n' | cc -E -x c -IApp/Inc -DCO_HOME_AUDIT=1 -DCO_PDO_PROBE=1 - >"$d/forbidden" 2>&1; then
+    echo "Unsafe mixed audit/PDO build accepted"; exit 1
+fi
+echo "PASS T14 exclusive build guard"

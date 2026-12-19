@@ -5,8 +5,8 @@
 
 #define FW_VERSION_MAJOR        0
 #define FW_VERSION_MINOR        3
-#define FW_VERSION_PATCH        4
-#define FW_VERSION_SUFFIX       "a"
+#define FW_VERSION_PATCH        5
+#define FW_VERSION_SUFFIX       ""
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */

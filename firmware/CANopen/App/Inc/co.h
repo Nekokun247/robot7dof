@@ -99,6 +99,7 @@ void port_init(void);
 uint8_t port_cmd(uint8_t job, uint8_t seq, const uint8_t *p, uint8_t len);
 uint8_t port_report(uint8_t *p);
 
+uint8_t port_home_audit(const uint8_t *p,uint8_t len,uint8_t *out,uint8_t *size);
 uint8_t port_scan_start(void);
 uint8_t port_scan_page(uint8_t node, uint8_t page, uint8_t *out);
 
