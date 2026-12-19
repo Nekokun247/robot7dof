@@ -6,7 +6,7 @@
 #include "app_config.h"
 #define FW_STR_(x) #x
 #define FW_STR(x) FW_STR_(x)
-#define FW_TEXT FW_STR(FW_VERSION_MAJOR) "." FW_STR(FW_VERSION_MINOR) "." FW_STR(FW_VERSION_PATCH)
+#define FW_TEXT FW_STR(FW_VERSION_MAJOR) "." FW_STR(FW_VERSION_MINOR) "." FW_STR(FW_VERSION_PATCH) FW_VERSION_SUFFIX
 #include "queue.h"
 #include "task.h"
 #include "uart_dma.h"

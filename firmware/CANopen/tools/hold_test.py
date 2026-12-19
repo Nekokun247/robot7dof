@@ -106,7 +106,7 @@ class CommandRejected(ValueError):
 def output_paths(path, motion=False):
     """Choose fresh filenames; caller still opens both files exclusively."""
     if path is None:
-        path = Path(time.strftime(("capture_motion_v032_" if motion else "capture_hold_v032_")+"%Y%m%d_%H%M%S.csv"))
+        path = Path(time.strftime(("capture_motion_v032b_" if motion else "capture_hold_v032b_")+"%Y%m%d_%H%M%S.csv"))
     path = Path(path)
     if path.suffix.lower() != ".csv":
         raise ValueError("Use .csv output")
@@ -281,8 +281,8 @@ def run(args, link, log):
         return status
 
     try:
-        if rpc(4) != b"0.3.2":
-            raise ValueError("Requires v0.3.2")
+        if rpc(4) not in (b"0.3.2", b"0.3.2b"):
+            raise ValueError("Requires v0.3.2 or v0.3.2b")
         initial = decode_status(rpc(8))
         if initial["configured_node"] != args.node or initial["stage"] != 0:
             raise ValueError("Wrong build/node or previous run: reboot required")

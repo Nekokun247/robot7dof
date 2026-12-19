@@ -2,6 +2,7 @@
  * @file    uart_dma.c
  */
 #include "uart_dma.h"
+#include "uart_rx_cursor.h"
 #include <string.h>
 
 void UartDma_Init(UartDma *u, UART_HandleTypeDef *huart,
@@ -101,17 +102,17 @@ static void push_isr(UartDma *u, const uint8_t *p, size_t n, BaseType_t *woken)
 void UartDma_OnRxEvent(UartDma *u, uint16_t pos)
 {
     BaseType_t woken = pdFALSE;
-    uint16_t old = u->rx_old_pos;
-
-    if (pos != old) {
-        if (pos > old) {
-            push_isr(u, &u->rx_dma_buf[old], pos - old, &woken);
-        } else {                                /* DMA đã quay vòng */
-            push_isr(u, &u->rx_dma_buf[old], u->rx_dma_size - old, &woken);
-            if (pos > 0) push_isr(u, u->rx_dma_buf, pos, &woken);
-        }
+    if (pos > u->rx_dma_size) {
+        u->err_count++;
+        u->hal_errors++;
+        return;
     }
-    u->rx_old_pos = (pos >= u->rx_dma_size) ? 0 : pos;
+    UartRxSpan span = uart_rx_span(u->rx_dma_size, u->rx_old_pos, pos);
+    if (span.first_len)
+        push_isr(u, &u->rx_dma_buf[span.first_offset], span.first_len, &woken);
+    if (span.second_len)
+        push_isr(u, u->rx_dma_buf, span.second_len, &woken);
+    u->rx_old_pos = span.next;
     portYIELD_FROM_ISR(woken);
 }
 

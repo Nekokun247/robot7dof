@@ -40,11 +40,13 @@ class Link:
         cmd, seq = wire[3:5]
         self.writes.append(cmd)
         if cmd == 4:
-            payload = b"0.3.2"
+            payload = b"0.3.2b"
             if self.fault == "handoff_crc":
                 self.buf += corrupt(telem(STARTUP_FRAMES+1))
             if self.fault == "handoff_gap":
                 self.buf += telem(STARTUP_FRAMES+2)
+            if self.fault == "handoff_stale":
+                self.buf += packet(0x8e, 255, b"\0")
             if self.fault == "handoff_noise":
                 self.buf += b"noise!"
         elif cmd == 7:
@@ -173,7 +175,7 @@ with patch("group_test.time.sleep"):
     link = Link(initial=initial)
     log = {}
     run(link, log, probe=True)
-    assert log["host_version"] == "0.3.2a" and log["version"] == "0.3.2"
+    assert log["host_version"] == "0.3.2b" and log["version"] == "0.3.2b"
     assert log["uart_startup"]["qualified"] and log["uart_startup"]["crc_errors"] >= 1
     assert log["uart_startup"]["discarded_bytes"] > 0
     assert log["uart"]["crc_errors"] == log["uart"]["discarded_bytes"] == 0
@@ -241,4 +243,11 @@ with patch("group_test.time.sleep"):
         assert log["mcu_uart_before" if fault == "mcu_before" else "mcu_uart_after"]["rx_crc_errors"]
         assert (0x38 in link.writes) == (fault == "mcu_after")
 
-print("PASS v0.3.2a passive UART qualification, startup-only CRC separation, continuity, rollover, fail-closed T09/T10/T11 and MCU diagnostics")
+print("PASS v0.3.2b passive UART qualification, startup-only CRC separation, continuity, rollover, fail-closed T09/T10/T11 and MCU diagnostics")
+
+with patch("group_test.time.sleep"):
+    link = Link(fault="handoff_stale")
+    log = expect_fail(link, "Unexpected UART response", probe=True)
+    assert link.writes == [4] and log["last_rpc"] == dict(command=4, seq=1, count=1, tx_bytes=7)
+    assert log["unexpected_response"] == dict(expected_cmd=0x84, expected_seq=1, received_hex="8eff00")
+print("PASS stale CRC-valid response still fails, exact RPC and received bytes logged")

@@ -1,10 +1,27 @@
-# Robot_CANopen v0.3.2 — STM32G474VET6
+# Robot_CANopen v0.3.2b — STM32G474VET6
 
 > **Bản Việt hóa README.** Giữ nguyên tên lệnh, cờ cấu hình, tên biến/trạng thái, mã lỗi, giá trị số và điều kiện an toàn để đối chiếu với mã nguồn. **LOCKED** = khóa không cho chuyển động; **PRE-OP** = Pre-operational; **PASS/FAIL** = đạt/không đạt; **HOLD** = giữ vị trí.
 
+## v0.3.2b — sửa DMA RX vòng trên STM32
+
+Hai bản ghi T10 dùng host v0.3.2a cùng dừng ở T09, chu kỳ 1010, với
+`Unexpected UART response`, bộ đếm CRC/mất gói bằng 0 và chưa có SYNC.
+HAL STM32G4 trong repo có thể báo TC rồi IDLE cùng vị trí cuối buffer.
+Con trỏ cũ bị đặt về 0 sau TC, khiến callback lặp lại chép lại toàn bộ
+buffer DMA. Bản vá giữ vị trí cuối buffer, tránh lỗi lặp dữ liệu trên
+USART1 và USART2. Nhật ký cũ chưa có nội dung phản hồi sai nên chưa
+thể khẳng định đây chính là nguyên nhân vật lý của hai lượt FAIL.
+Host vẫn từ chối phản hồi cũ và nay ghi thêm lệnh/SEQ mong đợi, dữ liệu
+nhận, số RPC và tổng byte đã truyền.
+
+**Cần build và nạp lại firmware v0.3.2b**. Cả host và STM32 báo 0.3.2b.
+Giữ nguyên timing CANopen, controlword, giới hạn chuyển động và chân
+phần cứng. Giữ quy trình đồng bộ UART v0.3.2a. Chạy lại T10 với cấu hình
+bên dưới, lưu tệp `capture_pdo_v032b_*.json`.
+
 ## v0.3.2a — bản vá khởi tạo UART phía PC
 
-Firmware STM32 giữ nguyên phiên bản **0.3.2**. Chỉ cập nhật script
+Trong bản vá host-only v0.3.2a trước đây, firmware STM32 giữ nguyên **0.3.2**. Khi đó chỉ cần cập nhật script
 `tools/group_test.py`, không cần build hay nạp lại firmware hoặc thay đổi
 phần cứng.
 
@@ -36,7 +53,7 @@ Chạy T10 bằng lệnh cũ và lưu các tệp `capture_pdo_v032a_*.json`.
 
 Bản dựng mặc định luôn ở trạng thái **LOCKED**. T11A và T11B là hai ảnh firmware riêng, phải chủ động bật khi dựng. Không có thực thi quỹ đạo ROS, homing, điều khiển J7 hay kẹp gắp. T11 ngắt mô-men khi kết thúc. **Không chạy trên cánh tay đã lắp ráp hoặc các khớp chịu tải trọng lực.** Chỉ dùng sáu động cơ không tải, được cố định chắc chắn, cách ly cơ khí, có bộ ngắt nguồn độc lập và chỉ một CAN master. Nếu không đáp ứng, không bật T11. Chỉ dùng T09/T10 đúng các điều kiện được nêu. Không cần đi lại dây hay thay đổi PB12.
 
-Trước tiên chạy lại T10 trên v0.3.2 khi START đang nhả. Xử lý mọi lỗi UART sau đồng bộ, lỗi UART phía MCU hoặc lỗi timing trước khi thử có cấp nguồn.
+Trước tiên chạy lại T10 trên v0.3.2b khi START đang nhả. Xử lý mọi lỗi UART sau đồng bộ, lỗi UART phía MCU hoặc lỗi timing trước khi thử có cấp nguồn.
 
 Mỗi lượt chạy có cấp nguồn phải bắt đầu sau một lần khởi động mới, với các drive đang disable và ở PRE-OP. Giữ START ở trạng thái nhả cho đến khi script yêu cầu trong T09. Giữ PB12 ở mức LOW liên tục cho đến PASS. Sau khi quét thành công, script tự động yêu cầu bài thử có cấp nguồn đã chọn. Khi có lỗi, hành vi bất thường hoặc mất kết nối máy chủ, **ngắt nguồn độc lập ngay lập tức**. Không chờ chẩn đoán UART và không mặc định PRE-OP sẽ loại bỏ mô-men.
 
@@ -84,7 +101,7 @@ cmake --build build/T10
 py tools/group_test.py COM5 --t10-disabled
 ```
 
-Mỗi lần khởi động chỉ chạy một lượt. Dự kiến khoảng 30 s. Lưu `capture_pdo_v032a_*.json`. Lệnh `0x38` với chuỗi ASCII `T10` khởi động targeted NMT cho node 1..6. Heartbeat mới từ từng node xác nhận Operational. Lệnh `0x39` đọc snapshot 80 byte và gia hạn lease 500 ms. Ngừng poll khi UART lỗi. MCU cố chuyển từng node về PRE-OP khi kết thúc, lỗi hoặc lease hết hạn. Thiếu cờ restored hoặc capture bị ngắt nghĩa là chưa xác nhận phục hồi. Kiểm tra trạng thái toàn bộ drive trước lượt khác. Không thử lại khi lỗi vẫn đang diễn ra.
+Mỗi lần khởi động chỉ chạy một lượt. Dự kiến khoảng 30 s. Lưu `capture_pdo_v032b_*.json`. Lệnh `0x38` với chuỗi ASCII `T10` khởi động targeted NMT cho node 1..6. Heartbeat mới từ từng node xác nhận Operational. Lệnh `0x39` đọc snapshot 80 byte và gia hạn lease 500 ms. Ngừng poll khi UART lỗi. MCU cố chuyển từng node về PRE-OP khi kết thúc, lỗi hoặc lease hết hạn. Thiếu cờ restored hoặc capture bị ngắt nghĩa là chưa xác nhận phục hồi. Kiểm tra trạng thái toàn bộ drive trước lượt khác. Không thử lại khi lỗi vẫn đang diễn ra.
 
 FIFO TX phần cứng STM32G4 sâu ba phần tử. Mỗi TX event khớp sẽ kích hoạt khung tiếp theo, tối đa sáu khung. TIM2 compare tại +2200 µs yêu cầu đủ sáu TX event trước +1700 µs, bộ phát rỗi và compare trễ ≤50 µs. Dấu thời gian SOF FDCAN có bước 2 µs. Mỗi TPDO phải đến đúng một lần cho từng node và loại, với SOF sau SYNC và trước burst tiếp theo. Bài thử không chứng minh việc lấy mẫu đồng thời bên trong drive hoặc độ chính xác khi có mô-men. Mã trạng thái 1..7: START, chờ Operational, RUN, phục hồi, chờ PRE-OP, DONE, FAIL. Kiểm tra `failed_state`, `phase`, `fault_id` (CAN ID thập phân), mask `rx1/rx2`, các cặp của từng trục và statusword. `min_gap_us` là từ SOF của RPDO cuối đến SOF SYNC; `max_span_us` là từ SOF RPDO đầu đến SOF SYNC. PASS yêu cầu 6000 RPDO, 1000 SYNC, 999 khoảng chu kỳ trong 9900..10100 µs, 1000 bộ cặp/node, trạng thái disabled và xác nhận PRE-OP mới. Lệnh chỉ chạy T09 bên dưới không thay đổi NMT.
 

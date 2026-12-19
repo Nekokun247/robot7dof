@@ -1,8 +1,26 @@
-# Robot_CANopen v0.3.2 — STM32G474VET6
+# Robot_CANopen v0.3.2b — STM32G474VET6
+
+## v0.3.2b — STM32 circular UART RX fix
+
+Both T10 captures on host v0.3.2a ended at T09 cycle 1010 with
+`Unexpected UART response`, zero CRC/gap counters and no SYNC events.
+The bundled STM32G4 HAL can report a TC event and an IDLE event with the
+same end-of-buffer position. The previous cursor reset to zero at TC,
+so the repeated size callback delivered the entire DMA buffer again.
+The new cursor retains the end sentinel, removing this reproducible
+software defect on both USART1 and USART2. Logs lacked the unexpected
+response bytes, so the physical runs cannot independently prove this
+was their cause. The host now logs the expected and received frame,
+RPC count and cumulative transmitted bytes and still rejects stale replies.
+
+**Rebuild and flash v0.3.2b** (device and host both report 0.3.2b).
+No CANopen timing, controlword, motion guard or pin changes. The
+v0.3.2a host qualification remains active. Use the T10 build command
+below and collect `capture_pdo_v032b_*.json` on fresh boots.
 
 ## v0.3.2a — host UART qualification patch
 
-The STM32 image and reported firmware version remain **0.3.2**. Updating
+In the original host-only v0.3.2a patch, the STM32 image stayed at **0.3.2**. At that time, updating
 `tools/group_test.py` is sufficient; no rebuild, reflash or wiring change.
 This patch also accepts the previously supported T09/T10 firmware versions.
 
@@ -42,7 +60,7 @@ unloaded motors with independent power cutoff and a single CAN master.
 If this is not your setup, keep T11 off. Use T09 or T10 only under
 their stated conditions. No rewiring or change to PB12 is required.
 
-First repeat T10 on v0.3.2 with START released. Resolve any UART faults
+First repeat T10 on v0.3.2b with START released. Resolve any UART faults
 after initial alignment, MCU UART errors or timing faults before powered work.
 
 For each powered run start from a fresh boot, drives disabled and PRE-OP.
@@ -118,7 +136,7 @@ mode changes, arbitrary host targets or commands to the ZL servo bus.
     # Flash build/T10/Robot_CANopen.elf, then from firmware/CANopen
     py tools/group_test.py COM5 --t10-disabled
 
-One run per fresh boot. Allow about 30 s. Save capture_pdo_v032a_*.json.
+One run per fresh boot. Allow about 30 s. Save capture_pdo_v032b_*.json.
 Command 0x38 with ASCII T10 starts targeted NMT 1..6. A fresh heartbeat
 from each node confirms Operational. Command 0x39 reads the 80-byte
 snapshot and renews a 500 ms lease. Polling stops on UART failure.
@@ -339,7 +357,7 @@ restored on initial configure automatically.
 
     cmake --preset Release -DCO_HOLD_NODE=0 -DCO_MOTION_TEST=0 -DCO_GROUP_BENCH=0 -DCO_PDO_PROBE=OFF -DCO_TRAJ_RX=OFF
     cmake --build --preset Release
-    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.3.2.bin
+    arm-none-eabi-objcopy -O binary build/Release/Robot_CANopen.elf Robot_CANopen_LOCKED_v0.3.2b.bin
 
 Use your local Cube/VS Code settings and check USART1 = 460800 before flashing.
 Do not load a previous .elf/.bin. The current commit does not contain a new

@@ -24,7 +24,7 @@ typedef struct {
     UART_HandleTypeDef   *huart;
     uint8_t              *rx_dma_buf;
     uint16_t              rx_dma_size;
-    volatile uint16_t     rx_old_pos;
+    volatile uint16_t     rx_old_pos;      /* 0..size; size = consumed end sentinel */
     StreamBufferHandle_t  rx_sb;
     uint8_t              *tx_buf;       /* bộ đệm nội bộ cho UartDma_Write */
     uint16_t              tx_size;

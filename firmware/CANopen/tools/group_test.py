@@ -10,7 +10,7 @@ from monitor import packet, frames, decode, BASE_FIELDS, EXTRA_FIELDS, sequence_
 
 HEADER = struct.Struct("<4B4H")
 AXIS = struct.Struct("<HHiI")
-HOST_VERSION = "0.3.2a"
+HOST_VERSION = "0.3.2b"
 STARTUP_FRAMES = 100       # 1 s of consecutive 100 Hz telemetry
 STARTUP_TIMEOUT_S = 5
 UART_ERRORS = ("crc_errors", "discarded_bytes", "gaps", "resets")
@@ -219,14 +219,19 @@ def run(link, log, probe=False, bench=0, stop_test=False):
     probing = False
     seq = 0
     previous = synchronize(link, buf, log)
+    rpc_count = tx_bytes = 0
 
     def rpc(cmd, data=b""):
-        nonlocal seq, previous
+        nonlocal seq, previous, rpc_count, tx_bytes
         seq = (seq + 1) & 255
         wire = packet(cmd, seq, data)
         if link.write(wire) != len(wire):
             raise IOError("Short UART write")
+        rpc_count += 1
+        tx_bytes += len(wire)
+        log["last_rpc"] = dict(command=cmd, seq=seq, count=rpc_count, tx_bytes=tx_bytes)
         end = time.monotonic() + 1
+
         def check_integrity():
             if stats["crc_errors"]:
                 log.setdefault("first_crc", dict(command=cmd, samples=stats["samples"],
@@ -246,11 +251,15 @@ def run(link, log, probe=False, bench=0, stop_test=False):
                     check_integrity()
                 elif msg[:2] == bytes([cmd | 128, seq]):
                     if response is not None:
+                        log["unexpected_response"] = dict(expected_cmd=cmd | 128, expected_seq=seq,
+                                                          received_hex=msg.hex())
                         raise ValueError("Duplicate UART response")
                     if len(msg) < 3 or msg[2]:
                         raise ValueError(f"Rejected command {cmd}: {msg.hex()}")
                     response = msg[3:]
                 else:
+                    log["unexpected_response"] = dict(expected_cmd=cmd | 128, expected_seq=seq,
+                                                      received_hex=msg.hex())
                     raise ValueError("Unexpected UART response")
             check_integrity()
             if response is not None:
@@ -259,8 +268,8 @@ def run(link, log, probe=False, bench=0, stop_test=False):
 
     version = rpc(4)
     log["version"] = version.decode("ascii")
-    if (version not in (b"0.3.0", b"0.3.1", b"0.3.2") or (probe and version == b"0.3.0")
-            or (bench and version != b"0.3.2")):
+    if (version not in (b"0.3.0", b"0.3.1", b"0.3.2", b"0.3.2b") or (probe and version == b"0.3.0")
+            or (bench and version not in (b"0.3.2", b"0.3.2b"))):
         raise ValueError("Incompatible firmware version")
     deadline = time.monotonic() + 6
     while True:
@@ -332,7 +341,7 @@ def main():
     prefix = {"T09": "capture_group", "T10": "capture_pdo",
               "T11A": "capture_t11a", "T11B": "capture_t11b"}[test]
     if not args.output:
-        args.output = Path(time.strftime(prefix+"_v032a_%Y%m%d_%H%M%S.json"))
+        args.output = Path(time.strftime(prefix+"_v032b_%Y%m%d_%H%M%S.json"))
     log = {"result": "FAIL", "stop_test": args.stop_test, "test": test}
     with args.output.open("x", encoding="utf-8") as fp:
         try:
