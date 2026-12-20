@@ -15,6 +15,9 @@ static bool send_frame(const Frame *f,bool event,uint8_t tag)
         assert(!event && f->len==2 && f->d[1]>=1 && f->d[1]<=6);
         assert(f->d[0]==1 || f->d[0]==0x80);
     } else if (f->id==0x80) assert(event && f->len==0);
+#if CO_HOME_WIRE
+    else if(f->id>=0x601 && f->id<=0x606) assert(event && f->len==8 && f->d[0]==0x40);
+#endif
     else {
         assert(event && f->id>=0x301 && f->id<=0x306 && f->len==6);
         assert(getle(f->d+4,2)==0 && getle(f->d,4)==f->id);
@@ -51,6 +54,9 @@ static void refill_shadow(void)
         if (shadow.head==900) assert(!shadow_receive(&shadow,0x36,NULL,0,out,&n));
     }
 }
+#endif
+#if CO_HOME_WIRE
+#include "wire_cases.h"
 #endif
 static void test_bus(void)
 {
@@ -97,11 +103,20 @@ static void test_bus(void)
         }
         for(unsigned j=0;j<6;j++){
             assert(last.id==0x301+j);
+#if CO_HOME_WIRE
+            assert(hw_allow_tx(&p,&last,true,marker,stamp));
+            Frame enable=last;
+            enable.d[4]=15;
+            assert(!hw_allow_tx(&p,&enable,true,marker,stamp));
+#endif
             probe_event(&p,last.id,6,marker,stamp+j*115,us+(j+1)*230,&stats,send_frame);
         }
         assert(p.sent==6 && !p.error);
         probe_compare(&p,us+2200,true,send_frame);
         assert(last.id==0x80);
+#if CO_HOME_WIRE
+        assert(hw_allow_tx(&p,&last,true,marker,stamp));
+#endif
 #if CO_CSP_MODEL
         if (i==999) {
             Probe bad=p;
@@ -120,6 +135,20 @@ static void test_bus(void)
         probe_event(&p,0x80,0,marker,stamp+1100,us+2300,&stats,send_frame);
         for(unsigned j=0;j<6;j++) {
             Frame a={.id=0x181+j,.len=3,.d={0x40,2}}, b={.id=0x281+j,.len=8};
+#if CO_HOME_WIRE
+            a.d[2]=CSP;
+            putle(b.d,p.target[j],4);
+            Probe moving=p;
+            Frame wrong=b;
+            putle(wrong.d+4,1,4);
+            probe_rx(&moving,&wrong,stamp+1300+j*200);
+            assert(moving.error==FOLLOW);
+            moving=p;
+            wrong=b;
+            putle(wrong.d,p.target[j]+5,4);
+            probe_rx(&moving,&wrong,stamp+1300+j*200);
+            assert(moving.error==FOLLOW);
+#endif
             if(!i && !j){
                 Probe bad=p;
                 probe_rx(&bad,&a,stamp+1099);
@@ -139,6 +168,9 @@ static void test_bus(void)
             probe_rx(&bad,&b,stamp+1400+j*200);
             assert(bad.error==FEEDBACK);
         }
+#if CO_HOME_WIRE
+        test_window(&p,t,stamp+1100,&stats);
+#endif
     }
     for(unsigned i=0;i<8;i++) probe_tick(&p,t++,0,true,true,send_frame);
     assert(p.state==P_PREOP && !p.restored && last.d[0]==0x80);
@@ -146,6 +178,17 @@ static void test_bus(void)
     probe_tick(&p,t,0,true,true,send_frame);
     uint8_t buf[80];
     assert(probe_pack(&p,&stats,buf)==80 && p.state==P_DONE && p.restored);
+#if CO_HOME_WIRE
+    assert(p.wire.replies==48 && p.wire.max_roundtrip==600);
+    for(unsigned i=0;i<=6;i++){
+        unsigned n=hw_page(&p,i,buf);
+        assert(n==(i?34:22));
+        for(unsigned j=0;j<n;j++) printf("%02x",buf[j]);
+        puts("");
+    }
+    assert(!hw_page(&p,7,buf));
+    puts("PASS T20 correlated uploads, 48 TX/RX, abort, stale, duplicate, late, drift and restore");
+#endif
     assert(p.paired==1000 && p.rpdo==6000 && stats.periods==999 && stats.min_us==10000);
     for(unsigned j=0;j<6;j++) assert(p.pairs[j]==1000);
 #if CO_TRAJ_SHADOW

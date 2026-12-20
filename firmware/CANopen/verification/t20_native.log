@@ -1,0 +1,374 @@
+PASS default lock
+PASS simulated CSP/PP/PV/HM, faults, limits, timeouts, wraparound
+PASS EDS mapping, fragmented telemetry, CRC reject/resync
+PASS v0.1.1 telemetry layout, CRC, sequence gaps and wraparound
+PASS V3 207-byte framing and signed paired target/actual error
+PASS fixed-phase slot: active/passive timing, actual RPDO gap, wraps, stale/duplicate markers, missing TX, late/busy/cancel
+PASS CAN trace: history wrap, fault, pending RX, immutable terminal pages
+PASS peak jitter history: 10072/9930, tie, overwrite protection and LATE
+PASS diagnostic scheduler, rollover, SYNC period and long-gap exclusion
+PASS read-only scan whitelist, all 216 reads, timeout, abort, malformed, unrelated, rollover, bus failure
+Node 1: heartbeat=1 NMT=127 SDO_OK=36/36 fail_or_mismatch=0
+  Statusword=0 mode=0 position=0 velocity=0 interp=0 x 10^-3 s speed_limit=0
+Node 2: heartbeat=1 NMT=127 SDO_OK=36/36 fail_or_mismatch=0
+  Statusword=0 mode=0 position=0 velocity=0 interp=0 x 10^-3 s speed_limit=0
+Node 3: heartbeat=1 NMT=127 SDO_OK=36/36 fail_or_mismatch=0
+  Statusword=0 mode=0 position=0 velocity=0 interp=0 x 10^-3 s speed_limit=0
+Node 4: heartbeat=1 NMT=127 SDO_OK=36/36 fail_or_mismatch=0
+  Statusword=0 mode=0 position=0 velocity=0 interp=0 x 10^-3 s speed_limit=0
+Node 5: heartbeat=1 NMT=127 SDO_OK=36/36 fail_or_mismatch=0
+  Statusword=0 mode=0 position=0 velocity=0 interp=0 x 10^-3 s speed_limit=0
+Node 6: heartbeat=1 NMT=127 SDO_OK=36/36 fail_or_mismatch=0
+  Statusword=0 mode=0 position=0 velocity=0 interp=0 x 10^-3 s speed_limit=0
+Commission PASS; results=/tmp/tmpxr56dyel/sdo.csv; UART changes=[]
+PASS EDS whitelist/types, page decode, host scan handshake and capture analyzer
+PASS T09 six-axis shadow, read gate, rollover and fault injection
+PASS T05 failure replay: raw 3 accepted during ramp; rate/velocity/settling and standstill violations latched
+PASS captured T05b 50-sample ramp replay through former POSITION_RATE fault (cycle 153)
+PASS quintic monotonic/endpoints/quantized step; sustained oscillation and standstill burst fault
+PASS T05e 9/12-count release replay, both PDO orders, passive whitelist, limits, unconfirmed state, missing feedback and permit
+PASS bounded session: two profiles, no intermediate disable, STOP/OFF separation, HOLD bounds, expiry, permit, no rearm
+PASS T07 brake, dwell boundaries, retained target through OFF, permit loss
+PASS T08: 3 moves both directions, 6 s holds, explicit OFF, expiry, NEXT budget
+PASS exact T05f release replay: cycle 1331/1346 failures preserved, no relaxed envelope
+PASS fault recovery: exact selected write ACK + status read, stale/abort/timeout/bus/unsafe status, no restart
+PASS T05 all nodes/directions, bounded 1-count steps, endpoints, limit margin, frozen encoder and STOP
+PASS commissioning -> quiet handoff -> full HOLD, scan result retention, blocked invalid states
+PASS six-node guard & single-node hold: 10000 cycles, all node selections, STOP, whitelist, stale PDO, missing feedback, drift, period mismatch, interlocks
+PASS v0.3.2b status decoding and host diagnostic reasons
+PASS admission status, explicit NACK decoding, collision-free output naming
+PASS host mocked UART: explicit NACK vs lost ACK, no automatic HOLD retry, failed scan blocks START
+PASS mocked T05 host: both directions, frozen feedback refused, motion-locked build refused
+PASS mocked T05 fault: wait for bounded recovery result, original failure retained, never claim physical safety
+PASS mocked quintic host both directions, profile/cycle verification, no linear lag estimate
+PASS host separates active motion and post-disable acceptance including release warning and unstable/excess drift
+PASS CAN trace host: exact 10114 us period, request/SOF split, malformed page rejection
+PASS host session: two continuous profiles, STOP then OFF, separate motion/HOLD/release/timing verdicts
+PASS T07 host: reconstructed braking targets and stationary HOLD through explicit OFF
+PASS T07 early LATE at cycle 800: fault retained, unexecuted phases NOT_RUN
+PASS T08 host: NEXT x2, split OFF verdict, independent peak trace validation
+PASS T20 correlated uploads, 48 TX/RX, abort, stale, duplicate, late, drift and restore
+PASS T10 full IRQ sequence, stale/duplicate/missing TPDO, marker wrap, timeout and PRE-OP
+PASS legacy TRAJ bounded capture, exact readback, retry, gap, overflow and STOP
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+state=2 cycles=5 replies=5
+state=2 cycles=100 replies=100
+state=2 cycles=200 replies=200
+state=2 cycles=300 replies=300
+state=2 cycles=400 replies=400
+state=2 cycles=500 replies=500
+state=2 cycles=600 replies=600
+state=2 cycles=700 replies=700
+state=2 cycles=800 replies=800
+state=2 cycles=900 replies=900
+state=2 cycles=1000 replies=1000
+state=2 cycles=1100 replies=1100
+state=3 cycles=1200 replies=1200
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+PASS T09 UART fragments, locked build, incomplete axis and malformed report
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+state=2 cycles=5 replies=5
+state=2 cycles=100 replies=100
+state=2 cycles=200 replies=200
+state=2 cycles=300 replies=300
+state=2 cycles=400 replies=400
+state=2 cycles=500 replies=500
+state=2 cycles=600 replies=600
+state=2 cycles=700 replies=700
+state=2 cycles=800 replies=800
+state=2 cycles=900 replies=900
+state=2 cycles=1000 replies=1000
+state=2 cycles=1100 replies=1100
+state=3 cycles=1200 replies=1200
+T10 state=3 stage=0 paired=1000 error=0
+T10 state=6 stage=0 paired=1000 error=0
+PASS T10 host fresh T09, UART continuity, timing, counts and PRE-OP verdict
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+Hold START now through DONE. All six drives will enable after T09.
+state=2 cycles=5 replies=5
+state=2 cycles=100 replies=100
+state=2 cycles=200 replies=200
+state=2 cycles=300 replies=300
+state=2 cycles=400 replies=400
+state=2 cycles=500 replies=500
+state=2 cycles=600 replies=600
+state=2 cycles=700 replies=700
+state=2 cycles=800 replies=800
+state=2 cycles=900 replies=900
+state=2 cycles=1000 replies=1000
+state=2 cycles=1100 replies=1100
+state=3 cycles=1200 replies=1200
+T11A state=3 stage=18 paired=366 error=0
+T11A state=6 stage=25 paired=366 error=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+Hold START now through DONE. All six drives will enable after T09.
+state=2 cycles=5 replies=5
+state=2 cycles=100 replies=100
+state=2 cycles=200 replies=200
+state=2 cycles=300 replies=300
+state=2 cycles=400 replies=400
+state=2 cycles=500 replies=500
+state=2 cycles=600 replies=600
+state=2 cycles=700 replies=700
+state=2 cycles=800 replies=800
+state=2 cycles=900 replies=900
+state=2 cycles=1000 replies=1000
+state=2 cycles=1100 replies=1100
+state=3 cycles=1200 replies=1200
+T11B state=3 stage=18 paired=1890 error=0
+T11B state=6 stage=25 paired=1890 error=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+Hold START now through DONE. All six drives will enable after T09.
+state=2 cycles=5 replies=5
+state=2 cycles=100 replies=100
+state=2 cycles=200 replies=200
+state=2 cycles=300 replies=300
+state=2 cycles=400 replies=400
+state=2 cycles=500 replies=500
+state=2 cycles=600 replies=600
+state=2 cycles=700 replies=700
+state=2 cycles=800 replies=800
+state=2 cycles=900 replies=900
+state=2 cycles=1000 replies=1000
+state=2 cycles=1100 replies=1100
+state=3 cycles=1200 replies=1200
+T11B state=3 stage=18 paired=787 error=0
+T11B state=6 stage=25 paired=787 error=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+PASS T11 host: HOLD, motion, STOP, build mismatch, CRC, release masks and thresholds
+UART ready: 100 consecutive frames, initial CRC=1 discarded=345
+state=2 cycles=5 replies=5
+state=2 cycles=100 replies=100
+state=2 cycles=200 replies=200
+state=2 cycles=300 replies=300
+state=2 cycles=400 replies=400
+state=2 cycles=500 replies=500
+state=2 cycles=600 replies=600
+state=2 cycles=700 replies=700
+state=2 cycles=800 replies=800
+state=2 cycles=900 replies=900
+state=2 cycles=1000 replies=1000
+state=2 cycles=1100 replies=1100
+state=3 cycles=1200 replies=1200
+T10 state=3 stage=0 paired=1000 error=0
+T10 state=6 stage=0 paired=1000 error=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+Hold START now through DONE. All six drives will enable after T09.
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+state=2 cycles=5 replies=5
+state=2 cycles=100 replies=100
+state=2 cycles=200 replies=200
+state=2 cycles=300 replies=300
+state=2 cycles=400 replies=400
+state=2 cycles=500 replies=500
+state=2 cycles=600 replies=600
+state=2 cycles=700 replies=700
+state=2 cycles=800 replies=800
+state=2 cycles=900 replies=900
+state=2 cycles=1000 replies=1000
+state=2 cycles=1100 replies=1100
+state=3 cycles=1200 replies=1200
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+Hold START now through DONE. All six drives will enable after T09.
+state=2 cycles=5 replies=5
+state=2 cycles=100 replies=100
+state=2 cycles=200 replies=200
+state=2 cycles=300 replies=300
+state=2 cycles=400 replies=400
+state=2 cycles=500 replies=500
+state=2 cycles=600 replies=600
+state=2 cycles=700 replies=700
+state=2 cycles=800 replies=800
+state=2 cycles=900 replies=900
+state=2 cycles=1000 replies=1000
+state=2 cycles=1100 replies=1100
+state=3 cycles=1200 replies=1200
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+state=2 cycles=5 replies=5
+state=2 cycles=100 replies=100
+state=2 cycles=200 replies=200
+state=2 cycles=300 replies=300
+state=2 cycles=400 replies=400
+state=2 cycles=500 replies=500
+state=2 cycles=600 replies=600
+state=2 cycles=700 replies=700
+state=2 cycles=800 replies=800
+state=2 cycles=900 replies=900
+state=2 cycles=1000 replies=1000
+state=2 cycles=1100 replies=1100
+state=3 cycles=1200 replies=1200
+T10 state=3 stage=0 paired=1000 error=0
+T10 state=6 stage=0 paired=1000 error=0
+PASS v0.3.2b passive UART qualification, startup-only CRC separation, continuity, rollover, fail-closed T09/T10/T11 and MCU diagnostics
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+PASS stale CRC-valid response still fails, exact RPC and received bytes logged
+PASS T12 host concurrent streaming, credit, version, hash and error gates
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+state=2 cycles=5 replies=5
+state=2 cycles=100 replies=100
+state=2 cycles=200 replies=200
+state=2 cycles=300 replies=300
+state=2 cycles=400 replies=400
+state=2 cycles=500 replies=500
+state=2 cycles=600 replies=600
+state=2 cycles=700 replies=700
+state=2 cycles=800 replies=800
+state=2 cycles=900 replies=900
+state=2 cycles=1000 replies=1000
+state=2 cycles=1100 replies=1100
+state=3 cycles=1200 replies=1200
+T20 state=3 stage=0 paired=1000 error=0
+T20 state=6 stage=0 paired=1000 error=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+state=2 cycles=5 replies=5
+state=2 cycles=100 replies=100
+state=2 cycles=200 replies=200
+state=2 cycles=300 replies=300
+state=2 cycles=400 replies=400
+state=2 cycles=500 replies=500
+state=2 cycles=600 replies=600
+state=2 cycles=700 replies=700
+state=2 cycles=800 replies=800
+state=2 cycles=900 replies=900
+state=2 cycles=1000 replies=1000
+state=2 cycles=1100 replies=1100
+state=3 cycles=1200 replies=1200
+T20 state=3 stage=0 paired=1000 error=0
+T20 state=6 stage=0 paired=1000 error=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+state=2 cycles=5 replies=5
+state=2 cycles=100 replies=100
+state=2 cycles=200 replies=200
+state=2 cycles=300 replies=300
+state=2 cycles=400 replies=400
+state=2 cycles=500 replies=500
+state=2 cycles=600 replies=600
+state=2 cycles=700 replies=700
+state=2 cycles=800 replies=800
+state=2 cycles=900 replies=900
+state=2 cycles=1000 replies=1000
+state=2 cycles=1100 replies=1100
+state=3 cycles=1200 replies=1200
+T20 state=3 stage=0 paired=1000 error=0
+T20 state=6 stage=0 paired=1000 error=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+state=2 cycles=5 replies=5
+state=2 cycles=100 replies=100
+state=2 cycles=200 replies=200
+state=2 cycles=300 replies=300
+state=2 cycles=400 replies=400
+state=2 cycles=500 replies=500
+state=2 cycles=600 replies=600
+state=2 cycles=700 replies=700
+state=2 cycles=800 replies=800
+state=2 cycles=900 replies=900
+state=2 cycles=1000 replies=1000
+state=2 cycles=1100 replies=1100
+state=3 cycles=1200 replies=1200
+T20 state=3 stage=0 paired=1000 error=0
+T20 state=6 stage=0 paired=1000 error=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+PASS T20 C terminal pages through Python UART, version, corrupted pages and driver status
+PASS T10 full IRQ sequence, stale/duplicate/missing TPDO, marker wrap, timeout and PRE-OP
+PASS legacy TRAJ bounded capture, exact readback, retry, gap, overflow and STOP
+PASS T11 mode 1: SDO, paired states, watchdog, missing feedback, recovery, shutdown
+PASS T11 mode 2: SDO, paired states, watchdog, missing feedback, recovery, shutdown
+PASS UART DMA circular cursor: 1536-byte boundary, repeated TC/IDLE, NDTR zero, 128/256-byte rings and continuous RX
+PASS ROS legacy TRAJ payload/ABI, full buffer, signed J1..J7, overlap, retry, bounds, END, STOP (capture only)
+PASS T12 shadow 900 points/1000 epochs, ring rollover, replay and exact byte hash
+PASS T12 shadow 20 ms source timing, underflow, prefill, overflow, stale/conflict, limit atomicity, STOP
+PASS T12 full PDO transport + ring consumer, all RPDO targets unchanged and controlword zero
+PASS T10 full IRQ sequence, stale/duplicate/missing TPDO, marker wrap, timeout and PRE-OP
+PASS legacy TRAJ bounded capture, exact readback, retry, gap, overflow and STOP
+PASS CSP reference map, signed anchor, overflow, epoch wrap, gates, atomicity, stop, underrun, off, braking reserve
+PASS T13 reproduced final 10114 us SOF interval: first fault latched, threshold unchanged
+PASS T12 full PDO transport + ring consumer, all RPDO targets unchanged and controlword zero
+PASS T10 full IRQ sequence, stale/duplicate/missing TPDO, marker wrap, timeout and PRE-OP
+PASS legacy TRAJ bounded capture, exact readback, retry, gap, overflow and STOP
+PASS T12 shadow 900 points/1000 epochs, ring rollover, replay and exact byte hash
+PASS CSP offline calibration candidate and independent model digest
+T13 fault; no further points. Awaiting PRE-OP diagnostics.
+T13 state=3 stage=0 paired=998 error=0
+T13 state=7 stage=0 paired=999 error=13
+PASS T13 asynchronous final fault: full frozen trace, final report, model, PRE-OP, UART; no extra points or STOP
+T13 state=3 stage=0 paired=900 error=0
+T13 state=6 stage=0 paired=1000 error=0
+T13 state=3 stage=0 paired=900 error=0
+T13 state=6 stage=0 paired=1000 error=0
+PASS T13 successful terminal requires valid frozen trace; missing trace fails closed
+PASS T15A 72-upload whitelist, repeated snapshot, optional abort, profile exclusion, reset/drift/fault gate
+PASS T15 two snapshot whitelist, reset/foreign SYNC/interlock continuity latch
+PASS T14 216 strictly read-only SDOs, signed/bracket checks, wrap, abort evidence, timeout, stale and foreign frames
+PASS CSP group session full six-axis enable, indefinite HOLD, underrun brake, explicit OFF, interlocks, timeout, regression and atomic target gates
+PASS T14 host/EDS whitelist widths, signed decode, all pages even unsupported OD, no motion authorization
+PASS T14 exclusive build guard
+PASS exhaustive joint centidegree round-trip, both signs, nonzero anchors and overflow rejection
+PASS homing corridor during settle, wrong direction, overshoot, spurious ACK and unresolved offset
+PASS home sequence six-axis order, signed offset, soft zero, stale/missing ack, wrap, timeout, motion guards and no CAN I/O
+PASS T15 host: signed scale candidate, unknown/small delta, config change, session and no authorization
+J1 positive (+): raw delta=1000 result=OK_WITH_DRIFT
+J1 negative (-): raw delta=-1100 result=OK
+J6 positive (+): raw delta=-600 result=OK
+J6 negative (-): raw delta=700 result=OK
+PASS T15A host: exact 72-object snapshot, selected axes, signs both directions, optional evidence, drift/ambiguity and no motion authorization
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+T16 acquisition only. HOMING LOCKED. Timeout conflicts: [4, 5, 6] T14 changes: [] S_PosTDP: [0, 1, 0, 1, 0, 1]
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+PASS T14 synthetic C scanner to UART host, 216 EDS reads, rollover, T14 comparison, lock and fault injection
+PASS T17 six-axis HM/PP edge sequence, readback, timeout caps, stale evidence, atomic HOLD adoption
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+T16 acquisition only. HOMING LOCKED. Timeout conflicts: [4, 5, 6] T14 changes: [] S_PosTDP: [1, 1, 1, 1, 1, 1]
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+PASS installed T16 replay C scanner to UART host, 216 EDS reads, rollover, T14 comparison, lock and fault injection
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+T18 acquisition only. HOMING LOCKED. Mode mismatches: [4]
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+PASS synthetic T18 C scanner to UART host, 216 EDS reads, rollover, T14 comparison, lock and fault injection
+PASS T18 SIL 4157 epochs, 18 mode changes, 90 SDO reads, 6 HM and 6 PP edges, fault latches
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+T18 acquisition only. HOMING LOCKED. Mode mismatches: []
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+UART ready: 100 consecutive frames, initial CRC=0 discarded=0
+PASS T19 installed T18 replay and locked simulation C scanner to UART host, 216 EDS reads, rollover, T14 comparison, lock and fault injection
+PASS T20 exclusive build guards

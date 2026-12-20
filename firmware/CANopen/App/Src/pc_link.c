@@ -180,7 +180,7 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         reply(cmd,seq,OK,b,n);
     }
 #if CO_PDO_PROBE
-    else if (cmd==0x38 && len==3 && !memcmp(p,CO_CSP_MODEL?"T13":CO_TRAJ_SHADOW?"T12":"T10",3))
+    else if (cmd==0x38 && len==3 && !memcmp(p,CO_HOME_WIRE?"T20":CO_CSP_MODEL?"T13":CO_TRAJ_SHADOW?"T12":"T10",3))
         reply(cmd,seq,port_probe_start(),NULL,0);
 #elif CO_GROUP_BENCH
     else if (cmd==0x38 && len==4 && !memcmp(p,CO_GROUP_BENCH==1?"T11A":"T11B",4))
@@ -191,6 +191,12 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     }
 #endif
 #if CO_PDO_PROBE || CO_GROUP_BENCH
+#if CO_HOME_WIRE
+    else if (cmd==0x39 && len==1) {
+        uint8_t n=port_wire_page(p[0],b);
+        reply(cmd,seq,n?OK:LOCKED,b,n);
+    }
+#endif
     else if (cmd==0x39 && !len) {
         uint8_t n=port_probe_report(b);
         reply(cmd,seq,OK,b,n);

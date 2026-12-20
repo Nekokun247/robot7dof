@@ -20,7 +20,10 @@ python3 -B tests/check_commission.py
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_hold.c App/Src/co_group.c App/Src/co_hold.c App/Src/co_scan.c App/Src/co.c -o "$d/hold"
 "$d/hold"
 python3 -B tests/check_hold_host.py
-python3 -B tests/check_group.py
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc -DCO_PDO_PROBE=1 -DCO_HOME_WIRE=1 tests/test_probe.c App/Src/pdo_probe.c App/Src/home_wire.c App/Src/traj_rx.c App/Src/co.c -o "$d/wire"
+"$d/wire" > "$d/pages"
+tail -n +8 "$d/pages"
+python3 -B tests/check_group.py "$d/pages"
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_probe.c App/Src/pdo_probe.c App/Src/traj_rx.c App/Src/co.c -o "$d/probe"
 "$d/probe"
 for mode in 1 2; do
@@ -68,3 +71,10 @@ cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/
 "$d/transport"
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc -DCO_HOME_AUDIT=1 tests/test_home_shadow.c App/Src/home_shadow.c App/Src/home_audit.c App/Src/home_transport.c App/Src/home_controller.c App/Src/home_sequence.c App/Src/csp_session.c App/Src/csp_reference.c App/Src/co.c -o "$d/home_shadow"
 python3 -B tests/check_preflight.py "$d/preflight" --transport "$d/home_shadow"
+
+for flags in "-DCO_PDO_PROBE=0" "-DCO_PDO_PROBE=1 -DCO_TRAJ_SHADOW=1" "-DCO_PDO_PROBE=1 -DCO_GROUP_BENCH=1" "-DCO_PDO_PROBE=1 -DCO_ARM=1"; do
+    if printf '#include "commission.h"\n' | cc -E -x c -IApp/Inc -DCO_HOME_WIRE=1 $flags - >"$d/forbidden" 2>&1; then
+        echo "Unsafe T20 build accepted"; exit 1
+    fi
+done
+echo "PASS T20 exclusive build guards"

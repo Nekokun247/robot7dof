@@ -40,7 +40,7 @@ class Link:
         cmd, seq = wire[3:5]
         self.writes.append(cmd)
         if cmd == 4:
-            payload = b"0.3.2b"
+            payload = b"0.4.1" if hasattr(self,"pages") else b"0.3.2b"
             if self.fault == "handoff_crc":
                 self.buf += corrupt(telem(STARTUP_FRAMES+1))
             if self.fault == "handoff_gap":
@@ -55,11 +55,11 @@ class Link:
                         (self.fault == "mcu_after" and self.diag_reads == 2))
             payload = DIAG.pack(*([0]*7), error, len(self.writes))
         elif cmd == 8:
-            status = dict(permit=int(self.started and bool(self.bench)), configured_node=int(self.powered), live=63, preop=63,
+            status = dict(tx_idle=1, permit=int(self.started and bool(self.bench)), configured_node=int(self.powered), live=63, preop=63,
                           scan_state=2 if self.started else 0, scan_ok_count=216 if self.started else 0)
             payload = STATUS.pack(*(status.get(k, 0) for k in STATUS_FIELDS))
         elif cmd == 0x38:
-            assert self.polls == 240 and wire[5:-2] == (b"T10", b"T11A", b"T11B")[self.bench]
+            assert self.polls == 240 and wire[5:-2] == (b"T20" if hasattr(self,"pages") else (b"T10", b"T11A", b"T11B")[self.bench])
             self.probe_count = 0
             payload = b""
         elif cmd in (0x3b, 0x12):
@@ -72,6 +72,9 @@ class Link:
             payload = DRIVE.pack(self.bench, 25 if done else 18 if self.probe_count else 0,
                                  7, 0, 63*done, 0, done, 0, held, moved,
                                  *([12, 8, 4]*6), self.stopped, 0 if done else 15)
+        elif cmd == 0x39 and wire[5:-2]:
+            assert self.probe_count==1000
+            payload=self.pages[wire[5]]
         elif cmd == 0x39:
             for i in range(min(5, self.total-self.probe_count)):
                 self.probe_count += 1
@@ -175,7 +178,7 @@ with patch("group_test.time.sleep"):
     link = Link(initial=initial)
     log = {}
     run(link, log, probe=True)
-    assert log["host_version"] == "0.4.0" and log["version"] == "0.3.2b"
+    assert log["host_version"] == "0.4.1" and log["version"] == "0.3.2b"
     assert log["uart_startup"]["qualified"] and log["uart_startup"]["crc_errors"] >= 1
     assert log["uart_startup"]["discarded_bytes"] > 0
     assert log["uart"]["crc_errors"] == log["uart"]["discarded_bytes"] == 0
@@ -351,3 +354,22 @@ with patch("group_test.time.sleep"):
     with patch("builtins.print"):
         expect_fail(Link(),"requires firmware 0.3.3",probe=True,shadow=True)
 print("PASS T12 host concurrent streaming, credit, version, hash and error gates")
+
+if len(sys.argv)==2:
+    pages=[bytes.fromhex(x) for x in Path(sys.argv[1]).read_text().splitlines()[:7]]
+    with patch("group_test.time.sleep"):
+        link=Link()
+        link.pages=pages
+        log={}
+        run(link,log,probe=True,wire=True)
+        assert log["home_wire"]["replies"]==48 and len(log["wire_values_raw"])==6
+        assert not log["motion_authorized"]
+        for page,offset,why in [(0,4,"Incomplete"),(1,1,"invalid page"),(6,2,"invalid driver")]:
+            link=Link()
+            link.pages=list(pages)
+            data=bytearray(pages[page])
+            data[offset]^=1
+            link.pages[page]=bytes(data)
+            expect_fail(link,why,probe=True,wire=True)
+        expect_fail(Link(),"T20 requires firmware",probe=True,wire=True)
+    print("PASS T20 C terminal pages through Python UART, version, corrupted pages and driver status")

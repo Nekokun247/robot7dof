@@ -1,4 +1,6 @@
-# Robot_CANopen v0.4.0 — STM32G474VET6
+# Robot_CANopen v0.4.1 — STM32G474VET6
+
+[T20 disabled PDO and SDO timing](T20_HOME_WIRE_vi.md) uses targeted NMT, zero controlwords, SYNC and timestamped uploads. Motion stays locked.
 
 [T19 locked MCU shadow](T19_HOME_SHADOW_vi.md) runs the virtual drive sequence on STM32 after read-only inventory. No motion authorization.
 

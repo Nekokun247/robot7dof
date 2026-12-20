@@ -73,3 +73,10 @@
 #if (CO_HOME_AUDIT != 0 && CO_HOME_AUDIT != 1) || (CO_HOME_AUDIT && (CO_ARM || CO_AUX || CO_PROFILE || CO_GROUP_BENCH || CO_PDO_PROBE || CO_TRAJ_RX || CO_HOLD_NODE || CO_MOTION_TEST))
 #error "T14, T15, T15A, T16, T18 and T19 home audit must be exclusive read-only build"
 #endif
+
+#ifndef CO_HOME_WIRE
+#define CO_HOME_WIRE 0
+#endif
+#if (CO_HOME_WIRE != 0 && CO_HOME_WIRE != 1) || (CO_HOME_WIRE && (!CO_PDO_PROBE || CO_HOME_AUDIT || CO_GROUP_BENCH || CO_TRAJ_RX || CO_TRAJ_SHADOW || CO_CSP_MODEL || CO_HOLD_NODE || CO_ARM || CO_AUX || CO_PROFILE || CO_MOTION_TEST))
+#error "T20 requires exclusive disabled PDO probe"
+#endif

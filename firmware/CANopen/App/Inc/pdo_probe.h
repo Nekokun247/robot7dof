@@ -4,6 +4,7 @@
 #include "sync_slot.h"
 #include "telemetry_diag.h"
 #include "co_group.h"
+#include "home_wire.h"
 
 #define PROBE_CYCLES 1000u
 enum ProbeState { P_IDLE, P_START, P_OPERATIONAL, P_RUN, P_RESTORE, P_PREOP, P_DONE, P_FAIL };
@@ -22,6 +23,9 @@ typedef struct {
     int32_t target[AXES];
     uint32_t since, next, keep, due;
     bool restored;
+#if CO_HOME_WIRE
+    HomeWire wire;
+#endif
 #if CO_GROUP_BENCH
     int32_t actual[AXES], velocity[AXES];
     uint8_t control;
@@ -37,3 +41,10 @@ void probe_compare(Probe *p, uint32_t us, bool idle, ProbeTx tx);
 void probe_rx(Probe *p, const Frame *f, uint16_t stamp);
 void probe_fault(Probe *p, uint8_t why, uint16_t id);
 uint8_t probe_pack(const Probe *p, const SyncStats *stats, uint8_t *out);
+#if CO_HOME_WIRE
+bool hw_allow_tx(Probe *p,const Frame *f,bool event,uint8_t marker,uint16_t can_now);
+void hw_service(Probe *p,uint32_t now,bool idle,ProbeTx tx);
+void hw_event(Probe *p,uint16_t id,uint8_t len,uint16_t stamp);
+void hw_receive(Probe *p,const Frame *f,uint16_t stamp);
+uint8_t hw_page(const Probe *p,uint8_t page,uint8_t *out);
+#endif

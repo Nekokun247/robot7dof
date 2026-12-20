@@ -164,6 +164,10 @@ static void telemetry_report(uint32_t now, uint32_t timestamp_us)
  * against FDCAN IRQs using the FreeRTOS interrupt mask. */
 static bool tx_frame(const Frame *f,bool event,uint8_t marker)
 {
+#if CO_HOME_WIRE
+    if(probe_active() && !hw_allow_tx(&probe,f,event,marker,(uint16_t)hfdcan1.Instance->TSCV))
+        return false;
+#endif
     FDCAN_TxHeaderTypeDef h={.Identifier=f->id,.IdType=FDCAN_STANDARD_ID,
         .TxFrameType=FDCAN_DATA_FRAME,.DataLength=f->len,.FDFormat=FDCAN_CLASSIC_CAN,
         .ErrorStateIndicator=FDCAN_ESI_ACTIVE,.BitRateSwitch=FDCAN_BRS_OFF,
@@ -505,6 +509,11 @@ static void probe_service(uint32_t now, bool healthy)
 {
     taskENTER_CRITICAL();
     uint16_t before=probe.cycles;
+#if CO_HOME_WIRE
+    if(probe.state<P_RESTORE && (permit || PcLink_CrcErrors() ||
+       HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)!=GPIO_PIN_SET))
+        probe_fault(&probe,INTERLOCK,0);
+#endif
 #if CO_GROUP_BENCH
     drive_interlock();
     if (!bench.configured && preop_mask()!=ALL_AXES) probe_fault(&probe,INTERLOCK,0);
@@ -564,6 +573,16 @@ uint8_t port_probe_start(void)
 #endif
         !bus_error && !rx_lost && !tx_errors && !missed_ticks && !sync_stats.events &&
         preop_mask()==ALL_AXES && !hfdcan1.Instance->TXBRP && master.phase==IDLE) {
+#if CO_HOME_WIRE
+        if(permit || PcLink_CrcErrors() ||
+           HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)!=GPIO_PIN_SET){
+            taskEXIT_CRITICAL();
+            return INTERLOCK;
+        }
+        for(unsigned j=0;j<AXES;j++){
+            if(group.drift[j]>4){taskEXIT_CRITICAL();return FOLLOW;}
+        }
+#endif
         for (unsigned j=0;j<AXES;j++) probe.target[j]=group.position[j];
 #if CO_GROUP_BENCH
         if (!permit || HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)!=GPIO_PIN_RESET) {
@@ -622,10 +641,19 @@ uint8_t port_shadow_receive(uint8_t cmd, const uint8_t *p, uint8_t len,
     return result;
 }
 #endif
+#if CO_HOME_WIRE
+uint8_t port_wire_page(uint8_t page,uint8_t *out)
+{
+    taskENTER_CRITICAL();
+    uint8_t n=hw_page(&probe,page,out);
+    taskEXIT_CRITICAL();
+    return n;
+}
+#endif
 uint8_t port_probe_report(uint8_t *out)
 {
     taskENTER_CRITICAL();
-#if CO_GROUP_BENCH || CO_TRAJ_SHADOW
+#if CO_GROUP_BENCH || CO_TRAJ_SHADOW || CO_HOME_WIRE
     if (probe_active() && ms-probe.keep>=HOLD_KEEP_MS && probe.state<P_RESTORE)
         probe_fault(&probe,TIMEOUT,0);
 #endif
@@ -1050,7 +1078,7 @@ uint8_t port_group_start(void)
 {
     vTaskSuspendAll();
     uint8_t result = LOCKED;
-#if CO_GROUP_BENCH
+#if CO_GROUP_BENCH || CO_HOME_WIRE
     if (HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)!=GPIO_PIN_SET) {
         xTaskResumeAll();
         return INTERLOCK;

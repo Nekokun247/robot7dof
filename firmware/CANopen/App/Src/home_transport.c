@@ -1,6 +1,7 @@
 #include "home_transport.h"
 #if defined(T18_SIL) || CO_HOME_AUDIT
 #include "co_group.h"
+#include "home_upload.h"
 #include "sync_slot.h"
 #include <string.h>
 
@@ -36,8 +37,7 @@ bool ht_open(HomeTransport *t,const HcConfig *cfg,const HcInput *start,const HtP
 
 static void read_od(HomeTransport *t,unsigned j,uint16_t index,uint8_t width,uint32_t expected)
 {
-    t->batch.sdo=(Frame){.id=0x601+j,.len=8,.d={0x40}};
-    putle(t->batch.sdo.d+1,index,2);
+    t->batch.sdo=home_upload(j,index);
     t->width=width;
     t->expected=expected;
 }
@@ -161,8 +161,9 @@ bool ht_rx(HomeTransport *t,uint32_t session,uint32_t epoch,uint16_t age,const F
         if(q->d[0]==0x2f){
             if(f->d[0]!=0x60 || getle(f->d+4,4)) return fail(t,HT_FRAME);
         } else {
-            if(f->d[0]!=0x43+4*(4-t->width)) return fail(t,HT_FRAME);
-            if(getle(f->d+4,t->width)!=t->expected) return fail(t,HT_MISMATCH);
+            uint32_t value;
+            if(home_decode_upload(q,f,t->width,&value)!=OK) return fail(t,HT_FRAME);
+            if(value!=t->expected) return fail(t,HT_MISMATCH);
         }
         t->answered=true;
     }

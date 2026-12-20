@@ -1,4 +1,6 @@
-# Robot_CANopen v0.4.0 — STM32G474VET6
+# Robot_CANopen v0.4.1 — STM32G474VET6
+
+[T20 kiểm tra PDO và SDO trên CAN thật](T20_HOME_WIRE_vi.md) chuyển NMT, phát SYNC và RPDO với Controlword bằng 0. Chuyển động vẫn khóa.
 
 [T19 mô phỏng trên STM32](T19_HOME_SHADOW_vi.md) sử dụng cấu hình đọc từ sáu driver. Chuyển động vẫn LOCKED.
 

@@ -89,6 +89,10 @@ void probe_tick(Probe *p, uint32_t now, uint32_t anchor, bool healthy, bool idle
         p->state=P_RUN;
         p->next=now;
     }
+#if CO_HOME_WIRE
+    hw_service(p,now,idle,tx);
+    if(p->error) return;
+#endif
     if ((int32_t)(now-p->next)<0) return;
     if (p->next!=now || !idle) { probe_fault(p,LATE,0); return; }
     if (p->cycles) {
@@ -145,6 +149,9 @@ void probe_event(Probe *p, uint16_t id, uint8_t len, uint8_t marker, uint16_t st
 {
     if (p->error) return;
     if (p->state!=P_RUN || marker!=(uint8_t)p->cycles) { probe_fault(p,SEQUENCE,id); return; }
+#if CO_HOME_WIRE
+    if(id>=0x601 && id<=0x606){hw_event(p,id,len,stamp);return;}
+#endif
     if (p->phase==P_BURST && p->sent<AXES && id==0x301+p->sent && len==6) {
         uint32_t remaining=p->due-us;
         if (remaining<GROUP_GUARD_US || remaining>GROUP_LEAD_US) {
@@ -183,6 +190,9 @@ void probe_event(Probe *p, uint16_t id, uint8_t len, uint8_t marker, uint16_t st
     }
     if (!p->min_gap || gap<p->min_gap) p->min_gap=gap;
     if (span>p->max_span) p->max_span=span;
+#if CO_HOME_WIRE
+    p->wire.last_pdo=0;
+#endif
     p->stamp=stamp;
     p->phase=P_FEEDBACK;
 }
@@ -191,6 +201,13 @@ void probe_rx(Probe *p, const Frame *f, uint16_t stamp)
 {
     unsigned id=f->id, node=id & 127u, base=id-node;
     if (id==0 || id==0x80) { probe_fault(p,INTERLOCK,id); return; }
+#if CO_HOME_WIRE
+    if(p->error && p->state<P_RESTORE) return;
+    if(!node || node>AXES || (base!=0x700 && base!=0x180 && base!=0x280 && base!=0x580)){
+        probe_fault(p,INTERLOCK,id);return;
+    }
+    if(base==0x580){hw_receive(p,f,stamp);return;}
+#endif
     if (!node || node>AXES) return;
     unsigned j=node-1, bit=1u<<j;
     if (base==0x700) {
@@ -218,10 +235,17 @@ void probe_rx(Probe *p, const Frame *f, uint16_t stamp)
         probe_fault(p,FEEDBACK,id);
         return;
     }
+#if CO_HOME_WIRE
+    if(age<=p->wire.last_pdo){probe_fault(p,FEEDBACK,id);return;}
+    p->wire.last_pdo=age;
+#endif
     if (age>p->max_feedback) p->max_feedback=age;
     if (base==0x180) {
         if (f->len!=3 || (p->rx1&bit)) { probe_fault(p,FEEDBACK,id); return; }
         p->sw[j]=getle(f->d,2);
+#if CO_HOME_WIRE
+        if(f->d[2]!=CSP){probe_fault(p,MODE_ERROR,id);return;}
+#endif
 #if CO_GROUP_BENCH
         if (f->d[2]!=CSP || (p->sw[j]&8)) probe_fault(p,DRIVE,id);
 #else
@@ -233,6 +257,12 @@ void probe_rx(Probe *p, const Frame *f, uint16_t stamp)
 #if CO_GROUP_BENCH
         p->actual[j]=(int32_t)getle(f->d,4);
         p->velocity[j]=(int32_t)getle(f->d+4,4);
+#endif
+#if CO_HOME_WIRE
+        int64_t drift=(int64_t)(int32_t)getle(f->d,4)-p->target[j];
+        if(drift<0) drift=-drift;
+        if(drift>4 || getle(f->d+4,4)){probe_fault(p,FOLLOW,id);return;}
+        if(drift>p->wire.max_drift) p->wire.max_drift=(uint16_t)drift;
 #endif
         p->rx2|=bit;
     }

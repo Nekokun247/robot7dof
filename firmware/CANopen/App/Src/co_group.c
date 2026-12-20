@@ -47,7 +47,7 @@ static void fail(Group *g, uint8_t why)
 void group_rx(Group *g, const Frame *f, uint32_t now)
 {
     if (g->state!=G_RUN && g->state!=G_SCAN) return;
-#if CO_GROUP_BENCH
+#if CO_GROUP_BENCH || CO_HOME_WIRE
     /* No other NMT/SYNC producer or live PDO traffic during preflight. */
     unsigned base=f->id & ~127u;
     if (f->id==0 || f->id==0x80 || (base>=0x180 && base<=0x500)) {
@@ -116,6 +116,15 @@ void group_tick(Group *g, const Scan *s, uint32_t now, bool healthy,
                     fail(g,e->status==SCAN_OK ? INTERLOCK : FEEDBACK);
                     return;
                 }
+#if CO_HOME_WIRE
+                if(scan_objects[k].index==0x6061 && e->value!=CSP){
+                    g->node=j+1;
+                    g->index=0x6061;
+                    g->detail=e->value;
+                    fail(g,MODE_ERROR);
+                    return;
+                }
+#endif
                 if (scan_objects[k].index==0x6064) g->seed[j]=(int32_t)e->value;
             }
         }
