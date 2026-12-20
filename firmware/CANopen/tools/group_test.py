@@ -15,7 +15,7 @@ class RpcRejected(ValueError):
     """CRC-valid matched response with nonzero MCU result."""
 
 
-HOST_VERSION = "0.3.6a"
+HOST_VERSION = "0.3.7"
 STARTUP_FRAMES = 100       # 1 s of consecutive 100 Hz telemetry
 STARTUP_TIMEOUT_S = 5
 UART_ERRORS = ("crc_errors", "discarded_bytes", "gaps", "resets")
@@ -306,7 +306,7 @@ def live_probe(rpc, log, bench=0, stop_test=False, shadow=False, model=False):
                         log[key] = decoder(rpc(cmd))
                     except (ValueError, TimeoutError, OSError, struct.error) as exc:
                         errors.append(f"{key}: {exc}")
-                if model and log.get("version") in ("0.3.4a", "0.3.5", "0.3.6", "0.3.6a"):
+                if model and log.get("version") in ("0.3.4a", "0.3.5", "0.3.6", "0.3.6a", "0.3.7"):
                     try:
                         log["probe_trace"] = read_probe_trace(rpc)
                         fault = log["probe_trace"]["fault"]
@@ -344,7 +344,9 @@ def live_probe(rpc, log, bench=0, stop_test=False, shadow=False, model=False):
     raise TimeoutError(f"{name} timeout, PRE-OP unconfirmed")
 
 
-def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=False, audit=False, coordinate=False, direction=False, joints=None):
+def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=False, audit=False, coordinate=False, direction=False, joints=None, preflight=False):
+    if preflight and (not audit or direction or coordinate):
+        raise ValueError("T16 requires exclusive audit mode")
     if (direction and coordinate) or ((coordinate or direction) and not audit):
         raise ValueError("T15 requires home audit mode")
     if (audit and (probe or bench or stop_test or shadow or model)) or bench not in (0, 1, 2) or (probe and bench) or (stop_test and bench != 2) or (shadow and not probe) or (model and not shadow):
@@ -406,18 +408,20 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=Fa
 
     version = rpc(4)
     log["version"] = version.decode("ascii")
-    if direction and version!=b"0.3.6a":
-        raise ValueError("T15A requires firmware 0.3.6a")
-    if coordinate and version not in (b"0.3.6", b"0.3.6a"):
-        raise ValueError("T15 requires firmware 0.3.6 or 0.3.6a")
-    if audit and version not in (b"0.3.5", b"0.3.6", b"0.3.6a"):
-        raise ValueError("T14 requires firmware 0.3.5 or 0.3.6/0.3.6a")
-    if model and version not in (b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a"):
+    if preflight and version != b"0.3.7":
+        raise ValueError("T16 requires firmware 0.3.7")
+    if direction and version not in (b"0.3.6a", b"0.3.7"):
+        raise ValueError("T15A requires firmware 0.3.6a or 0.3.7")
+    if coordinate and version not in (b"0.3.6", b"0.3.6a", b"0.3.7"):
+        raise ValueError("T15 requires firmware 0.3.6 or 0.3.6a/0.3.7")
+    if audit and version not in (b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7"):
+        raise ValueError("T14 requires firmware 0.3.5 or 0.3.6/0.3.6a/0.3.7")
+    if model and version not in (b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7"):
         raise ValueError("T13 requires firmware 0.3.4 or newer compatible build")
-    if shadow and version not in (b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a"):
+    if shadow and version not in (b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7"):
         raise ValueError("T12 requires firmware 0.3.3")
-    if (version not in (b"0.3.0", b"0.3.1", b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a") or (probe and version == b"0.3.0")
-            or (bench and version not in (b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a"))):
+    if (version not in (b"0.3.0", b"0.3.1", b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7") or (probe and version == b"0.3.0")
+            or (bench and version not in (b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7"))):
         raise ValueError("Incompatible firmware version")
     deadline = time.monotonic() + 6
     while True:
@@ -436,10 +440,13 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=Fa
     mcu_uart(rpc, log, "mcu_uart_before")
     if audit:
         if status["permit"]:
-            raise ValueError("Release START for T14")
+            raise ValueError("Release START for read-only audit")
         from home_audit import run_inventory
         try:
-            if direction:
+            if preflight:
+                from home_preflight import run_preflight
+                run_preflight(rpc, log, decode_status)
+            elif direction:
                 from direction_audit import run_direction
                 run_direction(rpc,log,decode_status,joints if joints is not None else list(range(1,7)))
             elif coordinate:
@@ -512,6 +519,7 @@ def main():
     mode.add_argument("--t10-disabled", action="store_true",
                         help="After T09, start targeted NMT and PDO/SYNC with disabled drives")
     mode.add_argument("--t12-shadow", action="store_true", help="T12 disabled PDO + shadow trajectory (no actuation)")
+    mode.add_argument("--t16-preflight", action="store_true", help="Read-only installed homing and coordinate checks")
     mode.add_argument("--t15a-direction", action="store_true", help="Guided stationary direction verification; no angle measurement")
     parser.add_argument("--joints", nargs="+", type=int, choices=range(1,7), help="T15A only: test selected joints (default all six)")
     mode.add_argument("--t15-coordinate", action="store_true", help="Two read-only stationary coordinate snapshots without reboot")
@@ -526,17 +534,17 @@ def main():
         parser.error("Requires --confirm-isolated-bench: six unloaded, isolated drives and independent cutoff")
     if args.stop_test and bench != 2:
         parser.error("--stop-test requires --t11-move")
-    test = "T15A" if args.t15a_direction else "T15" if args.t15_coordinate else "T14" if args.t14_home_audit else "T13" if args.t13_model else "T12" if args.t12_shadow else ("T10" if args.t10_disabled else "T09", "T11A", "T11B")[bench]
+    test = "T16" if args.t16_preflight else "T15A" if args.t15a_direction else "T15" if args.t15_coordinate else "T14" if args.t14_home_audit else "T13" if args.t13_model else "T12" if args.t12_shadow else ("T10" if args.t10_disabled else "T09", "T11A", "T11B")[bench]
     prefix = {"T09": "capture_group", "T10": "capture_pdo",
-              "T11A": "capture_t11a", "T11B": "capture_t11b", "T12": "capture_t12", "T13": "capture_t13", "T14": "capture_t14", "T15": "capture_t15", "T15A": "capture_t15a"}[test]
+              "T11A": "capture_t11a", "T11B": "capture_t11b", "T12": "capture_t12", "T13": "capture_t13", "T14": "capture_t14", "T15": "capture_t15", "T15A": "capture_t15a", "T16": "capture_t16"}[test]
     if not args.output:
-        args.output = Path(time.strftime(prefix+"_v036a_%Y%m%d_%H%M%S.json"))
+        args.output = Path(time.strftime(prefix+"_v037_%Y%m%d_%H%M%S.json"))
     log = {"result": "FAIL", "stop_test": args.stop_test, "test": test}
     with args.output.open("x", encoding="utf-8") as fp:
         try:
             import serial
             with serial.Serial(args.port, 460800, timeout=.02, write_timeout=.15) as link:
-                run(link, log, args.t10_disabled or args.t12_shadow or args.t13_model, bench, args.stop_test, args.t12_shadow or args.t13_model, args.t13_model, args.t14_home_audit or args.t15_coordinate or args.t15a_direction, args.t15_coordinate, args.t15a_direction, args.joints)
+                run(link, log, args.t10_disabled or args.t12_shadow or args.t13_model, bench, args.stop_test, args.t12_shadow or args.t13_model, args.t13_model, args.t16_preflight or args.t14_home_audit or args.t15_coordinate or args.t15a_direction, args.t15_coordinate, args.t15a_direction, args.joints, preflight=args.t16_preflight)
             log["result"] = "PASS"
         except (Exception, KeyboardInterrupt) as exc:
             if bench:

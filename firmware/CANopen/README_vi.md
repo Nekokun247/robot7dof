@@ -1,4 +1,6 @@
-# Robot_CANopen v0.3.5 — STM32G474VET6
+# Robot_CANopen v0.3.7 — STM32G474VET6
+
+Bắt đầu với [T16 kiểm tra trước homing](T16_PREFLIGHT_vi.md). Chỉ đọc một lượt, vẫn LOCKED. Các hướng dẫn bên dưới mô tả những bản trước.
 
 Xem [Hợp đồng tương thích ROS 2 và tiêu chí nghiệm thu](ROS2_COMPATIBILITY.md) để biết các phần cần hoàn thiện và kiểm thử hồi quy offline. Bổ sung này không yêu cầu nạp lại firmware.
 

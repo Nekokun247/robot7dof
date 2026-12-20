@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 export ASAN_OPTIONS=detect_leaks=0
+export UBSAN_OPTIONS=halt_on_error=1
 cd "$(dirname "$0")/.."
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
@@ -57,3 +58,5 @@ cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/
 "$d/home_sequence"
 python3 -B tests/check_coordinate.py
 python3 -B tests/check_direction.py
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc -DCO_HOME_AUDIT=1 tests/test_preflight.c App/Src/home_audit.c App/Src/co.c -o "$d/preflight"
+python3 -B tests/check_preflight.py "$d/preflight"

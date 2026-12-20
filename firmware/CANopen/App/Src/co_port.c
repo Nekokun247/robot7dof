@@ -197,9 +197,16 @@ uint8_t port_home_audit(const uint8_t *p,uint8_t len,uint8_t *out,uint8_t *size)
     *size=0;
     uint8_t ret=INVALID;
     taskENTER_CRITICAL();
-    if(len==4 && (!memcmp(p,"T14!",4) || !memcmp(p,"T15!",4) || !memcmp(p,"T15A",4))){
-        ret=audit_healthy() && !hfdcan1.Instance->TXBRP?
-            ((p[3]=='A'?home_direction_start(&home_audit,ms):p[2]=='5'?home_audit_start_repeat(&home_audit,ms):home_audit_start(&home_audit,ms))?OK:BUSY):INTERLOCK;
+    if(len==4 && (!memcmp(p,"T14!",4) || !memcmp(p,"T15!",4) || !memcmp(p,"T15A",4) || !memcmp(p,"T16!",4))){
+        if(!audit_healthy() || hfdcan1.Instance->TXBRP) ret=INTERLOCK;
+        else {
+            bool started;
+            if(p[2]=='6') started=home_preflight_start(&home_audit,ms);
+            else if(p[3]=='A') started=home_direction_start(&home_audit,ms);
+            else if(p[2]=='5') started=home_audit_start_repeat(&home_audit,ms);
+            else started=home_audit_start(&home_audit,ms);
+            ret=started?OK:BUSY;
+        }
     } else if(len==1 && p[0]==0){
         *size=home_audit_report(&home_audit,out);ret=OK;
     } else if(len==3 && p[0]==1){
@@ -734,7 +741,7 @@ static void run(void *arg)
 #endif
 #if CO_HOME_AUDIT
         taskENTER_CRITICAL();
-        if(home_audit.state==HA_RUN || (home_audit.state==HA_DONE && home_audit.repeatable))
+        if(home_audit.state==HA_RUN || (home_audit.state==HA_DONE && (home_audit.repeatable || home_audit.preflight)))
             home_audit_tick(&home_audit,now,audit_healthy() && ticks==1,hfdcan1.Instance->TXBRP==0,audit_tx);
         if(home_audit.state==HA_FAIL && hfdcan1.Instance->TXBRP)
             hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;

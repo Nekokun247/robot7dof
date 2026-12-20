@@ -13,21 +13,29 @@ static int64_t distance(int32_t a,int32_t b)
 {
     int64_t d=(int64_t)a-b;return d<0?-d:d;
 }
+/* Call only after validating scale and axis. Round once in motor units. */
+static int64_t offset_delta(const HomeAxisConfig *c,unsigned j)
+{
+    int64_t n=(int64_t)home_legacy[j].offset_motor_cd*c->counts_per_motor_rev*c->motor_sign;
+    return (n+(n<0?-18000:18000))/36000;
+}
 static bool axis_config(const HomeAxisConfig *c,unsigned j)
 {
-    return c && j<AXES && c->counts_per_motor_rev &&
+    if(!(c && j<AXES && c->counts_per_motor_rev &&
         (uint64_t)c->counts_per_motor_rev*limits[j].gear<=INT32_MAX &&
         (c->motor_sign==1 || c->motor_sign==-1) && c->method==-4 &&
         c->drive_timeout_ms && c->drive_timeout_ms<=home_legacy[j].host_timeout_ms &&
-        c->offset_lo<c->offset_hi && c->settle_counts && c->settle_counts<=4;
+        c->offset_lo<c->offset_hi && c->settle_counts && c->settle_counts<=4)) return false;
+    /* Reject unresolvable or impossible offsets before any search intent. */
+    int64_t delta=offset_delta(c,j);
+    int64_t span=delta<0?-delta:delta;
+    return span>c->settle_counts && span<=(int64_t)c->offset_hi-c->offset_lo;
 }
 bool home_offset_target(const HomeAxisConfig *c,unsigned j,int32_t at,int32_t *target)
 {
     if(!target || !axis_config(c,j) || at<c->offset_lo || at>c->offset_hi) return false;
-    int64_t n=(int64_t)home_legacy[j].offset_motor_cd*c->counts_per_motor_rev*c->motor_sign;
-    int64_t d=(n+(n<0?-18000:18000))/36000;
-    int64_t t=(int64_t)at+d;
-    if(!d || t<c->offset_lo || t>c->offset_hi) return false;
+    int64_t t=(int64_t)at+offset_delta(c,j);
+    if(t<c->offset_lo || t>c->offset_hi) return false;
     *target=(int32_t)t;return true;
 }
 bool home_zero_map(const HomeAxisConfig *c,unsigned j,int32_t zero,CspMap *map)
@@ -93,10 +101,17 @@ bool home_sequence_tick(HomeSequence *s,const HomeObservation *o)
     s->epoch=o->epoch;
     unsigned j=s->axis;const HomeAxisConfig *c=&s->config.axis[j];
     for(unsigned i=0;i<AXES;i++) {
+        /* The offset corridor applies from the switch through final HOLD,
+         * including already homed axes while another drive is searching. */
+        if(((s->homed&(1u<<i)) || (i==j && s->state>=HS_SETTLE)) &&
+           (o->actual[i]<s->config.axis[i].offset_lo || o->actual[i]>s->config.axis[i].offset_hi))
+            return fault(s,HS_POSITION);
         if((i!=j || s->state==HS_DELAY || s->state==HS_DONE) &&
            (!(o->held&(1u<<i)) || !stable(s,o,i,s->hold_raw[i])))
             return fault(s,HS_POSITION);
     }
+    if((s->state==HS_DELAY || s->state==HS_SETTLE || s->state==HS_ZERO_SETTLE || s->state==HS_DONE)
+       && (o->ack_token>=s->token || o->done_token>=s->token)) return fault(s,HS_ACK);
     if(s->state==HS_DONE) return true;
     /* Older tokens are discarded, never treated as a current response.
      * Future tokens and completion without a current ACK are impossible. */
@@ -130,7 +145,12 @@ bool home_sequence_tick(HomeSequence *s,const HomeObservation *o)
         break;
     case HS_OFFSET:
         if(!s->acked && timed_out(s,1000)) return fault(s,HS_TIMEOUT);
-        if(o->actual[j]<c->offset_lo || o->actual[j]>c->offset_hi) return fault(s,HS_POSITION);
+        /* Bound motion to the directed switch-to-target segment, even
+         * when the commissioned corridor is substantially wider. */
+        int64_t sign=s->offset_target>s->settled_raw?1:-1;
+        if(sign*((int64_t)o->actual[j]-s->settled_raw)<-(int64_t)c->settle_counts ||
+           sign*((int64_t)o->actual[j]-s->offset_target)>c->settle_counts)
+            return fault(s,HS_POSITION);
         if(timed_out(s,offset_timeout(j))) return fault(s,HS_TIMEOUT);
         if(done){
             if(!stable(s,o,j,s->offset_target)) return fault(s,HS_POSITION);

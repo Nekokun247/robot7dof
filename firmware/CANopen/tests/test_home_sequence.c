@@ -32,6 +32,27 @@ static void start_search(void)
 int main(void)
 {
     CspMap maps[AXES];int32_t target,cd;
+    /* Both signs are hypotheses, not installed calibration. Verify every
+     * legal joint centidegree with a nonzero, signed software origin. */
+    init();
+    for(unsigned j=0;j<AXES;j++){
+        for(int sign=-1;sign<=1;sign+=2){
+            c.axis[j].motor_sign=sign;
+            int32_t zero=sign*32123;
+            assert(home_zero_map(&c.axis[j],j,zero,&maps[j]));
+            for(int32_t q=limits[j].min_cd;q<=limits[j].max_cd;q++){
+                assert(csp_map_forward(&maps[j],j,q,&target));
+                assert(csp_map_inverse(&maps[j],j,target,&cd) && cd==q);
+                if(q) assert((target>zero)==(q*sign*limits[j].sign>0));
+            }
+            assert(!csp_map_forward(&maps[j],j,limits[j].min_cd-1,&target));
+            assert(!csp_map_forward(&maps[j],j,limits[j].max_cd+1,&target));
+            c.axis[j].offset_lo=INT32_MIN;c.axis[j].offset_hi=INT32_MAX;
+            assert(!home_zero_map(&c.axis[j],j,INT32_MAX,&maps[j]));
+            assert(!home_zero_map(&c.axis[j],j,INT32_MIN,&maps[j]));
+        }
+    }
+    puts("PASS exhaustive joint centidegree round-trip, both signs, nonzero anchors and overflow rejection");
     init();c.mapping=0;assert(!home_sequence_open(&s,&c,&o) && s.error==HS_CONFIG);
     init();c.axis[3].drive_timeout_ms=50000;assert(!home_sequence_open(&s,&c,&o));
     init();c.axis[5].motor_sign=0;assert(!home_sequence_open(&s,&c,&o));
@@ -92,5 +113,24 @@ int main(void)
     init();start_search();o.ack_token=o.done_token=s.token;o.actual[3]=99999;advance(1);
     advance(300);o.actual[3]=INT32_MAX;assert(!tick() && s.error==HS_POSITION);
     HomeCommand none;assert(!home_sequence_command(&s,&none));assert(!home_sequence_open(&s,&c,&o));
+    init();assert(home_sequence_open(&s,&c,&o));o.ack_token=s.token;
+    assert(!tick() && s.error==HS_ACK);
+    init();start_search();o.ack_token=o.done_token=s.token;o.actual[3]=99999;advance(1);
+    o.actual[3]=100001;assert(!tick() && s.error==HS_POSITION);
+    for(int sign=-1;sign<=1;sign+=2){
+        init();c.axis[3].motor_sign=sign;start_search();
+        o.ack_token=o.done_token=s.token;advance(301);
+        assert(s.state==HS_OFFSET);
+        o.actual[3]=sign*5;assert(!tick() && s.error==HS_POSITION);
+        init();c.axis[3].motor_sign=sign;start_search();
+        o.ack_token=o.done_token=s.token;advance(301);
+        o.actual[3]=s.offset_target-sign*5;assert(!tick() && s.error==HS_POSITION);
+    }
+    init();c.axis[0].counts_per_motor_rev=8;
+    assert(!home_offset_target(&c.axis[0],0,0,&target));
+    assert(!home_sequence_open(&s,&c,&o) && s.error==HS_CONFIG);
+    init();c.axis[5].offset_lo=-500;c.axis[5].offset_hi=500;
+    assert(!home_sequence_open(&s,&c,&o) && s.error==HS_CONFIG);
+    puts("PASS homing corridor during settle, wrong direction, overshoot, spurious ACK and unresolved offset");
     puts("PASS home sequence six-axis order, signed offset, soft zero, stale/missing ack, wrap, timeout, motion guards and no CAN I/O");
 }
