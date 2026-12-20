@@ -12,18 +12,22 @@ from hold_test import STATUS, STATUS_FIELDS
 from commission import DIAG, load_eds
 from monitor import packet, BASE, EXTRA, MOTION
 
-installed = len(sys.argv) == 3 and sys.argv[2] == "--installed"
+transport = "--transport" in sys.argv
+installed = transport or "--installed" in sys.argv
 rows = json.loads(Path("tests/t16_raw.json" if installed else "tests/t14_raw.json").read_text())
 for j, row in enumerate(rows):
+    if transport:
+        row[3:7] = [0,1000+j,2000+j,3000+j]
+        row[12] = 8 if j!=3 else 6
     if not installed: row[3:7] = [j % 2, 0xfffffffe, 14, 1]
 eds = load_eds()
 lines = []
-for i, (idx, sub, width) in enumerate(pf.OBJECTS):
+for i, (idx, sub, width) in enumerate(pf.TRANSPORT if transport else pf.OBJECTS):
     key = f"{idx:04X}" + (f"sub{sub:X}" if sub else "")
     obj = eds[next(k for k in eds.sections() if k.lower() == key.lower())]
     assert {2:1,3:2,4:4,5:1,6:2,7:4}[int(obj["DataType"],0)] == width
     lines.extend(f"{idx} {sub} {width} {row[i]}" for row in rows)
-data = subprocess.check_output([sys.argv[1]], input="\n".join(lines), text=True)
+data = subprocess.check_output(([sys.argv[1], "T18"] if transport else [sys.argv[1]]), input="\n".join(lines), text=True)
 initial, done, *pages, failed = map(bytes.fromhex, data.splitlines())
 assert len(pages) == 30
 
@@ -45,7 +49,10 @@ class Link:
         cmd, seq = wire[3:5]
         p = wire[5:-2]
         if cmd == 4:
-            result = b"0.3.6a" if self.fault == "old" else (b"0.3.8" if installed else b"0.3.7")
+            if transport:
+                result = b"0.3.8" if self.fault=="old" else b"0.3.9"
+            else:
+                result = b"0.3.6a" if self.fault == "old" else (b"0.3.8" if installed else b"0.3.7")
         elif cmd == 7:
             result = DIAG.pack(*([0]*9))
         elif cmd == 8:
@@ -53,7 +60,7 @@ class Link:
             result = STATUS.pack(*(status.get(k,0) for k in STATUS_FIELDS))
         else:
             assert cmd == 0x3f
-            if p == b"T16!":
+            if p == (b"T18!" if transport else b"T16!"):
                 self.started += 1
                 result = b""
             elif p == b"\0":
@@ -68,7 +75,7 @@ class Link:
                 if self.count == 0:
                     if self.fault == "abi": result[0] = 1
                     if self.fault == "abort": result[4+3*9+4] = 3
-                    if self.fault == "width": result[4+3*9+6] = 1
+                    if self.fault == "width": result[4+3*9+7] = 1
                     if self.fault == "drift": result[4+2*9+5] += 5
                 self.count += 1
         self.buf += packet(cmd|128,seq,b"\0"+result)
@@ -79,7 +86,7 @@ with patch("group_test.time.sleep"):
     for fault in (None, "old", "foreign", "timeout", "reset", "permit", "abi", "abort", "width", "drift"):
         link, log = Link(fault), {}
         try:
-            run(link,log,audit=True,preflight=True)
+            run(link,log,audit=True,preflight=not transport,transport=transport)
         except (ValueError, TimeoutError):
             assert fault and not log.get("acquisition_complete"), log
         else:
@@ -89,6 +96,13 @@ with patch("group_test.time.sleep"):
             assert [r["timeout_candidate_ms"] for r in log["home_summary"]] == [50000]*3+[45000,30000,30000]
             assert [[entry["raw"] for entry in node] for node in log["home_rows"]] == rows
             for j, row in enumerate(log["home_summary"]):
+                if transport:
+                    assert log["mode_mismatch_nodes"] == [4]
+                    assert "s_postdp_raw" not in row and "identity" not in row
+                    assert not row["profile_units_confirmed"] and row["controlword_raw"]==0
+                    assert row["profile_velocity_raw"]==1000+j
+                    assert row["profile_acceleration_raw"]==2000+j and row["profile_deceleration_raw"]==3000+j
+                    continue
                 if installed:
                     assert row["position_internal"] == [0,8,8,-4,0,-2][j] and row["s_postdp_raw"] == 1
                 else:
@@ -97,4 +111,4 @@ with patch("group_test.time.sleep"):
                 assert not row["mapping_confirmed"] and not row["physical_scale_confirmed"]
         assert link.started == int(fault != "old")
         assert not log.get("motion_authorized") and not log.get("homing_ready")
-print("PASS", "installed T16 replay" if installed else "T14 synthetic", "C scanner to UART host, 216 EDS reads, rollover, T14 comparison, lock and fault injection")
+print("PASS", "synthetic T18" if transport else "installed T16 replay" if installed else "T14 synthetic", "C scanner to UART host, 216 EDS reads, rollover, T14 comparison, lock and fault injection")

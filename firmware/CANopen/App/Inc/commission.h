@@ -71,5 +71,5 @@
 #define CO_HOME_AUDIT 0
 #endif
 #if (CO_HOME_AUDIT != 0 && CO_HOME_AUDIT != 1) || (CO_HOME_AUDIT && (CO_ARM || CO_AUX || CO_PROFILE || CO_GROUP_BENCH || CO_PDO_PROBE || CO_TRAJ_RX || CO_HOLD_NODE || CO_MOTION_TEST))
-#error "T14 through T16 home audit must be exclusive read-only build"
+#error "T14, T15, T15A, T16 and T18 home audit must be exclusive read-only build"
 #endif

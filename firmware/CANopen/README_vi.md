@@ -1,6 +1,6 @@
-# Robot_CANopen v0.3.8 — STM32G474VET6
+# Robot_CANopen v0.3.9 — STM32G474VET6
 
-[T17 kiểm thử Homing và chuyển sang CSP](T17_HOME_CSP_vi.md) chạy offline, có bài phát lại T16 riêng. Giữ LOCKED, không cần nạp firmware.
+[T18 kiểm tra giao tiếp CANopen](T18_TRANSPORT_vi.md) gồm một lượt đọc trên STM32 và mô phỏng riêng trên máy tính. Chuyển động vẫn LOCKED.
 
 Xem [Hợp đồng tương thích ROS 2 và tiêu chí nghiệm thu](ROS2_COMPATIBILITY.md) để biết các phần cần hoàn thiện và kiểm thử hồi quy offline. Bổ sung này không yêu cầu nạp lại firmware.
 

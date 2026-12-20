@@ -31,8 +31,14 @@ static unsigned object_count(const HomeAudit *s)
 static const ScanObject preflight_extra[]={
     {0x2003,7,1},{0x6063,0,4},{0x6067,0,4},{0x2002,11,2}
 };
+/* ABI 4 uses the T16 interlocks and replaces slots 3..6 and 12. */
+static const ScanObject transport_extra[]={
+    {0x6040,0,2},{0x6081,0,4},{0x6083,0,4},{0x6084,0,4},{0x6060,0,1}
+};
 static const ScanObject *object_at(const HomeAudit *s,unsigned i)
 {
+    if(s->transport && i==12) return &transport_extra[4];
+    if(s->transport && i>=3 && i<=6) return &transport_extra[i-3];
     if(s->preflight && i>=3 && i<=6) return &preflight_extra[i-3];
     return s->direction?&home_direction_objects[i]:&home_audit_objects[i];
 }
@@ -52,6 +58,12 @@ bool home_preflight_start(HomeAudit *s,uint32_t now)
 {
     if(!home_audit_start(s,now)) return false;
     s->preflight=true;
+    return true;
+}
+bool home_transport_audit_start(HomeAudit *s,uint32_t now)
+{
+    if(!home_preflight_start(s,now)) return false;
+    s->transport=true;
     return true;
 }
 bool home_audit_start_repeat(HomeAudit *s,uint32_t now)
@@ -139,7 +151,7 @@ void home_audit_rx(HomeAudit *s,const Frame *f,uint32_t now)
 }
 uint8_t home_audit_report(const HomeAudit *s,uint8_t *out)
 {
-    out[0]=s->preflight?3:s->direction?2:1;out[1]=s->state;out[2]=s->reason;out[3]=s->node+1;out[4]=s->object;
+    out[0]=s->transport?4:s->preflight?3:s->direction?2:1;out[1]=s->state;out[2]=s->reason;out[3]=s->node+1;out[4]=s->object;
     out[5]=s->pending;out[6]=(uint8_t)object_count(s);out[7]=AXES;
     putle(out+8,s->replies,2);putle(out+10,s->aborts,2);
     putle(out+12,s->started,4);putle(out+16,s->completed,4);
@@ -151,7 +163,7 @@ uint8_t home_audit_page(const HomeAudit *s,uint8_t node,uint8_t page,uint8_t *ou
     if((s->state!=HA_DONE && s->state!=HA_FAIL) || node<1 || node>AXES || first>=object_count(s)) return 0;
     unsigned n=object_count(s)-first;
     if(n>HOME_AUDIT_PAGE) n=HOME_AUDIT_PAGE;
-    out[0]=s->preflight?3:s->direction?2:1;out[1]=node;out[2]=page;out[3]=(uint8_t)n;
+    out[0]=s->transport?4:s->preflight?3:s->direction?2:1;out[1]=node;out[2]=page;out[3]=(uint8_t)n;
     for(unsigned i=0;i<n;i++){
         const ScanObject *o=object_at(s,first+i);const ScanEntry *e=&s->result[node-1][first+i];
         uint8_t *p=out+4+9*i;putle(p,o->index,2);p[2]=o->sub;p[3]=o->size;p[4]=e->status;putle(p+5,e->value,4);

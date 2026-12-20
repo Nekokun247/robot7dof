@@ -1,6 +1,6 @@
-# Robot_CANopen v0.3.8 — STM32G474VET6
+# Robot_CANopen v0.3.9 — STM32G474VET6
 
-[T17 offline Homing and CSP handoff](T17_HOME_CSP_vi.md) uses synthetic drive feedback and a separate replay of the T16 capture. Motion remains LOCKED. No reflash required.
+[T18 transport checks](T18_TRANSPORT_vi.md) combine a read-only device inventory with a separate host-only CANopen simulation. Motion remains LOCKED.
 
 See [ROS 2 compatibility and acceptance gates](ROS2_COMPATIBILITY.md) for the offline migration audit and regression test. The historical v0.3.2b audit did not require a reflash.
 

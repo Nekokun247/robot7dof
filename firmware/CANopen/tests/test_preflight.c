@@ -20,12 +20,15 @@ static void emit(const uint8_t *buf,unsigned n)
     for(unsigned i=0;i<n;i++) printf("%02x",buf[i]);
     puts("");
 }
-int main(void)
+int main(int argc,char **argv)
 {
     uint8_t buf[76];
     uint32_t now=UINT32_MAX-100;
     emit(buf,home_audit_report(&audit,buf));
-    assert(home_preflight_start(&audit,now));
+    (void)argv;
+    if(argc==2) assert(home_transport_audit_start(&audit,now));
+    else assert(home_preflight_start(&audit,now));
+    assert(!home_transport_audit_start(&audit,now));
     assert(!home_preflight_start(&audit,now));
     for(unsigned i=0;i<HOME_AUDIT_COUNT;i++){
         for(unsigned j=0;j<AXES;j++){

@@ -197,11 +197,12 @@ uint8_t port_home_audit(const uint8_t *p,uint8_t len,uint8_t *out,uint8_t *size)
     *size=0;
     uint8_t ret=INVALID;
     taskENTER_CRITICAL();
-    if(len==4 && (!memcmp(p,"T14!",4) || !memcmp(p,"T15!",4) || !memcmp(p,"T15A",4) || !memcmp(p,"T16!",4))){
+    if(len==4 && (!memcmp(p,"T14!",4) || !memcmp(p,"T15!",4) || !memcmp(p,"T15A",4) || !memcmp(p,"T16!",4) || !memcmp(p,"T18!",4))){
         if(!audit_healthy() || hfdcan1.Instance->TXBRP) ret=INTERLOCK;
         else {
             bool started;
-            if(p[2]=='6') started=home_preflight_start(&home_audit,ms);
+            if(p[2]=='8') started=home_transport_audit_start(&home_audit,ms);
+            else if(p[2]=='6') started=home_preflight_start(&home_audit,ms);
             else if(p[3]=='A') started=home_direction_start(&home_audit,ms);
             else if(p[2]=='5') started=home_audit_start_repeat(&home_audit,ms);
             else started=home_audit_start(&home_audit,ms);
