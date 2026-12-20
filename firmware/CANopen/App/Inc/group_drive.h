@@ -20,6 +20,6 @@ void drive_start(GroupDrive *g, Probe *p, uint32_t now);
 bool drive_service(GroupDrive *g, Probe *p, uint32_t now, bool idle, ProbeTx tx);
 void drive_sdo(GroupDrive *g, Probe *p, const Frame *f, uint32_t now);
 uint8_t drive_control(uint8_t stage);
-bool drive_step(GroupDrive *g, Probe *p);
+bool drive_step(GroupDrive *g, Probe *p, uint32_t now);
 uint8_t drive_report(const GroupDrive *g, const Probe *p, uint8_t *out);
 #endif

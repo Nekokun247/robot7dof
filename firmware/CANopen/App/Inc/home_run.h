@@ -6,25 +6,29 @@
  * After HM the drive rebases to zero. Treat these as separate coordinates. */
 typedef struct {
     int8_t search_sign, motor_sign;
-    uint8_t origin_dir;
-    uint32_t travel, max_step, timeout_ms;
+    uint8_t origin_dir, system_dir;
+    uint32_t travel, max_step;
     int32_t offset_lo, offset_hi;
     uint16_t rpm, follow, settle;
 } RunAxis;
 extern const RunAxis installed_home[AXES];
 extern const uint8_t installed_mask;
 enum RunPhase { HR_IDLE, HR_MODE_HM, HR_ARM, HR_SEARCH, HR_SETTLE,
-                HR_MODE_CSP, HR_SEED, HR_OFFSET, HR_ZERO, HR_HOLD };
+                HR_MODE_CSP, HR_SEED, HR_OFFSET, HR_ZERO, HR_HOLD,
+                HR_SHUTDOWN, HR_SWITCH_ON, HR_ENABLE };
 typedef struct {
     uint8_t phase, axis, order, homed, requested, pending, mode[AXES];
-    uint16_t age, stable;
+    uint16_t age, stable, last_target_step;
+    uint8_t enabled;
+    bool start_sent;
+    uint32_t request_at, start_cycle, timeout_ms[AXES];
     bool running;
     int32_t start, previous, anchor, goal, zero[AXES];
 } HomeRun;
 bool hr_valid(void);
-bool hr_setup(unsigned j,unsigned index,unsigned sub,uint32_t value);
+bool hr_setup(HomeRun *h,unsigned j,unsigned index,unsigned sub,uint32_t value);
 void hr_slot(HomeRun *h,Probe *p,uint32_t now,bool idle,ProbeTx tx);
 void hr_ack(HomeRun *h,Probe *p,const Frame *f);
-bool hr_step(HomeRun *h,Probe *p);
+bool hr_step(HomeRun *h,Probe *p,uint32_t now);
 uint8_t hr_control(const HomeRun *h,unsigned j,uint8_t group);
 #endif

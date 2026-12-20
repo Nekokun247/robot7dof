@@ -7,7 +7,7 @@ static HomeAxisConfig config(unsigned j)
 {
     const RunAxis *a=&installed_home[j];
     return (HomeAxisConfig){.counts_per_motor_rev=51200,.motor_sign=a->motor_sign,
-        .method=-4,.drive_timeout_ms=a->timeout_ms,.offset_lo=a->offset_lo,
+        .method=-4,.drive_timeout_ms=home_legacy[j].host_timeout_ms,.offset_lo=a->offset_lo,
         .offset_hi=a->offset_hi,.settle_counts=a->settle};
 }
 bool hr_valid(void)
@@ -17,9 +17,9 @@ bool hr_valid(void)
         const RunAxis *a=&installed_home[j];
         HomeAxisConfig c=config(j);
         int32_t goal;
-        if((a->search_sign!=1 && a->search_sign!=-1) || a->origin_dir>1 ||
+        if((a->search_sign!=1 && a->search_sign!=-1) || a->origin_dir>1 || a->system_dir>1 ||
            !a->travel || a->travel>INT32_MAX || !a->max_step || a->max_step>a->travel ||
-           !a->rpm || a->rpm>home_legacy[j].offset_rpm || a->timeout_ms<1000 ||
+           !a->rpm || a->rpm>home_legacy[j].offset_rpm ||
            !a->follow || a->follow<a->settle || a->follow>64 ||
            !home_offset_target(&c,j,0,&goal) || (int64_t)goal*a->search_sign>=0 ||
            (int64_t)a->max_step*8*RAMP < 15*llabs((int64_t)goal)+8*RAMP ||
@@ -29,12 +29,13 @@ bool hr_valid(void)
     }
     return true;
 }
-bool hr_setup(unsigned j,unsigned index,unsigned sub,uint32_t v)
+bool hr_setup(HomeRun *h,unsigned j,unsigned index,unsigned sub,uint32_t v)
 {
     if(j>=AXES) return false;
     if(index==0x603f) return !v;
     if(!(installed_mask&(1u<<j))) return true;
     const RunAxis *a=&installed_home[j];
+    if(index==0x2001) return sub==6?v==2:sub==9 && v==a->system_dir;
     if(index==0x6098) return v==252;
     if(index==0x6099) return v==10u*a->rpm;
     if(index!=0x2004) return false;
@@ -42,36 +43,68 @@ bool hr_setup(unsigned j,unsigned index,unsigned sub,uint32_t v)
     case 2:return v==3;
     case 3:return v==a->origin_dir;
     case 4:return v==a->rpm;
-    case 5:return v==a->timeout_ms;
+    case 5:
+        if(v<1000 || v>180000) return false;
+        h->timeout_ms[j]=v<home_legacy[j].host_timeout_ms?v:home_legacy[j].host_timeout_ms;
+        return true;
     case 10:return !v;
     default:return false;
     }
 }
 
-/* One mode download after a complete epoch, 4 ms before next RPDO.
- * No retry on lost ACK. TPDO mode must independently confirm the change. */
+/* Schedule a single write after the current PDO exchange. Responses may
+ * arrive in a later epoch. Do not retry a motion-triggering write. */
+enum { REQUEST_START=31, REQUEST_MS=100 };
 void hr_slot(HomeRun *h,Probe *p,uint32_t now,bool idle,ProbeTx tx)
 {
-    if(!h->requested || h->pending || p->state!=P_RUN || p->next-now!=4) return;
-    if(!idle || p->phase!=P_FEEDBACK || p->rx1!=ALL_AXES || p->rx2!=ALL_AXES){
-        probe_fault(p,LATE,0);return;
+    if(!h->requested || p->state!=P_RUN) return;
+    if(now-h->request_at>=REQUEST_MS){
+        probe_fault(p,TIMEOUT,0x601+h->axis);
+        return;
     }
+    uint32_t remaining=p->next-now;
+    if(h->pending || remaining<2 || remaining>4 || !idle ||
+       p->phase!=P_FEEDBACK || p->rx1!=ALL_AXES || p->rx2!=ALL_AXES) return;
     Frame f={.id=0x601+h->axis,.len=8,.d={0x2f,0x60,0x60,0,h->requested}};
+    if(h->requested==REQUEST_START){
+        f.d[0]=0x2b;
+        f.d[1]=0x40;
+    }
     h->pending=h->requested;
     if(!tx(&f,false,0)) probe_fault(p,BUS,f.id);
+    else if(h->pending==REQUEST_START){
+        h->start_sent=true;
+        h->start_cycle=p->cycles;
+    }
 }
+
 void hr_ack(HomeRun *h,Probe *p,const Frame *f)
 {
+    uint32_t index=h->pending==REQUEST_START?0x6040:0x6060;
     if(!h->pending || f->id!=0x581+h->axis || f->len!=8 || f->d[0]!=0x60 ||
-       getle(f->d+1,3)!=0x6060 || getle(f->d+4,4)){
-        probe_fault(p,f->d[0]==0x80?SDO_ABORT:FEEDBACK,f->id);return;
+       getle(f->d+1,3)!=index || getle(f->d+4,4)){
+        probe_fault(p,f->d[0]==0x80?SDO_ABORT:FEEDBACK,f->id);
+        return;
     }
     h->pending=h->requested=0;
 }
+
 uint8_t hr_control(const HomeRun *h,unsigned j,uint8_t group)
 {
-    if(!(installed_mask&(1u<<j))) return 0;
-    return h->phase==HR_SEARCH && j==h->axis ? 31 : group;
+    unsigned bit=1u<<j;
+    if(!(installed_mask&bit)) return 0;
+    if(!(h->enabled&bit) && (group!=15 || j!=h->axis)) return 0;
+    if(group!=15) return group;
+    if(j==h->axis){
+        switch(h->phase){
+        case HR_SHUTDOWN: return 6;
+        case HR_SWITCH_ON: return 7;
+        case HR_ENABLE: return 15;
+        case HR_SEARCH: if(h->start_sent) return 31; break;
+        default: break;
+        }
+    }
+    return h->enabled&bit?15:0;
 }
 static void enter(HomeRun *h,unsigned phase)
 {
@@ -82,10 +115,11 @@ static void next_axis(HomeRun *h,Probe *p)
     while(h->order<AXES){
         unsigned j=home_order[h->order++];
         if(!(installed_mask&(1u<<j))) continue;
-        h->axis=j;h->running=false;
+        h->axis=j;
+        h->running=false;
+        h->start_sent=false;
         h->start=h->previous=p->actual[j];
-        h->requested=HM;
-        enter(h,HR_MODE_HM);
+        enter(h,HR_SHUTDOWN);
         return;
     }
     enter(h,HR_HOLD);
@@ -97,14 +131,14 @@ static int32_t ramp(int32_t from,int32_t to,int64_t k)
     int64_t num=k*k*k*(10*n*n-15*n*k+6*k*k)*((int64_t)to-from);
     return (int32_t)(from+(num+(num<0?-den/2:den/2))/den);
 }
-bool hr_step(HomeRun *h,Probe *p)
+bool hr_step(HomeRun *h,Probe *p,uint32_t now)
 {
-    if(h->pending || h->requested){probe_fault(p,TIMEOUT,0);return false;}
     for(unsigned i=0;i<AXES;i++){
         bool active=h->phase!=HR_IDLE && h->phase!=HR_HOLD && i==h->axis;
         if(active) continue;
         unsigned tol=(installed_mask&(1u<<i))?installed_home[i].settle:4;
-        if(h->mode[i]!=CSP || llabs((int64_t)p->actual[i]-p->target[i])>tol ||
+        unsigned state=h->enabled&(1u<<i)?0x27:0x40;
+        if((p->sw[i]&0x6f)!=state || h->mode[i]!=CSP || llabs((int64_t)p->actual[i]-p->target[i])>tol ||
            p->velocity[i]){probe_fault(p,FOLLOW,0x281+i);return false;}
     }
     if(h->phase==HR_IDLE){if(++h->age>=200) next_axis(h,p);return true;}
@@ -117,32 +151,60 @@ bool hr_step(HomeRun *h,Probe *p)
     bool quiet=!p->velocity[j] && q==h->previous;
     h->previous=q;
     ++h->age;
+    unsigned state=p->sw[j]&0x6f;
+    if(h->phase>=HR_SHUTDOWN){
+        unsigned expected=h->phase==HR_SHUTDOWN?0x21:h->phase==HR_SWITCH_ON?0x23:0x27;
+        unsigned previous=h->phase==HR_SHUTDOWN?0x40:h->phase==HR_SWITCH_ON?0x21:0x23;
+        if(h->mode[j]!=CSP || !quiet || llabs((int64_t)q-p->target[j])>a->settle ||
+           (state!=expected && state!=previous) || h->age>MODE_WAIT) goto bad;
+        if(state==expected){
+            if(h->phase==HR_ENABLE){
+                h->enabled|=1u<<j;
+                enter(h,HR_MODE_HM);
+                h->requested=HM;
+                h->request_at=now;
+            } else enter(h,h->phase+1);
+        }
+        return true;
+    }
+    if(state!=0x27) goto bad;
     if(h->phase==HR_MODE_HM || h->phase==HR_MODE_CSP){
         unsigned old=h->phase==HR_MODE_HM?CSP:HM;
         unsigned wanted=old==HM?CSP:HM;
-        if(h->age>MODE_WAIT || (h->mode[j]!=old && h->mode[j]!=wanted) ||
+        if(h->age>2*MODE_WAIT || (h->mode[j]!=old && h->mode[j]!=wanted) ||
            llabs((int64_t)q-p->target[j])>a->settle || p->velocity[j]) goto bad;
-        if(h->mode[j]==wanted) enter(h,wanted==HM?HR_ARM:HR_SEED);
+        if(!h->requested && h->mode[j]==wanted) enter(h,wanted==HM?HR_ARM:HR_SEED);
         return true;
     }
     if(h->mode[j]!=(h->phase<=HR_SETTLE?HM:CSP)) goto bad;
     switch(h->phase){
     case HR_ARM:
-        if((flags&0x1000) || llabs(delta)>a->settle || p->velocity[j]) goto bad;
-        enter(h,HR_SEARCH);break;
+        if(llabs(delta)>a->settle || p->velocity[j]) goto bad;
+        h->requested=REQUEST_START;
+        h->request_at=now;
+        enter(h,HR_SEARCH);
+        break;
     case HR_SEARCH:
-        if(h->age*PERIOD_MS>=a->timeout_ms){probe_fault(p,TIMEOUT,0x181+j);return false;}
+        if(h->age*PERIOD_MS>=h->timeout_ms[j]){probe_fault(p,TIMEOUT,0x181+j);return false;}
+        if(!h->start_sent || h->start_cycle==p->cycles){
+            if(!quiet) goto bad;
+            break;
+        }
         if(flags==0x1400){
-            /* A completed HM may rebase 6064 discontinuously. Only accept
-             * after observing this search running and a near-zero result. */
-            if(!h->running || llabs((int64_t)q)>a->settle || p->velocity[j]) goto bad;
+            /* The attained bit must clear on a fresh epoch after the
+             * start write before it can qualify as a new completion. */
+            if(!h->running || h->requested || llabs((int64_t)q)>a->settle || p->velocity[j]){
+                if(h->age<=MODE_WAIT && !p->velocity[j] &&
+                   (quiet || (h->running && llabs((int64_t)q)<=a->settle))) break;
+                goto bad;
+            }
             p->target[j]=q;
             enter(h,HR_SETTLE);break;
         }
         if((flags&0x1000) || llabs(step)>a->max_step || llabs(delta)>a->travel ||
            delta*a->search_sign< -(int64_t)a->settle ||
            step*a->search_sign< -(int64_t)a->settle) goto bad;
-        if(!flags && delta*a->search_sign>a->settle) h->running=true;
+        if(!(flags&0x1000)) h->running=true;
         break;
     case HR_SETTLE:
         if(llabs((int64_t)q)>a->settle || p->velocity[j]) goto bad;
@@ -152,23 +214,29 @@ bool hr_step(HomeRun *h,Probe *p)
                (int64_t)h->goal-a->follow<a->offset_lo ||
                (int64_t)h->goal+a->follow>a->offset_hi) goto bad;
             h->anchor=p->target[j]=q;
-            enter(h,HR_MODE_CSP);h->requested=CSP;
+            enter(h,HR_MODE_CSP);
+            h->requested=CSP;
+            h->request_at=now;
         }
         break;
     case HR_SEED: case HR_OFFSET: case HR_ZERO:
         if(q<a->offset_lo || q>a->offset_hi || llabs(step)>a->max_step ||
-           llabs((int64_t)q-p->target[j])>a->follow) goto bad;
+           llabs((int64_t)q-p->target[j])>a->follow+h->last_target_step) goto bad;
         if(h->phase==HR_SEED){
             if(p->velocity[j] || llabs((int64_t)q-h->anchor)>a->settle) goto bad;
             if(h->age>=10) enter(h,HR_OFFSET);
         } else if(h->phase==HR_OFFSET){
             if(step*(h->goal>h->anchor?1:-1)< -(int64_t)a->settle) goto bad;
             int32_t target=ramp(h->anchor,h->goal,h->age);
-            if(llabs((int64_t)target-p->target[j])>a->max_step) goto bad;
+            int64_t target_step=llabs((int64_t)target-p->target[j]);
+            if(target_step>a->max_step || target_step>UINT16_MAX) goto bad;
+            h->last_target_step=(uint16_t)target_step;
             p->target[j]=target;
             if(h->age==RAMP) enter(h,HR_ZERO);
         } else {
-            h->stable=quiet && llabs((int64_t)q-h->goal)<=a->settle?h->stable+1:0;
+            h->last_target_step=0;
+            bool stable=!p->velocity[j] && llabs(step)<=1 && llabs((int64_t)q-h->goal)<=a->settle;
+            h->stable=stable?h->stable+1:0;
             if(h->stable>=200){
                 HomeAxisConfig c=config(j);CspMap map;
                 if(!home_zero_map(&c,j,q,&map)) goto bad;

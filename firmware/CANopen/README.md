@@ -1,4 +1,6 @@
-# Robot_CANopen v0.4.7 — STM32G474VET6
+# Robot_CANopen v0.4.8 — STM32G474VET6
+
+[v0.4.8 — Six-axis homing with the legacy sequence and CSP hold.](HOME_v048_vi.md)
 
 [v0.4.7 — Isolated HOME and CSP offset, locked until configured (Vietnamese).](HOME_v047_vi.md)
 

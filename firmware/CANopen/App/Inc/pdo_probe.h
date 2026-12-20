@@ -12,7 +12,8 @@ enum ProbePhase { P_READY, P_BURST, P_SYNC, P_FEEDBACK };
 
 typedef struct {
     uint8_t state, phase, error, failed_state, sent, heartbeat, rx1, rx2;
-    uint16_t cycles, paired, stamp, first, last, fault_id;
+    uint32_t cycles, paired;
+    uint16_t stamp, first, last, fault_id;
     uint32_t rpdo; /* six frames per cycle, HOME can exceed 10922 cycles */
 #if CO_CSP_MODEL
     uint8_t failed_phase;

@@ -553,7 +553,7 @@ static void tick_start(void)
 static void probe_service(uint32_t now, bool healthy)
 {
     taskENTER_CRITICAL();
-    uint16_t before=probe.cycles;
+    uint32_t before=probe.cycles;
 #if CO_HOME_WIRE
     if(probe.state<P_RESTORE && (permit || PcLink_CrcErrors() ||
        HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)!=GPIO_PIN_SET))
@@ -668,7 +668,8 @@ uint8_t port_drive_report(uint8_t *out, bool stop)
     taskENTER_CRITICAL();
     if (stop && probe_active()) {
 #if CO_GROUP_BENCH == 3
-        if (probe.state<P_RESTORE) probe_fault(&probe,INTERLOCK,0);
+        if (bench.stage==H_SESSION_HOLD && bench.run.phase==HR_HOLD) bench.stop=true;
+        else if (probe.state<P_RESTORE) probe_fault(&probe,INTERLOCK,0);
 #else
         if (bench.stage==H_HOLD || bench.stage==H_SESSION_HOLD) bench.stop=true;
         else if (probe.state<P_RESTORE) probe_fault(&probe,INTERLOCK,0);

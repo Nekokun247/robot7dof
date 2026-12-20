@@ -118,7 +118,7 @@ void probe_tick(Probe *p, uint32_t now, uint32_t anchor, bool healthy, bool idle
 #endif
     }
 #if CO_GROUP_BENCH
-    if (drive_step(&bench,p)) {
+    if (drive_step(&bench,p,now)) {
         if (!p->error && bench.finished) restore(p,now);
         return;
     }
@@ -283,7 +283,7 @@ static void process_rx(Probe *p, const Frame *f, uint16_t stamp)
 #endif
         p->rx2|=bit;
     }
-    if (p->rx1&p->rx2&bit) p->pairs[j]++;
+    if ((p->rx1&p->rx2&bit) && p->pairs[j]<UINT16_MAX) p->pairs[j]++;
 }
 
 void probe_rx(Probe *p, const Frame *f, uint16_t stamp)

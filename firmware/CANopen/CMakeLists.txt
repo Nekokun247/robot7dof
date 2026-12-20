@@ -82,6 +82,10 @@ set(CO_GROUP_BENCH "0" CACHE STRING "0 off, 1 six-drive hold, 2 fixed bench move
 if(NOT CO_GROUP_BENCH MATCHES "^[0123]$")
     message(FATAL_ERROR "Invalid CO_GROUP_BENCH")
 endif()
+set(CO_HOME_MASK "63" CACHE STRING "HOME build axis mask, bit 0 = J1")
+if(NOT CO_HOME_MASK MATCHES "^([1-9]|[1-5][0-9]|6[0-3])$")
+    message(FATAL_ERROR "CO_HOME_MASK must be a decimal mask from 1 to 63")
+endif()
 option(CO_PDO_PROBE "T10 disabled-drive PDO probe" OFF)
 option(CO_TRAJ_RX "Legacy trajectory receiver in RAM only" OFF)
 option(CO_TRAJ_SHADOW "T12 trajectory shadow on disabled-drive PDO probe" OFF)
@@ -116,6 +120,7 @@ if((CO_PDO_PROBE AND CO_TRAJ_RX) OR ((CO_PDO_PROBE OR CO_TRAJ_RX) AND NOT CO_HOL
 endif()
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     CO_GROUP_BENCH=${CO_GROUP_BENCH}
+    CO_HOME_MASK=${CO_HOME_MASK}
     CO_PDO_PROBE=$<BOOL:${CO_PDO_PROBE}>
     CO_TRAJ_RX=$<BOOL:${CO_TRAJ_RX}>
     CO_TRAJ_SHADOW=$<BOOL:${CO_TRAJ_SHADOW}>

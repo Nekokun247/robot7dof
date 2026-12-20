@@ -195,7 +195,7 @@ with patch("group_test.time.sleep"):
     link = Link(initial=initial)
     log = {}
     run(link, log, probe=True)
-    assert log["host_version"] == "0.4.7" and log["version"] == "0.3.2b"
+    assert log["host_version"] == "0.4.8" and log["version"] == "0.3.2b"
     assert log["uart_startup"]["qualified"] and log["uart_startup"]["crc_errors"] >= 1
     assert log["uart_startup"]["discarded_bytes"] > 0
     assert log["uart"]["crc_errors"] == log["uart"]["discarded_bytes"] == 0
@@ -581,3 +581,32 @@ with patch("group_test.time.sleep"):
     run(HomeLink(),log,bench=3,home_mask=16)
     assert log["drive"]["zero_raw"][4]==12693
 print("PASS HOME host rejects empty/mismatched installation before T09, explicit mask and terminal report")
+
+class PersistentHomeLink(HomeLink):
+    def write(self, wire):
+        cmd, seq = wire[3:5]
+        if cmd == 4:
+            payload = b"0.4.8"
+        elif cmd in (0x3b, 0x12):
+            if cmd == 0x12:
+                assert self.probe_count == 1495 and not self.stopped
+                self.stopped = True
+            homed = self.probe_count >= 1485
+            done = self.probe_count == self.total
+            assert not done or self.stopped
+            payload = struct.pack("<8BH6iB", 3, 25 if done else 18 if homed else 0,
+                                  16, 16*homed, 9*homed, 5, 63*done, done,
+                                  11*homed, 0, 0, 0, 0, 12693*homed, 0, 1)
+        else:
+            return super().write(wire)
+        self.writes.append(cmd)
+        self.buf += packet(cmd|128, seq, b"\0"+payload)
+        return len(wire)
+
+with patch("group_test.time.sleep"):
+    link = PersistentHomeLink()
+    log = {}
+    run(link, log, bench=3, home_mask=16, home_stop=lambda: link.probe_count >= 1495)
+    assert link.stopped and link.writes.count(0x12) == 1
+    assert log["drive"]["finished"] and log["drive"]["zero_raw"][4] == 12693
+print("PASS v0.4.8 HOME host holds after homing, sends explicit STOP and verifies disabled PRE-OP")

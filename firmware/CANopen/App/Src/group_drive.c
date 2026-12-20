@@ -7,7 +7,7 @@ GroupDrive bench;
 enum { CHECK, MODE_W, MODE_R, PERIOD_W, PERIOD_R, EXP_R, POS, VEL,
        SEED_W, SEED_R, VERIFY,
 #if CO_GROUP_BENCH == 3
-       METHOD, ORIGIN, DIR, SPEED, TIME, AUTO_HOME, FAST, SLOW, ERROR_CODE,
+       METHOD, ORIGIN, DIR, SPEED, TIME, AUTO_HOME, FAST, SLOW, PIN_MODE, SYSTEM_DIR, ERROR_CODE,
 #endif
        STEPS };
 typedef struct { uint16_t index; uint8_t sub, command, reply; } Transfer;
@@ -19,7 +19,8 @@ static const Transfer setup[STEPS]={
 #if CO_GROUP_BENCH == 3
     {0x6098,0,0x40,0x4f},{0x2004,2,0x40,0x4f},{0x2004,3,0x40,0x4f},
     {0x2004,4,0x40,0x4b},{0x2004,5,0x40,0x43},{0x2004,10,0x40,0x4f},
-    {0x6099,1,0x40,0x43},{0x6099,2,0x40,0x43},{0x603f,0,0x40,0x4b}
+    {0x6099,1,0x40,0x43},{0x6099,2,0x40,0x43},
+    {0x2001,6,0x40,0x4f},{0x2001,9,0x40,0x4f},{0x603f,0,0x40,0x4b}
 #endif
 };
 
@@ -63,7 +64,11 @@ static bool recover(GroupDrive *g, uint32_t now, bool idle, ProbeTx tx)
 bool drive_service(GroupDrive *g, Probe *p, uint32_t now, bool idle, ProbeTx tx)
 {
     if (p->state>=P_RESTORE) return false;
-    if (now-p->keep>=HOLD_KEEP_MS || now-g->started>=(CO_GROUP_BENCH==3?500000u:30000u))
+    bool expired=now-g->started>=30000u;
+#if CO_GROUP_BENCH == 3
+    expired=g->run.phase!=HR_HOLD && now-g->started>=500000u;
+#endif
+    if (now-p->keep>=HOLD_KEEP_MS || expired)
         probe_fault(p,TIMEOUT,0);
     if (p->error) return recover(g,now,idle,tx);
 #if CO_GROUP_BENCH == 3
@@ -125,7 +130,7 @@ void drive_sdo(GroupDrive *g, Probe *p, const Frame *f, uint32_t now)
         return;
     }
 #if CO_GROUP_BENCH == 3
-    if(g->step>VERIFY && !hr_setup(j,index,t->sub,getle(f->d+4,cmd==0x4f?1:cmd==0x4b?2:4))){
+    if(g->step>VERIFY && !hr_setup(&g->run,j,index,t->sub,getle(f->d+4,cmd==0x4f?1:cmd==0x4b?2:4))){
         probe_fault(p,INTERLOCK,f->id);return;
     }
 #endif
@@ -172,9 +177,23 @@ uint8_t drive_control(uint8_t stage)
 
 /* Invoked only after the transport validates all 12 frames for this epoch.
  * Keep the entire group at the same controlword until all six acknowledge. */
-bool drive_step(GroupDrive *g, Probe *p)
+bool drive_step(GroupDrive *g, Probe *p, uint32_t now)
 {
+#if CO_GROUP_BENCH != 3
+    (void)now;
+#endif
     if (!p->cycles) { p->control=0; return false; }
+#if CO_GROUP_BENCH == 3
+    if(g->stage==H_SESSION_HOLD){
+        if(!hr_step(&g->run,p,now)) return true;
+        if(g->run.phase==HR_HOLD){
+            if(g->held<UINT16_MAX) ++g->held;
+            if(g->stop) change(g,H_DISABLE);
+        }
+        p->control=drive_control(g->stage);
+        return false;
+    }
+#endif
     unsigned ready=0;
     uint8_t expected=0x40, previous=0x40;
     switch(g->stage) {
@@ -206,7 +225,6 @@ bool drive_step(GroupDrive *g, Probe *p)
             return true;
         }
 #if CO_GROUP_BENCH == 3
-        if(g->stage==H_SESSION_HOLD) continue;
         if(g->run.mode[j]!=CSP || p->velocity[j] ||
            llabs((int64_t)p->actual[j]-p->target[j])>4){
             probe_fault(p,FOLLOW,0x281+j);return true;
@@ -237,16 +255,13 @@ bool drive_step(GroupDrive *g, Probe *p)
         return p->error!=0;
     }
     switch(g->stage) {
-    case H_STATUS_R: if (g->age>=10) change(g,H_SHUT); break;
+    case H_STATUS_R:
+        if(g->age>=10) change(g,CO_GROUP_BENCH==3?H_SESSION_HOLD:H_SHUT);
+        break;
     case H_SHUT: change(g,H_SWITCH); break;
     case H_SWITCH: change(g,H_ENABLE); break;
     case H_ENABLE: change(g,H_SESSION_HOLD); break;
     case H_SESSION_HOLD:
-#if CO_GROUP_BENCH == 3
-        if(!hr_step(&g->run,p)) return true;
-        if(g->run.phase==HR_HOLD && ++g->held>=300) change(g,H_DISABLE);
-        break;
-#endif
         g->held++;
         if (!g->stop && CO_GROUP_BENCH==2 && !g->moved && g->age>=200) change(g,H_HOLD);
         else if (g->age>=300 || (g->stop && g->age>=100)) change(g,H_DISABLE);
