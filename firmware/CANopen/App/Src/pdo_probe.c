@@ -197,7 +197,7 @@ void probe_event(Probe *p, uint16_t id, uint8_t len, uint8_t marker, uint16_t st
     p->phase=P_FEEDBACK;
 }
 
-void probe_rx(Probe *p, const Frame *f, uint16_t stamp)
+static void process_rx(Probe *p, const Frame *f, uint16_t stamp)
 {
     unsigned id=f->id, node=id & 127u, base=id-node;
     if (id==0 || id==0x80) { probe_fault(p,INTERLOCK,id); return; }
@@ -261,12 +261,45 @@ void probe_rx(Probe *p, const Frame *f, uint16_t stamp)
 #if CO_HOME_WIRE
         int64_t drift=(int64_t)(int32_t)getle(f->d,4)-p->target[j];
         if(drift<0) drift=-drift;
-        if(drift>4 || getle(f->d+4,4)){probe_fault(p,FOLLOW,id);return;}
+        uint8_t flags=(drift>4 ? 1u : 0u) | (getle(f->d+4,4) ? 2u : 0u);
+        if(flags){
+            if(!p->error) p->wire.follow_flags=flags;
+            probe_fault(p,FOLLOW,id);
+            return;
+        }
         if(drift>p->wire.max_drift) p->wire.max_drift=(uint16_t)drift;
 #endif
         p->rx2|=bit;
     }
     if (p->rx1&p->rx2&bit) p->pairs[j]++;
+}
+
+void probe_rx(Probe *p, const Frame *f, uint16_t stamp)
+{
+#if CO_HOME_WIRE
+    uint8_t previous=p->error;
+#endif
+    process_rx(p,f,stamp);
+#if CO_HOME_WIRE
+    if (!previous && p->error) {
+        HomeWire *w=&p->wire;
+        w->fault_rx=1;
+        w->fault_epoch=p->cycles;
+        w->fault_stamp=stamp;
+        w->fault_frame.id=f->id;
+        w->fault_frame.len=f->len;
+        for (unsigned i=0;i<f->len && i<8;i++) w->fault_frame.d[i]=f->d[i];
+        unsigned node=f->id&127u;
+        if (node && node<=AXES) {
+            unsigned j=node-1;
+            w->fault_target=p->target[j];
+            if (p->state==P_RUN && p->phase==P_FEEDBACK && (p->rx1&(1u<<j))) {
+                w->fault_sw_valid=1;
+                w->fault_sw=p->sw[j];
+            }
+        }
+    }
+#endif
 }
 
 uint8_t probe_pack(const Probe *p, const SyncStats *stats, uint8_t *out)

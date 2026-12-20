@@ -1,4 +1,5 @@
 import sys
+import struct
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -40,7 +41,7 @@ class Link:
         cmd, seq = wire[3:5]
         self.writes.append(cmd)
         if cmd == 4:
-            payload = b"0.4.1" if hasattr(self,"pages") else b"0.3.2b"
+            payload = b"0.4.2" if hasattr(self,"pages") else b"0.3.2b"
             if self.fault == "handoff_crc":
                 self.buf += corrupt(telem(STARTUP_FRAMES+1))
             if self.fault == "handoff_gap":
@@ -58,6 +59,11 @@ class Link:
             status = dict(tx_idle=1, permit=int(self.started and bool(self.bench)), configured_node=int(self.powered), live=63, preop=63,
                           scan_state=2 if self.started else 0, scan_ok_count=216 if self.started else 0)
             payload = STATUS.pack(*(status.get(k, 0) for k in STATUS_FIELDS))
+        elif cmd == 0x41:
+            if wire[5]:
+                payload=struct.pack("<8BHiiiIHHB",1,wire[5],1,1,0,0,1,0,50,-9000,9000,-15000,60000,333,60,10)
+            else:
+                payload=struct.pack("<6BI",1,0,2,0,63,0,40)+struct.pack("<iH",-12,0x240)*6
         elif cmd == 0x38:
             assert self.polls == 240 and wire[5:-2] == (b"T20" if hasattr(self,"pages") else (b"T10", b"T11A", b"T11B")[self.bench])
             self.probe_count = 0
@@ -85,6 +91,9 @@ class Link:
             payload = PROBE.pack(6 if done else 3, 0, 0, 3, done, 63, 63, 63,
                                  self.total, self.total, 6*self.total, self.total, self.total-1, 9998, 10002, 900, 2200, 3500, 5, 0,
                                  *([self.total, 0x240]*6))
+            if done and self.fault=="follow":
+                payload=PROBE.pack(7,13,3,3,1,63,35,63,929,928,5574,929,928,10000,10006,
+                                   1002,2186,2664,0,0x283,*([928,0x240]*6))
         elif cmd == 13:
             assert wire[5:-2] == b"T09" and not self.started and not self.powered
             self.started = True
@@ -178,7 +187,7 @@ with patch("group_test.time.sleep"):
     link = Link(initial=initial)
     log = {}
     run(link, log, probe=True)
-    assert log["host_version"] == "0.4.1" and log["version"] == "0.3.2b"
+    assert log["host_version"] == "0.4.2" and log["version"] == "0.3.2b"
     assert log["uart_startup"]["qualified"] and log["uart_startup"]["crc_errors"] >= 1
     assert log["uart_startup"]["discarded_bytes"] > 0
     assert log["uart"]["crc_errors"] == log["uart"]["discarded_bytes"] == 0
@@ -356,12 +365,13 @@ with patch("group_test.time.sleep"):
 print("PASS T12 host concurrent streaming, credit, version, hash and error gates")
 
 if len(sys.argv)==2:
-    pages=[bytes.fromhex(x) for x in Path(sys.argv[1]).read_text().splitlines()[:7]]
+    pages=[bytes.fromhex(x) for x in Path(sys.argv[1]).read_text().splitlines()[:8]]
     with patch("group_test.time.sleep"):
         link=Link()
         link.pages=pages
         log={}
         run(link,log,probe=True,wire=True)
+        assert len(log["profiles"])==6 and log["first_rx_fault"] is None
         assert log["home_wire"]["replies"]==48 and len(log["wire_values_raw"])==6
         assert not log["motion_authorized"]
         for page,offset,why in [(0,4,"Incomplete"),(1,1,"invalid page"),(6,2,"invalid driver")]:
@@ -370,6 +380,33 @@ if len(sys.argv)==2:
             data=bytearray(pages[page])
             data[offset]^=1
             link.pages[page]=bytes(data)
-            expect_fail(link,why,probe=True,wire=True)
+            failed=expect_fail(link,why,probe=True,wire=True)
+            assert "mcu_uart_after" in failed
+        link=Link(fault="follow")
+        link.pages=list(pages)
+        header=bytearray(pages[0])
+        header[2:6]=bytes([47,47,47,7])
+        link.pages[0]=bytes(header)
+        link.pages[7]=struct.pack("<4B3H2BHiii",1,7,1,2,929,35,0x283,8,1,0x240,-5,-3,1)
+        failed=expect_fail(link,"failed or unstable",probe=True,wire=True)
+        assert failed["first_rx_fault"]["velocity_nonzero"]
+        assert failed["wire_values_raw"][5]["603F"] is None
+        assert "mcu_uart_after" in failed and failed["after_probe"]["preop"]==63
         expect_fail(Link(),"T20 requires firmware",probe=True,wire=True)
     print("PASS T20 C terminal pages through Python UART, version, corrupted pages and driver status")
+
+from home_wire import read_fault
+for position,velocity,flags in [(-3,1,2),(-10,0,1),(-10,-1,3),(-1,-1,2)]:
+    log={"probe":dict(error=13,fault_id=0x283,cycles=929)}
+    packed=struct.pack("<4B3H2BHiii",1,7,1,flags,929,65535,0x283,8,1,0x240,-5,position,velocity)
+    read_fault(lambda cmd,page: packed,log)
+    fault=log["first_rx_fault"]
+    assert fault["position_raw"]==position and fault["velocity_raw"]==velocity
+    assert fault["position_exceeded"]==bool(flags&1)
+    try:
+        read_fault(lambda cmd,page: packed[:3]+bytes([flags^1])+packed[4:],log)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted bad FOLLOW flags")
+print("PASS synthetic J3 FOLLOW diagnosis and rejected inconsistent flags")

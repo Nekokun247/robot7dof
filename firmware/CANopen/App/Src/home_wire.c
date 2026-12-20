@@ -111,10 +111,23 @@ void hw_receive(Probe *p,const Frame *f,uint16_t stamp)
 /* Immutable once the existing NMT restore sequence reaches DONE/FAIL. */
 uint8_t hw_page(const Probe *p,uint8_t page,uint8_t *out)
 {
-    if((p->state!=P_DONE && p->state!=P_FAIL) || page>AXES) return 0;
+    if((p->state!=P_DONE && p->state!=P_FAIL) || page>AXES+1u) return 0;
     const HomeWire *w=&p->wire;
     out[0]=1;
     out[1]=page;
+    if(page==AXES+1u){
+        out[2]=w->fault_rx;
+        out[3]=w->follow_flags;
+        putle(out+4,w->fault_epoch,2);
+        putle(out+6,w->fault_stamp,2);
+        putle(out+8,w->fault_frame.id,2);
+        out[10]=w->fault_frame.len;
+        out[11]=w->fault_sw_valid;
+        putle(out+12,w->fault_sw,2);
+        putle(out+14,(uint32_t)w->fault_target,4);
+        for(unsigned i=0;i<8;i++) out[18+i]=w->fault_frame.d[i];
+        return 26;
+    }
     if(page){
         for(unsigned i=0;i<HW_OBJECTS;i++) putle(out+2+4*i,w->values[page-1][i],4);
         return 2+4*HW_OBJECTS;

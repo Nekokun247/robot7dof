@@ -6,6 +6,7 @@
 #include "home_shadow.h"
 #include "co_hold.h"
 #include "co_group.h"
+#include "robot_runtime.h"
 #include "pdo_probe.h"
 #include "group_drive.h"
 #include "traj_shadow.h"
@@ -23,6 +24,13 @@
 static Master master;
 static Scan scan;
 static Group group;
+#if CO_HOME_WIRE || (!CO_HOLD_NODE && !CO_GROUP_BENCH && !CO_PDO_PROBE && !CO_HOME_AUDIT && !CO_TRAJ_RX)
+#define LOCKED_RUNTIME 1
+static RobotRuntime runtime;
+#else
+#define LOCKED_RUNTIME 0
+#endif
+
 #if CO_HOME_AUDIT
 static HomeAudit home_audit;
 #endif
@@ -574,7 +582,7 @@ uint8_t port_probe_start(void)
         !bus_error && !rx_lost && !tx_errors && !missed_ticks && !sync_stats.events &&
         preop_mask()==ALL_AXES && !hfdcan1.Instance->TXBRP && master.phase==IDLE) {
 #if CO_HOME_WIRE
-        if(permit || PcLink_CrcErrors() ||
+        if(!robot_can_probe(&runtime,ms) || permit || PcLink_CrcErrors() ||
            HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)!=GPIO_PIN_SET){
             taskEXIT_CRITICAL();
             return INTERLOCK;
@@ -788,6 +796,17 @@ static void run(void *arg)
         /* CAN owner outranks PcRx. Do not mask IRQs during simulation. */
         hsh_tick(&home_audit,now,ticks==1 && audit_healthy() &&
                  !hfdcan1.Instance->TXBRP,shadow_clock_us);
+#endif
+#if LOCKED_RUNTIME
+        uint8_t fault=(bus_error || rx_lost || tx_errors) ? BUS : master.error;
+        bool diagnostic=false;
+#if CO_HOME_WIRE
+        taskENTER_CRITICAL();
+        diagnostic=probe_active();
+        if (probe.error) fault=probe.error;
+        taskEXIT_CRITICAL();
+#endif
+        robot_update(&runtime,&group,now,live,preop_mask(),fault,diagnostic);
 #endif
         uint32_t slots = telemetry_due(now, &last_telemetry, PERIOD_MS);
         if (slots)
@@ -1095,6 +1114,20 @@ uint8_t port_group_start(void)
     }
     xTaskResumeAll();
     return result;
+}
+
+uint8_t port_robot_page(uint8_t page, uint8_t *out)
+{
+#if LOCKED_RUNTIME
+    vTaskSuspendAll();
+    uint8_t n=robot_page(&runtime,ms,page,out);
+    xTaskResumeAll();
+    return n;
+#else
+    (void)page;
+    (void)out;
+    return 0;
+#endif
 }
 
 uint8_t port_group_report(uint8_t *out)

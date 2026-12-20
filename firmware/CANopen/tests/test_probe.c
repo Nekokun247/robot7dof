@@ -142,12 +142,27 @@ static void test_bus(void)
             Frame wrong=b;
             putle(wrong.d+4,1,4);
             probe_rx(&moving,&wrong,stamp+1300+j*200);
-            assert(moving.error==FOLLOW);
+            assert(moving.error==FOLLOW && moving.wire.follow_flags==2);
+            assert(moving.wire.fault_rx && !moving.wire.fault_sw_valid);
+            assert(moving.wire.fault_epoch==i+1 && moving.wire.fault_frame.id==b.id);
             moving=p;
             wrong=b;
             putle(wrong.d,p.target[j]+5,4);
             probe_rx(&moving,&wrong,stamp+1300+j*200);
-            assert(moving.error==FOLLOW);
+            assert(moving.error==FOLLOW && moving.wire.follow_flags==1);
+            moving=p;
+            probe_rx(&moving,&a,stamp+1250+j*200);
+            putle(wrong.d+4,UINT32_MAX,4);
+            probe_rx(&moving,&wrong,stamp+1300+j*200);
+            assert(moving.wire.follow_flags==3 && moving.wire.fault_sw_valid);
+            assert(moving.wire.fault_sw==0x240);
+            probe_fault(&moving,BUS,0);
+            assert(moving.error==FOLLOW && moving.fault_id==b.id);
+            uint8_t page[32];
+            assert(!hw_page(&moving,7,page));
+            moving.state=P_FAIL;
+            assert(hw_page(&moving,7,page)==26 && page[3]==3);
+            assert(!memcmp(page+18,wrong.d,8));
 #endif
             if(!i && !j){
                 Probe bad=p;
@@ -180,13 +195,13 @@ static void test_bus(void)
     assert(probe_pack(&p,&stats,buf)==80 && p.state==P_DONE && p.restored);
 #if CO_HOME_WIRE
     assert(p.wire.replies==48 && p.wire.max_roundtrip==600);
-    for(unsigned i=0;i<=6;i++){
+    for(unsigned i=0;i<=7;i++){
         unsigned n=hw_page(&p,i,buf);
-        assert(n==(i?34:22));
+        assert(n==(i==7?26:i?34:22));
         for(unsigned j=0;j<n;j++) printf("%02x",buf[j]);
         puts("");
     }
-    assert(!hw_page(&p,7,buf));
+    assert(!hw_page(&p,8,buf));
     puts("PASS T20 correlated uploads, 48 TX/RX, abort, stale, duplicate, late, drift and restore");
 #endif
     assert(p.paired==1000 && p.rpdo==6000 && stats.periods==999 && stats.min_us==10000);

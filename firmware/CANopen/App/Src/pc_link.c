@@ -1,6 +1,7 @@
 #include "pc_link.h"
 #include "app_main.h"
 #include "co.h"
+#include "robot_runtime.h"
 #include "commission.h"
 #include "traj_rx.h"
 #include "app_config.h"
@@ -147,6 +148,10 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         reply(cmd, seq, OK, b, App_BuildDiag(b));
     else if (cmd == 4 && !len)
         reply(cmd, seq, OK, (const uint8_t *)FW_TEXT, sizeof(FW_TEXT)-1);
+    else if (cmd == 0x41 && len == 1) {
+        uint8_t n=port_robot_page(p[0],b);
+        reply(cmd,seq,n?OK:LOCKED,b,n);
+    }
     else if (cmd == 5 && !len)
         reply(cmd, seq, port_scan_start(), NULL, 0);
     else if (cmd == 6 && len == 2) {

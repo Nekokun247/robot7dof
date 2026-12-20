@@ -1,4 +1,6 @@
-# Robot_CANopen v0.4.1 — STM32G474VET6
+# Robot_CANopen v0.4.2 — STM32G474VET6
+
+[ v0.4.2 — Runtime khóa chuyển động, kiểm kê T09 và chẩn đoán lỗi đầu tiên của T20.](RUNTIME_v042_vi.md)
 
 [T20 kiểm tra PDO và SDO trên CAN thật](T20_HOME_WIRE_vi.md) chuyển NMT, phát SYNC và RPDO với Controlword bằng 0. Chuyển động vẫn khóa.
 

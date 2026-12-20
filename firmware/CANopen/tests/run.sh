@@ -22,7 +22,7 @@ cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/
 python3 -B tests/check_hold_host.py
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc -DCO_PDO_PROBE=1 -DCO_HOME_WIRE=1 tests/test_probe.c App/Src/pdo_probe.c App/Src/home_wire.c App/Src/traj_rx.c App/Src/co.c -o "$d/wire"
 "$d/wire" > "$d/pages"
-tail -n +8 "$d/pages"
+tail -n +9 "$d/pages"
 python3 -B tests/check_group.py "$d/pages"
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_probe.c App/Src/pdo_probe.c App/Src/traj_rx.c App/Src/co.c -o "$d/probe"
 "$d/probe"
@@ -78,3 +78,7 @@ for flags in "-DCO_PDO_PROBE=0" "-DCO_PDO_PROBE=1 -DCO_TRAJ_SHADOW=1" "-DCO_PDO_
     fi
 done
 echo "PASS T20 exclusive build guards"
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc \
+    tests/test_robot_runtime.c App/Src/robot_runtime.c App/Src/home_sequence.c \
+    App/Src/csp_session.c App/Src/csp_reference.c App/Src/co.c -o "$d/runtime"
+"$d/runtime"

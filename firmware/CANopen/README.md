@@ -1,4 +1,6 @@
-# Robot_CANopen v0.4.1 — STM32G474VET6
+# Robot_CANopen v0.4.2 — STM32G474VET6
+
+[ v0.4.2 — Locked runtime, T09 inventory and first-fault T20 diagnostics. Motion remains locked.](RUNTIME_v042_vi.md)
 
 [T20 disabled PDO and SDO timing](T20_HOME_WIRE_vi.md) uses targeted NMT, zero controlwords, SYNC and timestamped uploads. Motion stays locked.
 
