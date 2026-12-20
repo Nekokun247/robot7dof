@@ -1,4 +1,6 @@
-# Robot_CANopen v0.4.2 — STM32G474VET6
+# Robot_CANopen v0.4.3 — STM32G474VET6
+
+[v0.4.3 — Đo đặc tính feedback disabled (T20C), giữ T20 nghiêm ngặt, chuyển động vẫn LOCKED.](FEEDBACK_v043_vi.md)
 
 [ v0.4.2 — Runtime khóa chuyển động, kiểm kê T09 và chẩn đoán lỗi đầu tiên của T20.](RUNTIME_v042_vi.md)
 

@@ -42,6 +42,7 @@ void probe_rx(Probe *p, const Frame *f, uint16_t stamp);
 void probe_fault(Probe *p, uint8_t why, uint16_t id);
 uint8_t probe_pack(const Probe *p, const SyncStats *stats, uint8_t *out);
 #if CO_HOME_WIRE
+bool hw_feedback(Probe *p,unsigned j,int32_t pos,int32_t vel);
 bool hw_allow_tx(Probe *p,const Frame *f,bool event,uint8_t marker,uint16_t can_now);
 void hw_service(Probe *p,uint32_t now,bool idle,ProbeTx tx);
 void hw_event(Probe *p,uint16_t id,uint8_t len,uint16_t stamp);

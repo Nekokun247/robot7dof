@@ -259,15 +259,10 @@ static void process_rx(Probe *p, const Frame *f, uint16_t stamp)
         p->velocity[j]=(int32_t)getle(f->d+4,4);
 #endif
 #if CO_HOME_WIRE
-        int64_t drift=(int64_t)(int32_t)getle(f->d,4)-p->target[j];
-        if(drift<0) drift=-drift;
-        uint8_t flags=(drift>4 ? 1u : 0u) | (getle(f->d+4,4) ? 2u : 0u);
-        if(flags){
-            if(!p->error) p->wire.follow_flags=flags;
+        if(!hw_feedback(p,j,(int32_t)getle(f->d,4),(int32_t)getle(f->d+4,4))){
             probe_fault(p,FOLLOW,id);
             return;
         }
-        if(drift>p->wire.max_drift) p->wire.max_drift=(uint16_t)drift;
 #endif
         p->rx2|=bit;
     }

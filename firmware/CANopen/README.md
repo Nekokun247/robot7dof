@@ -1,4 +1,6 @@
-# Robot_CANopen v0.4.2 — STM32G474VET6
+# Robot_CANopen v0.4.3 — STM32G474VET6
+
+[v0.4.3 — Disabled feedback characterization (T20C), strict T20 retained, motion locked.](FEEDBACK_v043_vi.md)
 
 [ v0.4.2 — Locked runtime, T09 inventory and first-fault T20 diagnostics. Motion remains locked.](RUNTIME_v042_vi.md)
 

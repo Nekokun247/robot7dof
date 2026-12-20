@@ -10,6 +10,50 @@ static const ScanObject objects[HW_OBJECTS]={
 };
 _Static_assert((HW_READS-1)*20+1<=PROBE_CYCLES,"T20 schedule exceeds probe");
 
+/* All operations bounded; no division, allocation or new CAN frames.
+ * Includes the first rejected but well-formed TPDO2 in statistics. */
+static uint32_t raw_distance(int32_t a,int32_t b)
+{
+    int64_t d=(int64_t)a-b;
+    return (uint32_t)(d<0 ? -d : d);
+}
+
+bool hw_feedback(Probe *p,unsigned j,int32_t pos,int32_t vel)
+{
+    HomeWire *w=&p->wire;
+    HwFeedback *s=&w->feedback[j];
+    uint32_t drift=raw_distance(pos,p->target[j]);
+    if(!s->samples){
+        s->pos_min=s->pos_max=pos;
+        s->vel_min=s->vel_max=vel;
+    } else {
+        uint32_t step=raw_distance(pos,s->pos_last);
+        if(step>s->max_step) s->max_step=step;
+    }
+    s->samples++;
+    s->pos_last=pos;
+    if(pos<s->pos_min) s->pos_min=pos;
+    if(pos>s->pos_max) s->pos_max=pos;
+    if(vel<s->vel_min) s->vel_min=vel;
+    if(vel>s->vel_max) s->vel_max=vel;
+    if(drift>s->max_drift) s->max_drift=drift;
+    if(vel){
+        if(!s->first_nonzero) s->first_nonzero=p->cycles;
+        s->last_nonzero=p->cycles;
+        if(vel>0) s->positive++; else s->negative++;
+        if(++s->run>s->max_run) s->max_run=s->run;
+    } else s->run=0;
+    bool velocity_stop=vel!=0 && (!w->characterize || vel< -1 || vel>1 ||
+                         s->run>1 || s->positive+s->negative>HW_CHAR_BUDGET);
+    if(drift>4 || velocity_stop){
+        /* Keep old fault bits as raw predicates, including concurrent causes. */
+        if(!p->error) w->follow_flags=(drift>4?1u:0u)|(vel?2u:0u);
+        return false;
+    }
+    if(drift>w->max_drift) w->max_drift=(uint16_t)drift;
+    return true;
+}
+
 /* Final gate before HAL. The restoration path remains available on fault. */
 bool hw_allow_tx(Probe *p,const Frame *f,bool event,uint8_t marker,uint16_t can_now)
 {
@@ -111,10 +155,28 @@ void hw_receive(Probe *p,const Frame *f,uint16_t stamp)
 /* Immutable once the existing NMT restore sequence reaches DONE/FAIL. */
 uint8_t hw_page(const Probe *p,uint8_t page,uint8_t *out)
 {
-    if((p->state!=P_DONE && p->state!=P_FAIL) || page>AXES+1u) return 0;
+    if((p->state!=P_DONE && p->state!=P_FAIL) || page>AXES+8u) return 0;
     const HomeWire *w=&p->wire;
     out[0]=1;
     out[1]=page;
+    if(page==8){
+        out[2]=w->characterize;
+        out[3]=HW_CHAR_BUDGET;
+        out[4]=1; /* max isolated raw magnitude */
+        out[5]=1; /* max consecutive nonzero samples */
+        return 6;
+    }
+    if(page>=9){
+        const HwFeedback *s=&w->feedback[page-9];
+        const uint16_t values[]={s->samples,s->positive,s->negative,s->max_run,
+                                 s->first_nonzero,s->last_nonzero};
+        const uint32_t raw[]={(uint32_t)s->pos_min,(uint32_t)s->pos_max,
+            (uint32_t)s->pos_last,(uint32_t)s->vel_min,(uint32_t)s->vel_max,
+            s->max_step,s->max_drift};
+        for(unsigned i=0;i<6;i++) putle(out+2+i*2,values[i],2);
+        for(unsigned i=0;i<7;i++) putle(out+14+i*4,raw[i],4);
+        return 42;
+    }
     if(page==AXES+1u){
         out[2]=w->fault_rx;
         out[3]=w->follow_flags;

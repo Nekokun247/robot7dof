@@ -41,7 +41,7 @@ class Link:
         cmd, seq = wire[3:5]
         self.writes.append(cmd)
         if cmd == 4:
-            payload = b"0.4.2" if hasattr(self,"pages") else b"0.3.2b"
+            payload = getattr(self,"version",b"0.4.2") if hasattr(self,"pages") else b"0.3.2b"
             if self.fault == "handoff_crc":
                 self.buf += corrupt(telem(STARTUP_FRAMES+1))
             if self.fault == "handoff_gap":
@@ -63,9 +63,12 @@ class Link:
             if wire[5]:
                 payload=struct.pack("<8BHiiiIHHB",1,wire[5],1,1,0,0,1,0,50,-9000,9000,-15000,60000,333,60,10)
             else:
-                payload=struct.pack("<6BI",1,0,2,0,63,0,40)+struct.pack("<iH",-12,0x240)*6
+                terminal=self.probe_count==1000 if hasattr(self,"probe_count") else False
+                failed=terminal and self.fault=="follow"
+                payload=struct.pack("<6BI",1,0,4 if failed else 2,13 if failed else 0,63,0,40)
+                payload+=b"".join(struct.pack("<iH",0x301+j if getattr(self,"version",None)==b"0.4.3" else -12,0x240) for j in range(6))
         elif cmd == 0x38:
-            assert self.polls == 240 and wire[5:-2] == (b"T20" if hasattr(self,"pages") else (b"T10", b"T11A", b"T11B")[self.bench])
+            assert self.polls == 240 and wire[5:-2] == ((b"T20C" if getattr(self,"characterize",False) else b"T20") if hasattr(self,"pages") else (b"T10", b"T11A", b"T11B")[self.bench])
             self.probe_count = 0
             payload = b""
         elif cmd in (0x3b, 0x12):
@@ -106,7 +109,7 @@ class Link:
                 frame = telem(STARTUP_FRAMES+k)
                 self.buf += corrupt(frame) if self.fault == "scan_crc" and k == 3 else frame
             state = 3 if self.polls == 240 else 2
-            payload = HEADER.pack(state, 0, 6, 0, 0x6064, k, k, 2) + AXIS.pack(0x240, 100, -12, 1)*6 + bytes(4)
+            payload = HEADER.pack(state, 0, 6, 0, 0x6064, k, k, 2) + b"".join(AXIS.pack(0x240,100,0x301+j if getattr(self,"version",None)==b"0.4.3" else -12,1) for j in range(6)) + bytes(4)
         self.buf += packet(cmd | 128, seq, b"\0" + payload)
         return len(wire)
 
@@ -187,7 +190,7 @@ with patch("group_test.time.sleep"):
     link = Link(initial=initial)
     log = {}
     run(link, log, probe=True)
-    assert log["host_version"] == "0.4.2" and log["version"] == "0.3.2b"
+    assert log["host_version"] == "0.4.3" and log["version"] == "0.3.2b"
     assert log["uart_startup"]["qualified"] and log["uart_startup"]["crc_errors"] >= 1
     assert log["uart_startup"]["discarded_bytes"] > 0
     assert log["uart"]["crc_errors"] == log["uart"]["discarded_bytes"] == 0
@@ -365,7 +368,9 @@ with patch("group_test.time.sleep"):
 print("PASS T12 host concurrent streaming, credit, version, hash and error gates")
 
 if len(sys.argv)==2:
-    pages=[bytes.fromhex(x) for x in Path(sys.argv[1]).read_text().splitlines()[:8]]
+    all_pages=[bytes.fromhex(x) for x in Path(sys.argv[1]).read_text().splitlines()
+               if x and all(c in "0123456789abcdef" for c in x)]
+    pages=all_pages[:8]
     with patch("group_test.time.sleep"):
         link=Link()
         link.pages=pages
@@ -393,6 +398,55 @@ if len(sys.argv)==2:
         assert failed["wire_values_raw"][5]["603F"] is None
         assert "mcu_uart_after" in failed and failed["after_probe"]["preop"]==63
         expect_fail(Link(),"T20 requires firmware",probe=True,wire=True)
+    with patch("group_test.time.sleep"):
+        for mode in (False,True):
+            link=Link()
+            link.version=b"0.4.3"
+            link.characterize=mode
+            link.pages=all_pages[15:30] if mode else all_pages[:15]
+            log={}
+            run(link,log,probe=True,wire=True,characterize=mode)
+            assert log["feedback_characterization"]["complete"]
+            assert log["feedback_characterization"]["all_velocity_samples_zero"] != mode
+            assert log["runtime_after"]["state"]==2
+            if mode:
+                assert log["transport_completed"] and not log["standstill_qualified"]
+                assert log["feedback_characterization"]["axes"][1]["positive"]==1
+        link=Link()
+        link.version=b"0.4.3"
+        link.characterize=True
+        link.pages=list(all_pages[15:30])
+        link.pages[8]=all_pages[8] # wrong mode must fail
+        failed=expect_fail(link,"policy mismatch",probe=True,wire=True,characterize=True)
+        assert not failed["transport_completed"] and "mcu_uart_after" in failed
+        # Terminal failure: an actual out-of-policy sample must remain visible
+        # even when 48 uploads and all paired PDOs did not complete.
+        link=Link(fault="follow")
+        link.version=b"0.4.3"
+        link.characterize=True
+        link.pages=list(all_pages[15:30])
+        header=bytearray(link.pages[0])
+        header[2:6]=bytes([47,47,47,7])
+        link.pages[0]=bytes(header)
+        anchor=0x303
+        link.pages[7]=struct.pack("<4B3H2BHiii",1,7,1,2,929,35,0x283,8,1,0x240,anchor,anchor,2)
+        for j in range(6):
+            a=0x301+j
+            fault_axis=j==2
+            link.pages[9+j]=struct.pack("<2B6H5i2I",1,9+j,929 if fault_axis else 928,
+                int(fault_axis),0,int(fault_axis),929 if fault_axis else 0,929 if fault_axis else 0,
+                a,a,a,0,2 if fault_axis else 0,0,0)
+        failed=expect_fail(link,"failed or unstable",probe=True,wire=True,characterize=True)
+        assert failed["first_rx_fault"]["velocity_raw"]==2
+        assert failed["feedback_characterization"]["axes"][2]["vel_max"]==2
+        assert not failed["feedback_characterization"]["complete"]
+        assert failed["runtime_after"]["state"]==4 and "mcu_uart_after" in failed
+        assert not failed["transport_completed"] and not failed["standstill_qualified"]
+        link=Link()
+        link.pages=pages
+        failed=expect_fail(link,"requires firmware 0.4.3",probe=True,wire=True,characterize=True)
+        assert 0x38 not in link.writes
+    print("PASS T20C host completed characterization, mode mismatch, old firmware refusal")
     print("PASS T20 C terminal pages through Python UART, version, corrupted pages and driver status")
 
 from home_wire import read_fault

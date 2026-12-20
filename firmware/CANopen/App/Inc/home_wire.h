@@ -2,7 +2,17 @@
 #include "co.h"
 #define HW_OBJECTS 8u
 #define HW_READS (HW_OBJECTS*AXES)
+/* Diagnostic observation limits, not physical standstill criteria. Only
+ * T20C may continue on isolated +/-1 raw samples. */
+#define HW_CHAR_BUDGET 10u
 typedef struct {
+    uint16_t samples, positive, negative, run, max_run, first_nonzero, last_nonzero;
+    int32_t pos_min,pos_max,pos_last,vel_min,vel_max;
+    uint32_t max_step,max_drift;
+} HwFeedback;
+typedef struct {
+    bool characterize;
+    HwFeedback feedback[AXES];
     Frame request;
     /* Only the first failing RX frame. No implied frame on timer/TX faults. */
     Frame fault_frame;

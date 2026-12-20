@@ -58,7 +58,7 @@ static void refill_shadow(void)
 #if CO_HOME_WIRE
 #include "wire_cases.h"
 #endif
-static void test_bus(void)
+static void test_bus(bool characterize)
 {
 #if CO_TRAJ_SHADOW
     preload_shadow();
@@ -66,6 +66,12 @@ static void test_bus(void)
     uint32_t t=UINT32_MAX-64;
     Probe p={.state=P_START,.since=t,.keep=t};
     SyncStats stats={0};
+#if CO_HOME_WIRE
+    p.wire.characterize=characterize;
+#else
+    (void)characterize;
+#endif
+    writes=0;
     for(unsigned j=0;j<6;j++) p.target[j]=0x301+j;
     for(unsigned i=0;i<7;i++) probe_tick(&p,t++,0,true,true,send_frame);
     assert(p.state==P_OPERATIONAL && writes==6);
@@ -139,6 +145,7 @@ static void test_bus(void)
             a.d[2]=CSP;
             putle(b.d,p.target[j],4);
             Probe moving=p;
+            moving.wire.characterize=false;
             Frame wrong=b;
             putle(wrong.d+4,1,4);
             probe_rx(&moving,&wrong,stamp+1300+j*200);
@@ -146,11 +153,13 @@ static void test_bus(void)
             assert(moving.wire.fault_rx && !moving.wire.fault_sw_valid);
             assert(moving.wire.fault_epoch==i+1 && moving.wire.fault_frame.id==b.id);
             moving=p;
+            moving.wire.characterize=false;
             wrong=b;
             putle(wrong.d,p.target[j]+5,4);
             probe_rx(&moving,&wrong,stamp+1300+j*200);
             assert(moving.error==FOLLOW && moving.wire.follow_flags==1);
             moving=p;
+            moving.wire.characterize=false;
             probe_rx(&moving,&a,stamp+1250+j*200);
             putle(wrong.d+4,UINT32_MAX,4);
             probe_rx(&moving,&wrong,stamp+1300+j*200);
@@ -177,6 +186,12 @@ static void test_bus(void)
                 probe_tick(&bad,t+10,us+10000,true,true,send_frame);
                 assert(bad.error==FEEDBACK);
             }
+#if CO_HOME_WIRE
+            if(characterize && ((i==538 && j==1)||(i==928 && j==2))){
+                putle(b.d,p.target[j]+1,4);
+                putle(b.d+4,i==538?1:UINT32_MAX,4);
+            }
+#endif
             probe_rx(&p,&a,stamp+1300+j*200);
             probe_rx(&p,&b,stamp+1400+j*200);
             Probe bad=p;
@@ -195,13 +210,19 @@ static void test_bus(void)
     assert(probe_pack(&p,&stats,buf)==80 && p.state==P_DONE && p.restored);
 #if CO_HOME_WIRE
     assert(p.wire.replies==48 && p.wire.max_roundtrip==600);
-    for(unsigned i=0;i<=7;i++){
+    for(unsigned i=0;i<=14;i++){
         unsigned n=hw_page(&p,i,buf);
-        assert(n==(i==7?26:i?34:22));
+        assert(n==(i>=9?42:i==8?6:i==7?26:i?34:22));
         for(unsigned j=0;j<n;j++) printf("%02x",buf[j]);
         puts("");
     }
-    assert(!hw_page(&p,8,buf));
+    assert(!hw_page(&p,15,buf));
+    for(unsigned j=0;j<AXES;j++){
+        const HwFeedback *f=&p.wire.feedback[j];
+        assert(f->samples==1000);
+        assert(f->positive==(characterize && j==1));
+        assert(f->negative==(characterize && j==2));
+    }
     puts("PASS T20 correlated uploads, 48 TX/RX, abort, stale, duplicate, late, drift and restore");
 #endif
     assert(p.paired==1000 && p.rpdo==6000 && stats.periods==999 && stats.min_us==10000);
@@ -242,4 +263,42 @@ static void test_capture(void)
     assert(!traj_receive(&r,0x12,data,0,out,&n) && !r.open);
     puts("PASS legacy TRAJ bounded capture, exact readback, retry, gap, overflow and STOP");
 }
-int main(void) { test_bus(); test_capture(); }
+#if CO_HOME_WIRE
+static void test_characterization_limits(void)
+{
+    Probe p={.state=P_RUN,.phase=P_FEEDBACK,.cycles=1};
+    p.wire.characterize=true;
+    assert(hw_feedback(&p,0,-1,-1));
+    p.cycles++;
+    assert(!hw_feedback(&p,0,-1,1)); /* direction reversal is still consecutive */
+    assert(p.wire.feedback[0].max_run==2 && p.wire.follow_flags==2);
+    p=(Probe){.cycles=1};
+    p.wire.characterize=true;
+    for(unsigned i=0;i<HW_CHAR_BUDGET;i++){
+        assert(hw_feedback(&p,0,1,1));
+        p.cycles++;
+        assert(hw_feedback(&p,0,0,0));
+        p.cycles++;
+    }
+    assert(!hw_feedback(&p,0,1,1));
+    assert(p.wire.feedback[0].positive==11);
+    p=(Probe){.cycles=1};p.wire.characterize=true;
+    assert(!hw_feedback(&p,0,0,2));
+    p=(Probe){.cycles=1};p.wire.characterize=true;
+    assert(!hw_feedback(&p,0,5,1));
+    assert(p.wire.follow_flags==3);
+    p=(Probe){.cycles=1};p.wire.characterize=true;
+    p.target[0]=INT32_MIN;
+    assert(!hw_feedback(&p,0,INT32_MAX,INT32_MIN));
+    assert(p.wire.feedback[0].max_drift==UINT32_MAX);
+    puts("PASS T20C isolated raw samples, run/budget/magnitude/drift stops and signed extremes");
+}
+#endif
+int main(void) {
+    test_bus(false);
+#if CO_HOME_WIRE
+    test_bus(true);
+    test_characterization_limits();
+#endif
+    test_capture();
+}

@@ -62,14 +62,15 @@ def read_fault(rpc, log):
         raise ValueError("T20 missing or unexpected FOLLOW flags")
 
 
-def read_runtime(rpc, log):
+def read_runtime(rpc, log, terminal=False):
     data = rpc(0x41, b"\0")
     abi, page, state, fault, mask, capabilities, age = struct.unpack("<6BI", data[:10])
     rows = list(struct.iter_unpack("<iH", data[10:]))
-    log["runtime"] = dict(state=state, fault=fault, observed=mask, capabilities=capabilities,
+    log["runtime_after" if terminal else "runtime"] = dict(state=state, fault=fault, observed=mask, capabilities=capabilities,
                           inventory_age_ms=age, t09_raw_status=rows)
-    if ((abi, page, state, fault, mask, capabilities) != (1, 0, 2, 0, 63, 0)
-            or len(rows) != 6 or age >= 500 or any(
+    expected = (state == 4 and fault != 0) if terminal and log["probe"]["error"] else (state == 2 and fault == 0)
+    if ((abi, page, mask, capabilities) != (1, 0, 63, 0) or not expected
+            or len(rows) != 6 or (not terminal and age >= 500) or any(
                 pair != (axis["position"], axis["statusword"])
                 for pair, axis in zip(rows, log["report"]["axes"]))):
         raise ValueError("Locked runtime inventory mismatch")
@@ -90,3 +91,61 @@ def read_profiles(rpc, log):
             offset_motor_cd=offset, host_timeout_ms=timeout, legacy_rpm=rpm,
             legacy_acc_deg=accel, schedule_ms=dt,
             evidence=dict(zip(keys, (labels[x] for x in evidence)))))
+
+FEEDBACK = struct.Struct("<2B6H5i2I")
+FEEDBACK_FIELDS = ("samples","positive","negative","max_run","first_nonzero","last_nonzero",
+                   "pos_min","pos_max","pos_last","vel_min","vel_max","max_step","max_drift")
+
+
+def read_feedback(rpc, log, characterize):
+    header = rpc(0x39, b"\x08")
+    abi,page,mode,budget,magnitude,run_limit = struct.unpack("<6B",header)
+    report = log["feedback_characterization"] = dict(mode=mode, budget=budget,
+        raw_magnitude_limit=magnitude, consecutive_limit=run_limit, axes=[])
+    if (abi,page,mode,budget,magnitude,run_limit) != (1,8,int(characterize),10,1,1):
+        raise ValueError("T20 feedback policy mismatch")
+    probe=log["probe"]
+    for j in range(6):
+        abi,page,*vals=FEEDBACK.unpack(rpc(0x39,bytes([9+j])))
+        row=dict(zip(FEEDBACK_FIELDS,vals))
+        report["axes"].append(row)
+        n,p,q,run,first,last=vals[:6]
+        lo,hi,pos,vlo,vhi,step,drift=vals[6:]
+        nonzero=p+q
+        if (abi!=1 or page!=9+j or not probe["pairs"][j]<=n<=min(probe["cycles"],probe["pairs"][j]+1)
+                or nonzero>n or run>nonzero
+                or (not n and any(vals))
+                or (n and (not lo<=pos<=hi or vlo>vhi or step>hi-lo
+                    or drift!=max(abs(lo-log["runtime"]["t09_raw_status"][j][0]),
+                                 abs(hi-log["runtime"]["t09_raw_status"][j][0]))
+                    or bool(p)!=(vhi>0) or bool(q)!=(vlo<0)))
+                or (nonzero and not (1<=first<=last<=probe["cycles"] and 1<=run<=nonzero))
+                or (not nonzero and (first or last or run or vlo or vhi))):
+            raise ValueError(f"T20 invalid feedback statistics J{j+1}")
+        row["zero"]=n-nonzero
+        if probe["state"]==6 and (n!=1000 or drift>4 or
+                (nonzero and (not characterize or nonzero>budget or run>run_limit
+                              or vlo< -magnitude or vhi>magnitude))):
+            raise ValueError(f"T20 feedback terminal criteria J{j+1}")
+    # Cross-check the rejected TPDO2 against the same axis's frozen history.
+    if probe["error"] == 13:
+        f=log.get("first_rx_fault")
+        if not f:
+            raise ValueError("T20 feedback missing FOLLOW evidence")
+        j=f["cob_id"]-0x281
+        if not 0<=j<6:
+            raise ValueError("T20 feedback fault axis mismatch")
+        a=report["axes"][j]
+        v=f["velocity_raw"]
+        velocity_stop=bool(v) and (not characterize or abs(v)>magnitude
+            or a["max_run"]>run_limit or a["positive"]+a["negative"]>budget)
+        if (a["samples"]!=probe["pairs"][j]+1 or a["pos_last"]!=f["position_raw"]
+                or f["target_raw"]!=log["runtime"]["t09_raw_status"][j][0]
+                or not a["vel_min"]<=v<=a["vel_max"]
+                or (v and a["last_nonzero"]!=probe["cycles"])
+                or not (f["position_exceeded"] or velocity_stop)):
+            raise ValueError("T20 feedback inconsistent FOLLOW evidence")
+    if header!=rpc(0x39,b"\x08"):
+        raise ValueError("T20 unstable feedback header")
+    report["all_velocity_samples_zero"] = not any(a["positive"] or a["negative"] for a in report["axes"])
+    report["complete"] = probe["state"]==6 and all(a["samples"]==1000 for a in report["axes"])

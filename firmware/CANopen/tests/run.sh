@@ -22,7 +22,7 @@ cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/
 python3 -B tests/check_hold_host.py
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc -DCO_PDO_PROBE=1 -DCO_HOME_WIRE=1 tests/test_probe.c App/Src/pdo_probe.c App/Src/home_wire.c App/Src/traj_rx.c App/Src/co.c -o "$d/wire"
 "$d/wire" > "$d/pages"
-tail -n +9 "$d/pages"
+grep "^PASS " "$d/pages"
 python3 -B tests/check_group.py "$d/pages"
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_probe.c App/Src/pdo_probe.c App/Src/traj_rx.c App/Src/co.c -o "$d/probe"
 "$d/probe"
