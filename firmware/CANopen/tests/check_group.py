@@ -41,7 +41,7 @@ class Link:
         cmd, seq = wire[3:5]
         self.writes.append(cmd)
         if cmd == 4:
-            payload = getattr(self,"version",b"0.4.2") if hasattr(self,"pages") else b"0.3.2b"
+            payload = getattr(self,"version",b"0.4.2") if hasattr(self,"pages") or hasattr(self,"readiness_pages") else b"0.3.2b"
             if self.fault == "handoff_crc":
                 self.buf += corrupt(telem(STARTUP_FRAMES+1))
             if self.fault == "handoff_gap":
@@ -60,13 +60,15 @@ class Link:
                           scan_state=2 if self.started else 0, scan_ok_count=216 if self.started else 0)
             payload = STATUS.pack(*(status.get(k, 0) for k in STATUS_FIELDS))
         elif cmd == 0x41:
-            if wire[5]:
+            if wire[5]>=7 and hasattr(self,"readiness_pages"):
+                payload=self.readiness_pages[wire[5]]
+            elif wire[5]:
                 payload=struct.pack("<8BHiiiIHHB",1,wire[5],1,1,0,0,1,0,50,-9000,9000,-15000,60000,333,60,10)
             else:
                 terminal=self.probe_count==1000 if hasattr(self,"probe_count") else False
                 failed=terminal and self.fault in ("follow","t22_follow")
                 payload=struct.pack("<6BI",1,0,4 if failed else 2,13 if failed else 0,63,0,40)
-                payload+=b"".join(struct.pack("<iH",0x301+j if getattr(self,"version",None) in (b"0.4.3",b"0.4.4",b"0.4.5") else -12,0x240) for j in range(6))
+                payload+=b"".join(struct.pack("<iH",0x301+j if getattr(self,"version",None) in (b"0.4.3",b"0.4.4",b"0.4.5",b"0.4.6") else -12,0x240) for j in range(6))
         elif cmd == 0x38:
             assert self.polls == 240 and wire[5:-2] == ((b"T22" if getattr(self,"characterize",False)==2 else b"T20C" if getattr(self,"characterize",False) else b"T20") if hasattr(self,"pages") else (b"T10", b"T11A", b"T11B")[self.bench])
             self.probe_count = 0
@@ -112,7 +114,7 @@ class Link:
                 frame = telem(STARTUP_FRAMES+k)
                 self.buf += corrupt(frame) if self.fault == "scan_crc" and k == 3 else frame
             state = 3 if self.polls == 240 else 2
-            payload = HEADER.pack(state, 0, 6, 0, 0x6064, k, k, 2) + b"".join(AXIS.pack(0x240,100,0x301+j if getattr(self,"version",None) in (b"0.4.3",b"0.4.4",b"0.4.5") else -12,1) for j in range(6)) + bytes(4)
+            payload = HEADER.pack(state, 0, 6, 0, 0x6064, k, k, 2) + b"".join(AXIS.pack(0x240,100,0x301+j if getattr(self,"version",None) in (b"0.4.3",b"0.4.4",b"0.4.5",b"0.4.6") else -12,1) for j in range(6)) + bytes(4)
         self.buf += packet(cmd | 128, seq, b"\0" + payload)
         return len(wire)
 
@@ -193,7 +195,7 @@ with patch("group_test.time.sleep"):
     link = Link(initial=initial)
     log = {}
     run(link, log, probe=True)
-    assert log["host_version"] == "0.4.5" and log["version"] == "0.3.2b"
+    assert log["host_version"] == "0.4.6" and log["version"] == "0.3.2b"
     assert log["uart_startup"]["qualified"] and log["uart_startup"]["crc_errors"] >= 1
     assert log["uart_startup"]["discarded_bytes"] > 0
     assert log["uart"]["crc_errors"] == log["uart"]["discarded_bytes"] == 0
@@ -461,6 +463,18 @@ if len(sys.argv)==2:
         assert q["group_tail"]==849 and len(q["trace"])==1000
         assert q["axes"][3]["nonzero"]==20 and q["axes"][2]["changes"]==2
         assert log["transport_completed"] and not log["standstill_qualified"] and not log["motion_authorized"]
+        # v0.4.6 exposes the same completed T22 trace as history only.
+        link=Link()
+        link.version=b"0.4.6"
+        link.characterize=2
+        link.pages=all_pages[30:130]
+        link.readiness_pages={7:struct.pack("<10B2H",1,7,2,0,63,0,63,63,0,0,1000,q["group_tail"])}
+        for j,a in enumerate(q["axes"]):
+            link.readiness_pages[8+j]=struct.pack("<2B6H",1,8+j,8191,19,0,a["tail"],a["changes"],a["nonzero"])
+        newest={}
+        run(link,newest,probe=True,wire=True,characterize=2)
+        assert newest["commissioning_readiness"]["historical_group_tail"]==849
+        assert not newest["commissioning_readiness"]["homing_ready"]
         link=Link()
         link.version=b"0.4.5"
         link.characterize=2
@@ -515,3 +529,21 @@ for position,velocity,flags in [(-3,1,2),(-10,0,1),(-10,-1,3),(-1,-1,2)]:
     else:
         raise AssertionError("accepted bad FOLLOW flags")
 print("PASS synthetic J3 FOLLOW diagnosis and rejected inconsistent flags")
+
+with patch("group_test.time.sleep"):
+    link=Link()
+    link.version=b"0.4.6"
+    link.readiness_pages={7:struct.pack("<10B2H",1,7,2,0,63,1,63,0,0,0,0,0)}
+    for j in range(8,14):
+        link.readiness_pages[j]=struct.pack("<2B6H",1,j,8191,19,0,0,0,0)
+    log={}
+    run(link,log,readiness=True)
+    assert log["commissioning_readiness"]["config_blocked_mask"]==63
+    assert not log["homing_ready"] and not log["motion_authorized"]
+    assert set(link.writes)<={4,7,8,13,14,0x41}
+    link=Link()
+    link.version=b"0.4.5"
+    link.readiness_pages={}
+    expect_fail(link,"T23 requires firmware",readiness=True)
+    assert 13 not in link.writes
+print("PASS T23 serial locked inventory and read-only evidence, no probe or actuation request")

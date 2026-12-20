@@ -1173,7 +1173,17 @@ uint8_t port_robot_page(uint8_t page, uint8_t *out)
 {
 #if LOCKED_RUNTIME
     vTaskSuspendAll();
-    uint8_t n=robot_page(&runtime,ms,page,out);
+    uint8_t n;
+#if CO_FEEDBACK_WINDOW
+    /* Terminal trace is immutable. No new periodic work or CAN traffic.
+     * Only expose a completed successful disabled observation. */
+    if(page>=7 && probe.state==P_DONE && !probe.error && probe.restored &&
+       probe.wire.characterize==2 && probe.paired==FQ_EPOCHS &&
+       probe.cycles==FQ_EPOCHS)
+        n=robot_readiness_page(&runtime,ms,page,&probe.wire.qualification,out);
+    else
+#endif
+        n=robot_page(&runtime,ms,page,out);
     xTaskResumeAll();
     return n;
 #else

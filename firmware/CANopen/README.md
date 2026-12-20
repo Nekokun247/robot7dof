@@ -1,4 +1,6 @@
-# Robot_CANopen v0.4.5 — STM32G474VET6
+# Robot_CANopen v0.4.6 — STM32G474VET6
+
+[v0.4.6 — Axis commissioning and locked homing readiness (T23).](COMMISSIONING_v046_vi.md)
 
 [v0.4.5 — T22 disabled PDO raw feedback window, no motion qualification.](FEEDBACK_v045_vi.md)
 

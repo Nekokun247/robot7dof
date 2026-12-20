@@ -1,4 +1,6 @@
-# Robot_CANopen v0.4.5 — STM32G474VET6
+# Robot_CANopen v0.4.6 — STM32G474VET6
+
+[v0.4.6 — Hồ sơ commissioning từng trục và điều kiện homing, vẫn khóa chuyển động (T23).](COMMISSIONING_v046_vi.md)
 
 [v0.4.5 — T22 cửa sổ feedback raw khi driver disabled, chưa cấp quyền motion.](FEEDBACK_v045_vi.md)
 

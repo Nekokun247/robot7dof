@@ -1,4 +1,5 @@
 #include "robot_runtime.h"
+#include <stddef.h>
 
 /* Reuse the original tables. Neither the sign in limits nor the bench
  * counts() conversion establishes a physical CANopen coordinate. */
@@ -68,6 +69,8 @@ bool robot_can_probe(const RobotRuntime *r, uint32_t now)
 
 uint8_t robot_page(const RobotRuntime *r, uint32_t now, unsigned page, uint8_t *out)
 {
+    if (!r || !out) return 0;
+    if (page>=7) return robot_readiness_page(r,now,page,NULL,out);
     out[0]=1;
     out[1]=(uint8_t)page;
     if (!page) {
@@ -99,4 +102,62 @@ uint8_t robot_page(const RobotRuntime *r, uint32_t now, unsigned page, uint8_t *
     putle(out+28,p.joint->acc_deg,2);
     out[30]=PERIOD_MS; /* requested schedule, never driver readback */
     return 31;
+}
+
+/* Single source for candidate/verified state: existing RobotProfile.
+ * The additional fields intentionally remain UNKNOWN until commissioned. */
+static uint16_t evidence_mask(const RobotProfile *p, uint8_t state)
+{
+    const uint8_t values[RC_FIELD_COUNT]={p->mechanics,p->position_scale,
+        p->velocity_scale,p->polarity,p->method,p->stop};
+    uint16_t mask=0;
+    for(unsigned k=0;k<RC_FIELD_COUNT;k++)
+        if(values[k]==state) mask|=(uint16_t)(1u<<k);
+    return mask;
+}
+
+uint8_t robot_readiness_page(const RobotRuntime *r,uint32_t now,unsigned page,
+                             const FeedbackWindow *h,uint8_t *out)
+{
+    if(!r || !out || page<7 || page>7+AXES) return 0;
+    /* Reject partial/inconsistent summaries; no live freshness is imputed. */
+    if(h){
+        uint16_t min=FQ_EPOCHS;
+        if(h->epochs!=FQ_EPOCHS || h->mask) h=NULL;
+        else {
+            for(unsigned j=0;j<AXES;j++){
+                if(h->tail[j]<min) min=h->tail[j];
+                if(h->tail[j]>h->epochs || h->changes[j]>=h->epochs ||
+                   h->nonzero[j]>h->epochs){h=NULL;break;}
+            }
+            if(h && h->group_tail!=min) h=NULL;
+        }
+    }
+    out[0]=1;out[1]=(uint8_t)page;
+    if(page==7){
+        uint8_t blocked=0, quiet=0;
+        for(unsigned j=0;j<AXES;j++){
+            RobotProfile p;
+            if(!robot_profile(j,&p) || evidence_mask(&p,EV_VERIFIED)!=RC_REQUIRED)
+                blocked|=(uint8_t)(1u<<j);
+            if(h && h->tail[j]>=FQ_WINDOW) quiet|=(uint8_t)(1u<<j);
+        }
+        out[2]=r->phase;out[3]=r->fault;out[4]=r->observed;
+        out[5]=robot_can_probe(r,now); /* inventory eligibility ONLY */
+        out[6]=blocked;out[7]=quiet;
+        out[8]=0;out[9]=0; /* homing-ready and motion capability ALWAYS zero */
+        putle(out+10,h?h->epochs:0,2);
+        putle(out+12,h?h->group_tail:0,2);
+        return 14;
+    }
+    unsigned j=page-8;
+    RobotProfile p;
+    if(!robot_profile(j,&p)) return 0;
+    putle(out+2,RC_REQUIRED,2);
+    putle(out+4,evidence_mask(&p,EV_CANDIDATE),2);
+    putle(out+6,evidence_mask(&p,EV_VERIFIED),2);
+    putle(out+8,h?h->tail[j]:0,2);
+    putle(out+10,h?h->changes[j]:0,2);
+    putle(out+12,h?h->nonzero[j]:0,2);
+    return 14;
 }

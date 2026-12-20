@@ -62,7 +62,7 @@ def read_fault(rpc, log):
         raise ValueError("T20 missing or unexpected FOLLOW flags")
 
 
-def read_runtime(rpc, log, terminal=False):
+def read_runtime(rpc, log, terminal=False, require_fresh=True):
     data = rpc(0x41, b"\0")
     abi, page, state, fault, mask, capabilities, age = struct.unpack("<6BI", data[:10])
     rows = list(struct.iter_unpack("<iH", data[10:]))
@@ -70,7 +70,7 @@ def read_runtime(rpc, log, terminal=False):
                           inventory_age_ms=age, t09_raw_status=rows)
     expected = (state == 4 and fault != 0) if terminal and log["probe"]["error"] else (state == 2 and fault == 0)
     if ((abi, page, mask, capabilities) != (1, 0, 63, 0) or not expected
-            or len(rows) != 6 or (not terminal and age >= 500) or any(
+            or len(rows) != 6 or (not terminal and require_fresh and age >= 500) or any(
                 pair != (axis["position"], axis["statusword"])
                 for pair, axis in zip(rows, log["report"]["axes"]))):
         raise ValueError("Locked runtime inventory mismatch")
