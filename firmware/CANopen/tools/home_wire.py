@@ -102,7 +102,8 @@ def read_feedback(rpc, log, characterize):
     abi,page,mode,budget,magnitude,run_limit = struct.unpack("<6B",header)
     report = log["feedback_characterization"] = dict(mode=mode, budget=budget,
         raw_magnitude_limit=magnitude, consecutive_limit=run_limit, axes=[])
-    if (abi,page,mode,budget,magnitude,run_limit) != (1,8,int(characterize),10,1,1):
+    expected=(1,8,2,0,1,0) if characterize==2 else (1,8,int(characterize),10,1,1)
+    if (abi,page,mode,budget,magnitude,run_limit) != expected:
         raise ValueError("T20 feedback policy mismatch")
     probe=log["probe"]
     for j in range(6):
@@ -124,7 +125,7 @@ def read_feedback(rpc, log, characterize):
             raise ValueError(f"T20 invalid feedback statistics J{j+1}")
         row["zero"]=n-nonzero
         if probe["state"]==6 and (n!=1000 or drift>4 or
-                (nonzero and (not characterize or nonzero>budget or run>run_limit
+                (nonzero and (not characterize or (mode==1 and (nonzero>budget or run>run_limit))
                               or vlo< -magnitude or vhi>magnitude))):
             raise ValueError(f"T20 feedback terminal criteria J{j+1}")
     # Cross-check the rejected TPDO2 against the same axis's frozen history.
@@ -138,7 +139,7 @@ def read_feedback(rpc, log, characterize):
         a=report["axes"][j]
         v=f["velocity_raw"]
         velocity_stop=bool(v) and (not characterize or abs(v)>magnitude
-            or a["max_run"]>run_limit or a["positive"]+a["negative"]>budget)
+            or (mode==1 and (a["max_run"]>run_limit or a["positive"]+a["negative"]>budget)))
         if (a["samples"]!=probe["pairs"][j]+1 or a["pos_last"]!=f["position_raw"]
                 or f["target_raw"]!=log["runtime"]["t09_raw_status"][j][0]
                 or not a["vel_min"]<=v<=a["vel_max"]

@@ -87,3 +87,10 @@
 #if (CO_FEEDBACK_AUDIT != 0 && CO_FEEDBACK_AUDIT != 1) || (CO_FEEDBACK_AUDIT && !CO_HOME_AUDIT)
 #error "T21 requires exclusive read-only home audit base"
 #endif
+
+#ifndef CO_FEEDBACK_WINDOW
+#define CO_FEEDBACK_WINDOW 0
+#endif
+#if (CO_FEEDBACK_WINDOW != 0 && CO_FEEDBACK_WINDOW != 1) || (CO_FEEDBACK_WINDOW && !CO_HOME_WIRE)
+#error "T22 requires exclusive disabled PDO wire probe"
+#endif

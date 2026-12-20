@@ -100,6 +100,11 @@ void probe_tick(Probe *p, uint32_t now, uint32_t anchor, bool healthy, bool idle
             probe_fault(p,FEEDBACK,0);
             return;
         }
+#if CO_FEEDBACK_WINDOW
+        if(p->wire.characterize==2 && !fq_commit(&p->wire.qualification,p->cycles)){
+            probe_fault(p,SEQUENCE,0);return;
+        }
+#endif
         p->paired++;
 #if CO_TRAJ_SHADOW
         if (!shadow_tick(&shadow)) { probe_fault(p,SEQUENCE,0); return; }

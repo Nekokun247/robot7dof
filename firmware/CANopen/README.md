@@ -1,4 +1,6 @@
-# Robot_CANopen v0.4.4 — STM32G474VET6
+# Robot_CANopen v0.4.5 — STM32G474VET6
+
+[v0.4.5 — T22 disabled PDO raw feedback window, no motion qualification.](FEEDBACK_v045_vi.md)
 
 [v0.4.4 — T21 read-only PRE-OP feedback acquisition; motion locked.](FEEDBACK_v044_vi.md)
 

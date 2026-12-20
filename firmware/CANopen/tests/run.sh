@@ -20,7 +20,7 @@ python3 -B tests/check_commission.py
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_hold.c App/Src/co_group.c App/Src/co_hold.c App/Src/co_scan.c App/Src/co.c -o "$d/hold"
 "$d/hold"
 python3 -B tests/check_hold_host.py
-cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc -DCO_PDO_PROBE=1 -DCO_HOME_WIRE=1 tests/test_probe.c App/Src/pdo_probe.c App/Src/home_wire.c App/Src/traj_rx.c App/Src/co.c -o "$d/wire"
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc -DCO_PDO_PROBE=1 -DCO_HOME_WIRE=1 -DCO_FEEDBACK_WINDOW=1 tests/test_probe.c App/Src/pdo_probe.c App/Src/home_wire.c App/Src/feedback_window.c App/Src/traj_rx.c App/Src/co.c -o "$d/wire"
 "$d/wire" > "$d/pages"
 grep "^PASS " "$d/pages"
 python3 -B tests/check_group.py "$d/pages"
@@ -95,3 +95,19 @@ for flags in "-DCO_FEEDBACK_AUDIT=1" "-DCO_FEEDBACK_AUDIT=1 -DCO_HOME_AUDIT=1 -D
     fi
 done
 echo "PASS T21 exclusive read-only build guards"
+
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc \
+    tests/test_feedback_window.c App/Src/feedback_window.c App/Src/co.c -o "$d/qualification"
+"$d/qualification"
+printf '#include "commission.h"\n' | cc -E -x c -IApp/Inc -DCO_HOME_WIRE=1 -DCO_PDO_PROBE=1 -DCO_FEEDBACK_WINDOW=1 - >/dev/null
+for flags in "-DCO_FEEDBACK_WINDOW=1" "-DCO_FEEDBACK_WINDOW=1 -DCO_HOME_WIRE=1 -DCO_PDO_PROBE=1 -DCO_ARM=1" "-DCO_FEEDBACK_WINDOW=1 -DCO_HOME_WIRE=1 -DCO_PDO_PROBE=1 -DCO_HOME_AUDIT=1"; do
+    if printf '#include "commission.h"\n' | cc -E -x c -IApp/Inc $flags - >"$d/forbidden" 2>&1; then
+        echo "Unsafe T22 build accepted"; exit 1
+    fi
+done
+echo "PASS T22 exclusive build guards"
+python3 -B tests/check_feedback_evidence.py
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc -DCO_PDO_PROBE=1 -DCO_HOME_WIRE=1 \
+    tests/test_probe.c App/Src/pdo_probe.c App/Src/home_wire.c App/Src/traj_rx.c App/Src/co.c -o "$d/legacy_wire"
+"$d/legacy_wire" > "$d/legacy_wire_pages"
+echo "PASS T20/T20C native binary without optional T22 trace storage"

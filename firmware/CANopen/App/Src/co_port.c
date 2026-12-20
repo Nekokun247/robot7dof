@@ -607,10 +607,10 @@ static void probe_service(uint32_t now, bool healthy)
     taskEXIT_CRITICAL();
 }
 
-uint8_t port_probe_start(bool characterize)
+uint8_t port_probe_start(uint8_t mode)
 {
     uint8_t result=LOCKED;
-    if (characterize && !CO_HOME_WIRE) return LOCKED;
+    if (mode>2 || (mode && !CO_HOME_WIRE) || (mode==2 && !CO_FEEDBACK_WINDOW)) return LOCKED;
     taskENTER_CRITICAL();
     if (probe.state==P_IDLE && group.state==G_DONE && ms-group_done_ms<500 &&
 #if CO_TRAJ_SHADOW
@@ -630,7 +630,7 @@ uint8_t port_probe_start(bool characterize)
         }
 #endif
 #if CO_HOME_WIRE
-        probe.wire.characterize=characterize;
+        probe.wire.characterize=mode;
 #endif
         for (unsigned j=0;j<AXES;j++) probe.target[j]=group.position[j];
 #if CO_GROUP_BENCH

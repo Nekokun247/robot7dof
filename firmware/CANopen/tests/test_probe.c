@@ -58,11 +58,15 @@ static void refill_shadow(void)
 #if CO_HOME_WIRE
 #include "wire_cases.h"
 #endif
-static void test_bus(bool characterize)
+#if CO_FEEDBACK_WINDOW
+static Probe failed_t22;
+#endif
+static void test_bus(uint8_t characterize,bool late_activity)
 {
 #if CO_TRAJ_SHADOW
     preload_shadow();
 #endif
+    (void)late_activity;
     uint32_t t=UINT32_MAX-64;
     Probe p={.state=P_START,.since=t,.keep=t};
     SyncStats stats={0};
@@ -70,6 +74,7 @@ static void test_bus(bool characterize)
     p.wire.characterize=characterize;
 #else
     (void)characterize;
+    (void)late_activity;
 #endif
     writes=0;
     for(unsigned j=0;j<6;j++) p.target[j]=0x301+j;
@@ -187,10 +192,37 @@ static void test_bus(bool characterize)
                 assert(bad.error==FEEDBACK);
             }
 #if CO_HOME_WIRE
-            if(characterize && ((i==538 && j==1)||(i==928 && j==2))){
+            if(characterize==1 && ((i==538 && j==1)||(i==928 && j==2))){
                 putle(b.d,p.target[j]+1,4);
                 putle(b.d+4,i==538?1:UINT32_MAX,4);
             }
+#if CO_FEEDBACK_WINDOW
+            /* Measured T20C event epochs/signs; other positions/epochs synthetic.
+             * Also exercise a sustained 20-sample raw activity below envelope. */
+            if(characterize==2){
+                if(!late_activity && i==150 && j==2){
+                    /* Real rejected sample on an otherwise valid prefix.
+                     * Freeze the failure through the existing NMT recovery. */
+                    Probe bad=p;
+                    Frame rejected=b;
+                    putle(rejected.d+4,2,4);
+                    probe_rx(&bad,&a,stamp+1300+j*200);
+                    probe_rx(&bad,&rejected,stamp+1400+j*200);
+                    assert(bad.error==FOLLOW && bad.paired==150 &&
+                           bad.wire.qualification.epochs==150 && bad.wire.feedback[j].samples==151);
+                    Frame saved=last;uint8_t tag=marker;unsigned count=writes;
+                    for(unsigned k=0;k<7;k++) probe_tick(&bad,t+7+k,0,true,true,send_frame);
+                    assert(bad.state==P_PREOP);
+                    heartbeats(&bad,127);
+                    probe_tick(&bad,t+14,0,true,true,send_frame);
+                    assert(bad.state==P_FAIL && bad.restored);
+                    failed_t22=bad;last=saved;marker=tag;writes=count;
+                }
+                if((i==94 && j==1)||(j==3 && (late_activity?i>=980:i<20))) putle(b.d+4,1,4);
+                if((i==149 || i==150) && j==2) putle(b.d+4,UINT32_MAX,4);
+                if(j==2 && i==149) putle(b.d,p.target[j]+2,4);
+            }
+#endif
 #endif
             probe_rx(&p,&a,stamp+1300+j*200);
             probe_rx(&p,&b,stamp+1400+j*200);
@@ -216,12 +248,25 @@ static void test_bus(bool characterize)
         for(unsigned j=0;j<n;j++) printf("%02x",buf[j]);
         puts("");
     }
+#if CO_FEEDBACK_WINDOW
+    if(characterize==2){
+        assert(p.wire.qualification.epochs==1000 && p.wire.qualification.group_tail==(late_activity?0:849));
+        assert(p.wire.qualification.nonzero[3]==20 && p.wire.qualification.changes[2]==2);
+        for(unsigned page=15;page<=99;page++){
+            unsigned n=hw_page(&p,(uint8_t)page,buf);
+            assert(n==(page==15?58:page==99?29:77));
+            for(unsigned j=0;j<n;j++)printf("%02x",buf[j]);
+            puts("");
+        }
+        assert(!hw_page(&p,100,buf));
+    }else
+#endif
     assert(!hw_page(&p,15,buf));
     for(unsigned j=0;j<AXES;j++){
         const HwFeedback *f=&p.wire.feedback[j];
         assert(f->samples==1000);
-        assert(f->positive==(characterize && j==1));
-        assert(f->negative==(characterize && j==2));
+        assert(f->positive==(characterize==2 && j==3?20u:(unsigned)(characterize && j==1)));
+        assert(f->negative==(characterize==2 && j==2?2u:(unsigned)(characterize && j==2)));
     }
     puts("PASS T20 correlated uploads, 48 TX/RX, abort, stale, duplicate, late, drift and restore");
 #endif
@@ -291,13 +336,32 @@ static void test_characterization_limits(void)
     p.target[0]=INT32_MIN;
     assert(!hw_feedback(&p,0,INT32_MAX,INT32_MIN));
     assert(p.wire.feedback[0].max_drift==UINT32_MAX);
+#if CO_FEEDBACK_WINDOW
+    p=(Probe){.cycles=1};p.wire.characterize=2;
+    assert(hw_feedback(&p,0,0,1));
+    assert(!hw_feedback(&p,1,0,2) && p.wire.follow_flags==2);
+    assert(!p.wire.qualification.epochs && p.wire.qualification.mask==1);
+    p=(Probe){.cycles=1};p.wire.characterize=2;
+    assert(!hw_feedback(&p,0,-5,0) && p.wire.follow_flags==1);
+#endif
     puts("PASS T20C isolated raw samples, run/budget/magnitude/drift stops and signed extremes");
 }
 #endif
 int main(void) {
-    test_bus(false);
+    test_bus(false,false);
 #if CO_HOME_WIRE
-    test_bus(true);
+    test_bus(true,false);
+#if CO_FEEDBACK_WINDOW
+    test_bus(2,false);
+    test_bus(2,true);
+    for(unsigned page=0;page<=28;page++){
+        uint8_t buf[80];unsigned n=hw_page(&failed_t22,(uint8_t)page,buf);
+        assert(n);
+        for(unsigned k=0;k<n;k++)printf("%02x",buf[k]);
+        puts("");
+    }
+    puts("PASS T22 rejected raw sample preserves 150 complete epochs and PRE-OP");
+#endif
     test_characterization_limits();
 #endif
     test_capture();

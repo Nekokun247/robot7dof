@@ -25,8 +25,9 @@ assert len(failed_pages)==7 and decode_header(failed)["reason"]==6
 idle=HEADER.pack(1,0,0,AXES,ROUNDS,len(FIELDS),0,0,0,0,0,0,0,0)
 
 class Link:
-    def __init__(self, fault):
+    def __init__(self, fault, version=b"0.4.4"):
         self.fault=fault
+        self.version=version
         self.started=self.count=self.diag=0
         self.buf=bytearray()
         for i in range(1,STARTUP_FRAMES+1):
@@ -36,7 +37,7 @@ class Link:
     def write(self,wire):
         cmd,seq=wire[3:5];p=wire[5:-2]
         if cmd==4:
-            result=b"0.4.3" if self.fault=="old" else b"0.4.4"
+            result=b"0.4.3" if self.fault=="old" else self.version
         elif cmd==7:
             self.diag+=1
             result=DIAG.pack(*([0]*7),int(self.fault=="uart" and self.diag==2),0)
@@ -79,4 +80,8 @@ with patch("time.sleep"):
                 for a in log["feedback_summary"])
             assert log["feedback_rows"][0]["values"]["position_internal"]["raw"]==-(1<<31)
         assert not log["standstill_qualified"] and not log["motion_authorized"]
+with patch("time.sleep"):
+    log={}
+    run(Link(None,b"0.4.5"),log,feedback=True)
+    assert log["acquisition_complete"] and not log["standstill_qualified"]
 print("PASS T21 C-to-UART evidence, signed raw values, complete/partial report, corrupt pages, terminal interlocks, old firmware and UART fault")

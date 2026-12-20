@@ -186,6 +186,10 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     }
 #if CO_PDO_PROBE
 #if CO_HOME_WIRE
+#if CO_FEEDBACK_WINDOW
+    else if (cmd==0x38 && len==3 && !memcmp(p,"T22",3))
+        reply(cmd,seq,port_probe_start(2),NULL,0);
+#endif
     else if (cmd==0x38 && len==4 && !memcmp(p,"T20C",4))
         reply(cmd,seq,port_probe_start(true),NULL,0);
 #endif

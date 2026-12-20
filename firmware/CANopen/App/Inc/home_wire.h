@@ -1,5 +1,9 @@
 #pragma once
 #include "co.h"
+#include "commission.h"
+#if CO_FEEDBACK_WINDOW
+#include "feedback_window.h"
+#endif
 #define HW_OBJECTS 8u
 #define HW_READS (HW_OBJECTS*AXES)
 /* Diagnostic observation limits, not physical standstill criteria. Only
@@ -11,7 +15,10 @@ typedef struct {
     uint32_t max_step,max_drift;
 } HwFeedback;
 typedef struct {
-    bool characterize;
+    uint8_t characterize; /* 0 strict, 1 T20C, 2 T22 */
+#if CO_FEEDBACK_WINDOW
+    FeedbackWindow qualification;
+#endif
     HwFeedback feedback[AXES];
     Frame request;
     /* Only the first failing RX frame. No implied frame on timer/TX faults. */

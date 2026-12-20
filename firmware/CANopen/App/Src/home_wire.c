@@ -9,6 +9,9 @@ static const ScanObject objects[HW_OBJECTS]={
     {0x6081,0,4},{0x6083,0,4},{0x6084,0,4},{0x603f,0,2}
 };
 _Static_assert((HW_READS-1)*20+1<=PROBE_CYCLES,"T20 schedule exceeds probe");
+#if CO_FEEDBACK_WINDOW
+_Static_assert(FQ_EPOCHS==PROBE_CYCLES,"T22 trace/probe epoch mismatch");
+#endif
 
 /* All operations bounded; no division, allocation or new CAN frames.
  * Includes the first rejected but well-formed TPDO2 in statistics. */
@@ -44,12 +47,19 @@ bool hw_feedback(Probe *p,unsigned j,int32_t pos,int32_t vel)
         if(++s->run>s->max_run) s->max_run=s->run;
     } else s->run=0;
     bool velocity_stop=vel!=0 && (!w->characterize || vel< -1 || vel>1 ||
-                         s->run>1 || s->positive+s->negative>HW_CHAR_BUDGET);
+                         (w->characterize==1 && (s->run>1 || s->positive+s->negative>HW_CHAR_BUDGET)));
     if(drift>4 || velocity_stop){
         /* Keep old fault bits as raw predicates, including concurrent causes. */
         if(!p->error) w->follow_flags=(drift>4?1u:0u)|(vel?2u:0u);
         return false;
     }
+#if CO_FEEDBACK_WINDOW
+    if(w->characterize==2 &&
+       !fq_sample(&w->qualification,p->cycles,j,(int64_t)pos-p->target[j],vel)){
+        probe_fault(p,SEQUENCE,(uint16_t)(0x281+j));
+        return false;
+    }
+#endif
     if(drift>w->max_drift) w->max_drift=(uint16_t)drift;
     return true;
 }
@@ -155,15 +165,21 @@ void hw_receive(Probe *p,const Frame *f,uint16_t stamp)
 /* Immutable once the existing NMT restore sequence reaches DONE/FAIL. */
 uint8_t hw_page(const Probe *p,uint8_t page,uint8_t *out)
 {
-    if((p->state!=P_DONE && p->state!=P_FAIL) || page>AXES+8u) return 0;
+    if(p->state!=P_DONE && p->state!=P_FAIL) return 0;
     const HomeWire *w=&p->wire;
+    if(page>AXES+8u){
+#if CO_FEEDBACK_WINDOW
+        if(w->characterize==2) return fq_page(&w->qualification,page,out);
+#endif
+        return 0;
+    }
     out[0]=1;
     out[1]=page;
     if(page==8){
         out[2]=w->characterize;
-        out[3]=HW_CHAR_BUDGET;
+        out[3]=w->characterize==2?0:HW_CHAR_BUDGET;
         out[4]=1; /* max isolated raw magnitude */
-        out[5]=1; /* max consecutive nonzero samples */
+        out[5]=w->characterize==2?0:1; /* 0 means not a diagnostic stop */
         return 6;
     }
     if(page>=9){

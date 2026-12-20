@@ -64,11 +64,11 @@ class Link:
                 payload=struct.pack("<8BHiiiIHHB",1,wire[5],1,1,0,0,1,0,50,-9000,9000,-15000,60000,333,60,10)
             else:
                 terminal=self.probe_count==1000 if hasattr(self,"probe_count") else False
-                failed=terminal and self.fault=="follow"
+                failed=terminal and self.fault in ("follow","t22_follow")
                 payload=struct.pack("<6BI",1,0,4 if failed else 2,13 if failed else 0,63,0,40)
-                payload+=b"".join(struct.pack("<iH",0x301+j if getattr(self,"version",None) in (b"0.4.3",b"0.4.4") else -12,0x240) for j in range(6))
+                payload+=b"".join(struct.pack("<iH",0x301+j if getattr(self,"version",None) in (b"0.4.3",b"0.4.4",b"0.4.5") else -12,0x240) for j in range(6))
         elif cmd == 0x38:
-            assert self.polls == 240 and wire[5:-2] == ((b"T20C" if getattr(self,"characterize",False) else b"T20") if hasattr(self,"pages") else (b"T10", b"T11A", b"T11B")[self.bench])
+            assert self.polls == 240 and wire[5:-2] == ((b"T22" if getattr(self,"characterize",False)==2 else b"T20C" if getattr(self,"characterize",False) else b"T20") if hasattr(self,"pages") else (b"T10", b"T11A", b"T11B")[self.bench])
             self.probe_count = 0
             payload = b""
         elif cmd in (0x3b, 0x12):
@@ -97,6 +97,9 @@ class Link:
             if done and self.fault=="follow":
                 payload=PROBE.pack(7,13,3,3,1,63,35,63,929,928,5574,929,928,10000,10006,
                                    1002,2186,2664,0,0x283,*([928,0x240]*6))
+            if done and self.fault=="t22_follow":
+                payload=PROBE.pack(7,13,3,3,1,63,3,63,151,150,906,151,150,10000,10006,
+                                   1002,2186,2664,0,0x283,151,0x240,151,0x240,*([150,0x240]*4))
         elif cmd == 13:
             assert wire[5:-2] == b"T09" and not self.started and not self.powered
             self.started = True
@@ -109,7 +112,7 @@ class Link:
                 frame = telem(STARTUP_FRAMES+k)
                 self.buf += corrupt(frame) if self.fault == "scan_crc" and k == 3 else frame
             state = 3 if self.polls == 240 else 2
-            payload = HEADER.pack(state, 0, 6, 0, 0x6064, k, k, 2) + b"".join(AXIS.pack(0x240,100,0x301+j if getattr(self,"version",None) in (b"0.4.3",b"0.4.4") else -12,1) for j in range(6)) + bytes(4)
+            payload = HEADER.pack(state, 0, 6, 0, 0x6064, k, k, 2) + b"".join(AXIS.pack(0x240,100,0x301+j if getattr(self,"version",None) in (b"0.4.3",b"0.4.4",b"0.4.5") else -12,1) for j in range(6)) + bytes(4)
         self.buf += packet(cmd | 128, seq, b"\0" + payload)
         return len(wire)
 
@@ -190,7 +193,7 @@ with patch("group_test.time.sleep"):
     link = Link(initial=initial)
     log = {}
     run(link, log, probe=True)
-    assert log["host_version"] == "0.4.4" and log["version"] == "0.3.2b"
+    assert log["host_version"] == "0.4.5" and log["version"] == "0.3.2b"
     assert log["uart_startup"]["qualified"] and log["uart_startup"]["crc_errors"] >= 1
     assert log["uart_startup"]["discarded_bytes"] > 0
     assert log["uart"]["crc_errors"] == log["uart"]["discarded_bytes"] == 0
@@ -399,7 +402,7 @@ if len(sys.argv)==2:
         assert "mcu_uart_after" in failed and failed["after_probe"]["preop"]==63
         expect_fail(Link(),"T20 requires firmware",probe=True,wire=True)
     with patch("group_test.time.sleep"):
-        for version,mode in ((b"0.4.3",False),(b"0.4.3",True),(b"0.4.4",False),(b"0.4.4",True)):
+        for version,mode in ((b"0.4.3",False),(b"0.4.3",True),(b"0.4.4",False),(b"0.4.4",True),(b"0.4.5",False),(b"0.4.5",True)):
             link=Link()
             link.version=version
             link.characterize=mode
@@ -446,6 +449,54 @@ if len(sys.argv)==2:
         link.pages=pages
         failed=expect_fail(link,"requires firmware 0.4.3",probe=True,wire=True,characterize=True)
         assert 0x38 not in link.writes
+    with patch("group_test.time.sleep"):
+        link=Link()
+        link.version=b"0.4.5"
+        link.characterize=2
+        link.pages=all_pages[30:130]
+        log={}
+        run(link,log,probe=True,wire=True,characterize=2)
+        q=log["feedback_qualification"]
+        assert q["replay_verified"] and q["trace_complete"] and q["raw_quiet_candidate"]
+        assert q["group_tail"]==849 and len(q["trace"])==1000
+        assert q["axes"][3]["nonzero"]==20 and q["axes"][2]["changes"]==2
+        assert log["transport_completed"] and not log["standstill_qualified"] and not log["motion_authorized"]
+        link=Link()
+        link.version=b"0.4.5"
+        link.characterize=2
+        link.pages=all_pages[130:230]
+        activity={}
+        run(link,activity,probe=True,wire=True,characterize=2)
+        assert activity["transport_completed"] and not activity["feedback_qualification"]["raw_quiet_candidate"]
+        assert activity["feedback_qualification"]["group_tail"]==0 and not activity["standstill_qualified"]
+        for page,offset,reason in [(15,6,"replay mismatch"),(16,5,"invalid sample code"),(16,2,"invalid trace page"),(99,5,"replay mismatch")]:
+            link=Link()
+            link.version=b"0.4.5"
+            link.characterize=2
+            link.pages=list(all_pages[30:130])
+            data=bytearray(link.pages[page])
+            data[offset]=255 if page==16 and offset==5 else data[offset]^1
+            link.pages[page]=bytes(data)
+            failed=expect_fail(link,reason,probe=True,wire=True,characterize=2)
+            assert not failed["transport_completed"] and "mcu_uart_after" in failed
+            assert not failed["feedback_qualification"]["raw_quiet_candidate"]
+        link=Link(fault="t22_follow")
+        link.version=b"0.4.5"
+        link.characterize=2
+        link.pages=all_pages[230:259]
+        failure=expect_fail(link,"failed or unstable",probe=True,wire=True,characterize=2)
+        assert failure["failure_domain"]=="raw_observation_envelope"
+        assert failure["feedback_qualification"]["replay_verified"]
+        assert len(failure["feedback_qualification"]["trace"])==150
+        assert failure["first_rx_fault"]["velocity_raw"]==2
+        assert not failure["transport_completed"] and not failure["standstill_qualified"]
+        assert "mcu_uart_after" in failure and failure["runtime_after"]["state"]==4
+        link=Link()
+        link.version=b"0.4.4"
+        link.pages=all_pages[30:130]
+        failed=expect_fail(link,"T22 requires firmware 0.4.5",probe=True,wire=True,characterize=2)
+        assert 0x38 not in link.writes
+    print("PASS T22 full C-to-UART trace replay, raw candidate without motion, corrupted header/page/code and old firmware refusal")
     print("PASS T20C host completed characterization, mode mismatch, old firmware refusal")
     print("PASS T20 C terminal pages through Python UART, version, corrupted pages and driver status")
 
