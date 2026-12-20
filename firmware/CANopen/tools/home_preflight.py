@@ -34,7 +34,10 @@ def assess(axis, j):
     consistent = None
     if window and tenths:
         consistent = abs(3600*window - 51200*tenths) <= 3600
-    row.update(s_postdp_raw=tdp, position_internal=internal,
+    # Offline proposal only. No target may increase the installed timeout.
+    row.update(timeout_candidate_ms=min(timeout, ceiling) if timeout >= 10 else None,
+               period_requires_setup=(row["interpolation_period_raw"], row["interpolation_exponent"]) != (10,-3),
+               s_postdp_raw=tdp, position_internal=internal,
                window_counts=window, window_tenth_degree=tenths,
                window_consistent_with_51200=consistent,
                t14_expected_for_changed_fields=changes,
@@ -85,6 +88,7 @@ def run_preflight(rpc, log, decode_status):
     log["acquisition_complete"] = True
     summary = log["home_summary"] = [assess(axis, j) for j, axis in enumerate(rows)]
     log["timeout_conflicts"] = [r["node"] for r in summary if r["timeout_conflict"]]
+    log["period_setup_nodes"] = [r["node"] for r in summary if r["period_requires_setup"]]
     log["t14_changed_nodes"] = [r["node"] for r in summary if r["t14_expected_for_changed_fields"]]
     log["unverified"] = ["CANopen scale/sign", "method -4 semantics", "limit polarity",
                          "search and offset bounds", "stop path"]

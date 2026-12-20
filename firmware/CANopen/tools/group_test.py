@@ -15,7 +15,7 @@ class RpcRejected(ValueError):
     """CRC-valid matched response with nonzero MCU result."""
 
 
-HOST_VERSION = "0.3.7"
+HOST_VERSION = "0.3.8"
 STARTUP_FRAMES = 100       # 1 s of consecutive 100 Hz telemetry
 STARTUP_TIMEOUT_S = 5
 UART_ERRORS = ("crc_errors", "discarded_bytes", "gaps", "resets")
@@ -306,7 +306,7 @@ def live_probe(rpc, log, bench=0, stop_test=False, shadow=False, model=False):
                         log[key] = decoder(rpc(cmd))
                     except (ValueError, TimeoutError, OSError, struct.error) as exc:
                         errors.append(f"{key}: {exc}")
-                if model and log.get("version") in ("0.3.4a", "0.3.5", "0.3.6", "0.3.6a", "0.3.7"):
+                if model and log.get("version") in ("0.3.4a", "0.3.5", "0.3.6", "0.3.6a", "0.3.7", "0.3.8"):
                     try:
                         log["probe_trace"] = read_probe_trace(rpc)
                         fault = log["probe_trace"]["fault"]
@@ -408,20 +408,20 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=Fa
 
     version = rpc(4)
     log["version"] = version.decode("ascii")
-    if preflight and version != b"0.3.7":
-        raise ValueError("T16 requires firmware 0.3.7")
-    if direction and version not in (b"0.3.6a", b"0.3.7"):
-        raise ValueError("T15A requires firmware 0.3.6a or 0.3.7")
-    if coordinate and version not in (b"0.3.6", b"0.3.6a", b"0.3.7"):
-        raise ValueError("T15 requires firmware 0.3.6 or 0.3.6a/0.3.7")
-    if audit and version not in (b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7"):
-        raise ValueError("T14 requires firmware 0.3.5 or 0.3.6/0.3.6a/0.3.7")
-    if model and version not in (b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7"):
+    if preflight and version not in (b"0.3.7", b"0.3.8"):
+        raise ValueError("T16 requires firmware 0.3.7/0.3.8")
+    if direction and version not in (b"0.3.6a", b"0.3.7", b"0.3.8"):
+        raise ValueError("T15A requires firmware 0.3.6a or 0.3.7/0.3.8")
+    if coordinate and version not in (b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8"):
+        raise ValueError("T15 requires firmware 0.3.6 or 0.3.6a/0.3.7/0.3.8")
+    if audit and version not in (b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8"):
+        raise ValueError("T14 requires firmware 0.3.5 or 0.3.6/0.3.6a/0.3.7/0.3.8")
+    if model and version not in (b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8"):
         raise ValueError("T13 requires firmware 0.3.4 or newer compatible build")
-    if shadow and version not in (b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7"):
+    if shadow and version not in (b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8"):
         raise ValueError("T12 requires firmware 0.3.3")
-    if (version not in (b"0.3.0", b"0.3.1", b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7") or (probe and version == b"0.3.0")
-            or (bench and version not in (b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7"))):
+    if (version not in (b"0.3.0", b"0.3.1", b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8") or (probe and version == b"0.3.0")
+            or (bench and version not in (b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8"))):
         raise ValueError("Incompatible firmware version")
     deadline = time.monotonic() + 6
     while True:
@@ -538,7 +538,7 @@ def main():
     prefix = {"T09": "capture_group", "T10": "capture_pdo",
               "T11A": "capture_t11a", "T11B": "capture_t11b", "T12": "capture_t12", "T13": "capture_t13", "T14": "capture_t14", "T15": "capture_t15", "T15A": "capture_t15a", "T16": "capture_t16"}[test]
     if not args.output:
-        args.output = Path(time.strftime(prefix+"_v037_%Y%m%d_%H%M%S.json"))
+        args.output = Path(time.strftime(prefix+"_v038_%Y%m%d_%H%M%S.json"))
     log = {"result": "FAIL", "stop_test": args.stop_test, "test": test}
     with args.output.open("x", encoding="utf-8") as fp:
         try:

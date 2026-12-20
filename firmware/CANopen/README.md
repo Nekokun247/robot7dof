@@ -1,6 +1,6 @@
-# Robot_CANopen v0.3.7 — STM32G474VET6
+# Robot_CANopen v0.3.8 — STM32G474VET6
 
-Start with [T16 read-only preflight (Vietnamese)](T16_PREFLIGHT_vi.md). Motion remains LOCKED. Earlier test procedures below are historical.
+[T17 offline Homing and CSP handoff](T17_HOME_CSP_vi.md) uses synthetic drive feedback and a separate replay of the T16 capture. Motion remains LOCKED. No reflash required.
 
 See [ROS 2 compatibility and acceptance gates](ROS2_COMPATIBILITY.md) for the offline migration audit and regression test. The historical v0.3.2b audit did not require a reflash.
 

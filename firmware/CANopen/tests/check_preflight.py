@@ -12,9 +12,10 @@ from hold_test import STATUS, STATUS_FIELDS
 from commission import DIAG, load_eds
 from monitor import packet, BASE, EXTRA, MOTION
 
-rows = json.loads(Path("tests/t14_raw.json").read_text())
+installed = len(sys.argv) == 3 and sys.argv[2] == "--installed"
+rows = json.loads(Path("tests/t16_raw.json" if installed else "tests/t14_raw.json").read_text())
 for j, row in enumerate(rows):
-    row[3:7] = [j % 2, 0xfffffffe, 14, 1]
+    if not installed: row[3:7] = [j % 2, 0xfffffffe, 14, 1]
 eds = load_eds()
 lines = []
 for i, (idx, sub, width) in enumerate(pf.OBJECTS):
@@ -44,7 +45,7 @@ class Link:
         cmd, seq = wire[3:5]
         p = wire[5:-2]
         if cmd == 4:
-            result = b"0.3.6a" if self.fault == "old" else b"0.3.7"
+            result = b"0.3.6a" if self.fault == "old" else (b"0.3.8" if installed else b"0.3.7")
         elif cmd == 7:
             result = DIAG.pack(*([0]*9))
         elif cmd == 8:
@@ -84,10 +85,16 @@ with patch("group_test.time.sleep"):
         else:
             assert not fault and log["acquisition_complete"] and link.count == 30
             assert log["timeout_conflicts"] == [4,5,6] and not log["t14_changed_nodes"]
+            assert log["period_setup_nodes"] == [1,2,3,4,5,6]
+            assert [r["timeout_candidate_ms"] for r in log["home_summary"]] == [50000]*3+[45000,30000,30000]
+            assert [[entry["raw"] for entry in node] for node in log["home_rows"]] == rows
             for j, row in enumerate(log["home_summary"]):
-                assert row["position_internal"] == -2 and row["s_postdp_raw"] == j%2
+                if installed:
+                    assert row["position_internal"] == [0,8,8,-4,0,-2][j] and row["s_postdp_raw"] == 1
+                else:
+                    assert row["position_internal"] == -2 and row["s_postdp_raw"] == j%2
                 assert "identity" not in row and row["window_consistent_with_51200"]
                 assert not row["mapping_confirmed"] and not row["physical_scale_confirmed"]
         assert link.started == int(fault != "old")
         assert not log.get("motion_authorized") and not log.get("homing_ready")
-print("PASS T16 C scanner to UART host, 216 EDS reads, rollover, T14 comparison, lock and fault injection")
+print("PASS", "installed T16 replay" if installed else "T14 synthetic", "C scanner to UART host, 216 EDS reads, rollover, T14 comparison, lock and fault injection")

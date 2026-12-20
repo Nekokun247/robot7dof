@@ -60,3 +60,6 @@ python3 -B tests/check_coordinate.py
 python3 -B tests/check_direction.py
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc -DCO_HOME_AUDIT=1 tests/test_preflight.c App/Src/home_audit.c App/Src/co.c -o "$d/preflight"
 python3 -B tests/check_preflight.py "$d/preflight"
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc tests/test_home_controller.c App/Src/home_controller.c App/Src/home_sequence.c App/Src/csp_session.c App/Src/csp_reference.c App/Src/co.c -o "$d/controller"
+"$d/controller"
+python3 -B tests/check_preflight.py "$d/preflight" --installed

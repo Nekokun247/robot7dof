@@ -5,7 +5,7 @@
 
 #define FW_VERSION_MAJOR        0
 #define FW_VERSION_MINOR        3
-#define FW_VERSION_PATCH        7
+#define FW_VERSION_PATCH        8
 #define FW_VERSION_SUFFIX       ""
 
 /* ============================== Số lượng ================================= */
