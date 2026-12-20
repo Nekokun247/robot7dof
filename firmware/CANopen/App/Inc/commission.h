@@ -53,13 +53,16 @@
 #error "CO_MOTION_TEST requires explicit bench node and 0/1 selection"
 #endif
 
-#if CO_GROUP_BENCH < 0 || CO_GROUP_BENCH > 2 || (CO_GROUP_BENCH && (CO_HOLD_NODE || CO_PDO_PROBE || CO_TRAJ_RX))
+#if CO_GROUP_BENCH < 0 || CO_GROUP_BENCH > 3 || (CO_GROUP_BENCH && (CO_HOLD_NODE || CO_PDO_PROBE || CO_TRAJ_RX))
 #error "Invalid six-drive bench configuration"
 #endif
 #if (CO_PDO_PROBE && CO_TRAJ_RX) || ((CO_PDO_PROBE || CO_TRAJ_RX) && CO_HOLD_NODE)
 #error "Conflicting test builds"
 #endif
 
+#if CO_GROUP_BENCH == 3 && (CO_ARM || CO_PROFILE || CO_AUX)
+#error "Exclusive HOME build required"
+#endif
 #ifndef CO_CSP_MODEL
 #define CO_CSP_MODEL 0
 #endif

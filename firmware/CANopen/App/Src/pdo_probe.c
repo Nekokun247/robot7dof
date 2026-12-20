@@ -22,6 +22,12 @@ static void send_axis(Probe *p, ProbeTx tx)
     Frame f={.id=0x301+p->sent,.len=6};
     putle(f.d,(uint32_t)p->target[p->sent],4);
 #if CO_GROUP_BENCH
+#if CO_GROUP_BENCH == 3
+    if(!bench.configured || p->error || p->control!=drive_control(bench.stage)){
+        probe_fault(p,INTERLOCK,f.id);return;
+    }
+    f.d[4]=hr_control(&bench.run,p->sent,p->control);
+#else
     if (!bench.configured || p->error || p->control!=drive_control(bench.stage) ||
         (CO_GROUP_BENCH==1 && p->target[p->sent]!=bench.axis[p->sent].ref) ||
         p->target[p->sent]!=hold_target(&bench.axis[p->sent])) {
@@ -29,6 +35,7 @@ static void send_axis(Probe *p, ProbeTx tx)
         return;
     }
     f.d[4]=p->control;
+#endif
 #endif
     if (!tx(&f,true,(uint8_t)p->cycles)) probe_fault(p,BUS,f.id);
 }
@@ -252,7 +259,12 @@ static void process_rx(Probe *p, const Frame *f, uint16_t stamp)
         if(f->d[2]!=CSP){probe_fault(p,MODE_ERROR,id);return;}
 #endif
 #if CO_GROUP_BENCH
+#if CO_GROUP_BENCH == 3
+        bench.run.mode[j]=f->d[2];
+        if((p->sw[j]&0x2008) || (f->d[2]!=CSP && f->d[2]!=HM)) probe_fault(p,DRIVE,id);
+#else
         if (f->d[2]!=CSP || (p->sw[j]&8)) probe_fault(p,DRIVE,id);
+#endif
 #else
         if ((p->sw[j]&0x4f)!=0x40) probe_fault(p,DRIVE,id);
 #endif

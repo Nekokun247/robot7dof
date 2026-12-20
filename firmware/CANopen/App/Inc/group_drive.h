@@ -1,11 +1,15 @@
 #pragma once
 #include "pdo_probe.h"
 #include "co_hold.h"
+#include "home_run.h"
 
 #if CO_GROUP_BENCH
 /* T11 bench only. One shared CiA 402 transition, six independent guards. */
 typedef struct {
     Hold axis[AXES];
+#if CO_GROUP_BENCH == 3
+    HomeRun run;
+#endif
     uint8_t node, step, stage, reached, disabled, ack, recovery, fault_stage;
     uint16_t age, held, moved;
     uint32_t started, sent, recovery_at;

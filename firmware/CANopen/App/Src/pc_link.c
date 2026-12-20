@@ -2,6 +2,7 @@
 #include "app_main.h"
 #include "co.h"
 #include "robot_runtime.h"
+#include "home_run.h"
 #include "commission.h"
 #include "traj_rx.h"
 #include "app_config.h"
@@ -196,7 +197,11 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     else if (cmd==0x38 && len==3 && !memcmp(p,CO_HOME_WIRE?"T20":CO_CSP_MODEL?"T13":CO_TRAJ_SHADOW?"T12":"T10",3))
         reply(cmd,seq,port_probe_start(false),NULL,0);
 #elif CO_GROUP_BENCH
+#if CO_GROUP_BENCH == 3
+    else if (cmd==0x38 && len==5 && !memcmp(p,"HOME",4) && p[4]==installed_mask && installed_mask)
+#else
     else if (cmd==0x38 && len==4 && !memcmp(p,CO_GROUP_BENCH==1?"T11A":"T11B",4))
+#endif
         reply(cmd,seq,port_probe_start(false),NULL,0);
     else if ((cmd==0x3b || cmd==0x12) && !len) {
         uint8_t n=port_drive_report(b,cmd==0x12);

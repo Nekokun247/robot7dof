@@ -648,6 +648,9 @@ uint8_t port_probe_start(uint8_t mode)
                 return FOLLOW;
             }
         }
+#if CO_GROUP_BENCH == 3
+        if(!hr_valid()){taskEXIT_CRITICAL();return LOCKED;}
+#endif
         drive_start(&bench,&probe,ms);
 #else
         probe.keep=probe.since=ms;
@@ -664,8 +667,12 @@ uint8_t port_drive_report(uint8_t *out, bool stop)
 {
     taskENTER_CRITICAL();
     if (stop && probe_active()) {
+#if CO_GROUP_BENCH == 3
+        if (probe.state<P_RESTORE) probe_fault(&probe,INTERLOCK,0);
+#else
         if (bench.stage==H_HOLD || bench.stage==H_SESSION_HOLD) bench.stop=true;
         else if (probe.state<P_RESTORE) probe_fault(&probe,INTERLOCK,0);
+#endif
     }
     uint8_t n=drive_report(&bench,&probe,out);
     taskEXIT_CRITICAL();

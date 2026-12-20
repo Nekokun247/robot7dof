@@ -195,7 +195,7 @@ with patch("group_test.time.sleep"):
     link = Link(initial=initial)
     log = {}
     run(link, log, probe=True)
-    assert log["host_version"] == "0.4.6" and log["version"] == "0.3.2b"
+    assert log["host_version"] == "0.4.7" and log["version"] == "0.3.2b"
     assert log["uart_startup"]["qualified"] and log["uart_startup"]["crc_errors"] >= 1
     assert log["uart_startup"]["discarded_bytes"] > 0
     assert log["uart"]["crc_errors"] == log["uart"]["discarded_bytes"] == 0
@@ -547,3 +547,37 @@ with patch("group_test.time.sleep"):
     expect_fail(link,"T23 requires firmware",readiness=True)
     assert 13 not in link.writes
 print("PASS T23 serial locked inventory and read-only evidence, no probe or actuation request")
+
+class HomeLink(Link):
+    def __init__(self,valid=1):
+        super().__init__()
+        self.bench=3
+        self.total=1500
+        self.valid=valid
+
+    def write(self,wire):
+        cmd,seq=wire[3:5]
+        if cmd==4:
+            payload=b"0.4.7"
+        elif cmd==0x38:
+            assert wire[5:-2]==b"HOME\x10" and self.polls==240
+            payload=b""
+        elif cmd==0x3b:
+            done=int(self.probe_count==self.total)
+            payload=struct.pack("<8BH6iB",3,25 if done else 0,16,16*done,9*done,
+                                5,63*done,done,300*done,0,0,0,0,12693*done,0,self.valid)
+        else:
+            return super().write(wire)
+        self.writes.append(cmd)
+        self.buf+=packet(cmd|128,seq,b"\0"+payload)
+        return len(wire)
+
+with patch("group_test.time.sleep"):
+    for valid,mask in ((0,16),(1,8)):
+        link=HomeLink(valid)
+        expect_fail(link,"HOME locked",bench=3,home_mask=mask)
+        assert 13 not in link.writes and 0x38 not in link.writes
+    log={}
+    run(HomeLink(),log,bench=3,home_mask=16)
+    assert log["drive"]["zero_raw"][4]==12693
+print("PASS HOME host rejects empty/mismatched installation before T09, explicit mask and terminal report")

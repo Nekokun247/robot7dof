@@ -5,13 +5,22 @@
 #if CO_GROUP_BENCH
 GroupDrive bench;
 enum { CHECK, MODE_W, MODE_R, PERIOD_W, PERIOD_R, EXP_R, POS, VEL,
-       SEED_W, SEED_R, VERIFY, STEPS };
+       SEED_W, SEED_R, VERIFY,
+#if CO_GROUP_BENCH == 3
+       METHOD, ORIGIN, DIR, SPEED, TIME, AUTO_HOME, FAST, SLOW, ERROR_CODE,
+#endif
+       STEPS };
 typedef struct { uint16_t index; uint8_t sub, command, reply; } Transfer;
 static const Transfer setup[STEPS]={
     {0x6041,0,0x40,0x4b}, {0x6060,0,0x2f,0x60}, {0x6061,0,0x40,0x4f},
     {0x60c2,1,0x2f,0x60}, {0x60c2,1,0x40,0x4f}, {0x60c2,2,0x40,0x4f},
     {0x6064,0,0x40,0x43}, {0x606c,0,0x40,0x43}, {0x607a,0,0x23,0x60},
-    {0x607a,0,0x40,0x43}, {0x6041,0,0x40,0x4b}
+    {0x607a,0,0x40,0x43}, {0x6041,0,0x40,0x4b},
+#if CO_GROUP_BENCH == 3
+    {0x6098,0,0x40,0x4f},{0x2004,2,0x40,0x4f},{0x2004,3,0x40,0x4f},
+    {0x2004,4,0x40,0x4b},{0x2004,5,0x40,0x43},{0x2004,10,0x40,0x4f},
+    {0x6099,1,0x40,0x43},{0x6099,2,0x40,0x43},{0x603f,0,0x40,0x4b}
+#endif
 };
 
 void drive_start(GroupDrive *g, Probe *p, uint32_t now)
@@ -28,6 +37,10 @@ void drive_start(GroupDrive *g, Probe *p, uint32_t now)
 static bool recover(GroupDrive *g, uint32_t now, bool idle, ProbeTx tx)
 {
     if (!g->recovery) {
+#if CO_GROUP_BENCH == 3
+        g->run.homed=0;
+        for(unsigned j=0;j<AXES;j++)g->run.zero[j]=0;
+#endif
         g->recovery=1;
         g->recovery_at=now;
         g->fault_stage=g->stage;
@@ -50,9 +63,15 @@ static bool recover(GroupDrive *g, uint32_t now, bool idle, ProbeTx tx)
 bool drive_service(GroupDrive *g, Probe *p, uint32_t now, bool idle, ProbeTx tx)
 {
     if (p->state>=P_RESTORE) return false;
-    if (now-p->keep>=HOLD_KEEP_MS || now-g->started>=30000)
+    if (now-p->keep>=HOLD_KEEP_MS || now-g->started>=(CO_GROUP_BENCH==3?500000u:30000u))
         probe_fault(p,TIMEOUT,0);
     if (p->error) return recover(g,now,idle,tx);
+#if CO_GROUP_BENCH == 3
+    if(g->configured){
+        hr_slot(&g->run,p,now,idle,tx);
+        return p->error!=0;
+    }
+#endif
     if (g->configured) return false;
     if (now-g->started>=4000 || (g->pending && now-g->sent>=100)) {
         probe_fault(p,TIMEOUT,0x580+g->node);
@@ -84,6 +103,9 @@ void drive_sdo(GroupDrive *g, Probe *p, const Frame *f, uint32_t now)
             && (f->d[4]&0x4f)==0x40) g->disabled|=bit;
         return;
     }
+#if CO_GROUP_BENCH == 3
+    if(g->configured){hr_ack(&g->run,p,f);return;}
+#endif
     if (!g->pending || node!=g->node || now-g->sent>=100 || g->step>=STEPS) {
         probe_fault(p,FEEDBACK,f->id);
         return;
@@ -102,8 +124,13 @@ void drive_sdo(GroupDrive *g, Probe *p, const Frame *f, uint32_t now)
         probe_fault(p,DRIVE,f->id);
         return;
     }
+#if CO_GROUP_BENCH == 3
+    if(g->step>VERIFY && !hr_setup(j,index,t->sub,getle(f->d+4,cmd==0x4f?1:cmd==0x4b?2:4))){
+        probe_fault(p,INTERLOCK,f->id);return;
+    }
+#endif
     if (g->step==POS) {
-        if (!motion_reference_ok(node,q,-1) ||
+        if ((CO_GROUP_BENCH!=3 && !motion_reference_ok(node,q,-1)) ||
             llabs((int64_t)q-p->target[j])>MOTION_ENDPOINT_ERROR) {
             probe_fault(p,LIMIT,f->id);
             return;
@@ -165,6 +192,12 @@ bool drive_step(GroupDrive *g, Probe *p)
     for (unsigned j=0;j<AXES;j++) {
         Hold *h=&g->axis[j];
         unsigned sw=p->sw[j]&0x6f;
+#if CO_GROUP_BENCH == 3
+        if(!(installed_mask&(1u<<j))){
+            if(sw!=0x40){probe_fault(p,DRIVE,0x181+j);return true;}
+            ready++;
+        } else
+#endif
         if (sw==expected) {
             ready++;
             g->reached|=1u<<j;
@@ -172,6 +205,14 @@ bool drive_step(GroupDrive *g, Probe *p)
             probe_fault(p,DRIVE,0x181+j);
             return true;
         }
+#if CO_GROUP_BENCH == 3
+        if(g->stage==H_SESSION_HOLD) continue;
+        if(g->run.mode[j]!=CSP || p->velocity[j] ||
+           llabs((int64_t)p->actual[j]-p->target[j])>4){
+            probe_fault(p,FOLLOW,0x281+j);return true;
+        }
+        if(g->stage==H_POST_DISABLE) h->post_stable++;
+#else
         h->stage=g->stage;
         h->sw=p->sw[j];
         h->cycles=p->cycles;
@@ -188,6 +229,7 @@ bool drive_step(GroupDrive *g, Probe *p)
             probe_fault(p,FOLLOW,0x281+j);
             return true;
         }
+#endif
     }
     g->age++;
     if (ready<AXES) {
@@ -200,6 +242,11 @@ bool drive_step(GroupDrive *g, Probe *p)
     case H_SWITCH: change(g,H_ENABLE); break;
     case H_ENABLE: change(g,H_SESSION_HOLD); break;
     case H_SESSION_HOLD:
+#if CO_GROUP_BENCH == 3
+        if(!hr_step(&g->run,p)) return true;
+        if(g->run.phase==HR_HOLD && ++g->held>=300) change(g,H_DISABLE);
+        break;
+#endif
         g->held++;
         if (!g->stop && CO_GROUP_BENCH==2 && !g->moved && g->age>=200) change(g,H_HOLD);
         else if (g->age>=300 || (g->stop && g->age>=100)) change(g,H_DISABLE);
@@ -231,6 +278,9 @@ bool drive_step(GroupDrive *g, Probe *p)
     default: probe_fault(p,SEQUENCE,0); return true;
     }
     p->control=drive_control(g->stage);
+#if CO_GROUP_BENCH == 3
+    return false;
+#endif
     for (unsigned j=0;j<AXES;j++) {
         Hold *h=&g->axis[j];
         h->stage=g->stage;
@@ -246,6 +296,15 @@ uint8_t drive_report(const GroupDrive *g, const Probe *p, uint8_t *out)
 {
     uint8_t *q=out;
     *q++=CO_GROUP_BENCH;
+#if CO_GROUP_BENCH == 3
+    *q++=g->stage;
+    *q++=installed_mask;*q++=g->run.homed;*q++=g->run.phase;*q++=g->run.axis+1;
+    *q++=g->disabled;*q++=g->finished;
+    putle(q,g->held,2);q+=2;
+    for(unsigned j=0;j<AXES;j++){putle(q,(uint32_t)g->run.zero[j],4);q+=4;}
+    *q++=hr_valid();
+    return q-out;
+#endif
     *q++=g->stage;
     *q++=g->node;
     *q++=g->step;

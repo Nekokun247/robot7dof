@@ -1,4 +1,6 @@
-# Robot_CANopen v0.4.6 — STM32G474VET6
+# Robot_CANopen v0.4.7 — STM32G474VET6
+
+[v0.4.7 — Homing và bù offset bằng CSP trên bàn thử, mặc định khóa.](HOME_v047_vi.md)
 
 [v0.4.6 — Hồ sơ commissioning từng trục và điều kiện homing, vẫn khóa chuyển động (T23).](COMMISSIONING_v046_vi.md)
 

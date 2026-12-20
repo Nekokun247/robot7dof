@@ -1,4 +1,6 @@
-# Robot_CANopen v0.4.6 — STM32G474VET6
+# Robot_CANopen v0.4.7 — STM32G474VET6
+
+[v0.4.7 — Isolated HOME and CSP offset, locked until configured (Vietnamese).](HOME_v047_vi.md)
 
 [v0.4.6 — Axis commissioning and locked homing readiness (T23).](COMMISSIONING_v046_vi.md)
 
