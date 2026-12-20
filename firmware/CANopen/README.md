@@ -1,4 +1,6 @@
-# Robot_CANopen v0.3.9 — STM32G474VET6
+# Robot_CANopen v0.4.0 — STM32G474VET6
+
+[T19 locked MCU shadow](T19_HOME_SHADOW_vi.md) runs the virtual drive sequence on STM32 after read-only inventory. No motion authorization.
 
 [T18 transport checks](T18_TRANSPORT_vi.md) combine a read-only device inventory with a separate host-only CANopen simulation. Motion remains LOCKED.
 

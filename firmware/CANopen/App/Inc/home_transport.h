@@ -1,9 +1,9 @@
 #pragma once
 #include "home_controller.h"
 
-/* Host simulation only. No peripheral callbacks. Frame arrays are logical
+/* Host and locked MCU simulation only. No peripheral callbacks. Frame arrays are logical
  * batches, never a schedule for transmitting on a live bus. */
-#ifdef T18_SIL
+#if defined(T18_SIL) || CO_HOME_AUDIT
 enum HtError { HT_OK, HT_ORDER, HT_CONFIG, HT_FRAME, HT_TIMEOUT, HT_ABORT, HT_MISMATCH, HT_POLICY };
 typedef struct {
     uint32_t velocity, accel, decel; /* independently certified OD raw values */

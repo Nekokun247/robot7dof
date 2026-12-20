@@ -66,3 +66,5 @@ python3 -B tests/check_preflight.py "$d/preflight" --installed
 python3 -B tests/check_preflight.py "$d/preflight" --transport
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc -DT18_SIL tests/test_home_transport.c App/Src/home_transport.c App/Src/home_controller.c App/Src/home_sequence.c App/Src/csp_session.c App/Src/csp_reference.c App/Src/co.c -o "$d/transport"
 "$d/transport"
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc -DCO_HOME_AUDIT=1 tests/test_home_shadow.c App/Src/home_shadow.c App/Src/home_audit.c App/Src/home_transport.c App/Src/home_controller.c App/Src/home_sequence.c App/Src/csp_session.c App/Src/csp_reference.c App/Src/co.c -o "$d/home_shadow"
+python3 -B tests/check_preflight.py "$d/preflight" --transport "$d/home_shadow"

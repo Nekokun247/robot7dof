@@ -3,6 +3,7 @@
 #include "commission.h"
 #include "co_scan.h"
 #include "home_audit.h"
+#include "home_shadow.h"
 #include "co_hold.h"
 #include "co_group.h"
 #include "pdo_probe.h"
@@ -178,6 +179,7 @@ static bool tx_frame(const Frame *f,bool event,uint8_t marker)
     return true;
 }
 #if CO_HOME_AUDIT
+static uint32_t shadow_clock_us(void){return TIM2->CNT;}
 static bool audit_healthy(void)
 {
     return preop_mask()==ALL_AXES && master.phase==IDLE && !master.error && !phase_error && !bus_error && !rx_lost &&
@@ -197,7 +199,15 @@ uint8_t port_home_audit(const uint8_t *p,uint8_t len,uint8_t *out,uint8_t *size)
     *size=0;
     uint8_t ret=INVALID;
     taskENTER_CRITICAL();
-    if(len==4 && (!memcmp(p,"T14!",4) || !memcmp(p,"T15!",4) || !memcmp(p,"T15A",4) || !memcmp(p,"T16!",4) || !memcmp(p,"T18!",4))){
+    if(len==4 && !memcmp(p,"T19!",4)){
+        if(!audit_healthy() || hfdcan1.Instance->TXBRP || home_audit.state!=HA_DONE ||
+           !home_audit.transport || home_audit.aborts) ret=INTERLOCK;
+        else ret=hsh_queue(ms)?OK:BUSY;
+    } else if(len==1 && p[0]==2){
+        if(!audit_healthy() || home_audit.state!=HA_DONE || hfdcan1.Instance->TXBRP)
+            ret=INTERLOCK;
+        else {*size=hsh_report(ms,out);ret=OK;}
+    } else if(len==4 && (!memcmp(p,"T14!",4) || !memcmp(p,"T15!",4) || !memcmp(p,"T15A",4) || !memcmp(p,"T16!",4) || !memcmp(p,"T18!",4))){
         if(!audit_healthy() || hfdcan1.Instance->TXBRP) ret=INTERLOCK;
         else {
             bool started;
@@ -747,6 +757,9 @@ static void run(void *arg)
         if(home_audit.state==HA_FAIL && hfdcan1.Instance->TXBRP)
             hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
         taskEXIT_CRITICAL();
+        /* CAN owner outranks PcRx. Do not mask IRQs during simulation. */
+        hsh_tick(&home_audit,now,ticks==1 && audit_healthy() &&
+                 !hfdcan1.Instance->TXBRP,shadow_clock_us);
 #endif
         uint32_t slots = telemetry_due(now, &last_telemetry, PERIOD_MS);
         if (slots)

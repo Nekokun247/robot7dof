@@ -1,5 +1,5 @@
 #include "home_transport.h"
-#ifdef T18_SIL
+#if defined(T18_SIL) || CO_HOME_AUDIT
 #include "co_group.h"
 #include "sync_slot.h"
 #include <string.h>

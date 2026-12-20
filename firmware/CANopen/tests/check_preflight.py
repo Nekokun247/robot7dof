@@ -13,10 +13,13 @@ from commission import DIAG, load_eds
 from monitor import packet, BASE, EXTRA, MOTION
 
 transport = "--transport" in sys.argv
+shadow = len(sys.argv)==4
 installed = transport or "--installed" in sys.argv
 rows = json.loads(Path("tests/t16_raw.json" if installed else "tests/t14_raw.json").read_text())
+if shadow:
+    rows = json.loads(Path("tests/t18_raw.json").read_text())
 for j, row in enumerate(rows):
-    if transport:
+    if transport and not shadow:
         row[3:7] = [0,1000+j,2000+j,3000+j]
         row[12] = 8 if j!=3 else 6
     if not installed: row[3:7] = [j % 2, 0xfffffffe, 14, 1]
@@ -28,6 +31,11 @@ for i, (idx, sub, width) in enumerate(pf.TRANSPORT if transport else pf.OBJECTS)
     assert {2:1,3:2,4:4,5:1,6:2,7:4}[int(obj["DataType"],0)] == width
     lines.extend(f"{idx} {sub} {width} {row[i]}" for row in rows)
 data = subprocess.check_output(([sys.argv[1], "T18"] if transport else [sys.argv[1]]), input="\n".join(lines), text=True)
+if shadow:
+    for case in range(8):
+        reply = subprocess.check_output([sys.argv[3],str(case)],input="\n".join(lines).encode())
+        if not case:
+            report = reply
 initial, done, *pages, failed = map(bytes.fromhex, data.splitlines())
 assert len(pages) == 30
 
@@ -50,7 +58,7 @@ class Link:
         p = wire[5:-2]
         if cmd == 4:
             if transport:
-                result = b"0.3.8" if self.fault=="old" else b"0.3.9"
+                result = b"0.3.8" if self.fault=="old" else (b"0.4.0" if shadow else b"0.3.9")
             else:
                 result = b"0.3.6a" if self.fault == "old" else (b"0.3.8" if installed else b"0.3.7")
         elif cmd == 7:
@@ -63,6 +71,11 @@ class Link:
             if p == (b"T18!" if transport else b"T16!"):
                 self.started += 1
                 result = b""
+            elif shadow and p == b"T19!":
+                assert self.count == 30
+                result = b""
+            elif shadow and p == b"\x02":
+                result = report
             elif p == b"\0":
                 result = done if self.started else initial
                 if self.started and self.fault == "foreign": result = initial
@@ -86,7 +99,7 @@ with patch("group_test.time.sleep"):
     for fault in (None, "old", "foreign", "timeout", "reset", "permit", "abi", "abort", "width", "drift"):
         link, log = Link(fault), {}
         try:
-            run(link,log,audit=True,preflight=not transport,transport=transport)
+            run(link,log,audit=True,preflight=not transport,transport=transport,home_shadow=shadow)
         except (ValueError, TimeoutError):
             assert fault and not log.get("acquisition_complete"), log
         else:
@@ -96,6 +109,10 @@ with patch("group_test.time.sleep"):
             assert [r["timeout_candidate_ms"] for r in log["home_summary"]] == [50000]*3+[45000,30000,30000]
             assert [[entry["raw"] for entry in node] for node in log["home_rows"]] == rows
             for j, row in enumerate(log["home_summary"]):
+                if shadow:
+                    assert log["home_shadow"]["epochs"]==4157 and log["synthetic_feedback"]
+                    assert not log["mode_mismatch_nodes"]
+                    continue
                 if transport:
                     assert log["mode_mismatch_nodes"] == [4]
                     assert "s_postdp_raw" not in row and "identity" not in row
@@ -111,4 +128,4 @@ with patch("group_test.time.sleep"):
                 assert not row["mapping_confirmed"] and not row["physical_scale_confirmed"]
         assert link.started == int(fault != "old")
         assert not log.get("motion_authorized") and not log.get("homing_ready")
-print("PASS", "synthetic T18" if transport else "installed T16 replay" if installed else "T14 synthetic", "C scanner to UART host, 216 EDS reads, rollover, T14 comparison, lock and fault injection")
+print("PASS", "T19 installed T18 replay and locked simulation" if shadow else "synthetic T18" if transport else "installed T16 replay" if installed else "T14 synthetic", "C scanner to UART host, 216 EDS reads, rollover, T14 comparison, lock and fault injection")

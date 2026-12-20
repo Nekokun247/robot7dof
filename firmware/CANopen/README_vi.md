@@ -1,4 +1,6 @@
-# Robot_CANopen v0.3.9 — STM32G474VET6
+# Robot_CANopen v0.4.0 — STM32G474VET6
+
+[T19 mô phỏng trên STM32](T19_HOME_SHADOW_vi.md) sử dụng cấu hình đọc từ sáu driver. Chuyển động vẫn LOCKED.
 
 [T18 kiểm tra giao tiếp CANopen](T18_TRANSPORT_vi.md) gồm một lượt đọc trên STM32 và mô phỏng riêng trên máy tính. Chuyển động vẫn LOCKED.
 
