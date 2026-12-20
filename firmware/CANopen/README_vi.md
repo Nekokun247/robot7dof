@@ -1,4 +1,6 @@
-# Robot_CANopen v0.4.3 — STM32G474VET6
+# Robot_CANopen v0.4.4 — STM32G474VET6
+
+[v0.4.4 — T21 thu thập feedback chỉ đọc trong PRE-OP; chuyển động vẫn LOCKED.](FEEDBACK_v044_vi.md)
 
 [v0.4.3 — Đo đặc tính feedback disabled (T20C), giữ T20 nghiêm ngặt, chuyển động vẫn LOCKED.](FEEDBACK_v043_vi.md)
 

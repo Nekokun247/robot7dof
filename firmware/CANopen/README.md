@@ -1,4 +1,6 @@
-# Robot_CANopen v0.4.3 — STM32G474VET6
+# Robot_CANopen v0.4.4 — STM32G474VET6
+
+[v0.4.4 — T21 read-only PRE-OP feedback acquisition; motion locked.](FEEDBACK_v044_vi.md)
 
 [v0.4.3 — Disabled feedback characterization (T20C), strict T20 retained, motion locked.](FEEDBACK_v043_vi.md)
 

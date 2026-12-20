@@ -82,3 +82,16 @@ cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/
     tests/test_robot_runtime.c App/Src/robot_runtime.c App/Src/home_sequence.c \
     App/Src/csp_session.c App/Src/csp_reference.c App/Src/co.c -o "$d/runtime"
 "$d/runtime"
+
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc \
+    tests/test_feedback_audit.c App/Src/feedback_audit.c App/Src/co.c -o "$d/feedback"
+"$d/feedback" > "$d/feedback_pages"
+grep "^PASS " "$d/feedback_pages"
+python3 -B tests/check_feedback_audit.py "$d/feedback_pages"
+printf '#include "commission.h"\n' | cc -E -x c -IApp/Inc -DCO_HOME_AUDIT=1 -DCO_FEEDBACK_AUDIT=1 - >/dev/null
+for flags in "-DCO_FEEDBACK_AUDIT=1" "-DCO_FEEDBACK_AUDIT=1 -DCO_HOME_AUDIT=1 -DCO_PDO_PROBE=1" "-DCO_FEEDBACK_AUDIT=1 -DCO_HOME_AUDIT=1 -DCO_ARM=1"; do
+    if printf '#include "commission.h"\n' | cc -E -x c -IApp/Inc $flags - >"$d/forbidden" 2>&1; then
+        echo "Unsafe T21 build accepted"; exit 1
+    fi
+done
+echo "PASS T21 exclusive read-only build guards"

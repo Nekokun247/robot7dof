@@ -66,7 +66,7 @@ class Link:
                 terminal=self.probe_count==1000 if hasattr(self,"probe_count") else False
                 failed=terminal and self.fault=="follow"
                 payload=struct.pack("<6BI",1,0,4 if failed else 2,13 if failed else 0,63,0,40)
-                payload+=b"".join(struct.pack("<iH",0x301+j if getattr(self,"version",None)==b"0.4.3" else -12,0x240) for j in range(6))
+                payload+=b"".join(struct.pack("<iH",0x301+j if getattr(self,"version",None) in (b"0.4.3",b"0.4.4") else -12,0x240) for j in range(6))
         elif cmd == 0x38:
             assert self.polls == 240 and wire[5:-2] == ((b"T20C" if getattr(self,"characterize",False) else b"T20") if hasattr(self,"pages") else (b"T10", b"T11A", b"T11B")[self.bench])
             self.probe_count = 0
@@ -109,7 +109,7 @@ class Link:
                 frame = telem(STARTUP_FRAMES+k)
                 self.buf += corrupt(frame) if self.fault == "scan_crc" and k == 3 else frame
             state = 3 if self.polls == 240 else 2
-            payload = HEADER.pack(state, 0, 6, 0, 0x6064, k, k, 2) + b"".join(AXIS.pack(0x240,100,0x301+j if getattr(self,"version",None)==b"0.4.3" else -12,1) for j in range(6)) + bytes(4)
+            payload = HEADER.pack(state, 0, 6, 0, 0x6064, k, k, 2) + b"".join(AXIS.pack(0x240,100,0x301+j if getattr(self,"version",None) in (b"0.4.3",b"0.4.4") else -12,1) for j in range(6)) + bytes(4)
         self.buf += packet(cmd | 128, seq, b"\0" + payload)
         return len(wire)
 
@@ -190,7 +190,7 @@ with patch("group_test.time.sleep"):
     link = Link(initial=initial)
     log = {}
     run(link, log, probe=True)
-    assert log["host_version"] == "0.4.3" and log["version"] == "0.3.2b"
+    assert log["host_version"] == "0.4.4" and log["version"] == "0.3.2b"
     assert log["uart_startup"]["qualified"] and log["uart_startup"]["crc_errors"] >= 1
     assert log["uart_startup"]["discarded_bytes"] > 0
     assert log["uart"]["crc_errors"] == log["uart"]["discarded_bytes"] == 0
@@ -399,9 +399,9 @@ if len(sys.argv)==2:
         assert "mcu_uart_after" in failed and failed["after_probe"]["preop"]==63
         expect_fail(Link(),"T20 requires firmware",probe=True,wire=True)
     with patch("group_test.time.sleep"):
-        for mode in (False,True):
+        for version,mode in ((b"0.4.3",False),(b"0.4.3",True),(b"0.4.4",False),(b"0.4.4",True)):
             link=Link()
-            link.version=b"0.4.3"
+            link.version=version
             link.characterize=mode
             link.pages=all_pages[15:30] if mode else all_pages[:15]
             log={}

@@ -15,7 +15,7 @@ class RpcRejected(ValueError):
     """CRC-valid matched response with nonzero MCU result."""
 
 
-HOST_VERSION = "0.4.3"
+HOST_VERSION = "0.4.4"
 STARTUP_FRAMES = 100       # 1 s of consecutive 100 Hz telemetry
 STARTUP_TIMEOUT_S = 5
 UART_ERRORS = ("crc_errors", "discarded_bytes", "gaps", "resets")
@@ -298,12 +298,12 @@ def live_probe(rpc, log, bench=0, stop_test=False, shadow=False, model=False, wi
             if wire:
                 from home_wire import read_fault, read_wire
                 errors = [f"after_probe: {status_error}"] if status_error else []
-                if log["version"] in ("0.4.2", "0.4.3"):
+                if log["version"] in ("0.4.2", "0.4.3", "0.4.4"):
                     try:
                         read_fault(rpc, log)
                     except (ValueError, OSError, struct.error) as exc:
                         errors.append(f"fault page: {exc}")
-                if log["version"] == "0.4.3":
+                if log["version"] in ("0.4.3", "0.4.4"):
                     from home_wire import read_feedback, read_runtime
                     for label, reader in (("feedback", lambda: read_feedback(rpc,log,characterize)),
                                           ("runtime_after", lambda: read_runtime(rpc,log,terminal=True))):
@@ -329,7 +329,7 @@ def live_probe(rpc, log, bench=0, stop_test=False, shadow=False, model=False, wi
                         log[key] = decoder(rpc(cmd))
                     except (ValueError, TimeoutError, OSError, struct.error) as exc:
                         errors.append(f"{key}: {exc}")
-                if model and log.get("version") in ("0.3.4a", "0.3.5", "0.3.6", "0.3.6a", "0.3.7", "0.3.8", "0.3.9", "0.4.0", "0.4.1", "0.4.2", "0.4.3"):
+                if model and log.get("version") in ("0.3.4a", "0.3.5", "0.3.6", "0.3.6a", "0.3.7", "0.3.8", "0.3.9", "0.4.0", "0.4.1", "0.4.2", "0.4.3", "0.4.4"):
                     try:
                         log["probe_trace"] = read_probe_trace(rpc)
                         fault = log["probe_trace"]["fault"]
@@ -367,7 +367,11 @@ def live_probe(rpc, log, bench=0, stop_test=False, shadow=False, model=False, wi
     raise TimeoutError(f"{name} timeout, PRE-OP unconfirmed")
 
 
-def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=False, audit=False, coordinate=False, direction=False, joints=None, preflight=False, transport=False, home_shadow=False, wire=False, characterize=False):
+def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=False, audit=False, coordinate=False, direction=False, joints=None, preflight=False, transport=False, home_shadow=False, wire=False, characterize=False, feedback=False):
+    if feedback:
+        if any((probe, bench, stop_test, shadow, model, audit, coordinate, direction, preflight, transport, home_shadow, wire, characterize)):
+            raise ValueError("T21 requires exclusive feedback build")
+        log.update(characterization_only=True, standstill_qualified=False, motion_authorized=False, homing_ready=False, acquisition_complete=False)
     if characterize and not wire:
         raise ValueError("T20C requires disabled wire probe")
     if wire:
@@ -444,28 +448,30 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=Fa
 
     version = rpc(4)
     log["version"] = version.decode("ascii")
-    if characterize and version != b"0.4.3":
-        raise ValueError("T20C requires firmware 0.4.3")
-    if wire and version not in (b"0.4.1", b"0.4.2", b"0.4.3"):
-        raise ValueError("T20 requires firmware 0.4.1/0.4.2/0.4.3")
-    if home_shadow and version not in (b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3"):
-        raise ValueError("T19 requires firmware 0.4.0 or 0.4.1/0.4.2/0.4.3")
-    if transport and version not in (b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3"):
-        raise ValueError("T18 requires firmware 0.3.9 or 0.4.0 or 0.4.1/0.4.2/0.4.3")
-    if preflight and version not in (b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3"):
-        raise ValueError("T16 requires firmware 0.3.7/0.3.8/0.3.9/0.4.0/0.4.1/0.4.2/0.4.3")
-    if direction and version not in (b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3"):
-        raise ValueError("T15A requires firmware 0.3.6a or 0.3.7/0.3.8/0.3.9/0.4.0/0.4.1/0.4.2/0.4.3")
-    if coordinate and version not in (b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3"):
-        raise ValueError("T15 requires firmware 0.3.6 or 0.3.6a/0.3.7/0.3.8/0.3.9/0.4.0/0.4.1/0.4.2/0.4.3")
-    if audit and version not in (b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3"):
-        raise ValueError("T14 requires firmware 0.3.5 or 0.3.6/0.3.6a/0.3.7/0.3.8/0.3.9/0.4.0/0.4.1/0.4.2/0.4.3")
-    if model and version not in (b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3"):
+    if feedback and version != b"0.4.4":
+        raise ValueError("T21 requires firmware 0.4.4")
+    if characterize and version not in (b"0.4.3", b"0.4.4"):
+        raise ValueError("T20C requires firmware 0.4.3 or 0.4.4")
+    if wire and version not in (b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4"):
+        raise ValueError("T20 requires firmware 0.4.1/0.4.2/0.4.3/0.4.4")
+    if home_shadow and version not in (b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4"):
+        raise ValueError("T19 requires firmware 0.4.0 or 0.4.1/0.4.2/0.4.3/0.4.4")
+    if transport and version not in (b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4"):
+        raise ValueError("T18 requires firmware 0.3.9 or 0.4.0 or 0.4.1/0.4.2/0.4.3/0.4.4")
+    if preflight and version not in (b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4"):
+        raise ValueError("T16 requires firmware 0.3.7/0.3.8/0.3.9/0.4.0/0.4.1/0.4.2/0.4.3/0.4.4")
+    if direction and version not in (b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4"):
+        raise ValueError("T15A requires firmware 0.3.6a or 0.3.7/0.3.8/0.3.9/0.4.0/0.4.1/0.4.2/0.4.3/0.4.4")
+    if coordinate and version not in (b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4"):
+        raise ValueError("T15 requires firmware 0.3.6 or 0.3.6a/0.3.7/0.3.8/0.3.9/0.4.0/0.4.1/0.4.2/0.4.3/0.4.4")
+    if audit and version not in (b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4"):
+        raise ValueError("T14 requires firmware 0.3.5 or 0.3.6/0.3.6a/0.3.7/0.3.8/0.3.9/0.4.0/0.4.1/0.4.2/0.4.3/0.4.4")
+    if model and version not in (b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4"):
         raise ValueError("T13 requires firmware 0.3.4 or newer compatible build")
-    if shadow and version not in (b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3"):
+    if shadow and version not in (b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4"):
         raise ValueError("T12 requires firmware 0.3.3")
-    if (version not in (b"0.3.0", b"0.3.1", b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3") or (probe and version == b"0.3.0")
-            or (bench and version not in (b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3"))):
+    if (version not in (b"0.3.0", b"0.3.1", b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4") or (probe and version == b"0.3.0")
+            or (bench and version not in (b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4"))):
         raise ValueError("Incompatible firmware version")
     deadline = time.monotonic() + 6
     while True:
@@ -482,9 +488,25 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=Fa
         if build["build"] != bench or build["stage"] or status["permit"]:
             raise ValueError("Check T11 build and release START before launching")
     mcu_uart(rpc, log, "mcu_uart_before")
-    if wire and version in (b"0.4.2", b"0.4.3"):
+    if wire and version in (b"0.4.2", b"0.4.3", b"0.4.4"):
         from home_wire import read_profiles
         read_profiles(rpc, log)
+    if feedback:
+        if status["permit"]:
+            raise ValueError("Release START for T21")
+        from feedback_audit import run_feedback
+        try:
+            run_feedback(rpc,log,decode_status)
+        except (ValueError, TimeoutError, OSError, struct.error):
+            if log.get("feedback_audit",{}).get("state") in (2,3):
+                try:
+                    mcu_uart(rpc,log,"mcu_uart_after")
+                except (ValueError, TimeoutError, OSError, struct.error) as exc:
+                    log["feedback_uart_diag_error"]=str(exc)
+            raise
+        mcu_uart(rpc,log,"mcu_uart_after")
+        log["acquisition_complete"]=True
+        return
     if audit:
         if status["permit"]:
             raise ValueError("Release START for read-only audit")
@@ -549,7 +571,7 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=Fa
             raise ValueError("Preflight position drift exceeded 4 counts")
         if bench and not final["permit"]:
             raise ValueError("START not held during preflight")
-        if version in (b"0.4.2", b"0.4.3") and wire:
+        if version in (b"0.4.2", b"0.4.3", b"0.4.4") and wire:
             from home_wire import read_runtime
             read_runtime(rpc, log)
         if probe or bench:
@@ -579,6 +601,7 @@ def main():
     mode.add_argument("--t11-move", action="store_true", help="Move all six unloaded drives -256 counts and return")
     parser.add_argument("--confirm-isolated-bench", action="store_true")
     parser.add_argument("--stop-test", action="store_true", help="Interrupt T11B outbound ramp")
+    mode.add_argument("--t21-feedback", action="store_true", help="Exclusive PRE-OP read-only raw feedback acquisition")
     mode.add_argument("--t20-characterize", action="store_true", help="Disabled T20C raw feedback observation, no motion qualification")
     mode.add_argument("--t20-home-wire", action="store_true", help="Disabled NMT/PDO/SYNC with timestamped SDO uploads")
     mode.add_argument("--t10-disabled", action="store_true",
@@ -601,11 +624,11 @@ def main():
         parser.error("Requires --confirm-isolated-bench: six unloaded, isolated drives and independent cutoff")
     if args.stop_test and bench != 2:
         parser.error("--stop-test requires --t11-move")
-    test = "T20C" if args.t20_characterize else "T20" if args.t20_home_wire else "T19" if args.t19_home_shadow else "T18" if args.t18_transport else "T16" if args.t16_preflight else "T15A" if args.t15a_direction else "T15" if args.t15_coordinate else "T14" if args.t14_home_audit else "T13" if args.t13_model else "T12" if args.t12_shadow else ("T10" if args.t10_disabled else "T09", "T11A", "T11B")[bench]
+    test = "T21" if args.t21_feedback else "T20C" if args.t20_characterize else "T20" if args.t20_home_wire else "T19" if args.t19_home_shadow else "T18" if args.t18_transport else "T16" if args.t16_preflight else "T15A" if args.t15a_direction else "T15" if args.t15_coordinate else "T14" if args.t14_home_audit else "T13" if args.t13_model else "T12" if args.t12_shadow else ("T10" if args.t10_disabled else "T09", "T11A", "T11B")[bench]
     prefix = {"T09": "capture_group", "T10": "capture_pdo",
-              "T11A": "capture_t11a", "T11B": "capture_t11b", "T12": "capture_t12", "T13": "capture_t13", "T14": "capture_t14", "T15": "capture_t15", "T15A": "capture_t15a", "T16": "capture_t16", "T18": "capture_t18", "T19": "capture_t19", "T20": "capture_t20", "T20C": "capture_t20c"}[test]
+              "T11A": "capture_t11a", "T11B": "capture_t11b", "T12": "capture_t12", "T13": "capture_t13", "T14": "capture_t14", "T15": "capture_t15", "T15A": "capture_t15a", "T16": "capture_t16", "T18": "capture_t18", "T19": "capture_t19", "T20": "capture_t20", "T20C": "capture_t20c", "T21": "capture_t21"}[test]
     if not args.output:
-        args.output = Path(time.strftime(prefix+"_v043_%Y%m%d_%H%M%S.json"))
+        args.output = Path(time.strftime(prefix+"_v044_%Y%m%d_%H%M%S.json"))
     log = {"result": "FAIL", "stop_test": args.stop_test, "test": test}
     with args.output.open("x", encoding="utf-8") as fp:
         try:
@@ -616,7 +639,7 @@ def main():
                     model=args.t13_model, audit=test in ("T14", "T15", "T15A", "T16", "T18", "T19"),
                     coordinate=args.t15_coordinate, direction=args.t15a_direction, joints=args.joints,
                     preflight=args.t16_preflight, transport=args.t18_transport or args.t19_home_shadow,
-                    home_shadow=args.t19_home_shadow)
+                    home_shadow=args.t19_home_shadow, feedback=args.t21_feedback)
             log["result"] = "PASS"
         except (Exception, KeyboardInterrupt) as exc:
             if bench:
@@ -625,8 +648,8 @@ def main():
             print(log["reason"])
         finally:
             json.dump(log, fp, indent=2)
-    if args.t20_characterize:
-        print("T20C diagnostic only; standstill and motion NOT qualified.")
+    if args.t20_characterize or args.t21_feedback:
+        print(f"{test} diagnostic only; standstill and motion NOT qualified.")
     print(log["result"], args.output)
     return int(log["result"] != "PASS")
 

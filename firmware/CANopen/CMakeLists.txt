@@ -87,6 +87,10 @@ option(CO_TRAJ_RX "Legacy trajectory receiver in RAM only" OFF)
 option(CO_TRAJ_SHADOW "T12 trajectory shadow on disabled-drive PDO probe" OFF)
 option(CO_HOME_WIRE "T20 disabled PDO and homing SDO timing" OFF)
 option(CO_HOME_AUDIT "T14, T15, T15A, T16, T18 and T19 read-only installed drive homing inventory" OFF)
+option(CO_FEEDBACK_AUDIT "T21 exclusive PRE-OP feedback acquisition" OFF)
+if(CO_FEEDBACK_AUDIT AND NOT CO_HOME_AUDIT)
+    message(FATAL_ERROR "T21 requires CO_HOME_AUDIT=ON")
+endif()
 if(CO_HOME_WIRE AND (NOT CO_PDO_PROBE OR CO_TRAJ_SHADOW OR CO_HOME_AUDIT OR NOT CO_MOTION_TEST STREQUAL "0"))
     message(FATAL_ERROR "T20 requires exclusive disabled PDO probe")
 endif()
@@ -114,6 +118,7 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     CO_CSP_MODEL=$<BOOL:${CO_CSP_MODEL}>
     CO_HOME_AUDIT=$<BOOL:${CO_HOME_AUDIT}>
     CO_HOME_WIRE=$<BOOL:${CO_HOME_WIRE}>
+    CO_FEEDBACK_AUDIT=$<BOOL:${CO_FEEDBACK_AUDIT}>
     CO_MOTION_TEST=${CO_MOTION_TEST}
     CO_HOLD_NODE=${CO_HOLD_NODE}
 )

@@ -80,3 +80,10 @@
 #if (CO_HOME_WIRE != 0 && CO_HOME_WIRE != 1) || (CO_HOME_WIRE && (!CO_PDO_PROBE || CO_HOME_AUDIT || CO_GROUP_BENCH || CO_TRAJ_RX || CO_TRAJ_SHADOW || CO_CSP_MODEL || CO_HOLD_NODE || CO_ARM || CO_AUX || CO_PROFILE || CO_MOTION_TEST))
 #error "T20 requires exclusive disabled PDO probe"
 #endif
+
+#ifndef CO_FEEDBACK_AUDIT
+#define CO_FEEDBACK_AUDIT 0
+#endif
+#if (CO_FEEDBACK_AUDIT != 0 && CO_FEEDBACK_AUDIT != 1) || (CO_FEEDBACK_AUDIT && !CO_HOME_AUDIT)
+#error "T21 requires exclusive read-only home audit base"
+#endif

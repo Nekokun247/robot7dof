@@ -3,6 +3,7 @@
 #include "commission.h"
 #include "co_scan.h"
 #include "home_audit.h"
+#include "feedback_audit.h"
 #include "home_shadow.h"
 #include "co_hold.h"
 #include "co_group.h"
@@ -31,7 +32,9 @@ static RobotRuntime runtime;
 #define LOCKED_RUNTIME 0
 #endif
 
-#if CO_HOME_AUDIT
+#if CO_FEEDBACK_AUDIT
+static FeedbackAudit feedback_audit;
+#elif CO_HOME_AUDIT
 static HomeAudit home_audit;
 #endif
 #if CO_PDO_PROBE || CO_GROUP_BENCH
@@ -172,6 +175,9 @@ static void telemetry_report(uint32_t now, uint32_t timestamp_us)
  * against FDCAN IRQs using the FreeRTOS interrupt mask. */
 static bool tx_frame(const Frame *f,bool event,uint8_t marker)
 {
+#if CO_FEEDBACK_AUDIT
+    if(event || !fa_allowed(&feedback_audit,f)) return false;
+#endif
 #if CO_HOME_WIRE
     if(probe_active() && !hw_allow_tx(&probe,f,event,marker,(uint16_t)hfdcan1.Instance->TSCV))
         return false;
@@ -191,13 +197,43 @@ static bool tx_frame(const Frame *f,bool event,uint8_t marker)
     return true;
 }
 #if CO_HOME_AUDIT
+#if !CO_FEEDBACK_AUDIT
 static uint32_t shadow_clock_us(void){return TIM2->CNT;}
+#endif
 static bool audit_healthy(void)
 {
     return preop_mask()==ALL_AXES && master.phase==IDLE && !master.error && !phase_error && !bus_error && !rx_lost &&
         !tx_errors && !missed_ticks && hold.stage==H_IDLE && scan.state==SCAN_IDLE &&
         group.state==G_IDLE && HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)==GPIO_PIN_SET;
 }
+#if CO_FEEDBACK_AUDIT
+static bool feedback_healthy(void)
+{
+    return audit_healthy() && !permit && !PcLink_CrcErrors();
+}
+static bool feedback_tx(const Frame *f)
+{
+    /* Owner already holds the critical section. Final TX whitelist also
+     * guards every other caller of tx_frame in this exclusive build. */
+    return feedback_healthy() && !hfdcan1.Instance->TXBRP && tx_frame(f,false,0);
+}
+uint8_t port_home_audit(const uint8_t *p,uint8_t len,uint8_t *out,uint8_t *size)
+{
+    uint8_t ret=INVALID;
+    *size=0;
+    taskENTER_CRITICAL();
+    if(len==4 && !memcmp(p,"T21!",4)){
+        if(!feedback_healthy() || hfdcan1.Instance->TXBRP) ret=INTERLOCK;
+        else ret=fa_start(&feedback_audit,ms)?OK:BUSY;
+    } else if(len==1 && p[0]==0){
+        *size=fa_report(&feedback_audit,out);ret=OK;
+    } else if(len==3 && p[0]==1){
+        *size=fa_page(&feedback_audit,(uint16_t)getle(p+1,2),out);ret=*size?OK:LOCKED;
+    }
+    taskEXIT_CRITICAL();
+    return ret;
+}
+#else
 static bool audit_tx(const Frame *f)
 {
     taskENTER_CRITICAL();
@@ -238,7 +274,8 @@ uint8_t port_home_audit(const uint8_t *p,uint8_t len,uint8_t *out,uint8_t *size)
     taskEXIT_CRITICAL();
     return ret;
 }
-#endif
+#endif /* CO_FEEDBACK_AUDIT */
+#endif /* CO_HOME_AUDIT */
 static void phase_cancel(void)
 {
     TIM2->DIER &= ~TIM_DIER_CC1IE;
@@ -713,7 +750,11 @@ static void run(void *arg)
             }
 #if CO_HOME_AUDIT
             taskENTER_CRITICAL();
+#if CO_FEEDBACK_AUDIT
+            fa_rx(&feedback_audit,&f,now);
+#else
             home_audit_rx(&home_audit,&f,now);
+#endif
             taskEXIT_CRITICAL();
 #endif
             scan_rx(&scan, &f, now);
@@ -792,6 +833,13 @@ static void run(void *arg)
 #endif
 #if CO_HOME_AUDIT
         taskENTER_CRITICAL();
+#if CO_FEEDBACK_AUDIT
+        fa_tick(&feedback_audit,now,feedback_healthy() && ticks==1,
+                hfdcan1.Instance->TXBRP==0,feedback_tx);
+        if(feedback_audit.state==FA_FAIL && hfdcan1.Instance->TXBRP)
+            hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
+        taskEXIT_CRITICAL();
+#else
         if(home_audit.state==HA_RUN || (home_audit.state==HA_DONE && (home_audit.repeatable || home_audit.preflight)))
             home_audit_tick(&home_audit,now,audit_healthy() && ticks==1,hfdcan1.Instance->TXBRP==0,audit_tx);
         if(home_audit.state==HA_FAIL && hfdcan1.Instance->TXBRP)
@@ -800,6 +848,7 @@ static void run(void *arg)
         /* CAN owner outranks PcRx. Do not mask IRQs during simulation. */
         hsh_tick(&home_audit,now,ticks==1 && audit_healthy() &&
                  !hfdcan1.Instance->TXBRP,shadow_clock_us);
+#endif
 #endif
 #if LOCKED_RUNTIME
         uint8_t fault=(bus_error || rx_lost || tx_errors) ? BUS : master.error;
