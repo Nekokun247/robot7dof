@@ -1,5 +1,7 @@
 # Firmware v0.24 — đường truyền sạch và đo được (UART 460800, sửa lỗi phát lại khung, chẩn đoán 100 Hz)
 
+> Các lệnh dưới đây chạy từ thư mục gốc của repo (`robot7dof/`).
+
 v0.24 **không đổi cách điều khiển motor**: cách phát quỹ đạo, lệnh F1/FC/FF, chu kỳ đọc vị trí và
 telemetry giữ nguyên như v0.23. Mục tiêu là làm sạch đường truyền và có số đo thật. Nhờ đó các thay đổi
 về độ mượt ở v0.25 có số liệu nền để so sánh.
@@ -171,17 +173,17 @@ nhịp lệch.
 
 1. **Nạp và PING.**
    ```
-   python3 pc_tool.py COMx ping
+   python robot7dof_bridge/robot7dof_bridge/pc_tool.py COMx ping
    ```
    Đạt khi thấy `fw 0.24` và 6 driver.
 2. **Đường truyền 10 phút, robot đứng yên.**
    ```
-   python3 test/soak_link.py COMx --minutes 10
+   python robot7dof_bridge/test/soak_link.py COMx --minutes 10
    ```
    Đạt khi kết luận là **ĐẠT**: mọi bộ đếm lỗi bằng 0, telemetry mất ≤ 0.1 %, không có yêu cầu nào hết giờ.
 3. **Giữ tư thế 100 Hz trong 10 phút**, sau khi homing và enable:
    ```
-   python3 test/soak_link.py COMx --minutes 10 --hold
+   python robot7dof_bridge/test/soak_link.py COMx --minutes 10 --hold
    ```
    Đạt khi:
    - chu kỳ lệch > 1 ms bằng 0;
@@ -190,7 +192,7 @@ nhịp lệch.
    - khoảng đọc vị trí ≤ 100 ms.
 
    Ghi lại các dòng "info": độ trễ CAN, thời gian làm việc, khoảng đọc vị trí. Đây là số nền cho v0.25.
-4. **Chạy quỹ đạo MoveIt thật như trước**, rồi chạy `pc_tool.py COMx linkdiag`. Đạt khi không có bộ đếm lỗi nào
+4. **Chạy quỹ đạo MoveIt thật như trước**, rồi chạy `python robot7dof_bridge/robot7dof_bridge/pc_tool.py COMx linkdiag`. Đạt khi không có bộ đếm lỗi nào
    tăng.
 
 **Nếu vẫn "mất kết nối".** Chạy `linkdiag` ngay sau khi kết nối lại.
