@@ -565,7 +565,8 @@ def main():
     a = ap.parse_args()
 
     link = RobotLink(a.port, a.baud)
-    link.on_event = print_event
+    # linkdiag/diag/ping chỉ in kết quả; telemetry (nếu MCU vẫn đang gửi) không in đè lên
+    link.on_event = None if a.cmd in ("linkdiag", "diag", "ping") else print_event
     time.sleep(0.1)
 
     if a.cmd == "ping":       print(link.ping())
