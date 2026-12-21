@@ -101,9 +101,23 @@ bool PcLink_PostTelemetry(const uint8_t *payload, uint8_t len)
  *   nhịp traj (phiên gần nhất): u32 n, min_us, max_us, mean_us, late(>±1 ms), work_max_us
  *   u16 tuổi vị trí hiện tại J1..J6 (ms, 0xFFFF = chưa có) | u16 khoảng cách lớn nhất giữa 2 số đọc J1..J6 (ms)
  *   CAN lệnh điều khiển: u32 lat_max_us, late(>2 ms), sent | u8 txq_peak
+ * Trang 2 (v0.25: bus CAN), 42 byte:
+ *   u8 page=2 | u8 layout=1 | u32 uptime_ms
+ *   lô lệnh quỹ đạo (task traj thức dậy -> FF vào FIFO phát): u32 n, max_us, mean_us, late(> ZDT_BATCH_LATE_US)
+ *   driver tự gửi vị trí: u8 cfg_ms, u8 alive_mask, u32 số lệnh 0x11 đã gửi, u8 số lần tự tắt vì lỗi CAN
+ *   lỗi CAN: u32 err_total (cộng dồn CEL), u8 tec, rec, tec_max, rec_max, u8 psr_seen (bit0 warning, bit1 passive,
+ *   bit2 bus-off), u32 busoff (tích luỹ từ khởi động, không xoá)
  * clear = 1: xoá bộ đếm của trang đó SAU khi đóng gói (GET_DIAG không bị ảnh hưởng). */
 #define LINK_DIAG_LAYOUT  1u
 static uint8_t *w16s(uint8_t *p, uint32_t v) { if (v > 0xFFFFu) v = 0xFFFFu; p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); return p + 2; }
+
+static uint8_t auto_alive_mask(void)
+{
+    uint8_t m = 0;
+    for (uint8_t j = 0; j < NUM_STEPPERS; j++)
+        if (Zdt_AutoPosAlive(g_joint_cfg[j].addr)) m |= (uint8_t)(1u << j);
+    return m;
+}
 
 static uint8_t build_link_diag(uint8_t page, bool clear, uint8_t *o)
 {
@@ -139,6 +153,22 @@ static uint8_t build_link_diag(uint8_t page, bool clear, uint8_t *o)
             Zdt_ClearCanStats(ZDT_CLR_RX);
             s_fbase = now;
         }
+    } else if (page == 2) {
+        ZdtCanStats cs;
+        Zdt_GetCanStats(&cs);
+        q = wr32(q, cs.batch_n);
+        q = wr32(q, cs.batch_max_us);
+        q = wr32(q, cs.batch_mean_us);
+        q = wr32(q, cs.batch_late);
+        *q++ = Zdt_AutoMs();
+        *q++ = auto_alive_mask();
+        q = wr32(q, cs.auto_sends);
+        *q++ = Zdt_AutoTrips();
+        q = wr32(q, cs.err_total);
+        *q++ = cs.tec; *q++ = cs.rec; *q++ = cs.tec_max; *q++ = cs.rec_max;
+        *q++ = cs.psr_seen;
+        q = wr32(q, Zdt_BusOffCount());
+        if (clear) Zdt_ClearCanStats(ZDT_CLR_BUS);
     } else {
         TrajStatus ts;
         Traj_GetStatus(&ts);
@@ -240,9 +270,21 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     }
     case PC_CMD_LINK_DIAG: {            /* v0.24: [u8 page [, u8 clear]] */
         if (len < 1 || len > 2) { st = RB_ERR_LEN; break; }
-        if (p[0] > 1) { st = RB_ERR_PARAM; break; }
+        if (p[0] > 2) { st = RB_ERR_PARAM; break; }
         uint8_t d[PC_MAX_PAYLOAD - 1];
         reply(cmd, seq, RB_OK, d, build_link_diag(p[0], len == 2 && p[1] != 0, d));
+        return;
+    }
+    case PC_CMD_CAN_CFG: {              /* v0.25: [] đọc / [u8 auto_ms] đặt */
+        if (len > 1) { st = RB_ERR_LEN; break; }
+        if (len == 1) {
+            uint8_t ms = p[0];
+            if (ms != 0 && (ms < ZDT_AUTO_POS_MIN_MS || ms > ZDT_AUTO_POS_MAX_MS)) { st = RB_ERR_PARAM; break; }
+            if (Traj_Active()) { st = RB_ERR_BUSY; break; }   /* không đổi nguồn số đọc vị trí giữa quỹ đạo */
+            Zdt_AutoConfigure(ms);
+        }
+        uint8_t d[2] = { Zdt_AutoMs(), auto_alive_mask() };
+        reply(cmd, seq, RB_OK, d, sizeof d);
         return;
     }
     case PC_CMD_SERVO_CFG: {            /* 0 B = đọc; 10 B = đặt rồi đọc */
@@ -497,7 +539,7 @@ static bool dup_exempt(uint8_t cmd, uint8_t len)
     case PC_CMD_GET_TASKS: case PC_CMD_TRAJ_STATUS: case PC_CMD_LINK_DIAG: case PC_CMD_SET_FORWARD:
     case PC_CMD_STOP: case PC_CMD_SERVO_LOG:
         return true;
-    case PC_CMD_SERVO_CFG: case PC_CMD_SAFETY_CFG: case PC_CMD_TRAJ_SCALE:
+    case PC_CMD_SERVO_CFG: case PC_CMD_SAFETY_CFG: case PC_CMD_TRAJ_SCALE: case PC_CMD_CAN_CFG:
         return len == 0;                               /* dạng chỉ đọc */
     default:
         return false;
@@ -536,8 +578,8 @@ static void PcRxTask(void *arg)
             pcf_feed(&s_parser, in, n, on_frame, NULL);
         } else {
             if (s_parser.n > 0) pcf_idle(&s_parser, on_frame, NULL);
-            UartDma_Service(&s_uart);
         }
+        UartDma_Service(&s_uart);                     /* v0.25: mỗi vòng (đếm cờ lỗi nhận + kiểm tra DMA RX) */
     }
 }
 

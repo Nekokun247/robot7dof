@@ -54,7 +54,9 @@ typedef enum {
     HS_ERR_REJECTED,     /* driver báo E2/EE (sai tham số, đang bảo vệ...) */
     HS_ERR_ZERO,         /* không nhận được xác nhận lệnh 0A */
     HS_ERR_NOT_HOMED,    /* yêu cầu park khi chưa homing thành công */
-    HS_ERR_BUSY          /* đang chạy homing/park */
+    HS_ERR_BUSY,         /* đang chạy homing/park */
+    HS_ERR_NO_MOTION     /* v0.25: lệnh chạy đã gửi nhưng motor không nhúc nhích (driver bỏ qua lệnh / bị kẹt);
+                          * với Response = Reached driver không báo E2 nên trước đây chỉ lộ ra khi hết giờ */
 } HomeSeqError;
 
 void HomeSeq_Init(void);           /* tạo task, gọi trong App_Init */

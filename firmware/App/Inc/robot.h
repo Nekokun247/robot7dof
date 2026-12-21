@@ -90,8 +90,9 @@ bool     Robot_PrepareTraj(uint8_t mode);  /* chế độ 0-2: huỷ STREAM (F1/
 void     Robot_TrajStart(const TrajParams *p);   /* lấy vị trí thực hiện tại làm điểm xuất phát */
 /* q: điểm phát ở nhịp này; wmin/wmax: nhỏ nhất / lớn nhất của từng khớp bước trong cửa sổ nhìn trước
  * (gồm cả q). false nếu quỹ đạo đã bị huỷ. */
+/* t0_cyc (v0.25): lúc task traj thức dậy ở nhịp này (DWT), để đo độ trễ cả lô lệnh tới khi FF vào FIFO phát */
 bool     Robot_TrajSendPoint(const int32_t q_cdeg[NUM_JOINTS], const int32_t wmin[NUM_STEPPERS],
-                             const int32_t wmax[NUM_STEPPERS], uint16_t grip_us);
+                             const int32_t wmax[NUM_STEPPERS], uint16_t grip_us, uint32_t t0_cyc);
 void     Robot_TrajFinish(void);
 /* J7: điểm quỹ đạo ở trước `steps` nhịp (traj.c gọi ngay trước Robot_TrajSendPoint); period = số nhịp giữa 2 lệnh J7 */
 /* J7 trong quỹ đạo (v0.19): đích cdeg (điểm ở trước LEAD), thời gian chạy t_ms, gửi mỗi period điểm */

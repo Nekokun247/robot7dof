@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define FW_VERSION_MAJOR        0
-#define FW_VERSION_MINOR        24
+#define FW_VERSION_MINOR        25
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */
@@ -47,6 +47,32 @@
 #define ZDT_ONLINE_TIMEOUT_MS   1000    /* quá thời gian này không có phản hồi => offline
                                            (phải lớn hơn chu kỳ poll khi stream) */
 #define ZDT_BOOT_DELAY_MS       1500    /* chờ driver khởi động sau khi cấp nguồn */
+
+/* v0.25: driver TỰ GỬI vị trí (lệnh 0x11 "periodic report", mã 0x36) mỗi ZDT_AUTO_POS_MS thay cho việc MCU hỏi
+ * lần lượt từng khớp. Đã thử trên robot (21/12/2026): driver J4 gửi đúng 10 ms qua CAN, kể cả khi Response = Reached.
+ *  - Khi khởi động (sau ZDT_BOOT_DELAY_MS) firmware gửi 0x11 cho cả 6 driver: bật (giá trị này) hoặc tắt (0).
+ *  - Khớp nào không thấy báo cáo tự gửi trong ZDT_AUTO_STALE_MS (driver vừa khởi động lại, driver cũ không hỗ trợ...)
+ *    thì MCU quay lại hỏi 0x36 như v0.24 và gửi lại 0x11 (tối đa mỗi ZDT_AUTO_RETRY_MS; sau ZDT_AUTO_RETRY_MAX lần
+ *    liền không được thì giãn ra ZDT_AUTO_RETRY_SLOW_MS).
+ *  - Đổi được khi đang chạy bằng lệnh CAN_CFG (0x2C) để so sánh A/B trên robot.
+ *  0 = tắt (giống v0.24). Tải CAN: 6 khớp x 100 khung/s ~ 16 % bus 500 kbps.                                      */
+#define ZDT_AUTO_POS_MS         10
+#define ZDT_AUTO_POS_MIN_MS     5
+#define ZDT_AUTO_POS_MAX_MS     100
+#define ZDT_AUTO_STALE_MS       60      /* > 5 chu kỳ báo cáo: coi như driver đã ngừng tự gửi */
+#define ZDT_AUTO_RETRY_MS       1000
+#define ZDT_AUTO_RETRY_MAX      5
+#define ZDT_AUTO_RETRY_SLOW_MS  10000
+
+/* v0.25: đo độ trễ của cả LÔ lệnh mỗi nhịp quỹ đạo: từ lúc task traj thức dậy tới khi khung FF (đồng bộ) cuối lô
+ * đã vào FIFO phát. Lô trễ hơn mức này được đếm (LINK_DIAG trang 2). */
+#define ZDT_BATCH_LATE_US       1500u
+/* v0.25: bảo vệ. Driver trả lời bằng ĐÚNG ID mà MCU dùng để gửi lệnh tới nó, nên báo cáo tự gửi và lệnh của MCU
+ * có thể cùng bắt đầu một khung cùng ID -> lỗi bit, cả hai phát lại, TEC tăng. Nếu trong 1 s có hơn
+ * ZDT_AUTO_TRIP_ERRS lỗi giao thức CAN, hoặc TEC >= ZDT_AUTO_TRIP_TEC (mức Error Warning của CAN là 96), firmware
+ * tự TẮT chế độ tự gửi (quay về hỏi 0x36 như v0.24) và giữ tắt tới khi PC bật lại bằng CAN_CFG. */
+#define ZDT_AUTO_TRIP_ERRS      20u
+#define ZDT_AUTO_TRIP_TEC       96u
 
 /* ---------------- Quỹ đạo có bộ đệm trên MCU (traj.c, lệnh TRAJ_*) ---------------- */
 #define TRAJ_BUF_LEN            64      /* số điểm đệm (64 x 20 ms = 1.28 s) */

@@ -7,6 +7,7 @@ Baud mặc định: DEFAULT_BAUD (460800 từ firmware v0.24; firmware cũ hơn 
 Ví dụ:
   python pc_tool.py COM5 ping
   python pc_tool.py COM5 linkdiag                    # v0.24: lỗi UART/khung/CAN, nhịp quỹ đạo, tuổi vị trí
+  python pc_tool.py COM5 cancfg [--auto MS]          # v0.25: driver tự gửi vị trí: đọc / đặt chu kỳ (0 = tắt)
   python pc_tool.py COM5 monitor                     # in telemetry + sự kiện
   python pc_tool.py COM5 enable 0x3F 1               # bật giữ trục J1..J6
   python pc_tool.py COM5 move --j 0 10 -5 0 0 0 0    # góc khớp (độ), J1..J7
@@ -33,7 +34,7 @@ CMD = dict(PING=0x01, GET_STATE=0x02, SET_TELEMETRY=0x03, ENABLE=0x10, MOVE_JOIN
            SERVO_RAW=0x21, SET_FORWARD=0x22, HOME_SEQ=0x23, MOVE_SYNC=0x24, GRIPPER=0x25, SERVO_CFG=0x26, SERVO_LOG=0x27, BOOTLOADER=0x30,
            GET_DIAG=0x31, GET_TASKS=0x32,
            TRAJ_BEGIN=0x34, TRAJ_POINTS=0x35, TRAJ_END=0x36, TRAJ_STATUS=0x37,
-           SAFETY_CFG=0x28, TRAJ_TRIM=0x29, TRAJ_SCALE=0x2A, LINK_DIAG=0x2B)
+           SAFETY_CFG=0x28, TRAJ_TRIM=0x29, TRAJ_SCALE=0x2A, LINK_DIAG=0x2B, CAN_CFG=0x2C)
 # trả lời = CMD | 0x80 phải nằm trong 0x80..0xBF, nếu không sẽ bị hiểu nhầm là sự kiện (0xC0..)
 assert all(v < 0x40 for v in CMD.values()), "mã lệnh PC phải < 0x40"
 TRAJ_STATE = ["IDLE", "FILL", "RUN", "STARVED", "DONE", "ABORTED"]
@@ -50,7 +51,8 @@ TRAJ_PTS_PER_FRAME = 3
 EVT_TELEMETRY, EVT_ZDT_RESP, EVT_SERVO_RESP, EVT_ZDT_STATUS, EVT_HOME_SEQ = 0xC0, 0xC1, 0xC2, 0xC3, 0xC4
 HOME_STATE = ["IDLE", "DELAY", "HOMING", "OFFSET", "ZERO", "JOINT_DONE", "DONE", "FAILED", "ABORTED",
               "PARK_START", "PARK_MOVE", "PARK_DONE"]
-HOME_ERR = ["", "OFFLINE", "TIMEOUT", "HOME_FAIL(9E)", "REJECTED(E2/EE)", "ZERO_FAIL", "NOT_HOMED", "BUSY"]
+HOME_ERR = ["", "OFFLINE", "TIMEOUT", "HOME_FAIL(9E)", "REJECTED(E2/EE)", "ZERO_FAIL", "NOT_HOMED", "BUSY",
+            "NO_MOTION"]   # v0.25: motor không chạy sau lệnh (driver bỏ qua lệnh / kẹt)
 STATUS = {0: "OK", 1: "ERR_LEN", 2: "ERR_PARAM", 3: "ERR_LIMIT", 4: "ERR_BUSY",
           5: "ERR_UNKNOWN", 6: "ERR_OFFLINE", 7: "ERR_HOMING", 8: "ERR_NOT_HOMED"}
 
@@ -98,10 +100,12 @@ _LD0_FRAME = ("frames_ok", "crc_err", "len_err", "skipped_bytes", "stale", "dup_
 _LD0_SERVO = ("ore", "fe", "ne", "rx_restarts")
 _LD0_CAN = ("rx_q_drop", "rx_fifo_lost")
 _LD1_CYCLE = ("n", "min_us", "max_us", "mean_us", "late", "work_max_us")
+_LD2_BATCH = ("n", "max_us", "mean_us", "late")
 
 
 def parse_link_diag(p: bytes) -> dict:
     """v0.24 LINK_DIAG (0x2B). Trang 0: đường truyền (90 byte). Trang 1: nhịp quỹ đạo + tuổi vị trí (70 byte).
+    v0.25 trang 2: bus CAN, lô lệnh quỹ đạo, driver tự gửi vị trí (42 byte).
     Bố cục khớp build_link_diag() trong firmware/App/Src/pc_link.c."""
     if len(p) < 6:
         raise ProtocolMismatchError(f"LINK_DIAG quá ngắn: {len(p)}")
@@ -130,6 +134,17 @@ def parse_link_diag(p: bytes) -> dict:
         d.update(traj_state=st, dt_ms=dt, cycle=dict(zip(_LD1_CYCLE, cyc)),
                  pos_age_ms=[None if a == 0xFFFF else a for a in age], pos_gap_max_ms=list(gap),
                  can_ctl=dict(lat_max_us=lat, late=late, sent=sent, txq_peak=peak))
+    elif page == 2:
+        if len(p) != 42:
+            raise ProtocolMismatchError(f"LINK_DIAG trang 2: {len(p)} byte, cần 42")
+        b = struct.unpack_from("<4I", p, 6)
+        cfg_ms, mask, sends, trips = struct.unpack_from("<BBIB", p, 22)
+        err, tec, rec, tecm, recm, psr, boff = struct.unpack_from("<IBBBBBI", p, 29)
+        d.update(batch=dict(zip(_LD2_BATCH, b)),
+                 auto=dict(cfg_ms=cfg_ms, alive_mask=mask, sends=sends, trips=trips),
+                 can_bus=dict(err_total=err, tec=tec, rec=rec, tec_max=tecm, rec_max=recm,
+                              warning=bool(psr & 1), passive=bool(psr & 2), busoff_seen=bool(psr & 4),
+                              busoff_total=boff))
     else:
         raise ProtocolMismatchError(f"LINK_DIAG: trang {page} không tồn tại")
     return d
@@ -448,6 +463,16 @@ class RobotLink:
         st, p = self.request("LINK_DIAG", bytes([page, 1 if clear else 0]), timeout=timeout)
         return st, (parse_link_diag(p) if st == "OK" else None)
 
+    def can_cfg(self, auto_ms=None, timeout: float = 0.5):
+        """v0.25 CAN_CFG (0x2C): auto_ms None = chỉ đọc; 0 = tắt driver tự gửi vị trí; 5..100 = chu kỳ (ms).
+        -> (trạng thái, dict(auto_ms, alive_mask) hoặc None). Firmware từ chối khi quỹ đạo đang chạy (BUSY)."""
+        if auto_ms is not None and not (auto_ms == 0 or 5 <= auto_ms <= 100):
+            raise ValueError("auto_ms phải là 0 hoặc 5..100")
+        st, p = self.request("CAN_CFG", b"" if auto_ms is None else bytes([auto_ms]), timeout=timeout)
+        if st != "OK" or len(p) != 2:
+            return st, None
+        return st, dict(auto_ms=p[0], alive_mask=p[1])
+
     def diag(self):
         st, p = self.request("GET_DIAG")
         if st != "OK" or len(p) < 48:
@@ -516,6 +541,25 @@ def print_link_diag(link, clear=False):
     cc = d1["can_ctl"]
     print(f"CAN lệnh điều khiển: {cc['sent']} lệnh, trễ max {cc['lat_max_us']} µs, > 2 ms: {cc['late']}, "
           f"hàng đợi đỉnh {cc['txq_peak']}")
+    st2, d2 = link.link_diag(2, clear)
+    if d2 is None:
+        print(f"LINK_DIAG trang 2: {st2} (cần firmware >= v0.25)")
+    else:
+        b = d2["batch"]
+        if b["n"]:
+            print(f"Lô lệnh quỹ đạo ({b['n']} lô): trễ max {b['max_us']} µs, trung bình {b['mean_us']} µs, "
+                  f"> 1.5 ms: {b['late']}")
+        else:
+            print("Lô lệnh quỹ đạo: chưa có")
+        au = d2["auto"]
+        alive = [f"J{j + 1}" for j in range(6) if au["alive_mask"] >> j & 1]
+        print(f"Driver tự gửi vị trí: {'tắt' if au['cfg_ms'] == 0 else str(au['cfg_ms']) + ' ms'}, "
+              f"đang gửi: {' '.join(alive) or '-'}, lệnh 0x11 đã gửi {au['sends']}"
+              + (f", TỰ TẮT vì lỗi CAN {au['trips']} lần" if au["trips"] else ""))
+        cb = d2["can_bus"]
+        print(f"Bus CAN: lỗi giao thức {cb['err_total']}, TEC {cb['tec']} (max {cb['tec_max']}), "
+              f"REC {cb['rec']} (max {cb['rec_max']}), warning {int(cb['warning'])}, passive {int(cb['passive'])}, "
+              f"bus-off {cb['busoff_total']}")
     print(f"Telemetry trên PC: nhận {link.tlm.received}, mất {link.tlm.lost}")
 
 
@@ -528,6 +572,7 @@ def main():
     sub.add_parser("ping")
     sub.add_parser("diag")
     s = sub.add_parser("linkdiag"); s.add_argument("--clear", action="store_true", help="xoá bộ đếm sau khi đọc")
+    s = sub.add_parser("cancfg"); s.add_argument("--auto", type=int, help="chu kỳ driver tự gửi vị trí (ms): 0 = tắt, 5..100")
     sub.add_parser("state")
     sub.add_parser("monitor")
     s = sub.add_parser("enable"); s.add_argument("mask", type=lambda x: int(x, 0)); s.add_argument("en", type=int)
@@ -566,11 +611,19 @@ def main():
 
     link = RobotLink(a.port, a.baud)
     # linkdiag/diag/ping chỉ in kết quả; telemetry (nếu MCU vẫn đang gửi) không in đè lên
-    link.on_event = None if a.cmd in ("linkdiag", "diag", "ping") else print_event
+    link.on_event = None if a.cmd in ("linkdiag", "diag", "ping", "cancfg") else print_event
     time.sleep(0.1)
 
     if a.cmd == "ping":       print(link.ping())
     elif a.cmd == "linkdiag": print_link_diag(link, a.clear)
+    elif a.cmd == "cancfg":
+        st, d = link.can_cfg(a.auto)
+        if d is None:
+            print(st, "(cần firmware >= v0.25)" if st == "ERR_UNKNOWN" else "")
+        else:
+            alive = [f"J{j + 1}" for j in range(6) if d["alive_mask"] >> j & 1]
+            print(f"auto_ms={d['auto_ms']} đang tự gửi: {' '.join(alive) or '-'}"
+                  + ("  (driver cần tới ~1 s để bật; đọc lại để kiểm tra)" if a.auto else ""))
     elif a.cmd == "diag":
         st, d = link.diag()
         if d is None:

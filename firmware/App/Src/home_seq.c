@@ -3,6 +3,7 @@
  * @brief   Công tắc Start (tự giữ) + chuỗi homing + chuỗi về 0 (park).
  */
 #include "home_seq.h"
+#include "motion_watch.h"
 #include "app_config.h"
 #include "app_main.h"
 #include "zdt_can.h"
@@ -113,6 +114,37 @@ static bool delay_abortable(uint32_t ms)
     return !s_abort_req;
 }
 
+/* ---- v0.25: phát hiện nhanh lệnh không được thực hiện ----
+ * Driver ở Response = Reached không gửi E2 khi từ chối FD (đã thử trên J4, 21/12/2026), nên lệnh bù lệch /
+ * park bị bỏ qua trước đây chỉ lộ ra khi hết giờ. s_mw theo dõi vị trí motor sau khi gửi FD (xem motion_watch.h).
+ * Homing (9A) KHÔNG dùng cách này: khi khớp đã nằm sẵn ở công tắc, driver có thể xong ngay mà không chạy, và
+ * chưa thử xem Reached có giữ phản hồi 9A 12/22 không. Với 9A dùng cờ Org_CF (0x3B bit3, "homing failed",
+ * manual 5.4.4) đọc SAU lúc gửi lệnh: bắt được cả khi driver tự hết O_Tmo mà không gửi 9E. */
+#define HOME_FLAG_FRESH_MS   300u   /* cờ đọc sau mốc gửi 9A + chừng này mới được tin (driver đã xử lý lệnh) */
+#define MW_GRACE_MS          800u   /* chờ motor bắt đầu chạy sau FD; xem mw_arm_move() */
+#define MW_MIN_MOVE_MAX      50u    /* 0.5° trục motor: nhỏ hơn nhiều so với mọi lần bù lệch / park, lớn hơn nhiễu */
+#define MW_MIN_DIST          10u    /* quãng đường < 0.1° trục motor: không theo dõi */
+
+static MotionWatch s_mw;
+static TickType_t  s_cmd_tick;      /* lúc gửi lệnh đang chờ (9A / FD) */
+
+static inline uint32_t tick_ms(TickType_t t) { return (uint32_t)t * portTICK_PERIOD_MS; }
+
+/* Ghi mốc trước khi gửi FD. dist_motor: quãng đường dự kiến, đơn vị số đọc 0x36 (0.01° trục motor). */
+static void mw_arm_move(uint8_t addr, uint32_t dist_motor)
+{
+    const ZdtMotorState *s = Zdt_State(addr);
+    s_cmd_tick = xTaskGetTickCount();
+    mw_disarm(&s_mw);
+    if (!s->pos_valid || dist_motor < MW_MIN_DIST) return;           /* không đủ dữ kiện: chỉ dùng thời gian chờ */
+    uint32_t mm = dist_motor / 2u;
+    if (mm > MW_MIN_MOVE_MAX) mm = MW_MIN_MOVE_MAX;
+    /* Thời gian để đi được mm ở mức tăng tốc nhỏ nhất đang dùng (J1 park: 18 °/s² khớp = 900 °/s² motor):
+     * t = sqrt(2*0.5°/900) ≈ 33 ms; tốc độ nhỏ nhất (bù lệch J5/J6, 15 RPM motor = 90 °/s): 0.5° ≈ 6 ms.
+     * MW_GRACE_MS = 800 ms gấp > 20 lần, đủ cho cả độ trễ CAN và tuổi số đọc vị trí (≤ 60 ms khi polling). */
+    mw_arm(&s_mw, s->pos_raw, tick_ms(s_cmd_tick), MW_GRACE_MS, mm);
+}
+
 static int check_homed(uint8_t addr, HomeSeqError *err)
 {
     const ZdtMotorState *s = Zdt_State(addr);
@@ -120,6 +152,12 @@ static int check_homed(uint8_t addr, HomeSeqError *err)
     if (s->home_failed) { *err = HS_ERR_HOME_FAIL; return -1; }
     if (s->last_code == 0x9A && (s->last_status == ZDT_ST_PARAM_ERR || s->last_status == ZDT_ST_FORMAT_ERR)) {
         *err = HS_ERR_REJECTED; return -1;
+    }
+    /* v0.25: cờ Org_CF đọc sau khi driver đã nhận 9A */
+    TickType_t ft = s->flags_tick;
+    if ((int32_t)(ft - (s_cmd_tick + pdMS_TO_TICKS(HOME_FLAG_FRESH_MS))) >= 0 &&
+        (s->org_flags & (ZDT_OF_HOMING | ZDT_OF_HOME_FAIL)) == ZDT_OF_HOME_FAIL) {
+        *err = HS_ERR_HOME_FAIL; return -1;
     }
     return 0;
 }
@@ -130,6 +168,9 @@ static int check_reached(uint8_t addr, HomeSeqError *err)
     if (s->reached) return 1;
     if (s->last_code == 0xFD && (s->last_status == ZDT_ST_PARAM_ERR || s->last_status == ZDT_ST_FORMAT_ERR)) {
         *err = HS_ERR_REJECTED; return -1;
+    }
+    if (mw_eval(&s_mw, tick_ms(xTaskGetTickCount()), s->pos_raw, tick_ms(s->pos_tick), false)) {
+        *err = HS_ERR_NO_MOTION; return -1;
     }
     return 0;
 }
@@ -208,6 +249,7 @@ static void run_homing(void)
         Zdt_Enable(addr, true, false);
         vTaskDelay(pdMS_TO_TICKS(20));
         Zdt_ClearStatus(addr);
+        s_cmd_tick = xTaskGetTickCount();
         Zdt_Home(addr, c->home_mode, false);
         r = wait_for(check_homed, addr, (uint32_t)c->home_timeout_s * 1000u, &err);
         if (r == -2) goto aborted;
@@ -221,6 +263,8 @@ static void run_homing(void)
             uint16_t am = Robot_JointAccToMotor(j, c->acc_default_dps2);
             Zdt_ClearReached(addr);
             Zdt_ClearStatus(addr);
+            mw_arm_move(addr, (uint32_t)((c->home_offset_motor_cdeg < 0) ? -c->home_offset_motor_cdeg
+                                                                          : c->home_offset_motor_cdeg));
             Zdt_MoveTrap(addr, motor_cdeg_to_cmd(c->home_offset_motor_cdeg), am, am,
                          offset_motor_rpm_x10(j), ZDT_MODE_REL_NOW, false);
             r = wait_for(check_reached, addr, offset_timeout_ms(j, c->home_offset_motor_cdeg), &err);
@@ -297,6 +341,7 @@ static void run_park(void)
             uint16_t am = Robot_JointAccToMotor(j, (uint16_t)a);
             Zdt_ClearReached(addr);
             Zdt_ClearStatus(addr);
+            mw_arm_move(addr, d * c->gear);                /* góc khớp [0.01°] x tỉ số truyền = góc motor [0.01°] */
             Zdt_MoveTrap(addr, Robot_JointToMotorCmd(j, 0), am, am,
                          Robot_JointVelToMotor(j, (uint16_t)v), ZDT_MODE_ABS, false);
             /* t[ms] = d[0.01°]*100/v[0.1°/s] + thời gian tăng tốc v/a; x2 + 3 s */

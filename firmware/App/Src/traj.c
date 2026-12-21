@@ -543,7 +543,7 @@ static void TrajTask(void *arg)
             }
             sls_clamp(&pt);
             j7_ahead(gen, &pt);
-            if (!Robot_TrajSendPoint(pt.q, wmin, wmax, pt.grip)) break;   /* bị huỷ */
+            if (!Robot_TrajSendPoint(pt.q, wmin, wmax, pt.grip, c_wake)) break;   /* bị huỷ */
             {
                 uint32_t work = AppTime_Cyc() - c_wake;
                 taskENTER_CRITICAL();

@@ -31,3 +31,16 @@ bash tests/run.sh             # gcc + AddressSanitizer + UndefinedBehaviorSaniti
 
 USART1 (PA9/PA10), **460800 baud** từ v0.24 (`PC_UART_BAUD`). Công cụ phía PC nằm ở
 `robot7dof_bridge/robot7dof_bridge/pc_tool.py` (mặc định `DEFAULT_BAUD = 460800`).
+
+## Bus CAN (từ v0.25)
+
+Mặc định cả 6 driver **tự gửi vị trí mỗi 10 ms** (lệnh ZDT `11 18 36`, `ZDT_AUTO_POS_MS`); MCU chỉ hỏi
+`0x36` cho khớp nào không tự gửi. Đọc / đổi lúc chạy (không lưu):
+
+```
+py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 cancfg            # đọc
+py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 cancfg --auto 0   # tắt: hỏi 0x36 như v0.24
+py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 linkdiag          # trang 2: lô lệnh, lỗi CAN, khớp đang tự gửi
+```
+
+Firmware tự tắt chế độ này nếu lỗi bus CAN tăng nhanh (`ZDT_AUTO_TRIP_*`). Chi tiết: `CHANGES_v0.25.md`.

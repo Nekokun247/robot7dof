@@ -55,8 +55,13 @@
                                            quãng 0 <-> 1000 (0 = tức thì). -> [u8 state, u16 r hiện tại ‰, u16 đích ‰,
                                            u32 played, u8 fill]. Chỉ khi quỹ đạo TRAJ đang chạy; BEGIN đặt lại 1000. */
 #define PC_CMD_LINK_DIAG        0x2B    /* v0.24: [u8 page [, u8 clear]] -> chẩn đoán đường truyền (page 0) / nhịp quỹ đạo +
-                                           tuổi số đọc vị trí (page 1). clear = 1: xoá bộ đếm của trang SAU khi đọc.
-                                           Bố cục: xem PcLink_BuildLinkDiag trong pc_link.c và pc_tool.parse_link_diag */
+                                           tuổi số đọc vị trí (page 1) / v0.25: bus CAN, lô lệnh, driver tự gửi (page 2).
+                                           clear = 1: xoá bộ đếm của trang SAU khi đọc.
+                                           Bố cục: xem build_link_diag trong pc_link.c và pc_tool.parse_link_diag */
+#define PC_CMD_CAN_CFG          0x2C    /* v0.25: [] đọc / [u8 auto_ms] đặt chu kỳ driver tự gửi vị trí: 0 = tắt (MCU hỏi
+                                           0x36 như v0.24), 5..100 ms. Không lưu khi tắt nguồn; từ chối khi quỹ đạo
+                                           đang chạy. -> [u8 auto_ms, u8 alive_mask (bit j = khớp J(j+1) đang tự gửi)].
+                                           Firmware tự đặt 0 nếu lỗi bus CAN tăng nhanh (ZDT_AUTO_TRIP_*). */
 #define PC_CMD_MOVE_SYNC        0x24    /* mask, 7 x i32 pos, u8 speed_pct, u16 min_time_ms -> trả u32 T_ms */
 #define PC_CMD_BOOTLOADER       0x30    /* "BOOT" (4 byte) -> trả OK, dừng motor, nhảy vào bootloader ROM
                                            (nạp lại firmware qua USART1 bằng tools/flash_uart.py) */
@@ -73,7 +78,7 @@
  * (v0.14 đầu tiên dùng 0x40..0x43 -> trả lời 0xC0..0xC3 trùng mã sự kiện, PC không nhận được.) */
 _Static_assert(PC_CMD_TRAJ_STATUS < 0x40 && PC_CMD_GET_TASKS < 0x40 && PC_CMD_GRIPPER < 0x40 &&
                PC_CMD_SERVO_CFG < 0x40 && PC_CMD_SERVO_LOG < 0x40 && PC_CMD_SAFETY_CFG < 0x40 && PC_CMD_TRAJ_TRIM < 0x40 && PC_CMD_TRAJ_SCALE < 0x40 &&
-               PC_CMD_LINK_DIAG < 0x40,
+               PC_CMD_LINK_DIAG < 0x40 && PC_CMD_CAN_CFG < 0x40,
                "ma lenh PC phai < 0x40");
 
 #define PC_EVT_TELEMETRY        0xC0

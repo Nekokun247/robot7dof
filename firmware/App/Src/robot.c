@@ -660,7 +660,7 @@ static bool traj_send_axis(uint8_t j, const int32_t q[NUM_JOINTS], const int32_t
 }
 
 bool Robot_TrajSendPoint(const int32_t q[NUM_JOINTS], const int32_t wmin[NUM_STEPPERS],
-                         const int32_t wmax[NUM_STEPPERS], uint16_t grip)
+                         const int32_t wmax[NUM_STEPPERS], uint16_t grip, uint32_t t0_cyc)
 {
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     if (!Traj_Active()) { xSemaphoreGive(s_mtx); return false; }   /* bị STOP trong lúc chờ mutex */
@@ -669,7 +669,7 @@ bool Robot_TrajSendPoint(const int32_t q[NUM_JOINTS], const int32_t wmin[NUM_STE
     TickType_t now = xTaskGetTickCount();
     for (uint8_t j = 0; j < NUM_STEPPERS; j++)
         any |= traj_send_axis(j, q, wmin, wmax, now);
-    if (any) ok &= Zdt_SyncStart();                 /* mọi khớp nhận lệnh mới cùng lúc */
+    if (any) ok &= Zdt_SyncStartBatch(t0_cyc);      /* mọi khớp nhận lệnh mới cùng lúc; đo độ trễ lô (v0.25) */
 
     if (s_j7_period == 0) {                         /* không có thông tin nhìn trước: mỗi điểm một lệnh */
         uint16_t pwm = Robot_J7CdegToPwm(q[J7_INDEX]);

@@ -35,7 +35,30 @@ def page1(state, dt, cyc, age, gap, lat, late, sent, peak, up_ms=1000):
     return b
 
 
+def page2(batch, cfg_ms, mask, sends, err, tec, rec, tecm, recm, psr, boff, up_ms=2000, trips=0):
+    """v0.25: trang 2, theo thứ tự ghi trong build_link_diag()."""
+    b = struct.pack("<BBI", 2, 1, up_ms) + struct.pack("<4I", *batch)
+    b += struct.pack("<BBIB", cfg_ms, mask, sends, trips)
+    b += struct.pack("<IBBBBBI", err, tec, rec, tecm, recm, psr, boff)
+    return b
+
+
 class ParseTests(unittest.TestCase):
+    def test_page2_layout(self):
+        p = page2((5000, 1400, 600, 2), 10, 0b111101, 7, 123, 3, 4, 9, 10, 0b011, 1, trips=2)
+        self.assertEqual(len(p), 42)
+        d = pc.parse_link_diag(p)
+        self.assertEqual(d["page"], 2)
+        self.assertEqual(d["batch"], dict(n=5000, max_us=1400, mean_us=600, late=2))
+        self.assertEqual(d["auto"], dict(cfg_ms=10, alive_mask=0b111101, sends=7, trips=2))
+        cb = d["can_bus"]
+        self.assertEqual((cb["err_total"], cb["tec"], cb["rec"], cb["tec_max"], cb["rec_max"]), (123, 3, 4, 9, 10))
+        self.assertEqual((cb["warning"], cb["passive"], cb["busoff_seen"], cb["busoff_total"]), (True, True, False, 1))
+        with self.assertRaises(pc.ProtocolMismatchError):
+            pc.parse_link_diag(p[:-1])
+        with self.assertRaises(pc.ProtocolMismatchError):
+            pc.parse_link_diag(p + b"\0")
+
     def test_page0_layout(self):
         p = page0(range(1, 11), range(11, 18), (21, 22, 23, 24), (31, 32))
         self.assertEqual(len(p), 90)
@@ -154,6 +177,28 @@ class RobotLinkTests(unittest.TestCase):
         finally:
             link.close()
 
+    def test_can_cfg(self):
+        seen = []
+
+        def cc(frame):
+            n = frame[2]                                         # AA 55 LEN CMD SEQ payload CRC
+            seen.append(bytes(frame[5:5 + n]))
+            ms = frame[5] if n else 10
+            return b"\x00" + bytes([ms, 0x3F if ms else 0])
+        fake = FakeSerial(replies={0x2C: cc})
+        with patch.object(pc.serial, "Serial", return_value=fake):
+            link = pc.RobotLink("FAKE")
+        try:
+            self.assertEqual(pc.CMD["CAN_CFG"], 0x2C)
+            self.assertEqual(link.can_cfg(), ("OK", dict(auto_ms=10, alive_mask=0x3F)))
+            self.assertEqual(link.can_cfg(0), ("OK", dict(auto_ms=0, alive_mask=0)))
+            self.assertEqual(seen, [b"", b"\x00"])
+            for bad in (1, 4, 101, 255):
+                with self.assertRaises(ValueError):
+                    link.can_cfg(bad)
+        finally:
+            link.close()
+
     def test_old_firmware_link_diag_unknown(self):
         fake = FakeSerial(replies={0x2B: lambda f: b"\x05"})        # ERR_UNKNOWN
         with patch.object(pc.serial, "Serial", return_value=fake):
@@ -163,9 +208,6 @@ class RobotLinkTests(unittest.TestCase):
         finally:
             link.close()
 
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
 
 
 class FakeLink:
@@ -178,10 +220,14 @@ class FakeLink:
         self.calls = []
 
     def close(self): pass
-    def ping(self): return "OK", dict(fw="0.24", drivers=[200] * 6)
+    fw = "0.24"
+    def ping(self): return "OK", dict(fw=self.fw, drivers=[200] * 6)
     def telemetry(self, ms): self.calls.append(("tlm", ms)); return "OK", b""
 
     def link_diag(self, page, clear=False):
+        if page == 2:
+            assert self.fw >= "0.25"
+            return "OK", pc.parse_link_diag(page2((100, 900, 500, 0), 10, 0x3F, 6, 0, 0, 0, 0, 0, 0, 0))
         if page == 0:
             return "OK", pc.parse_link_diag(page0([0] * 10, [0] * 7, [0] * 4, [0] * 2))
         return "OK", pc.parse_link_diag(page1(2, 10, (100, 9990, 10010, 10000, 0, 500), (5,) * 6, (35,) * 6,
@@ -238,3 +284,26 @@ class SoakScriptTests(unittest.TestCase):
         self.assertEqual(fake.calls[3][1:], (300, 100, 1))         # watchdog 300 ms, cờ ONLINE
         self.assertIn("end", names)
         self.assertGreater(fake.nxt, 150)                          # ~2.4 s x 100 điểm/s đã được gửi
+
+    def test_hold_mode_offline_v025(self):
+        """v0.25: soak đọc thêm trang 2 và ghi 5 cột mới vào CSV."""
+        import importlib.util
+        import tempfile
+        spec = importlib.util.spec_from_file_location("soak_link", Path(__file__).with_name("soak_link.py"))
+        soak = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(soak)
+        fake = FakeLink()
+        fake.fw = "0.25"
+        with tempfile.TemporaryDirectory() as td, \
+                patch.object(soak.pc, "RobotLink", return_value=fake), \
+                patch.object(sys, "argv", ["soak", "FAKE", "--minutes", "0.03", "--hold", "--csv", f"{td}/o.csv"]):
+            rc = soak.main()
+            rows = Path(f"{td}/o.csv").read_text().splitlines()
+        self.assertEqual(rc, 0)
+        head = rows[0].split(",")
+        self.assertEqual(head[-5:], ["batch_max_us", "batch_late", "auto_mask", "can_err", "tec_max"])
+        self.assertEqual(rows[1].split(",")[-5:], ["900", "0", "63", "0", "0"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

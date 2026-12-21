@@ -21,11 +21,24 @@ void UartDma_Init(UartDma *u, UART_HandleTypeDef *huart,
     xSemaphoreGive(u->tx_idle);                /* ban đầu: rảnh */
 }
 
+/* v0.25: bắt đầu nhận DMA rồi TẮT ngắt lỗi (EIE).
+ * HAL G4 coi mọi lỗi FE/NE/ORE khi nhận bằng DMA là lỗi "chặn": huỷ DMA RX rồi gọi ErrorCallback; firmware
+ * cũ phải khởi động lại -> mất các byte đang tới (thấy trên robot: ne = rx_restarts = 11, skipped_bytes = 2).
+ * Ở chế độ UART thường (không smartcard), USART vẫn chuyển byte kèm cờ lỗi sang DMA và tiếp tục nhận; khung
+ * PC / servo đã có CRC / checksum nên byte hỏng bị loại ở lớp trên. Vì vậy cờ lỗi chỉ cần ĐẾM:
+ * UartDma_Service đọc ISR, cộng vào bộ đếm rồi xoá cờ. Ngắt lỗi DMA (TE) vẫn qua ErrorCallback như cũ. */
+static HAL_StatusTypeDef rx_begin(UartDma *u)
+{
+    HAL_StatusTypeDef st = HAL_UARTEx_ReceiveToIdle_DMA(u->huart, u->rx_dma_buf, u->rx_dma_size);
+    if (st == HAL_OK) ATOMIC_CLEAR_BIT(u->huart->Instance->CR3, USART_CR3_EIE);
+    return st;
+}
+
 void UartDma_Start(UartDma *u)
 {
     u->rx_old_pos = 0;
     /* DMA RX phải được cấu hình Circular trong CubeMX */
-    HAL_UARTEx_ReceiveToIdle_DMA(u->huart, u->rx_dma_buf, u->rx_dma_size);
+    if (rx_begin(u) != HAL_OK) u->rx_restart_fail++;   /* UartDma_Service sẽ thử lại */
 }
 
 TickType_t UartDma_TxTimeout(const UartDma *u, uint16_t len)
@@ -129,7 +142,7 @@ static void rx_restart(UartDma *u)
     HAL_UART_AbortReceive(u->huart);
     u->rx_old_pos = 0;
     u->rx_restarts++;
-    if (HAL_UARTEx_ReceiveToIdle_DMA(u->huart, u->rx_dma_buf, u->rx_dma_size) != HAL_OK)
+    if (rx_begin(u) != HAL_OK)
         u->rx_restart_fail++;                  /* UartDma_Service sẽ thử lại */
 }
 
@@ -158,6 +171,19 @@ void UartDma_OnError(UartDma *u)
 void UartDma_Service(UartDma *u)
 {
     taskENTER_CRITICAL();                      /* che ngắt USART/DMA (ưu tiên 6, 7 > configMAX_SYSCALL 5) */
+    /* v0.25: cờ lỗi nhận (ngắt lỗi đã tắt, xem rx_begin). Mỗi cờ giữ tới khi xoá nên đây là số lần PHÁT HIỆN
+     * (nhiều lỗi giữa 2 lần gọi chỉ đếm 1): đủ để thấy đường truyền có vấn đề. */
+    USART_TypeDef *r = u->huart->Instance;
+    uint32_t isr = r->ISR & (USART_ISR_ORE | USART_ISR_NE | USART_ISR_FE | USART_ISR_PE);
+    if (isr) {
+        if (isr & USART_ISR_ORE) u->err_ore++;
+        if (isr & USART_ISR_NE)  u->err_ne++;
+        if (isr & USART_ISR_FE)  u->err_fe++;
+        if (isr & USART_ISR_PE)  u->err_pe++;
+        u->err_count++;
+        r->ICR = ((isr & USART_ISR_ORE) ? USART_ICR_ORECF : 0u) | ((isr & USART_ISR_NE) ? USART_ICR_NECF : 0u) |
+                 ((isr & USART_ISR_FE) ? USART_ICR_FECF : 0u) | ((isr & USART_ISR_PE) ? USART_ICR_PECF : 0u);
+    }
     bool rx_dead = (u->huart->RxState != HAL_UART_STATE_BUSY_RX) ||
                    (u->huart->ReceptionType != HAL_UART_RECEPTION_TOIDLE);
     if (rx_dead) rx_restart(u);

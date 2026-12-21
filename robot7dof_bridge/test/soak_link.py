@@ -43,11 +43,12 @@ def fw_tuple(s: str):
     return int(a), int(b)
 
 
-def snapshot(link):
+def snapshot(link, page2=False):
     _, d0 = link.link_diag(0)
     _, d1 = link.link_diag(1)
+    d2 = link.link_diag(2)[1] if page2 else None      # v0.25: bus CAN, lô lệnh, driver tự gửi vị trí
     _, dg = link.diag()
-    return d0, d1, dg
+    return d0, d1, d2, dg
 
 
 def main() -> int:
@@ -75,10 +76,13 @@ def main() -> int:
         link.close()
         return 2
 
+    page2 = fw_tuple(info["fw"]) >= (0, 25)
     csv_path = Path(a.csv or time.strftime("soak_%Y%m%d_%H%M%S.csv"))
     link.telemetry(a.tlm_ms)
     link.link_diag(0, clear=True)
     link.link_diag(1, clear=True)
+    if page2:
+        link.link_diag(2, clear=True)
     time.sleep(0.2)
     link.tlm.reset()
     _, dg0 = link.diag()
@@ -119,7 +123,8 @@ def main() -> int:
             w = csv.writer(fcsv)
             w.writerow(["t_s", "tlm_rx", "tlm_lost", "crc_err", "fe", "ore", "ne", "dup", "stale", "timeouts",
                         "cyc_n", "cyc_min_us", "cyc_mean_us", "cyc_max_us", "cyc_late", "work_max_us",
-                        "can_lat_max_us", "can_late", "gap_max_ms", "traj_fill", "underruns"])
+                        "can_lat_max_us", "can_late", "gap_max_ms", "traj_fill", "underruns",
+                        "batch_max_us", "batch_late", "auto_mask", "can_err", "tec_max"])
             t0 = time.perf_counter()
             while time.perf_counter() < t_end:
                 now = time.perf_counter()
@@ -154,12 +159,17 @@ def main() -> int:
                         timeouts += 1
                 if now >= next_row:
                     next_row += 1.0
-                    d0, d1, _ = snapshot(link)
+                    d0, d1, d2, _ = snapshot(link, page2)
                     fr, ua, cy, cc = d0["pc_frame"], d0["pc_uart"], d1["cycle"], d1["can_ctl"]
                     row = [round(now - t0, 1), link.tlm.received, link.tlm.lost, fr["crc_err"], ua["fe"], ua["ore"],
                            ua["ne"], fr["dup_dropped"], fr["stale"], timeouts, cy["n"], cy["min_us"], cy["mean_us"],
                            cy["max_us"], cy["late"], cy["work_max_us"], cc["lat_max_us"], cc["late"],
                            max(d1["pos_gap_max_ms"]), idx - played, underruns]
+                    if d2 is not None:
+                        row += [d2["batch"]["max_us"], d2["batch"]["late"], d2["auto"]["alive_mask"],
+                                d2["can_bus"]["err_total"], d2["can_bus"]["tec_max"]]
+                    else:
+                        row += [""] * 5
                     w.writerow(row)
                     fcsv.flush()
                     rows.append(row)
@@ -176,7 +186,7 @@ def main() -> int:
                 pass
     print()
     time.sleep(0.3)
-    d0, d1, dg1 = snapshot(link)
+    d0, d1, d2, dg1 = snapshot(link, page2)
     try:
         link.telemetry(50)
     except Exception:                                                # noqa: BLE001
@@ -201,6 +211,15 @@ def main() -> int:
         ("CAN khung phát bị bỏ (tăng thêm)", dg1["can_txdrop"] - dg0["can_txdrop"], "== 0"),
         ("Lỗi UART servo (ore+fe+ne)", sv["ore"] + sv["fe"] + sv["ne"], "info"),
     ]
+    if d2 is not None:
+        au, cb = d2["auto"], d2["can_bus"]
+        crit += [
+            ("Driver tự gửi vị trí (cấu hình ms / mask)", f"{au['cfg_ms']} / {au['alive_mask']:06b}", "info"),
+            ("Tự gửi bị tắt vì lỗi CAN (lần)", au["trips"], "== 0"),
+            ("Lỗi giao thức CAN (CEL cộng dồn)", cb["err_total"], "info"),
+            ("CAN TEC / REC max", f"{cb['tec_max']} / {cb['rec_max']}", "info"),
+            ("CAN vào Error Passive", int(cb["passive"]), "== 0"),
+        ]
     if hold_q is not None:
         crit += [
             ("Số chu kỳ 10 ms đã đo", cy["n"], "info"),
@@ -214,6 +233,12 @@ def main() -> int:
             ("CAN lệnh điều khiển trễ > 2 ms", cc["late"], "info"),
             ("Khoảng đọc vị trí max (ms) J1..J6", max(d1["pos_gap_max_ms"]), f"<= {a.max_gap_ms}"),
         ]
+        if d2 is not None:
+            b = d2["batch"]
+            crit += [
+                ("Lô lệnh: trễ max / trung bình (µs)", f"{b['max_us']} / {b['mean_us']}", "info"),
+                ("Lô lệnh trễ > 1.5 ms", b["late"], "info"),
+            ]
 
     def passed(v, rule):
         if rule == "info":

@@ -18,4 +18,6 @@ run() {               # run <tên> <file...>
 run test_uart_rx_span  tests/test_uart_rx_span.c
 run test_pc_frame      tests/test_pc_frame.c App/Src/pc_frame.c
 run test_cycle_stats   tests/test_cycle_stats.c
+run test_autorep       tests/test_autorep.c
+run test_motion_watch  tests/test_motion_watch.c
 echo "TẤT CẢ TEST ĐẠT"
