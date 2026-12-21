@@ -104,7 +104,7 @@ bool drive_service(GroupDrive *g, Probe *p, uint32_t now, bool idle, ProbeTx tx)
         probe_fault(p,TIMEOUT,0x580+g->node);
         return true;
     }
-    if (g->pending || !idle || now-g->sent<5) return true;
+    if (g->pending || !idle || now-g->sent<(CO_LOCAL_HOME?2u:5u)) return true;
     const Transfer *t=&setup[g->step];
     Frame f={.id=0x600+g->node,.len=8,.d={t->command,0,0,t->sub}};
     putle(f.d+1,t->index,2);
@@ -254,7 +254,7 @@ bool drive_step(GroupDrive *g, Probe *p, uint32_t now)
 #endif
     unsigned ready=0;
 #if CO_LOCAL_HOME
-    uint8_t waiting_node=0, moving_node=0;
+    uint8_t waiting_node=0;
     /* Operation is still disabled throughout these stages. Targets may
      * only be reseeded here, never after the first Enable Operation PDO. */
     const bool pre_enable=g->stage==H_STATUS_R || g->stage==H_SHUT ||
@@ -293,11 +293,9 @@ bool drive_step(GroupDrive *g, Probe *p, uint32_t now)
         else if(!waiting_node) waiting_node=j+1;
 #endif
 #if CO_GROUP_BENCH == 3
-        if(g->run.mode[j]!=CSP ||
-#if CO_LOCAL_HOME
-           (!pre_enable && llabs((int64_t)p->actual[j]-p->target[j])>CO_FOLLOW_COUNTS)
-#else
-           p->velocity[j] || llabs((int64_t)p->actual[j]-p->target[j])>4
+        if(g->run.mode[j]!=CSP
+#if !CO_LOCAL_HOME
+           || p->velocity[j] || llabs((int64_t)p->actual[j]-p->target[j])>4
 #endif
            ){
             probe_fault(p,FOLLOW,0x281+j);return true;
@@ -325,16 +323,9 @@ bool drive_step(GroupDrive *g, Probe *p, uint32_t now)
 #if CO_LOCAL_HOME
     if(pre_enable){
         /* drive_step receives a complete, correlated TPDO epoch. Use the
-         * measured position instead of the older SDO seed. In Switch On,
-         * compare with the previous PDO target (last observed position).
-         * Reuse the existing 16-count transition bound as a one-epoch
-         * movement check, not a 100 ms standstill test. */
-        for(unsigned j=0;j<AXES;j++){
-            if(g->stage==H_SWITCH && !moving_node &&
-               llabs((int64_t)p->actual[j]-p->target[j])>MOTION_ENDPOINT_ERROR)
-                moving_node=j+1;
-            p->target[j]=p->actual[j];
-        }
+         * measured position instead of the older SDO seed. An unpowered
+         * arm need not be stationary to receive holding torque. */
+        for(unsigned j=0;j<AXES;j++)p->target[j]=p->actual[j];
     }
 #endif
     g->age++;
@@ -359,17 +350,9 @@ bool drive_step(GroupDrive *g, Probe *p, uint32_t now)
     case H_SHUT: change(g,H_SWITCH); break;
     case H_SWITCH:
 #if CO_LOCAL_HOME
-        /* All drives now acknowledge Switched On (operation disabled).
-         * Keep the target seeded at actual while a large step is observed,
-         * but retain the existing bounded transition deadline. */
-        if(moving_node){
-            if(g->age>=10) probe_fault(p,FOLLOW,0x280+moving_node);
-            if(p->error)return true;
-            break;
-        }
-        /* Freeze all six targets before sending 0x000F. Never follow
-         * position feedback once any drive can execute that target.
-         * H_ENABLE uses the same following bound as operational HOLD. */
+        /* Freeze the latest measured positions before the first 0x000F.
+         * Boot requires mode/state and fresh feedback, not position
+         * accuracy. Never chase feedback after a drive can execute. */
 #endif
         change(g,H_ENABLE);
         break;

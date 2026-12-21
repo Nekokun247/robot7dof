@@ -341,37 +341,26 @@ static void boot_window(void)
     assert(!drive_step(&g,&p,20) && g.stage==H_SWITCH && p.control==7);
     assert(!memcmp(p.actual,p.target,sizeof p.target));
     for(unsigned j=0;j<AXES;j++)p.sw[j]=0x223;
-    p.actual[3]+=MOTION_ENDPOINT_ERROR+1;
-    assert(!drive_step(&g,&p,30) && g.stage==H_SWITCH && p.control==7);
-    assert(p.target[3]==p.actual[3]);
-    p.actual[3]-=MOTION_ENDPOINT_ERROR; /* boundary allowed */
-    assert(!drive_step(&g,&p,40) && g.stage==H_ENABLE && p.control==15);
+    p.actual[3]+=1000; /* Boot must not wait on position precision. */
+    assert(!drive_step(&g,&p,30) && g.stage==H_ENABLE && p.control==15);
     int32_t frozen[AXES];memcpy(frozen,p.target,sizeof frozen);
     assert(!memcmp(p.actual,frozen,sizeof frozen));
     /* Some axes enable earlier than others. Once 0xF was sent no target
      * may follow feedback even for the last axis awaiting acknowledgement. */
     for(unsigned j=0;j<AXES;j++)p.sw[j]=0x1237;
-    p.sw[3]=0x223;p.actual[3]+=32;
+    p.sw[3]=0x223;p.actual[3]+=1000;
     assert(!drive_step(&g,&p,50) && g.stage==H_ENABLE && !g.run.enabled);
     assert(!memcmp(p.target,frozen,sizeof frozen));
     p.sw[3]=0x1237;
     assert(!drive_step(&g,&p,60) && g.run.enabled==ALL_AXES && g.stage==H_SESSION_HOLD);
     assert(!memcmp(p.target,frozen,sizeof frozen));
-    p.actual[3]=frozen[3]+CO_FOLLOW_COUNTS+1;
-    assert(drive_step(&g,&p,70) && p.error==FOLLOW && p.fault_id==0x284);
-
-    /* Persistent motion at the enable boundary cannot energize the axes;
-     * use the existing state-transition deadline, with offending CAN-ID. */
-    p=(Probe){.cycles=1};
-    g=(GroupDrive){.stage=H_SWITCH,.configured=true};
-    for(unsigned j=0;j<AXES;j++){p.sw[j]=0x223;g.run.mode[j]=CSP;}
-    for(unsigned i=0;i<10;i++){
-        p.actual[3]+=MOTION_ENDPOINT_ERROR+1;
-        assert(drive_step(&g,&p,i*10)==(i==9));
-        assert(g.stage==H_SWITCH && !g.run.enabled);
-        assert(p.control!=15);
-    }
-    assert(p.error==FOLLOW && p.fault_id==0x284);
+    assert(!drive_step(&g,&p,70) && !p.error && g.run.enabled==ALL_AXES);
+    assert(!memcmp(p.target,frozen,sizeof frozen));
+    /* Boot does not disarm on position error. Operational feedback and
+     * state guards remain: a homed HOLD outside the gross bound faults. */
+    g.run.phase=HR_HOLD;g.run.homed=ALL_AXES;
+    p.actual[3]=frozen[3]+hr_follow_guard(3)+1;
+    assert(drive_step(&g,&p,80) && p.error==FOLLOW && p.fault_id==0x284);
 
     /* Missing state transition and invalid mode/status still fail closed. */
     p=(Probe){.cycles=1};
@@ -388,12 +377,6 @@ static void boot_window(void)
     g.run.mode[1]=CSP;p.error=0;p.sw[2]=0x8;
     assert(drive_step(&g,&p,0) && p.error==DRIVE && p.fault_id==0x183);
 
-    /* Widen subtraction before measuring a step, even at signed extremes. */
-    p=(Probe){.cycles=1};
-    g=(GroupDrive){.stage=H_SWITCH,.configured=true};
-    for(unsigned j=0;j<AXES;j++){p.sw[j]=0x223;g.run.mode[j]=CSP;}
-    p.target[0]=INT32_MIN;p.actual[0]=INT32_MAX;g.age=9;
-    assert(drive_step(&g,&p,0) && p.error==FOLLOW && p.fault_id==0x281);
     /* An incomplete TPDO epoch cannot even advance to Shutdown. The
      * transport must keep the enable gate outside the drive state machine. */
     p=(Probe){.state=P_RUN,.cycles=1,.phase=P_FEEDBACK,.rx1=ALL_AXES,.rx2=ALL_AXES^8u};
@@ -405,15 +388,62 @@ static void boot_window(void)
     probe_tick(&p,0,0,true,true,tx);
     assert(p.error==FEEDBACK && bench.stage==H_STATUS_R && !p.control && writes==before);
 
-    /* Reject excessive error before all drives acknowledge Operation
-     * Enabled, without updating the frozen setpoint to hide the error. */
-    p=(Probe){.cycles=1,.control=15};
-    g=(GroupDrive){.stage=H_ENABLE,.configured=true};
-    for(unsigned j=0;j<AXES;j++){p.sw[j]=0x223;g.run.mode[j]=CSP;}
-    p.sw[0]=0x1237;p.target[0]=50;p.actual[0]=50+CO_FOLLOW_COUNTS+1;
-    assert(drive_step(&g,&p,0) && p.error==FOLLOW && p.fault_id==0x281);
-    assert(!g.run.enabled && p.target[0]==50);
-    puts("PASS T27 boot: fresh seed, disabled encoder drift, bounded step, frozen enable, delayed ACK, missing TPDO, precise fault IDs and signed extremes");
+    puts("PASS boot: immediate enable with fresh seed, large disabled movement, frozen target, delayed ACK, missing TPDO and retained state guards");
+
+}
+
+static void local_arrival(void)
+{
+    const uint32_t expected[]={711,711,711,426,213,213};
+    for(unsigned j=0;j<AXES;j++){
+        assert(hr_position_tolerance(j)==expected[j]);
+        HomeRun h={.phase=HR_ZERO,.axis=j,.enabled=ALL_AXES,.order=AXES};
+        Probe p={.state=P_RUN};
+        for(unsigned i=0;i<AXES;i++){p.sw[i]=0x1237;h.mode[i]=CSP;}
+        h.mode[j]=PP;h.anchor=0;h.goal=p.target[j]=-10000;
+        p.sw[j]=0x637;
+        const int t=(int)expected[j];
+        /* Valid target reached but synthetic jitter across >4 counts.
+         * At the last dwell sample let the reached bit drop, and require
+         * a new five-sample qualification inside the 0.1 degree band. */
+        for(unsigned k=1;k<200;k++){
+            p.actual[j]=h.goal+(k%2?20:-20);
+            assert(hr_step(&h,&p,k*10) && h.phase==HR_ZERO);
+        }
+        p.sw[j]=0x237;
+        assert(hr_step(&h,&p,2000) && h.phase==HR_ZERO && !h.stable);
+        p.sw[j]=0x637;p.actual[j]=h.goal+t+1;
+        assert(hr_step(&h,&p,2010) && h.phase==HR_ZERO && !h.stable);
+        for(unsigned k=0;k<5;k++){
+            p.actual[j]=h.goal+(k%2?20:-1);
+            assert(hr_step(&h,&p,2020+k*10));
+            assert(h.phase==(k==4?HR_MODE_CSP:HR_ZERO));
+        }
+        const int32_t anchor=p.target[j];
+        assert(anchor==h.goal-1 && h.anchor==anchor && h.requested==CSP && !h.homed);
+        h.mode[j]=CSP;
+        assert(hr_step(&h,&p,2070) && h.phase==HR_MODE_CSP); /* ACK pending */
+        h.requested=0;
+        assert(hr_step(&h,&p,2080) && h.phase==HR_SEED);
+        for(unsigned k=0;k<5;k++){
+            p.actual[j]=anchor+(k%2?20:-20);
+            assert(hr_step(&h,&p,2090+k*10));
+            assert(p.target[j]==anchor);
+            assert(h.homed==(k==4?1u<<j:0));
+        }
+        assert(h.phase==HR_HOLD && h.zero[j]==anchor && !p.error);
+
+        /* Outside the tolerance cannot silently complete or claim HOME,
+         * even if the target-reached bit is set. */
+        h=(HomeRun){.phase=HR_ZERO,.axis=j,.enabled=ALL_AXES,.age=499,.goal=-10000};
+        p=(Probe){.state=P_RUN};
+        for(unsigned i=0;i<AXES;i++){p.sw[i]=0x1237;h.mode[i]=CSP;}
+        h.mode[j]=PP;p.sw[j]=0x637;p.target[j]=h.goal;p.actual[j]=h.goal+t+1;
+        assert(hr_step(&h,&p,5000) && h.phase==HR_CANCEL && h.home_error==SETTLING_ERROR);
+        assert(!h.homed && !p.error && h.enabled==ALL_AXES);
+    }
+    assert(!hr_position_tolerance(AXES));
+    puts("PASS all six 0.1 deg joint tolerances, noisy PP settling, fresh reached confirmation, frozen CSP zero, out-of-band timeout");
 }
 
 #endif
@@ -421,6 +451,7 @@ int main(void){
 #if CO_LOCAL_HOME
     boot_window();
     local_hm_evidence();
+    local_arrival();
     for(unsigned delay=0;delay<=500;delay+=250){
         Probe p={.state=P_RUN,.phase=P_SYNC,.first=5000,.last=5550};
         SyncStats stats={.valid=true,.previous_stamp=1100};

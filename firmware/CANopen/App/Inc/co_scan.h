@@ -3,7 +3,7 @@
 
 #define SCAN_PAGE_SIZE 8u
 #if CO_LOCAL_HOME
-#define SCAN_INTERVAL_MS 5u
+#define SCAN_INTERVAL_MS 2u /* One correlated SDO at a time; no standstill wait. */
 #else
 #define SCAN_INTERVAL_MS 20u
 #endif

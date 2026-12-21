@@ -43,6 +43,11 @@ typedef struct {
     bool stable, raw;
     uint32_t changed_at;
 } HomeSwitch;
+/* 0.10 degree at the joint output, rounded down to whole motor counts. */
+uint32_t hr_position_tolerance(unsigned j);
+/* Supervision is not an arrival criterion; never tighten the old gross
+ * following guard when the requested joint tolerance is smaller. */
+uint32_t hr_follow_guard(unsigned j);
 void hr_switch_init(HomeSwitch *s, bool on, uint32_t now);
 void hr_switch_tick(HomeSwitch *s, HomeRun *h, bool on, uint32_t now);
 #endif
