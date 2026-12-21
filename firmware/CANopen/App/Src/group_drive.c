@@ -33,12 +33,6 @@ static const Transfer setup[STEPS]={
 };
 
 #if CO_LOCAL_HOME
-#ifndef CO_PP_V_PER_RPM
-#define CO_PP_V_PER_RPM 0
-#endif
-#ifndef CO_PP_A_PER_RPM_S
-#define CO_PP_A_PER_RPM_S 0
-#endif
 static uint32_t profile_value(unsigned j,unsigned index)
 {
     return index==0x6081 ? home_legacy[j].offset_rpm*(uint32_t)CO_PP_V_PER_RPM :

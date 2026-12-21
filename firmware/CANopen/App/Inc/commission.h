@@ -19,6 +19,15 @@
 #ifndef CO_JOG_MAX
 #define CO_JOG_MAX 0
 #endif
+/* X42S PP units from ZDT configuration trace: 10 RPM -> 100,
+ * 20 RPM/s -> 20 for both acceleration and deceleration.
+ * Zero explicitly inhibits local HOME without changing boot HOLD. */
+#ifndef CO_PP_V_PER_RPM
+#define CO_PP_V_PER_RPM 10
+#endif
+#ifndef CO_PP_A_PER_RPM_S
+#define CO_PP_A_PER_RPM_S 1
+#endif
 #define CO_FOLLOW_COUNTS 512
 #ifndef CO_AUX
 #define CO_AUX 0

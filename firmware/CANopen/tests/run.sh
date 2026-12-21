@@ -125,10 +125,10 @@ for mask in 63 16; do
     "$d/home_run"
 done
 
-# Synthetic scale factors exercise conversion only, never use them on a drive.
-for scale in 0 2; do
+# Explicit zero inhibits HOME. The second build uses the calibrated firmware defaults.
+for scale_flags in "-DCO_PP_V_PER_RPM=0" ""; do
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc \
-   -DCO_GROUP_BENCH=3 -DCO_LOCAL_HOME=1 -DCO_PP_V_PER_RPM="$scale" -DCO_PP_A_PER_RPM_S=3 -DTEST_MASK=63 -DCO_HOME_MASK=63 \
+   -DCO_GROUP_BENCH=3 -DCO_LOCAL_HOME=1 $scale_flags -DTEST_MASK=63 -DCO_HOME_MASK=63 \
    tests/test_home_run.c App/Src/home_install.c App/Src/home_run.c App/Src/group_drive.c \
    App/Src/pdo_probe.c App/Src/co_hold.c App/Src/co_scan.c App/Src/home_sequence.c \
    App/Src/csp_reference.c App/Src/co.c -o "$d/local_home"
