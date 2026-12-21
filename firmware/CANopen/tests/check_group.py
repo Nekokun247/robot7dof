@@ -195,7 +195,7 @@ with patch("group_test.time.sleep"):
     link = Link(initial=initial)
     log = {}
     run(link, log, probe=True)
-    assert log["host_version"] == "0.4.14" and log["version"] == "0.3.2b"
+    assert log["host_version"] == "0.5.0" and log["version"] == "0.3.2b"
     assert log["uart_startup"]["qualified"] and log["uart_startup"]["crc_errors"] >= 1
     assert log["uart_startup"]["discarded_bytes"] > 0
     assert log["uart"]["crc_errors"] == log["uart"]["discarded_bytes"] == 0
@@ -615,10 +615,10 @@ class LocalHomeStatusLink(Link):
     def write(self, wire):
         cmd, seq = wire[3:5]
         if cmd == 4:
-            payload = b"0.4.14"
+            payload = b"0.5.0"
         elif cmd == 0x3b:
             payload = struct.pack("<8BH6i7B", 4, 26, 63, 63, 9, 5, 0, 0, 100,
-                                  -21333, 46933, 39822, -33920, 12693, 12480,
+                                  -21333, 46933, 39822, -33920, 12693, -12480,
                                   1, 63, 4, 3, 3, 0, 0)
             payload+=struct.pack("<BBHBIBBBHHiiiBHHB",0,0,0,0,0,8,4,3,0x2237,12,16906,16000,16904,3,1485,1500,3)
         elif cmd == 0x39:
@@ -643,3 +643,20 @@ assert log["local"]["group"]["detail"] == 2 and log["local"]["group"]["index"] =
 assert log["local"]["home_error"]==8 and log["local"]["home_fault_actual"]==16906 and log["local"]["servo_online"]==3
 assert log["local"]["parked"] and log["local"]["servo_lock_ack"] == 3
 print("PASS local HOME status snapshot is read-only and decodes torque and park state")
+
+class RobotLinkStatus(LocalHomeStatusLink):
+    def write(self,wire):
+        result=super().write(wire)
+        if wire[3]==0x39:
+            old=telem(STARTUP_FRAMES+1,500)
+            self.buf=self.buf.replace(old,packet(0xc0, (230+STARTUP_FRAMES)%256,
+                                       struct.pack("<I",STARTUP_FRAMES*20)+bytes(80)))
+        return result
+
+initial=b"".join(packet(0xc0,(230+k)%256,struct.pack("<I",20*k)+bytes(80))
+                 for k in range(STARTUP_FRAMES))
+link=RobotLinkStatus(initial=initial)
+log={}
+run(link,log,local_status=True)
+assert log["local"]["zero_raw"][5]==-12480 and link.writes==[4,0x3b,0x39,14]
+print("PASS read-only local status on ROS telemetry with 8-bit rollover and J6 PP offset")

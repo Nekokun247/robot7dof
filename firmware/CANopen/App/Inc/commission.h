@@ -36,6 +36,12 @@
 #ifndef CO_LOCAL_HOME
 #define CO_LOCAL_HOME 0
 #endif
+#ifndef CO_ROS2
+#define CO_ROS2 0
+#endif
+#if CO_ROS2 && !CO_LOCAL_HOME
+#error "ROS 2 requires the local HOME owner"
+#endif
 #ifndef CO_GROUP_BENCH
 #define CO_GROUP_BENCH 0
 #endif

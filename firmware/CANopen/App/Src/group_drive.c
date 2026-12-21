@@ -1,4 +1,5 @@
 #include "group_drive.h"
+#include "ros_motion.h"
 #include "commission.h"
 #include <stdlib.h>
 
@@ -244,6 +245,9 @@ bool drive_step(GroupDrive *g, Probe *p, uint32_t now)
 #if CO_GROUP_BENCH == 3
     if(g->stage==H_SESSION_HOLD){
         if(!hr_step(&g->run,p,now)) return true;
+#if CO_ROS2
+        port_ros_tick(&g->run,p,now);
+#endif
         if(g->run.phase==HR_HOLD){
             if(g->held<UINT16_MAX) ++g->held;
             if(!CO_LOCAL_HOME && g->stop) change(g,H_DISABLE);

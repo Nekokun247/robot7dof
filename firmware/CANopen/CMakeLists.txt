@@ -98,6 +98,10 @@ option(CO_LOCAL_HOME "Boot hold and physical START for the six-axis HOME build" 
 if(CO_LOCAL_HOME AND (NOT CO_GROUP_BENCH STREQUAL "3" OR NOT CO_HOME_MASK STREQUAL "63"))
     message(FATAL_ERROR "CO_LOCAL_HOME requires CO_GROUP_BENCH=3 and CO_HOME_MASK=63")
 endif()
+option(CO_ROS2 "ROS 2 RobotLink UART on top of local CANopen HOME" OFF)
+if(CO_ROS2 AND NOT CO_LOCAL_HOME)
+    message(FATAL_ERROR "CO_ROS2 requires CO_LOCAL_HOME")
+endif()
 option(CO_PDO_PROBE "T10 disabled-drive PDO probe" OFF)
 option(CO_TRAJ_RX "Legacy trajectory receiver in RAM only" OFF)
 option(CO_TRAJ_SHADOW "T12 trajectory shadow on disabled-drive PDO probe" OFF)
@@ -132,6 +136,7 @@ if((CO_PDO_PROBE AND CO_TRAJ_RX) OR ((CO_PDO_PROBE OR CO_TRAJ_RX) AND NOT CO_HOL
 endif()
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     CO_GROUP_BENCH=${CO_GROUP_BENCH}
+    CO_ROS2=$<BOOL:${CO_ROS2}>
     CO_LOCAL_HOME=$<BOOL:${CO_LOCAL_HOME}>
     CO_HOME_MASK=${CO_HOME_MASK}
     CO_PDO_PROBE=$<BOOL:${CO_PDO_PROBE}>

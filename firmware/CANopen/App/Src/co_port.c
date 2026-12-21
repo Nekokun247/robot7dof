@@ -10,6 +10,8 @@
 #include "robot_runtime.h"
 #include "pdo_probe.h"
 #include "group_drive.h"
+#include "ros_motion.h"
+#include "app_config.h"
 #include "traj_shadow.h"
 #if CO_ARM || CO_PROFILE || CO_AUX
 #error "Legacy motion modes must remain disabled"
@@ -151,8 +153,171 @@ static void trace_terminal(void)
     taskEXIT_CRITICAL();
 }
 
+#if CO_ROS2
+static RosMotion motion;
+static int32_t observed[AXES];
+static uint32_t observed_at;
+static uint16_t ros_period=20;
+static bool physical_start;
+static uint8_t stop_servos;
+
+static bool ros_ready(void)
+{
+    const HomeRun *h=&bench.run;
+    return physical_start && permit && probe.state==P_RUN && !probe.error &&
+        bench.stage==H_SESSION_HOLD && h->phase==HR_HOLD && !h->home_error &&
+        h->homed==ALL_AXES && h->enabled==ALL_AXES && !h->park_request &&
+        !h->parking && !servo_parking && !h->servo_request && !h->stop_inhibit &&
+        !h->cancel_request && !h->start_request && !stop_servos &&
+        ms-observed_at<=2*PERIOD_MS && live==ALL_AXES && !bus_error &&
+        !rx_lost && !tx_errors && Servo_IsOnline(SERVO_ID_J7);
+}
+
+static void ros_stop(void)
+{
+    rm_abort(&motion);
+    stop_servos=3;
+}
+
+static void ros_service(bool on)
+{
+    physical_start=on;
+    if(rm_active(&motion) && (!on || probe.error || probe.state!=P_RUN ||
+                             ms-motion.last_rx>=motion.watchdog ||
+                             !Servo_IsOnline(SERVO_ID_J7)))ros_stop();
+    /* Never generate an unplanned return path from a ROS working pose.
+     * Keep T29 parking at zero. A fresh START edge may initiate HOME. */
+    HomeRun *h=&bench.run;
+    if(h->park_request){
+        for(unsigned j=0;j<AXES;j++){
+            int64_t d=(int64_t)probe.target[j]-h->zero[j];
+            if((d<0?-d:d)>hr_position_tolerance(j)){
+                h->park_request=false;h->stop_inhibit=true;
+                break;
+            }
+        }
+        if(h->park_request)memcpy(probe.target,h->zero,sizeof probe.target);
+    }
+    for(unsigned i=0;i<2;i++)if(stop_servos&(1u<<i)){
+        Servo_StreamEnd(i);
+        if(Servo_Stop(i))stop_servos&=~(1u<<i);
+    }
+}
+
+/* Called by the CAN owner only, after a complete epoch and before RPDO1..6. */
+void port_ros_tick(HomeRun *h,Probe *p,uint32_t now)
+{
+    if(h->phase!=HR_HOLD){
+        if(rm_active(&motion))ros_stop();
+        memset(h->tracking,0,sizeof h->tracking);
+        return;
+    }
+    int32_t previous[AXES];
+    memcpy(previous,p->target,sizeof previous);
+    memcpy(observed,p->actual,sizeof observed);observed_at=now;
+    RosOutput output;
+    if(rm_active(&motion) && !ros_ready())ros_stop();
+    rm_tick(&motion,h,p,now,&output);
+    if(output.stop || (output.grip && (!Servo_IsOnline(1) ||
+       !Servo_Move(1,output.grip,GRIPPER_MOVE_MS)))){
+        memcpy(p->target,previous,sizeof previous);
+        ros_stop();
+    }else if(output.j7){
+        Servo_StreamTarget(0,output.j7,output.duration);
+        if(output.slot)Servo_StreamSlot(output.duration);
+    }else if(output.finish)Servo_StreamEnd(0);
+    for(unsigned j=0;j<AXES;j++){
+        int64_t d=(int64_t)p->target[j]-previous[j];
+        h->tracking[j][1]=h->tracking[j][0];
+        h->tracking[j][0]=(uint32_t)(d<0?-d:d);
+    }
+}
+
+static void ros_state(uint8_t *b)
+{
+    HomeRun *h=&bench.run;
+    memset(b,0,RM_TLM);
+    putle(b,observed_at && h->phase==HR_HOLD?observed_at:ms,4);
+    b[4]=live|(Servo_IsOnline(0)?64:0)|(Servo_IsOnline(1)?128:0);
+    b[5]=(ros_ready()?0x41:0)|(rm_active(&motion)?16:0)|
+         (h->phase!=HR_IDLE && h->phase!=HR_HOLD?32:0)|(h->parking||servo_parking?128:0);
+    b[7]=probe.error?0:h->homed;
+    for(unsigned j=0;j<AXES;j++){
+        if(h->phase!=HR_HOLD || h->homed!=ALL_AXES)continue;
+        putle(b+8+8*j,(uint32_t)rm_angle(h,j,observed[j]),4);
+        int64_t d=(int64_t)observed[j]-probe.target[j];
+        if((d<0?-d:d)<=hr_position_tolerance(j))b[6]|=1u<<j;
+    }
+    uint16_t pwm=Servo_GetPwm(0);
+    if(pwm)putle(b+56,(uint32_t)(((int32_t)pwm-J7_CENTER_US)*27/2),4);
+    putle(b+60,pwm,2);putle(b+62,Servo_GetPwm(1),2);
+    b[64]=motion.state;b[65]=rm_active(&motion)?motion.next-motion.played:0;
+    putle(b+66,motion.underruns,2);putle(b+68,motion.played,4);putle(b+72,motion.next,4);
+    putle(b+76,Servo_GetCmd(0),2);b[78]=App_ResetCause();
+    b[80]=Servo_GripState(1);putle(b+81,Servo_GetCmd(1),2);
+}
+
+/* Serialized with the CAN owner. No wait on UART, servo or CAN completion. */
+static uint8_t ros_dispatch(uint8_t cmd,const uint8_t *p,uint8_t len,uint8_t *b,uint8_t *n)
+{
+    *n=0;
+    if(cmd==1 && !len){
+        memset(b,0,14);b[0]=FW_VERSION_MAJOR;b[1]=FW_VERSION_MINOR;*n=14;return 0;
+    }
+    if(cmd==2 && !len){ros_state(b);*n=RM_TLM;return 0;}
+    if(cmd==3 && len==2){
+        unsigned period=getle(p,2);
+        if(period && (period<10 || period>1000 || period%10))return 2;
+        ros_period=period;return 0;
+    }
+
+    if(cmd==0x12 && (!len || (len==1 && p[0]==255))){
+        ros_stop();
+        if(bench.run.phase!=HR_HOLD || bench.run.parking || bench.run.park_request ||
+           bench.run.servo_request || servo_parking){
+            bench.run.park_request=bench.run.servo_request=false;
+            bench.run.cancel_request=true;bench.run.start_request=false;
+            bench.run.stop_inhibit=true;
+        }
+        return 0;
+    }
+    if(cmd==0x18){
+        if(len!=5 || p[0]!=1)return 2;
+        unsigned pwm=getle(p+1,2),duration=getle(p+3,2);
+        if(pwm<GRIPPER_MIN_US || pwm>GRIPPER_MAX_US || !duration || duration>9999)return 3;
+        if(!ros_ready() || !Servo_IsOnline(1))return 6;
+        return Servo_Move(1,pwm,duration)?0:4;
+    }
+    if(cmd!=0x16 && cmd!=0x28 && (cmd<0x34 || cmd>0x37))return 5;
+    int32_t start[7]={0};
+    if(cmd==0x34){
+        if(!ros_ready())return 8;
+        for(unsigned j=0;j<AXES;j++)start[j]=rm_angle(&bench.run,j,probe.target[j]);
+        start[6]=((int32_t)Servo_GetPwm(0)-J7_CENTER_US)*27/2;
+    }
+    bool active=rm_active(&motion);
+    uint8_t status=rm_command(&motion,cmd,p,len,b,n,ms,ros_ready(),start);
+    if(active && motion.state==RM_ABORTED)ros_stop();
+    return status;
+}
+uint8_t port_ros_command(uint8_t cmd,const uint8_t *p,uint8_t len,uint8_t *b,uint8_t *n)
+{
+    taskENTER_CRITICAL();
+    uint8_t result=ros_dispatch(cmd,p,len,b,n);
+    taskEXIT_CRITICAL();
+    return result;
+}
+#endif
+
 static void telemetry_report(uint32_t now, uint32_t timestamp_us)
 {
+#if CO_ROS2
+    (void)now;(void)timestamp_us;
+    uint8_t data[RM_TLM];
+    taskENTER_CRITICAL();
+    ros_state(data);
+    taskEXIT_CRITICAL();
+#else
     uint8_t data[PC_TELEMETRY_V3_SIZE];
     uint8_t *p = data + port_report(data);
     taskENTER_CRITICAL();
@@ -177,6 +342,7 @@ static void telemetry_report(uint32_t now, uint32_t timestamp_us)
     *p++=hold.sample_stage;*p++=hold.sample_supervision;
     *p++=hold.recovery;*p++=hold.recovery_sw_valid;
     configASSERT(p == data + sizeof data);
+#endif
     PcLink_Post(PC_TELEMETRY_CMD, (uint8_t)telemetry_seq, data, sizeof data);
 }
 
@@ -764,8 +930,7 @@ uint8_t port_probe_report(uint8_t *out)
 #endif
 
 #if CO_LOCAL_HOME
-/* J1–J6 are already held at their measured zero after HOME. With no
- * trajectory owner in this build, PARK only needs to return J7 to zero. */
+/* HR_HOLD verifies the six zeros before the J7 park request. */
 static void local_park_service(uint32_t now)
 {
     const bool online=Servo_IsOnline(SERVO_ID_J7);
@@ -832,6 +997,9 @@ static void run(void *arg)
         taskENTER_CRITICAL();
         hr_switch_tick(&start_switch,&bench.run,start_on,now);
         permit=start_switch.stable;
+#if CO_ROS2
+        ros_service(start_on);
+#endif
         taskEXIT_CRITICAL();
 #else
         if (HAL_GPIO_ReadPin(START_BTN_GPIO_Port, START_BTN_Pin) == GPIO_PIN_RESET)
@@ -985,7 +1153,13 @@ static void run(void *arg)
 #endif
         robot_update(&runtime,&group,now,live,preop_mask(),fault,diagnostic);
 #endif
+#if CO_ROS2
+        const uint16_t period=ros_period;
+        uint32_t slots=period?telemetry_due(now,&last_telemetry,period):0;
+        if(!period)last_telemetry=now;
+#else
         uint32_t slots = telemetry_due(now, &last_telemetry, PERIOD_MS);
+#endif
         if (slots)
         {
             telemetry_seq += slots;

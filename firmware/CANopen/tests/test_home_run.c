@@ -84,7 +84,7 @@ static void scenario(unsigned fault)
                 assert(profile_written[i]==ALL_AXES && profile_read[i]==ALL_AXES);
             assert(bench.run.homed==63 && bench.run.enabled==63 && starts==63);
             assert(!fault || restarted);
-            const int32_t expected[]={-21333,46933,39822,-33920,12693,12480};
+            const int32_t expected[]={-21333,46933,39822,-33920,12693,-12480};
             for(unsigned j=0;j<6;j++) assert(bench.run.zero[j]==expected[j]);
             return;
         }

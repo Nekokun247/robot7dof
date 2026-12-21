@@ -139,3 +139,8 @@ done
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc \
     -DCO_GROUP_BENCH=3 -DCO_LOCAL_HOME=1 tests/test_hold.c App/Src/co_group.c App/Src/co_hold.c App/Src/co_scan.c App/Src/co.c -o "$d/local_scan"
 "$d/local_scan"
+
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc \
+    -DCO_GROUP_BENCH=3 -DCO_LOCAL_HOME=1 -DCO_ROS2=1 tests/test_ros_motion.c \
+    App/Src/ros_motion.c App/Src/home_install.c App/Src/co.c -o "$d/ros_motion"
+"$d/ros_motion"

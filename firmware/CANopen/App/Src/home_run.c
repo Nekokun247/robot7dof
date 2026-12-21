@@ -10,18 +10,28 @@ static HomeAxisConfig config(unsigned j)
         .method=-4,.drive_timeout_ms=home_legacy[j].host_timeout_ms,.offset_lo=a->offset_lo,
         .offset_hi=a->offset_hi,.settle_counts=a->settle};
 }
+/* T29: only the local PP correction on J6 was reversed. The stored
+ * sensor search and the signed CSP joint map are independent. */
+static bool offset_target(unsigned j,int32_t start,int32_t *goal)
+{
+    HomeAxisConfig c=config(j);
+#if CO_LOCAL_HOME
+    if(j==5)c.motor_sign=1;
+#endif
+    return home_offset_target(&c,j,start,goal);
+}
 bool hr_valid(void)
 {
     if(!installed_mask || (installed_mask & ~ALL_AXES)) return false;
     for(unsigned j=0;j<AXES;j++) if(installed_mask&(1u<<j)){
         const RunAxis *a=&installed_home[j];
-        HomeAxisConfig c=config(j);
         int32_t goal;
         if((a->search_sign!=1 && a->search_sign!=-1) || a->origin_dir>1 || a->system_dir>1 ||
            !a->travel || a->travel>INT32_MAX || !a->max_step || a->max_step>a->travel ||
            !a->rpm || a->rpm>home_legacy[j].offset_rpm ||
            !a->follow || a->follow<a->settle || a->follow>64 ||
-           !home_offset_target(&c,j,0,&goal) || (int64_t)goal*a->search_sign>=0 ||
+           !offset_target(j,0,&goal) ||
+           ((CO_LOCAL_HOME && j==5)?goal>=0:(int64_t)goal*a->search_sign>=0) ||
            (int64_t)a->max_step*8*RAMP < 15*llabs((int64_t)goal)+8*RAMP ||
            a->offset_lo> -a->settle || a->offset_hi<a->settle ||
            (int64_t)goal-a->follow<a->offset_lo || (int64_t)goal+a->follow>a->offset_hi)
@@ -232,9 +242,15 @@ static bool local_step(HomeRun *h,Probe *p,uint32_t now)
          * Still supervise actual drive state and fresh cyclic feedback.
          * Once HOME starts, keep the independent gross tracking guard. */
         const bool positioning=h->phase!=HR_IDLE || h->homed!=0;
+        uint32_t bound=hr_follow_guard(i);
+#if CO_ROS2
+        /* During motion allow the two most recent commanded displacements
+         * for transport/drive lag. This allowance decays to zero in HOLD. */
+        if(h->phase==HR_HOLD)bound+=h->tracking[i][0]+h->tracking[i][1];
+#endif
         if((p->sw[i]&0x6f)!=0x27 || h->mode[i]!=CSP ||
            !(h->enabled&(1u<<i)) ||
-           (positioning && llabs((int64_t)p->actual[i]-p->target[i])>hr_follow_guard(i))){
+           (positioning && llabs((int64_t)p->actual[i]-p->target[i])>bound)){
             probe_fault(p,FOLLOW,0x281+i);return false;
         }
     }
@@ -242,9 +258,7 @@ static bool local_step(HomeRun *h,Probe *p,uint32_t now)
         if(h->cancel_request){
             h->cancel_request=false;h->start_request=false;h->age=0;
         }
-        /* Local READY commands each learned zero continuously. There is
-         * no trajectory owner in this build. Verify zero in legacy park
-         * order before releasing J7, never report park on J7 alone. */
+        /* Verify each learned zero before moving J7 for local park. */
         if(h->phase==HR_HOLD && h->park_request && !h->stop_inhibit){
             h->park_request=false;
             h->parking=true;
@@ -383,8 +397,7 @@ static bool local_step(HomeRun *h,Probe *p,uint32_t now)
         p->target[j]=q;
         if(local_confirm(h,llabs((int64_t)q)<=tolerance) &&
            h->age*PERIOD_MS>=LOCAL_SETTLE_MS){
-            HomeAxisConfig c=config(j);
-            if(!home_offset_target(&c,j,q,&h->goal) ||
+            if(!offset_target(j,q,&h->goal) ||
                (int64_t)h->goal-tolerance<a->offset_lo ||
                (int64_t)h->goal+tolerance>a->offset_hi)
                 return local_abort(h,p,LIMIT);

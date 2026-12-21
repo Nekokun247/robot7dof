@@ -3,6 +3,7 @@
 #include "co.h"
 #include "robot_runtime.h"
 #include "home_run.h"
+#include "ros_motion.h"
 #include "commission.h"
 #include "traj_rx.h"
 #include "app_config.h"
@@ -141,6 +142,21 @@ static void PcTxTask(void *arg)
 static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
 {
     uint8_t b[96];
+#if CO_ROS2
+    uint8_t n=0;
+    if(cmd==4 && !len){
+        reply(cmd,seq,OK,(const uint8_t *)FW_TEXT,sizeof(FW_TEXT)-1);
+        return;
+    }
+    if(!len && (cmd==0x3b || cmd==0x39 || cmd==14)){
+        n=cmd==0x3b?port_drive_report(b,false):
+          cmd==0x39?port_probe_report(b):port_group_report(b);
+        reply(cmd,seq,OK,b,n);
+        return;
+    }
+    uint8_t status=port_ros_command(cmd,p,len,b,&n);
+    reply(cmd,seq,status,b,n);
+#else
     if (cmd == 1 && !len)
         reply(cmd, seq, OK, (const uint8_t *)"CO01", 4);
     else if (cmd == 2 && !len)
@@ -260,6 +276,7 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     }
     else
         reply(cmd, seq, port_cmd(cmd, seq, p, len), NULL, 0);
+#endif
 }
 /* ------------------------------ nhận ------------------------------------ */
 typedef enum

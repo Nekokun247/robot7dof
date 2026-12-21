@@ -28,6 +28,9 @@ typedef struct {
     bool start_request, cancel_request, cancel_requires_csp;
     bool stop_inhibit, parked, park_request, parking, servo_request;
     uint32_t home_started;
+#if CO_ROS2
+    uint32_t tracking[AXES][2];
+#endif
     int32_t stable_anchor;
     uint8_t config_bad, config_node, config_sub;
     uint16_t config_index;
