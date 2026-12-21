@@ -163,7 +163,7 @@ nhịp lệch.
   `App/`: 0 cảnh báo. `clang --analyze` cho `App/Src/*.c`: 0 cảnh báo.
 - Stack (`-fstack-usage`): chuỗi gọi của `pcRx` không tăng so với v0.23 (bộ đệm khung chuyển sang biến tĩnh). RAM tĩnh tăng 880 byte.
 - `robot7dof_bridge`: `test_link_diag.py` (9 test, gồm chạy `soak_link.py --hold` với MCU giả),
-  `test_uart_protocol_guard.py`, `test_online.py`, `test_cbf.py`, `test_kin.py`… đều đạt. `test_phase2.py` có
+  `test_online.py`, `test_cbf.py`, `test_kin.py`… đều đạt. `test_phase2.py` có
   1 test cần `rclpy`, test này cũng lỗi y như vậy trước v0.24.
 - Cây `firmware/` trên repo trước v0.24 build ra file nhị phân trùng từng byte với project của người dùng.
 

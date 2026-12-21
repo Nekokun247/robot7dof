@@ -140,6 +140,9 @@ class RobotLinkTests(unittest.TestCase):
             link = pc.RobotLink("FAKE")
         try:
             self.assertEqual(ser.call_args[0][1], 460800)          # mặc định 460800
+            self.assertEqual(link.ping()[0], "OK")                  # trả lời PING kèm 4 gói telemetry
+            import time as _t
+            _t.sleep(0.1)
             st, d = link.link_diag(0, clear=True)
             self.assertEqual(st, "OK")
             self.assertEqual(d["pc_uart"]["fe"], 1)

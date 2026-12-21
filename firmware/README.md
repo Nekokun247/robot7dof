@@ -1,7 +1,7 @@
 # firmware — STM32G474VET6 (FreeRTOS, CubeMX + CMake)
 
 Thư mục này là **project CubeMX đầy đủ** của firmware đang chạy trên robot (`Control_My_Robot`).
-Thư mục `CANopen/` là một firmware khác, đang phát triển riêng: không build chung, không dùng chung mã.
+Firmware CANopen (nhánh `gpt/main`, thư mục `firmware/CANopen`) là một firmware khác, phát triển riêng; không dùng chung mã.
 
 | Thư mục / file | Nội dung |
 |---|---|

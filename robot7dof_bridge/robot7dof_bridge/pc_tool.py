@@ -57,6 +57,10 @@ def crc16_ccitt(data: bytes, crc: int = 0xFFFF) -> int:
     return crc
 
 
+class ProtocolMismatchError(RuntimeError):
+    """Gói trả lời không đúng bố cục mong đợi (vd. LINK_DIAG của firmware khác phiên bản)."""
+
+
 def build_frame(cmd: int, seq: int, payload: bytes = b"") -> bytes:
     body = bytes([len(payload), cmd, seq & 0xFF]) + payload
     return b"\xAA\x55" + body + struct.pack("<H", crc16_ccitt(body))
