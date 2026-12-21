@@ -704,6 +704,19 @@ uint8_t port_drive_report(uint8_t *out, bool stop)
     out[n++]=group.state;
     out[n++]=group.error;
     out[n++]=servo_park_error;
+    const HomeRun *h=&bench.run;
+    out[n++]=h->config_bad;out[n++]=h->config_node;
+    putle(out+n,h->config_index,2);n+=2;
+    out[n++]=h->config_sub;putle(out+n,h->config_value,4);n+=4;
+    out[n++]=h->home_error;out[n++]=h->fault_axis;out[n++]=h->fault_phase;
+    putle(out+n,h->fault_sw,2);n+=2;putle(out+n,h->fault_age,2);n+=2;
+    putle(out+n,(uint32_t)h->fault_actual,4);n+=4;
+    putle(out+n,(uint32_t)h->fault_target,4);n+=4;
+    putle(out+n,(uint32_t)h->fault_previous,4);n+=4;
+    out[n++]=(Servo_IsOnline(SERVO_ID_J7)?1u:0u)|(Servo_IsOnline(SERVO_ID_GRIPPER)?2u:0u);
+    putle(out+n,Servo_GetPwmLast(SERVO_ID_J7),2);n+=2;
+    putle(out+n,Servo_GetPwmLast(SERVO_ID_GRIPPER),2);n+=2;
+    out[n++]=(Servo_TorqueSent(SERVO_ID_J7)?1u:0u)|(Servo_TorqueSent(SERVO_ID_GRIPPER)?2u:0u);
 #endif
     taskEXIT_CRITICAL();
     return n;
@@ -777,8 +790,10 @@ static void local_park_service(uint32_t now)
     } else if(home->park_request && !servo_parking && !probe.error){
         home->park_request=false;
         servo_park_error=0;
-        if(!online || pwm<SERVO_US_MIN || pwm>SERVO_US_MAX ||
-           !Servo_TorqueReady(SERVO_ID_J7)){
+        /* Online position feedback is the movement admission and the
+         * measured arrival is the success criterion, as in the legacy
+         * servo path. PULR ACK is reported separately, not fabricated. */
+        if(!online || pwm<SERVO_US_MIN || pwm>SERVO_US_MAX){
             servo_park_error=INTERLOCK;
         } else if(delta<=7){
             home->parked=true;
@@ -1197,9 +1212,9 @@ uint8_t port_report(uint8_t *p)
     }
 #if CO_LOCAL_HOME
     if(probe.state!=P_IDLE || group.state==G_FAIL){
-        *p++=(probe.error || group.error)?FAULT:bench.stage!=H_SESSION_HOLD?SETUP:
+        *p++=(probe.error || group.error || bench.run.home_error)?FAULT:bench.stage!=H_SESSION_HOLD?SETUP:
              bench.run.phase==HR_IDLE || bench.run.phase==HR_HOLD?HOLD:RUN;
-        *p++=probe.error?probe.error:group.error;
+        *p++=probe.error?probe.error:group.error?group.error:bench.run.home_error;
         *p++=CSP;
         *p++=bench.run.enabled;
         *p++=bench.run.axis+1;

@@ -195,7 +195,7 @@ with patch("group_test.time.sleep"):
     link = Link(initial=initial)
     log = {}
     run(link, log, probe=True)
-    assert log["host_version"] == "0.4.10" and log["version"] == "0.3.2b"
+    assert log["host_version"] == "0.4.11" and log["version"] == "0.3.2b"
     assert log["uart_startup"]["qualified"] and log["uart_startup"]["crc_errors"] >= 1
     assert log["uart_startup"]["discarded_bytes"] > 0
     assert log["uart"]["crc_errors"] == log["uart"]["discarded_bytes"] == 0
@@ -615,11 +615,12 @@ class LocalHomeStatusLink(Link):
     def write(self, wire):
         cmd, seq = wire[3:5]
         if cmd == 4:
-            payload = b"0.4.10"
+            payload = b"0.4.11"
         elif cmd == 0x3b:
             payload = struct.pack("<8BH6i7B", 4, 26, 63, 63, 9, 5, 0, 0, 100,
                                   -21333, 46933, 39822, -33920, 12693, 12480,
                                   1, 63, 4, 3, 3, 0, 0)
+            payload+=struct.pack("<BBHBIBBBHHiiiBHHB",0,0,0,0,0,8,4,3,0x2237,12,16906,16000,16904,3,1485,1500,3)
         elif cmd == 0x39:
             self.buf += telem(STARTUP_FRAMES+1, 500)
             payload = PROBE.pack(3, 0, 0, 3, 0, 63, 63, 63,
@@ -639,5 +640,6 @@ run(link, log, local_status=True)
 assert link.writes == [4, 0x3b, 0x39, 14]
 assert log["local"]["enabled"] == log["local"]["homed"] == 63
 assert log["local"]["group"]["detail"] == 2 and log["local"]["group"]["index"] == 0x606c
+assert log["local"]["home_error"]==8 and log["local"]["home_fault_actual"]==16906 and log["local"]["servo_online"]==3
 assert log["local"]["parked"] and log["local"]["servo_lock_ack"] == 3
 print("PASS local HOME status snapshot is read-only and decodes torque and park state")

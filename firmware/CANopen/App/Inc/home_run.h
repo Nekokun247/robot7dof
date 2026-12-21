@@ -27,6 +27,13 @@ typedef struct {
     bool start_request, cancel_request, cancel_requires_csp;
     bool stop_inhibit, parked, park_request;
     uint32_t home_started;
+    int32_t stable_anchor;
+    uint8_t config_bad, config_node, config_sub;
+    uint16_t config_index;
+    uint32_t config_value;
+    uint8_t home_error, fault_axis, fault_phase;
+    uint16_t fault_sw, fault_age;
+    int32_t fault_actual, fault_target, fault_previous;
 #endif
     int32_t start, previous, anchor, goal, zero[AXES];
 } HomeRun;

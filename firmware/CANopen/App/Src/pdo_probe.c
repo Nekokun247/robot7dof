@@ -265,7 +265,15 @@ static void process_rx(Probe *p, const Frame *f, uint16_t stamp)
 #if CO_GROUP_BENCH
 #if CO_GROUP_BENCH == 3
         bench.run.mode[j]=f->d[2];
+        #if CO_LOCAL_HOME
+        /* HM bit 13 is the homing result, not necessarily a CiA 402
+         * fault. Let the local owner abort HOME while retaining CSP. */
+        if((p->sw[j]&8) || ((p->sw[j]&0x2000) &&
+           !(f->d[2]==HM && j==bench.run.axis && bench.run.phase!=HR_IDLE && bench.run.phase!=HR_HOLD)) ||
+           (f->d[2]!=CSP && f->d[2]!=HM)) probe_fault(p,DRIVE,id);
+#else
         if((p->sw[j]&0x2008) || (f->d[2]!=CSP && f->d[2]!=HM)) probe_fault(p,DRIVE,id);
+#endif
 #else
         if (f->d[2]!=CSP || (p->sw[j]&8)) probe_fault(p,DRIVE,id);
 #endif

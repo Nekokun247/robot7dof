@@ -70,8 +70,7 @@ bool drive_service(GroupDrive *g, Probe *p, uint32_t now, bool idle, ProbeTx tx)
     if (p->state>=P_RESTORE) return false;
     bool expired=now-g->started>=30000u;
 #if CO_LOCAL_HOME
-    expired=g->run.phase!=HR_IDLE && g->run.phase!=HR_HOLD &&
-            now-g->run.home_started>=500000u;
+    expired=false; /* HOME application timeout is handled with controlled HOLD. */
 #elif CO_GROUP_BENCH == 3
     expired=g->run.phase!=HR_HOLD && now-g->started>=500000u;
 #endif
@@ -137,8 +136,23 @@ void drive_sdo(GroupDrive *g, Probe *p, const Frame *f, uint32_t now)
         return;
     }
 #if CO_GROUP_BENCH == 3
-    if(g->step>VERIFY && !hr_setup(&g->run,j,index,t->sub,getle(f->d+4,cmd==0x4f?1:cmd==0x4b?2:4))){
-        probe_fault(p,INTERLOCK,f->id);return;
+    if(g->step>VERIFY){
+        uint32_t v=getle(f->d+4,cmd==0x4f?1:cmd==0x4b?2:4);
+        if(!hr_setup(&g->run,j,index,t->sub,v)){
+#if CO_LOCAL_HOME
+            /* A homing-only mismatch must not disable a valid CSP hold.
+             * Actual drive error or offline automatic HOME remains a
+             * boot interlock. Do not silently overwrite saved settings. */
+            if(index!=0x603f && !(index==0x2004 && t->sub==10)){
+                if(!g->run.config_bad){
+                    g->run.config_node=j+1;g->run.config_index=index;
+                    g->run.config_sub=t->sub;g->run.config_value=v;
+                }
+                g->run.config_bad|=1u<<j;
+            } else
+#endif
+            {probe_fault(p,INTERLOCK,f->id);return;}
+        }
     }
 #endif
     if (g->step==POS) {

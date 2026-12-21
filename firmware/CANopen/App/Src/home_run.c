@@ -142,99 +142,258 @@ static int32_t ramp(int32_t from,int32_t to,int64_t k)
     int64_t num=k*k*k*(10*n*n-15*n*k+6*k*k)*((int64_t)to-from);
     return (int32_t)(from+(num+(num<0?-den/2:den/2))/den);
 }
+#if CO_LOCAL_HOME
+/* Local operation is different from the diagnostic bench: the drive owns
+ * the sensor search, the STM32 owns the operation, the envelope and CSP.
+ * The existing operational CSP tracking bound (CO_FOLLOW_COUNTS) is used
+ * for supervision; installed follow is the tighter arrival window.
+ * Application faults return to controlled HOLD; transport/drive faults
+ * still go through the existing hard recovery. */
+enum { LOCAL_MODE_MS=1000, LOCAL_SETTLE_MS=3000, LOCAL_SETTLE_TIMEOUT_MS=5000,
+       LOCAL_ZERO_MS=2000, LOCAL_ZERO_TIMEOUT_MS=5000, LOCAL_CANCEL_MS=1500 };
+
+static bool local_window(HomeRun *h,int32_t q,unsigned tolerance,unsigned epochs)
+{
+    if(!h->stable || llabs((int64_t)q-h->stable_anchor)>tolerance){
+        h->stable_anchor=q;
+        h->stable=0;
+    }
+    if(h->stable<UINT16_MAX)++h->stable;
+    return h->stable>=epochs;
+}
+
+static void local_cancel(HomeRun *h,Probe *p)
+{
+    unsigned j=h->axis;
+    h->homed=0;
+    h->park_request=false;
+    h->cancel_requires_csp=h->pending!=CSP && (h->mode[j]==HM || h->pending==HM ||
+                           (h->phase==HR_MODE_HM && !h->requested));
+    h->start_sent=false;
+    if(!h->pending) h->requested=0;
+    /* Stop the CSP plan at the measured position, not the next point. */
+    p->target[j]=p->actual[j];
+    enter(h,HR_CANCEL);
+}
+
+static bool local_abort(HomeRun *h,Probe *p,uint8_t error)
+{
+    if(!h->home_error){
+        unsigned j=h->axis;
+        h->home_error=error;
+        h->fault_axis=j+1;h->fault_phase=h->phase;
+        h->fault_sw=p->sw[j];h->fault_age=h->age;
+        h->fault_actual=p->actual[j];h->fault_target=p->target[j];
+        h->fault_previous=h->previous;
+    }
+    h->start_request=false;h->park_request=false;h->stop_inhibit=true;
+    h->cancel_request=true;
+    local_cancel(h,p);
+    return true;
+}
+
+static bool local_step(HomeRun *h,Probe *p,uint32_t now)
+{
+    /* No moving target on an inactive joint. A genuine loss of cyclic
+     * tracking or of operation-enabled remains a hard fault. */
+    for(unsigned i=0;i<AXES;i++){
+        if(h->phase!=HR_IDLE && h->phase!=HR_HOLD && i==h->axis)continue;
+        if((p->sw[i]&0x6f)!=0x27 || h->mode[i]!=CSP ||
+           !(h->enabled&(1u<<i)) ||
+           llabs((int64_t)p->actual[i]-p->target[i])>CO_FOLLOW_COUNTS){
+            probe_fault(p,FOLLOW,0x281+i);return false;
+        }
+    }
+    if(h->phase==HR_IDLE || h->phase==HR_HOLD){
+        if(h->cancel_request){
+            h->cancel_request=false;h->start_request=false;h->age=0;
+        }
+        if(!h->start_request || h->stop_inhibit)return true;
+        if(h->config_bad){
+            h->home_error=INTERLOCK;h->fault_axis=h->config_node;
+            h->fault_phase=h->phase;
+            h->start_request=false;h->stop_inhibit=true;
+            return true;
+        }
+        if(h->phase==HR_HOLD)enter(h,HR_IDLE);
+        if(!h->age){
+            h->home_error=0;h->fault_axis=h->fault_phase=0;
+            h->fault_sw=h->fault_age=0;
+            h->fault_actual=h->fault_target=h->fault_previous=0;
+            h->home_started=now;
+        }
+        if(++h->age>=200){
+            h->start_request=false;h->homed=h->order=0;
+            next_axis(h,p,now);
+        }
+        return true;
+    }
+
+    unsigned j=h->axis;
+    const RunAxis *a=&installed_home[j];
+    int32_t q=p->actual[j];
+    int64_t displacement=(int64_t)q-h->start;
+    unsigned flags=p->sw[j]&0x1400;
+    if((p->sw[j]&0x6f)!=0x27){
+        probe_fault(p,DRIVE,0x181+j);return false;
+    }
+    if(h->cancel_request && h->phase!=HR_CANCEL)local_cancel(h,p);
+    if(h->phase!=HR_CANCEL && now-h->home_started>=500000u)
+        return local_abort(h,p,TIMEOUT);
+    ++h->age;
+    if(h->phase==HR_CANCEL){
+        /* Drop the HM start bit and request CSP no matter whether the
+         * sensor is reached during cancellation. While HM is still
+         * displayed, reseed from the latest position; then freeze. */
+        if(h->mode[j]==HM)p->target[j]=q;
+        if(h->cancel_requires_csp && !h->requested){
+            h->requested=CSP;h->request_at=now;h->cancel_requires_csp=false;
+        }
+        if(h->mode[j]==CSP && !h->requested && !h->cancel_requires_csp &&
+           llabs((int64_t)q-p->target[j])<=a->follow){
+            if(local_window(h,q,a->follow,5)){
+                p->target[j]=q;
+                h->cancel_request=false;enter(h,HR_IDLE);
+                return true;
+            }
+        } else h->stable=0;
+        if(h->age*PERIOD_MS>=LOCAL_CANCEL_MS){
+            probe_fault(p,TIMEOUT,0x181+j);return false;
+        }
+        return true;
+    }
+
+    if(h->mode[j]==HM && (p->sw[j]&0x2000))
+        return local_abort(h,p,DRIVE);
+    switch(h->phase){
+    case HR_MODE_HM:
+        if(h->age*PERIOD_MS>=LOCAL_MODE_MS)return local_abort(h,p,MODE_ERROR);
+        if(h->mode[j]==CSP && llabs((int64_t)q-p->target[j])>CO_FOLLOW_COUNTS)
+            return local_abort(h,p,FOLLOW);
+        if(h->mode[j]==HM && !h->requested)enter(h,HR_ARM);
+        break;
+    case HR_ARM:
+        if(h->mode[j]!=HM)return local_abort(h,p,MODE_ERROR);
+        /* A stale attained flag is not evidence of a new HOME. If it
+         * was already clear before the start, immediate completion at
+         * an already-active sensor is legitimate after SDO ACK. */
+        h->start=h->previous=q;
+        h->running=(flags&0x1000)==0;
+        h->requested=REQUEST_START;h->request_at=now;
+        enter(h,HR_SEARCH);
+        break;
+    case HR_SEARCH:
+        if(h->mode[j]!=HM)return local_abort(h,p,MODE_ERROR);
+        if(h->age*PERIOD_MS>=h->timeout_ms[j])
+            return local_abort(h,p,TIMEOUT);
+        p->target[j]=q; /* unused in HM, preseed for eventual CSP */
+        /* Only gross travel is supervised here. Direction, acceleration
+         * and sensor stop belong to the installed, offline HM profile.
+         * A near-zero counter rebase may precede the attained status by
+         * an epoch; it never qualifies completion on its own. */
+        if(llabs(displacement)>a->travel &&
+           !(h->start_sent && llabs((int64_t)q)<=a->follow))
+            return local_abort(h,p,LIMIT);
+        if(h->start_sent && h->start_cycle!=p->cycles){
+            if(!(flags&0x1000))h->running=true;
+            if(flags==0x1400 && h->running && !h->requested){
+                enter(h,HR_SETTLE);break;
+            }
+        }
+        break;
+    case HR_SETTLE:
+        if(h->mode[j]!=HM)return local_abort(h,p,MODE_ERROR);
+        p->target[j]=q;
+        if(llabs((int64_t)q)<=a->follow){
+            if(local_window(h,q,a->follow,LOCAL_SETTLE_MS/PERIOD_MS)){
+                HomeAxisConfig c=config(j);
+                if(!home_offset_target(&c,j,q,&h->goal) ||
+                   (int64_t)h->goal-a->follow<a->offset_lo ||
+                   (int64_t)h->goal+a->follow>a->offset_hi)
+                    return local_abort(h,p,LIMIT);
+                h->anchor=p->target[j]=q;
+                h->requested=CSP;h->request_at=now;
+                enter(h,HR_MODE_CSP);
+            }
+        }else h->stable=0;
+        if(h->phase==HR_SETTLE && h->age*PERIOD_MS>=LOCAL_SETTLE_TIMEOUT_MS)
+            return local_abort(h,p,SETTLING_ERROR);
+        break;
+    case HR_MODE_CSP:
+        if(h->age*PERIOD_MS>=LOCAL_MODE_MS)return local_abort(h,p,MODE_ERROR);
+        if(llabs((int64_t)q-h->anchor)>CO_FOLLOW_COUNTS)
+            return local_abort(h,p,FOLLOW);
+        if(h->mode[j]==CSP && !h->requested)enter(h,HR_SEED);
+        break;
+    case HR_SEED: case HR_OFFSET: case HR_ZERO:
+        if(h->mode[j]!=CSP)return local_abort(h,p,MODE_ERROR);
+        if(q<a->offset_lo || q>a->offset_hi)return local_abort(h,p,LIMIT);
+        if(llabs((int64_t)q-p->target[j])>CO_FOLLOW_COUNTS+h->last_target_step)
+            return local_abort(h,p,FOLLOW);
+        if(h->phase==HR_SEED){
+            if(llabs((int64_t)q-h->anchor)<=a->follow){
+                if(local_window(h,q,a->follow,10))enter(h,HR_OFFSET);
+            }else h->stable=0;
+            if(h->phase==HR_SEED && h->age*PERIOD_MS>=LOCAL_MODE_MS)
+                return local_abort(h,p,SETTLING_ERROR);
+        }else if(h->phase==HR_OFFSET){
+            int32_t target=ramp(h->anchor,h->goal,h->age);
+            int64_t target_step=llabs((int64_t)target-p->target[j]);
+            if(target_step>a->max_step || target_step>UINT16_MAX)
+                return local_abort(h,p,LIMIT);
+            h->last_target_step=(uint16_t)target_step;p->target[j]=target;
+            if(h->age==RAMP)enter(h,HR_ZERO);
+        }else{
+            h->last_target_step=0;
+            if(llabs((int64_t)q-h->goal)<=a->follow){
+                if(local_window(h,q,a->follow,LOCAL_ZERO_MS/PERIOD_MS)){
+                    HomeAxisConfig c=config(j);CspMap map;
+                    if(!home_zero_map(&c,j,q,&map))return local_abort(h,p,LIMIT);
+                    h->zero[j]=p->target[j]=q;h->homed|=1u<<j;
+                    next_axis(h,p,now);
+                }
+            }else h->stable=0;
+            if(h->phase==HR_ZERO && h->age*PERIOD_MS>=LOCAL_ZERO_TIMEOUT_MS)
+                return local_abort(h,p,SETTLING_ERROR);
+        }
+        break;
+    default:return local_abort(h,p,SEQUENCE);
+    }
+    if(h->axis==j)h->previous=q;
+    return true;
+}
+#endif
+
 bool hr_step(HomeRun *h,Probe *p,uint32_t now)
 {
+#if CO_LOCAL_HOME
+    return local_step(h,p,now);
+#else
     for(unsigned i=0;i<AXES;i++){
         bool active=h->phase!=HR_IDLE && h->phase!=HR_HOLD && i==h->axis;
         if(active) continue;
         unsigned tol=(installed_mask&(1u<<i))?
-            (CO_LOCAL_HOME?installed_home[i].follow:installed_home[i].settle):4;
+            installed_home[i].settle:4;
         unsigned state=h->enabled&(1u<<i)?0x27:0x40;
         if((p->sw[i]&0x6f)!=state || h->mode[i]!=CSP || llabs((int64_t)p->actual[i]-p->target[i])>tol ||
-           (!CO_LOCAL_HOME && p->velocity[i])){probe_fault(p,FOLLOW,0x281+i);return false;}
+           p->velocity[i]){probe_fault(p,FOLLOW,0x281+i);return false;}
     }
     if(h->phase==HR_IDLE){
-#if CO_LOCAL_HOME
-        if(h->cancel_request){
-            h->cancel_request=false;
-            h->start_request=false;
-            h->age=0;
-        }
-        if(!h->start_request) return true;
-        if(!h->age) h->home_started=now;
-        if(++h->age>=200){
-            h->start_request=false;
-            h->homed=h->order=0;
-            next_axis(h,p,now);
-        }
-#else
         if(++h->age>=200) next_axis(h,p,now);
-#endif
         return true;
     }
-#if CO_LOCAL_HOME
-    if(h->phase==HR_HOLD && h->start_request && !h->cancel_request){
-        h->age=0;
-        enter(h,HR_IDLE);
-        return true;
-    }
-    if(h->cancel_request){
-        h->park_request=false;
-        if(h->phase==HR_HOLD){
-            h->cancel_request=false;
-            return true;
-        }
-        if(h->phase!=HR_CANCEL){
-            h->homed=0;
-            h->cancel_requires_csp=h->mode[h->axis]==HM || h->pending==HM ||
-                                  (h->phase==HR_MODE_HM && !h->requested);
-            h->start_sent=false; /* clear bit 4 on the next RPDO */
-            if(!h->pending) h->requested=0;
-            enter(h,HR_CANCEL);
-        }
-    }
-#endif
     if(h->phase==HR_HOLD) return true;
     unsigned j=h->axis;
     const RunAxis *a=&installed_home[j];
     int32_t q=p->actual[j];
     int64_t step=(int64_t)q-h->previous, delta=(int64_t)q-h->start;
     uint16_t flags=p->sw[j]&0x1400;
-    /* The local HOME path uses bounded displacement and fixed position
-     * windows. Raw velocity is retained for telemetry; its units and
-     * zero-noise behaviour are not a reliable standstill predicate. */
-    bool velocity_ok=CO_LOCAL_HOME || !p->velocity[j];
-    bool quiet=velocity_ok && llabs(step)<=(CO_LOCAL_HOME?a->settle:0);
+    /* Diagnostic HOME retains its original sample gates. */
+    bool velocity_ok=!p->velocity[j];
+    bool quiet=velocity_ok && step==0;
     h->previous=q;
     ++h->age;
     unsigned state=p->sw[j]&0x6f;
-#if CO_LOCAL_HOME
-    if(h->phase==HR_CANCEL){
-        if(state!=0x27 || (h->mode[j]!=CSP && h->mode[j]!=HM) ||
-           h->age>30) goto bad;
-        /* The position counter may reset when the sensor fires during
-         * cancellation. Only accept the reported completed-HM rebase. */
-        if(llabs(step)>a->max_step &&
-           !(h->mode[j]==HM && flags==0x1400 && llabs((int64_t)q)<=a->settle &&
-             velocity_ok)) goto bad;
-        /* While HM is winding down, preload the cyclic setpoint from fresh
-         * TPDOs. Freeze that setpoint as soon as CSP is observed. */
-        if(h->mode[j]==HM) p->target[j]=q;
-        if(h->cancel_requires_csp && !h->requested){
-            h->requested=CSP;
-            h->request_at=now;
-            h->cancel_requires_csp=false;
-        }
-        if(h->mode[j]==CSP && !h->requested && quiet &&
-                  llabs((int64_t)q-p->target[j])<=a->settle){
-            if(++h->stable>=5){
-                h->cancel_request=false;
-                enter(h,HR_IDLE);
-            }
-        } else h->stable=0;
-        return true;
-    }
-#endif
     if(h->phase>=HR_SHUTDOWN){
         unsigned expected=h->phase==HR_SHUTDOWN?0x21:h->phase==HR_SWITCH_ON?0x23:0x27;
         unsigned previous=h->phase==HR_SHUTDOWN?0x40:h->phase==HR_SWITCH_ON?0x21:0x23;
@@ -255,14 +414,14 @@ bool hr_step(HomeRun *h,Probe *p,uint32_t now)
         unsigned old=h->phase==HR_MODE_HM?CSP:HM;
         unsigned wanted=old==HM?CSP:HM;
         if(h->age>2*MODE_WAIT || (h->mode[j]!=old && h->mode[j]!=wanted) ||
-           llabs((int64_t)q-p->target[j])>(CO_LOCAL_HOME?a->follow:a->settle) || !velocity_ok) goto bad;
+           llabs((int64_t)q-p->target[j])>a->settle || !velocity_ok) goto bad;
         if(!h->requested && h->mode[j]==wanted) enter(h,wanted==HM?HR_ARM:HR_SEED);
         return true;
     }
     if(h->mode[j]!=(h->phase<=HR_SETTLE?HM:CSP)) goto bad;
     switch(h->phase){
     case HR_ARM:
-        if((CO_LOCAL_HOME && !quiet) || llabs(delta)>(CO_LOCAL_HOME?a->follow:a->settle) || !velocity_ok) goto bad;
+        if(llabs(delta)>a->settle || !velocity_ok) goto bad;
         h->requested=REQUEST_START;
         h->request_at=now;
         enter(h,HR_SEARCH);
@@ -318,7 +477,7 @@ bool hr_step(HomeRun *h,Probe *p,uint32_t now)
             if(h->age==RAMP) enter(h,HR_ZERO);
         } else {
             h->last_target_step=0;
-            bool stable=velocity_ok && llabs(step)<=(CO_LOCAL_HOME?a->settle:1) && llabs((int64_t)q-h->goal)<=a->settle;
+            bool stable=velocity_ok && llabs(step)<=1 && llabs((int64_t)q-h->goal)<=a->settle;
             h->stable=stable?h->stable+1:0;
             if(h->stable>=200){
                 HomeAxisConfig c=config(j);CspMap map;
@@ -332,7 +491,9 @@ bool hr_step(HomeRun *h,Probe *p,uint32_t now)
     return true;
 bad:
     probe_fault(p,FOLLOW,0x281+j);return false;
+#endif
 }
+
 #if CO_LOCAL_HOME
 void hr_switch_init(HomeSwitch *s, bool on, uint32_t now)
 {

@@ -43,7 +43,8 @@ static uint8_t         s_tx_buf[64];
 static QueueHandle_t   s_reqq;
 static ServoReplyHook  s_hook;
 #if CO_LOCAL_HOME
-static volatile uint8_t torque_ready;
+static volatile uint8_t torque_ready, torque_sent;
+static uint8_t torque_attempts[NUM_SERVOS];
 static bool torque_waiting, torque_ack;
 static TickType_t torque_retry[NUM_SERVOS];
 #endif
@@ -659,9 +660,18 @@ static void ServoTask(void *arg)
         for(uint8_t id=0;id<NUM_SERVOS;id++){
             if(!online_raw(id)){
                 torque_ready&=(uint8_t)~(1u<<id);
+                torque_sent&=(uint8_t)~(1u<<id);
+                torque_attempts[id]=0;
                 continue;
             }
-            if((torque_ready&(1u<<id)) || (int32_t)(now-torque_retry[id])<0) continue;
+            if((torque_ready&(1u<<id)) || torque_attempts[id]>=3 ||
+               (int32_t)(now-torque_retry[id])<0) continue;
+            /* PULR captures the current position. Never inject a lock
+             * retry into a movement or its final trim. Bounded attempts
+             * avoid repeatedly resetting the target when ACK is absent. */
+            if(s_box_active(id) || s_trim[id].pending ||
+               (s_mv_T[id] && now-s_mv_t0[id]<pdMS_TO_TICKS(s_mv_T[id]+200u)))continue;
+            ++torque_attempts[id];
             torque_retry[id]=now+pdMS_TO_TICKS(1000);
             /* Dedicated request; no other command is sent until its reply window ends. */
             pump_rx(0);
@@ -676,6 +686,7 @@ static void ServoTask(void *arg)
             while(sent_lock && !torque_ack && (int32_t)(deadline-xTaskGetTickCount())>0)
                 pump_rx(pdMS_TO_TICKS(1));
             torque_waiting=false;
+            if(sent_lock)torque_sent|=1u<<id;
             if(sent_lock && torque_ack) torque_ready|=1u<<id;
             locking=true;
             break;
@@ -806,6 +817,16 @@ bool Servo_TorqueReady(uint8_t id)
 {
 #if CO_LOCAL_HOME
     return id<NUM_SERVOS && online_raw(id) && (torque_ready&(1u<<id));
+#else
+    (void)id;
+    return false;
+#endif
+}
+
+bool Servo_TorqueSent(uint8_t id)
+{
+#if CO_LOCAL_HOME
+    return id<NUM_SERVOS && online_raw(id) && (torque_sent&(1u<<id));
 #else
     (void)id;
     return false;

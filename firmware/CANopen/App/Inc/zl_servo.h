@@ -24,6 +24,7 @@ void     Servo_SetReplyHook(ServoReplyHook hook);
 
 bool     Servo_Move(uint8_t id, uint16_t pwm_us, uint16_t time_ms);
 bool     Servo_TorqueReady(uint8_t id);
+bool     Servo_TorqueSent(uint8_t id);
 bool     Servo_Torque(uint8_t id, bool on);           /* PULR / PULK */
 bool     Servo_Stop(uint8_t id);                       /* PDST */
 bool     Servo_SendRaw(const char *s, uint8_t len);    /* chuỗi ASCII bất kỳ */
