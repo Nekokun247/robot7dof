@@ -32,8 +32,10 @@ static void scenario(unsigned fault)
 #endif
     for(unsigned j=0;j<AXES;j++) q[j]=previous_target[j]=p.target[j]=777;
 #if CO_LOCAL_HOME
-    const int32_t t24_positions[]={3,5,-22,16906,8,-2};
-    for(unsigned j=0;j<AXES;j++)q[j]=previous_target[j]=t24_positions[j];
+    /* T27 report: cold-start positions before the failed enable. Encoder
+     * motion below is synthetic, not reconstructed from the snapshot. */
+    const int32_t t27_positions[]={0,3,-2,81,0,0};
+    for(unsigned j=0;j<AXES;j++)q[j]=previous_target[j]=t27_positions[j];
 #endif
     assert(hr_valid());drive_start(&bench,&p,now);
     for(unsigned k=0;k<900000 && p.state<P_DONE;k++,now++){
@@ -174,6 +176,10 @@ static void scenario(unsigned fault)
         for(unsigned j=0;j<6;j++){
             assert(sent.id==0x301+j);
             cw[j]=getle(sent.d+4,2);
+#if CO_LOCAL_HOME
+            if(bench.stage==H_ENABLE && bench.age==0)
+                assert((int32_t)getle(sent.d,4)==q[j]);
+#endif
             if(!(TEST_MASK&(1u<<j)))assert(!cw[j]);
             if(cw[j]==31)assert(mode[j]==HM && j==bench.run.axis && (starts&(1u<<j)));
 #if CO_LOCAL_HOME
@@ -203,7 +209,17 @@ static void scenario(unsigned fault)
                 }
             }
 #endif
-            if(mode[j]==CSP) q[j]=previous_target[j];
+            if(mode[j]==CSP){
+#if CO_LOCAL_HOME
+                if(cw[j]<15) {
+                    /* An unpowered drive does not track any target. Add
+                     * an independent 6-count per-epoch encoder variation
+                     * (beyond the old 4-count standstill condition). */
+                    q[j]+=p.cycles%2?6:-6;
+                } else
+#endif
+                    q[j]=previous_target[j];
+            }
             previous_target[j]=p.target[j];
             if(cw[j]==31){
                 started|=1u<<j;
@@ -307,34 +323,99 @@ static void boot_window(void)
 {
     Probe p={.cycles=1};
     GroupDrive g={.stage=H_STATUS_R,.configured=true};
-    for(unsigned j=0;j<AXES;j++){p.sw[j]=0x40;g.run.mode[j]=CSP;}
-    p.actual[3]=2992;p.velocity[3]=2;
-    for(unsigned i=0;i<9;i++){
-        p.actual[3]=2992+(int32_t)(i%3);
-        assert(!drive_step(&g,&p,i*10) && g.stage==H_STATUS_R && !p.control);
+    const int32_t initial[]={0,3,-2,81,0,0};
+    for(unsigned j=0;j<AXES;j++){
+        p.sw[j]=0x240;g.run.mode[j]=CSP;p.actual[j]=initial[j];
+        p.target[j]=initial[j]-150;
     }
-    assert(!drive_step(&g,&p,90) && g.stage==H_SHUT && p.control==6);
-    int32_t frozen=p.target[3];
-    for(unsigned j=0;j<AXES;j++)p.sw[j]=0x21;
-    assert(!drive_step(&g,&p,100) && g.stage==H_SWITCH && p.target[3]==frozen);
-    for(unsigned j=0;j<AXES;j++)p.sw[j]=0x23;
-    assert(!drive_step(&g,&p,110) && g.stage==H_ENABLE && p.target[3]==frozen);
-    for(unsigned j=0;j<AXES;j++)p.sw[j]=0x27;
-    assert(!drive_step(&g,&p,120) && g.run.enabled==63 && p.target[3]==frozen);
-    p.actual[3]=frozen+CO_FOLLOW_COUNTS+1;
-    assert(drive_step(&g,&p,130) && p.error==FOLLOW);
+    p.velocity[3]=2; /* 606C raw is not a calibrated velocity guard. */
+    assert(!drive_step(&g,&p,0) && g.stage==H_SHUT && p.control==6);
+    assert(!memcmp(p.actual,p.target,sizeof p.target));
+    /* Delay one status acknowledgement. Continue seeding measured
+     * position while disabled, including noise beyond 4 counts. */
+    for(unsigned j=0;j<AXES;j++)p.sw[j]=0x221;
+    p.sw[3]=0x240;p.actual[3]+=12;
+    assert(!drive_step(&g,&p,10) && g.stage==H_SHUT && p.control==6);
+    assert(!memcmp(p.actual,p.target,sizeof p.target));
+    p.sw[3]=0x221;p.actual[3]-=9;
+    assert(!drive_step(&g,&p,20) && g.stage==H_SWITCH && p.control==7);
+    assert(!memcmp(p.actual,p.target,sizeof p.target));
+    for(unsigned j=0;j<AXES;j++)p.sw[j]=0x223;
+    p.actual[3]+=MOTION_ENDPOINT_ERROR+1;
+    assert(!drive_step(&g,&p,30) && g.stage==H_SWITCH && p.control==7);
+    assert(p.target[3]==p.actual[3]);
+    p.actual[3]-=MOTION_ENDPOINT_ERROR; /* boundary allowed */
+    assert(!drive_step(&g,&p,40) && g.stage==H_ENABLE && p.control==15);
+    int32_t frozen[AXES];memcpy(frozen,p.target,sizeof frozen);
+    assert(!memcmp(p.actual,frozen,sizeof frozen));
+    /* Some axes enable earlier than others. Once 0xF was sent no target
+     * may follow feedback even for the last axis awaiting acknowledgement. */
+    for(unsigned j=0;j<AXES;j++)p.sw[j]=0x1237;
+    p.sw[3]=0x223;p.actual[3]+=32;
+    assert(!drive_step(&g,&p,50) && g.stage==H_ENABLE && !g.run.enabled);
+    assert(!memcmp(p.target,frozen,sizeof frozen));
+    p.sw[3]=0x1237;
+    assert(!drive_step(&g,&p,60) && g.run.enabled==ALL_AXES && g.stage==H_SESSION_HOLD);
+    assert(!memcmp(p.target,frozen,sizeof frozen));
+    p.actual[3]=frozen[3]+CO_FOLLOW_COUNTS+1;
+    assert(drive_step(&g,&p,70) && p.error==FOLLOW && p.fault_id==0x284);
 
+    /* Persistent motion at the enable boundary cannot energize the axes;
+     * use the existing state-transition deadline, with offending CAN-ID. */
+    p=(Probe){.cycles=1};
+    g=(GroupDrive){.stage=H_SWITCH,.configured=true};
+    for(unsigned j=0;j<AXES;j++){p.sw[j]=0x223;g.run.mode[j]=CSP;}
+    for(unsigned i=0;i<10;i++){
+        p.actual[3]+=MOTION_ENDPOINT_ERROR+1;
+        assert(drive_step(&g,&p,i*10)==(i==9));
+        assert(g.stage==H_SWITCH && !g.run.enabled);
+        assert(p.control!=15);
+    }
+    assert(p.error==FOLLOW && p.fault_id==0x284);
+
+    /* Missing state transition and invalid mode/status still fail closed. */
+    p=(Probe){.cycles=1};
+    g=(GroupDrive){.stage=H_SHUT,.configured=true};
+    for(unsigned j=0;j<AXES;j++){p.sw[j]=0x221;g.run.mode[j]=CSP;}
+    p.sw[4]=0x240;
+    for(unsigned i=0;i<10;i++)assert(drive_step(&g,&p,i*10)==(i==9));
+    assert(p.error==TIMEOUT && p.fault_id==0x185 && !g.run.enabled);
     p=(Probe){.cycles=1};
     g=(GroupDrive){.stage=H_STATUS_R,.configured=true};
-    for(unsigned j=0;j<AXES;j++){p.sw[j]=0x40;g.run.mode[j]=CSP;}
-    for(unsigned i=0;i<200;i++){
-        p.actual[3]=(int32_t)i*10;
-        drive_step(&g,&p,i*10);
-        assert(!p.control && g.stage==H_STATUS_R);
+    for(unsigned j=0;j<AXES;j++){p.sw[j]=0x240;g.run.mode[j]=CSP;}
+    g.run.mode[1]=HM;
+    assert(drive_step(&g,&p,0) && p.error==FOLLOW && p.fault_id==0x282);
+    g.run.mode[1]=CSP;p.error=0;p.sw[2]=0x8;
+    assert(drive_step(&g,&p,0) && p.error==DRIVE && p.fault_id==0x183);
+
+    /* Widen subtraction before measuring a step, even at signed extremes. */
+    p=(Probe){.cycles=1};
+    g=(GroupDrive){.stage=H_SWITCH,.configured=true};
+    for(unsigned j=0;j<AXES;j++){p.sw[j]=0x223;g.run.mode[j]=CSP;}
+    p.target[0]=INT32_MIN;p.actual[0]=INT32_MAX;g.age=9;
+    assert(drive_step(&g,&p,0) && p.error==FOLLOW && p.fault_id==0x281);
+    /* An incomplete TPDO epoch cannot even advance to Shutdown. The
+     * transport must keep the enable gate outside the drive state machine. */
+    p=(Probe){.state=P_RUN,.cycles=1,.phase=P_FEEDBACK,.rx1=ALL_AXES,.rx2=ALL_AXES^8u};
+    bench=(GroupDrive){.stage=H_STATUS_R,.configured=true};
+    for(unsigned j=0;j<AXES;j++){
+        p.sw[j]=0x240;bench.run.mode[j]=CSP;
     }
-    assert(p.error==TIMEOUT && !g.run.enabled);
-    puts("PASS local boot: bounded position window, fixed hold target, moving-axis timeout and tracking fault");
+    const unsigned before=writes;
+    probe_tick(&p,0,0,true,true,tx);
+    assert(p.error==FEEDBACK && bench.stage==H_STATUS_R && !p.control && writes==before);
+
+    /* Reject excessive error before all drives acknowledge Operation
+     * Enabled, without updating the frozen setpoint to hide the error. */
+    p=(Probe){.cycles=1,.control=15};
+    g=(GroupDrive){.stage=H_ENABLE,.configured=true};
+    for(unsigned j=0;j<AXES;j++){p.sw[j]=0x223;g.run.mode[j]=CSP;}
+    p.sw[0]=0x1237;p.target[0]=50;p.actual[0]=50+CO_FOLLOW_COUNTS+1;
+    assert(drive_step(&g,&p,0) && p.error==FOLLOW && p.fault_id==0x281);
+    assert(!g.run.enabled && p.target[0]==50);
+    puts("PASS T27 boot: fresh seed, disabled encoder drift, bounded step, frozen enable, delayed ACK, missing TPDO, precise fault IDs and signed extremes");
 }
+
 #endif
 int main(void){
 #if CO_LOCAL_HOME

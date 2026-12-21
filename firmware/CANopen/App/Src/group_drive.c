@@ -253,6 +253,13 @@ bool drive_step(GroupDrive *g, Probe *p, uint32_t now)
     }
 #endif
     unsigned ready=0;
+#if CO_LOCAL_HOME
+    uint8_t waiting_node=0, moving_node=0;
+    /* Operation is still disabled throughout these stages. Targets may
+     * only be reseeded here, never after the first Enable Operation PDO. */
+    const bool pre_enable=g->stage==H_STATUS_R || g->stage==H_SHUT ||
+                          g->stage==H_SWITCH;
+#endif
     uint8_t expected=0x40, previous=0x40;
     switch(g->stage) {
     case H_STATUS_R: break;
@@ -282,10 +289,13 @@ bool drive_step(GroupDrive *g, Probe *p, uint32_t now)
             probe_fault(p,DRIVE,0x181+j);
             return true;
         }
+#if CO_LOCAL_HOME
+        else if(!waiting_node) waiting_node=j+1;
+#endif
 #if CO_GROUP_BENCH == 3
         if(g->run.mode[j]!=CSP ||
 #if CO_LOCAL_HOME
-           (g->stage!=H_STATUS_R && llabs((int64_t)p->actual[j]-p->target[j])>MOTION_ENDPOINT_ERROR)
+           (!pre_enable && llabs((int64_t)p->actual[j]-p->target[j])>CO_FOLLOW_COUNTS)
 #else
            p->velocity[j] || llabs((int64_t)p->actual[j]-p->target[j])>4
 #endif
@@ -312,36 +322,57 @@ bool drive_step(GroupDrive *g, Probe *p, uint32_t now)
         }
 #endif
     }
+#if CO_LOCAL_HOME
+    if(pre_enable){
+        /* drive_step receives a complete, correlated TPDO epoch. Use the
+         * measured position instead of the older SDO seed. In Switch On,
+         * compare with the previous PDO target (last observed position).
+         * Reuse the existing 16-count transition bound as a one-epoch
+         * movement check, not a 100 ms standstill test. */
+        for(unsigned j=0;j<AXES;j++){
+            if(g->stage==H_SWITCH && !moving_node &&
+               llabs((int64_t)p->actual[j]-p->target[j])>MOTION_ENDPOINT_ERROR)
+                moving_node=j+1;
+            p->target[j]=p->actual[j];
+        }
+    }
+#endif
     g->age++;
     if (ready<AXES) {
+#if CO_LOCAL_HOME
+        if (g->age>=10) probe_fault(p,TIMEOUT,0x180+waiting_node);
+#else
         if (g->age>=10) probe_fault(p,TIMEOUT,0);
+#endif
         return p->error!=0;
     }
     switch(g->stage) {
     case H_STATUS_R:
 #if CO_LOCAL_HOME
-        /* All drives are still disabled and all twelve TPDOs are fresh.
-         * Require a bounded 100 ms position window, reseeding only while
-         * disabled. Never chase feedback once voltage/torque is enabled. */
-        {
-            bool stable=g->boot_stable!=0;
-            for(unsigned j=0;j<AXES;j++)
-                if(llabs((int64_t)p->actual[j]-g->boot_anchor[j])>installed_home[j].settle)
-                    stable=false;
-            if(!stable){
-                for(unsigned j=0;j<AXES;j++)g->boot_anchor[j]=p->actual[j];
-                g->boot_stable=0;
-            }
-            for(unsigned j=0;j<AXES;j++)p->target[j]=p->actual[j];
-            if(++g->boot_stable>=10) change(g,H_SHUT);
-            else if(g->age>=200) probe_fault(p,TIMEOUT,0);
-        }
+        /* T27: proceed after the first valid PDO sample from all axes.
+         * Do not require a de-energized arm to hold a fixed encoder count. */
+        change(g,H_SHUT);
 #else
         if(g->age>=10) change(g,CO_GROUP_BENCH==3?H_SESSION_HOLD:H_SHUT);
 #endif
         break;
     case H_SHUT: change(g,H_SWITCH); break;
-    case H_SWITCH: change(g,H_ENABLE); break;
+    case H_SWITCH:
+#if CO_LOCAL_HOME
+        /* All drives now acknowledge Switched On (operation disabled).
+         * Keep the target seeded at actual while a large step is observed,
+         * but retain the existing bounded transition deadline. */
+        if(moving_node){
+            if(g->age>=10) probe_fault(p,FOLLOW,0x280+moving_node);
+            if(p->error)return true;
+            break;
+        }
+        /* Freeze all six targets before sending 0x000F. Never follow
+         * position feedback once any drive can execute that target.
+         * H_ENABLE uses the same following bound as operational HOLD. */
+#endif
+        change(g,H_ENABLE);
+        break;
     case H_ENABLE:
 #if CO_LOCAL_HOME
         g->run.enabled=ALL_AXES;
