@@ -125,11 +125,21 @@ void group_tick(Group *g, const Scan *s, uint32_t now, bool healthy,
                     return;
                 }
 #endif
-                if (scan_objects[k].index==0x6064) g->seed[j]=(int32_t)e->value;
+                if (scan_objects[k].index==0x6064) {
+                    g->seed[j]=(int32_t)e->value;
+                    g->position[j]=g->seed[j];
+                }
             }
         }
+#if CO_LOCAL_HOME
+        /* Boot hold uses the validated OD scan and a fresh seed read in
+         * drive setup. The T09 timed diagnostic stays in the bench build. */
+        g->state=G_DONE;
+        return;
+#else
         g->state=G_RUN;
         g->next=now+PERIOD_MS;
+#endif
     }
     if ((int32_t)(now-g->next)<0) return;
     if (now!=g->next) { fail(g,LATE); return; }

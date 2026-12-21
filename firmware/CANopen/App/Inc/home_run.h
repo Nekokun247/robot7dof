@@ -15,7 +15,7 @@ extern const RunAxis installed_home[AXES];
 extern const uint8_t installed_mask;
 enum RunPhase { HR_IDLE, HR_MODE_HM, HR_ARM, HR_SEARCH, HR_SETTLE,
                 HR_MODE_CSP, HR_SEED, HR_OFFSET, HR_ZERO, HR_HOLD,
-                HR_SHUTDOWN, HR_SWITCH_ON, HR_ENABLE };
+                HR_SHUTDOWN, HR_SWITCH_ON, HR_ENABLE, HR_CANCEL };
 typedef struct {
     uint8_t phase, axis, order, homed, requested, pending, mode[AXES];
     uint16_t age, stable, last_target_step;
@@ -23,8 +23,21 @@ typedef struct {
     bool start_sent;
     uint32_t request_at, start_cycle, timeout_ms[AXES];
     bool running;
+#if CO_LOCAL_HOME
+    bool start_request, cancel_request, cancel_requires_csp;
+    bool stop_inhibit, parked, park_request;
+    uint32_t home_started;
+#endif
     int32_t start, previous, anchor, goal, zero[AXES];
 } HomeRun;
+#if CO_LOCAL_HOME
+typedef struct {
+    bool stable, raw;
+    uint32_t changed_at;
+} HomeSwitch;
+void hr_switch_init(HomeSwitch *s, bool on, uint32_t now);
+void hr_switch_tick(HomeSwitch *s, HomeRun *h, bool on, uint32_t now);
+#endif
 bool hr_valid(void);
 bool hr_setup(HomeRun *h,unsigned j,unsigned index,unsigned sub,uint32_t value);
 void hr_slot(HomeRun *h,Probe *p,uint32_t now,bool idle,ProbeTx tx);

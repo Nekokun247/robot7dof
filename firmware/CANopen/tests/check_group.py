@@ -195,7 +195,7 @@ with patch("group_test.time.sleep"):
     link = Link(initial=initial)
     log = {}
     run(link, log, probe=True)
-    assert log["host_version"] == "0.4.8" and log["version"] == "0.3.2b"
+    assert log["host_version"] == "0.4.9" and log["version"] == "0.3.2b"
     assert log["uart_startup"]["qualified"] and log["uart_startup"]["crc_errors"] >= 1
     assert log["uart_startup"]["discarded_bytes"] > 0
     assert log["uart"]["crc_errors"] == log["uart"]["discarded_bytes"] == 0
@@ -610,3 +610,31 @@ with patch("group_test.time.sleep"):
     assert link.stopped and link.writes.count(0x12) == 1
     assert log["drive"]["finished"] and log["drive"]["zero_raw"][4] == 12693
 print("PASS v0.4.8 HOME host holds after homing, sends explicit STOP and verifies disabled PRE-OP")
+
+class LocalHomeStatusLink(Link):
+    def write(self, wire):
+        cmd, seq = wire[3:5]
+        if cmd == 4:
+            payload = b"0.4.9"
+        elif cmd == 0x3b:
+            payload = struct.pack("<8BH6i7B", 4, 26, 63, 63, 9, 5, 0, 0, 100,
+                                  -21333, 46933, 39822, -33920, 12693, 12480,
+                                  1, 63, 4, 3, 3, 0, 0)
+        elif cmd == 0x39:
+            self.buf += telem(STARTUP_FRAMES+1, 500)
+            payload = PROBE.pack(3, 0, 0, 3, 0, 63, 63, 63,
+                                 500, 499, 3000, 500, 499, 9998, 10002,
+                                 900, 2200, 3500, 5, 0, *([500, 0x237]*6))
+        else:
+            raise AssertionError(f"Local status emitted an unexpected RPC {cmd:#x}")
+        self.writes.append(cmd)
+        self.buf += packet(cmd|128, seq, b"\0"+payload)
+        return len(wire)
+
+link = LocalHomeStatusLink()
+log = {}
+run(link, log, local_status=True)
+assert link.writes == [4, 0x3b, 0x39]
+assert log["local"]["enabled"] == log["local"]["homed"] == 63
+assert log["local"]["parked"] and log["local"]["servo_lock_ack"] == 3
+print("PASS local HOME status snapshot is read-only and decodes torque and park state")

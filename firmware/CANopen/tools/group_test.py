@@ -15,7 +15,7 @@ class RpcRejected(ValueError):
     """CRC-valid matched response with nonzero MCU result."""
 
 
-HOST_VERSION = "0.4.8"
+HOST_VERSION = "0.4.9"
 STARTUP_FRAMES = 100       # 1 s of consecutive 100 Hz telemetry
 STARTUP_TIMEOUT_S = 5
 UART_ERRORS = ("crc_errors", "discarded_bytes", "gaps", "resets")
@@ -29,11 +29,11 @@ def uart_stats():
     return dict(crc_errors=0, discarded_bytes=0, gaps=0, resets=0, samples=0)
 
 
-def telemetry(msg, probing=False):
+def telemetry(msg, probing=False, observe_local=False):
     t = dict(zip(BASE_FIELDS + EXTRA_FIELDS, decode(msg[2:])))
     if "telemetry_seq" not in t or msg[1] != (t["telemetry_seq"] & 255):
         raise ValueError("Invalid extended telemetry sequence")
-    if (not probing and t["sync_events"]) or any(t[k] for k in MCU_ERRORS):
+    if not observe_local and ((not probing and t["sync_events"]) or any(t[k] for k in MCU_ERRORS)):
         raise ValueError("MCU counters or state failed")
     return t
 
@@ -50,7 +50,7 @@ def sample(t, previous, stats):
     return current
 
 
-def synchronize(link, buf, log):
+def synchronize(link, buf, log, observe_local=False):
     """Acquire framing passively; qualify the same stream before sending any RPC.
 
     Only bytes before the first valid telemetry frame are treated as unaligned.
@@ -76,7 +76,7 @@ def synchronize(link, buf, log):
                     raise ValueError("Unexpected UART response during passive qualification")
                 startup["ignored_frames"] += 1
                 continue
-            t = telemetry(msg)
+            t = telemetry(msg, observe_local=observe_local)
             log["last_telemetry"] = t
             if previous is None:
                 baseline = (startup["crc_errors"], startup["discarded_bytes"])
@@ -155,7 +155,7 @@ DRIVE = struct.Struct("<8B2H18I2B")
 def decode_drive(payload):
     if len(payload)==35:
         build,stage,mask,homed,phase,node,disabled,finished,held,*rest=struct.unpack("<8BH6iB",payload)
-        if (build!=3 or mask>63 or homed & ~mask or phase>9 or not 1<=node<=6
+        if (build!=3 or mask>63 or homed & ~mask or phase>12 or not 1<=node<=6
                 or disabled>63 or finished>1 or rest[6]>1):
             raise ValueError("Invalid HOME status")
         return dict(build=build,stage=stage,mask=mask,homed=homed,phase=phase,node=node,
@@ -246,7 +246,7 @@ def read_probe_trace(rpc):
 
 def live_probe(rpc, log, bench=0, stop_test=False, shadow=False, model=False, wire=False,
                characterize=False, home_stop=None):
-    persistent_home = bench == 3 and log.get("version") == "0.4.8"
+    persistent_home = bench == 3 and log.get("version") in ("0.4.8", "0.4.9")
     closing_home = False
     home_reached = False
     name = "T22" if characterize==2 else "T20C" if characterize else "T20" if wire else "T13" if model else "T12" if shadow else ("T10", "T11A", "T11B", "HOME")[bench]
@@ -413,7 +413,7 @@ def live_probe(rpc, log, bench=0, stop_test=False, shadow=False, model=False, wi
     raise TimeoutError(f"{name} timeout, PRE-OP unconfirmed")
 
 
-def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=False, audit=False, coordinate=False, direction=False, joints=None, preflight=False, transport=False, home_shadow=False, wire=False, characterize=False, feedback=False, readiness=False, home_mask=None, home_stop=None):
+def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=False, audit=False, coordinate=False, direction=False, joints=None, preflight=False, transport=False, home_shadow=False, wire=False, characterize=False, feedback=False, readiness=False, home_mask=None, home_stop=None, local_status=False):
     if readiness:
         if any((probe, bench, stop_test, shadow, model, audit, coordinate, direction, preflight, transport, home_shadow, wire, characterize, feedback)):
             raise ValueError("T23 requires exclusive locked inventory")
@@ -448,7 +448,7 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=Fa
     stats = log["uart"] = uart_stats()
     probing = False
     seq = 0
-    previous = synchronize(link, buf, log)
+    previous = synchronize(link, buf, log, observe_local=local_status)
     rpc_count = tx_bytes = 0
 
     def rpc(cmd, data=b""):
@@ -475,7 +475,7 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=Fa
             for msg in frames(buf, stats):
                 check_integrity()
                 if msg[0] == 0xc0:
-                    t = telemetry(msg, probing)
+                    t = telemetry(msg, probing, observe_local=local_status)
                     previous = sample(t, previous, stats)
                     log["last_telemetry"] = t
                     check_integrity()
@@ -500,36 +500,53 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=Fa
 
     version = rpc(4)
     log["version"] = version.decode("ascii")
-    if bench==3 and (version not in (b"0.4.7", b"0.4.8") or type(home_mask)!=int or not 1<=home_mask<=63):
+    if local_status:
+        if version!=b"0.4.9":
+            raise ValueError("Local status requires firmware 0.4.9")
+        data=rpc(0x3b)
+        if len(data)!=41 or data[0]!=4:
+            raise ValueError("Requires CO_LOCAL_HOME build")
+        _,stage,mask,homed,phase,node,disabled,finished,held,*rest=struct.unpack("<8BH6i7B",data)
+        enabled,flags,servo,group_state,group_error,park_error=rest[-6:]
+        report=decode_probe(rpc(0x39))
+        log["local"] = dict(stage=stage, phase=phase, node=node, enabled=enabled,
+                            homed=homed, start=bool(flags&1), parking=bool(flags&2),
+                            parked=bool(flags&4), servo_lock_ack=servo,
+                            group_state=group_state, group_error=group_error, park_error=park_error,
+                            error=report["error"], can_id=report["fault_id"],
+                            statuswords=report["statuswords"])
+        print(json.dumps(log["local"], indent=2))
+        return
+    if bench==3 and (version not in (b"0.4.7", b"0.4.8", b"0.4.9") or type(home_mask)!=int or not 1<=home_mask<=63):
         raise ValueError("HOME requires firmware 0.4.7 or 0.4.8 and the configured axis mask")
-    if readiness and version not in (b"0.4.6",b"0.4.7", b"0.4.8"):
+    if readiness and version not in (b"0.4.6",b"0.4.7", b"0.4.8", b"0.4.9"):
         raise ValueError("T23 requires firmware 0.4.6 or 0.4.7")
-    if feedback and version not in (b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8"):
+    if feedback and version not in (b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9"):
         raise ValueError("T21 requires firmware 0.4.4 or 0.4.5 or 0.4.6 or 0.4.7")
-    if characterize==2 and version not in (b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8"):
+    if characterize==2 and version not in (b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9"):
         raise ValueError("T22 requires firmware 0.4.5 or 0.4.6 or 0.4.7")
-    if characterize and version not in (b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8"):
+    if characterize and version not in (b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9"):
         raise ValueError("T20C requires firmware 0.4.3 or 0.4.4 or 0.4.5 or 0.4.6 or 0.4.7")
-    if wire and version not in (b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8"):
+    if wire and version not in (b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9"):
         raise ValueError("T20 requires firmware 0.4.1/0.4.2/0.4.3/0.4.4/0.4.5/0.4.6/0.4.7")
-    if home_shadow and version not in (b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8"):
+    if home_shadow and version not in (b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9"):
         raise ValueError("T19 requires firmware 0.4.0 or 0.4.1/0.4.2/0.4.3/0.4.4/0.4.5/0.4.6/0.4.7")
-    if transport and version not in (b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8"):
+    if transport and version not in (b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9"):
         raise ValueError("T18 requires firmware 0.3.9 or 0.4.0 or 0.4.1/0.4.2/0.4.3/0.4.4/0.4.5/0.4.6/0.4.7")
-    if preflight and version not in (b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8"):
+    if preflight and version not in (b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9"):
         raise ValueError("T16 requires firmware 0.3.7/0.3.8/0.3.9/0.4.0/0.4.1/0.4.2/0.4.3/0.4.4/0.4.5/0.4.6/0.4.7")
-    if direction and version not in (b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8"):
+    if direction and version not in (b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9"):
         raise ValueError("T15A requires firmware 0.3.6a or 0.3.7/0.3.8/0.3.9/0.4.0/0.4.1/0.4.2/0.4.3/0.4.4/0.4.5/0.4.6/0.4.7")
-    if coordinate and version not in (b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8"):
+    if coordinate and version not in (b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9"):
         raise ValueError("T15 requires firmware 0.3.6 or 0.3.6a/0.3.7/0.3.8/0.3.9/0.4.0/0.4.1/0.4.2/0.4.3/0.4.4/0.4.5/0.4.6/0.4.7")
-    if audit and version not in (b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8"):
+    if audit and version not in (b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9"):
         raise ValueError("T14 requires firmware 0.3.5 or 0.3.6/0.3.6a/0.3.7/0.3.8/0.3.9/0.4.0/0.4.1/0.4.2/0.4.3/0.4.4/0.4.5/0.4.6/0.4.7")
-    if model and version not in (b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8"):
+    if model and version not in (b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9"):
         raise ValueError("T13 requires firmware 0.3.4 or newer compatible build")
-    if shadow and version not in (b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8"):
+    if shadow and version not in (b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9"):
         raise ValueError("T12 requires firmware 0.3.3")
-    if (version not in (b"0.3.0", b"0.3.1", b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8") or (probe and version == b"0.3.0")
-            or (bench and version not in (b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8"))):
+    if (version not in (b"0.3.0", b"0.3.1", b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9") or (probe and version == b"0.3.0")
+            or (bench and version not in (b"0.3.2", b"0.3.2b", b"0.3.3", b"0.3.4", b"0.3.4a", b"0.3.5", b"0.3.6", b"0.3.6a", b"0.3.7", b"0.3.8", b"0.3.9", b"0.4.0", b"0.4.1", b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9"))):
         raise ValueError("Incompatible firmware version")
     deadline = time.monotonic() + 6
     while True:
@@ -550,7 +567,7 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=Fa
         if bench==3 and (not build["valid"] or build["mask"]!=home_mask or build["homed"]):
             raise ValueError("HOME locked or axis mask mismatch")
     mcu_uart(rpc, log, "mcu_uart_before")
-    if readiness or (wire and version in (b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8")):
+    if readiness or (wire and version in (b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9")):
         from home_wire import read_profiles
         read_profiles(rpc, log)
     if feedback:
@@ -610,7 +627,7 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=Fa
         shadow_test.prepare(rpc, log)
     rpc(13, b"T09")
     if bench==3:
-        if version==b"0.4.8":
+        if version in (b"0.4.8", b"0.4.9"):
             print("HOME: keep START engaged. Selected axes home, offset and hold zero.", flush=True)
         else:
             print("HOME: hold START through DONE. Selected axes will enable, home, offset, hold and disable.", flush=True)
@@ -640,7 +657,7 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=Fa
             raise ValueError("Preflight position drift exceeded 4 counts")
         if bench and not final["permit"]:
             raise ValueError("START not held during preflight")
-        if version in (b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8") and wire:
+        if version in (b"0.4.2", b"0.4.3", b"0.4.4", b"0.4.5", b"0.4.6", b"0.4.7", b"0.4.8", b"0.4.9") and wire:
             from home_wire import read_runtime
             read_runtime(rpc, log)
         if readiness:
@@ -662,7 +679,7 @@ def run(link, log, probe=False, bench=0, stop_test=False, shadow=False, model=Fa
                     except (ValueError, OSError, struct.error) as exc:
                         log.setdefault("terminal_errors", []).append(f"mcu_uart_after: {exc}")
                 raise
-        if characterize==2 and version in (b"0.4.6",b"0.4.7", b"0.4.8"):
+        if characterize==2 and version in (b"0.4.6",b"0.4.7", b"0.4.8", b"0.4.9"):
             from readiness import read_readiness
             read_readiness(rpc, log, history=log["feedback_qualification"])
         mcu_uart(rpc, log, "mcu_uart_after")
@@ -679,6 +696,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--local-status", action="store_true", help="Read-only snapshot of local HOME firmware")
     mode.add_argument("--home-mask", type=lambda v:int(v,0), help="Commissioned HOME build only, J1 bit 0 to J6 bit 5")
     mode.add_argument("--t11-hold", action="store_true", help="Enable all six unloaded drives and hold")
     mode.add_argument("--t11-move", action="store_true", help="Move all six unloaded drives -256 counts and return")
@@ -713,11 +731,16 @@ def main():
         parser.error("Requires --confirm-isolated-bench: isolated test setup and independent cutoff")
     if args.stop_test and bench != 2:
         parser.error("--stop-test requires --t11-move")
+    if args.local_status:
+        import serial
+        with serial.Serial(args.port,460800,timeout=.02,write_timeout=.15) as link:
+            run(link, {}, local_status=True)
+        return 0
     test = "T23" if args.t23_readiness else "T22" if args.t22_qualify else "T21" if args.t21_feedback else "T20C" if args.t20_characterize else "T20" if args.t20_home_wire else "T19" if args.t19_home_shadow else "T18" if args.t18_transport else "T16" if args.t16_preflight else "T15A" if args.t15a_direction else "T15" if args.t15_coordinate else "T14" if args.t14_home_audit else "T13" if args.t13_model else "T12" if args.t12_shadow else ("T10" if args.t10_disabled else "T09", "T11A", "T11B", "HOME")[bench]
     prefix = {"HOME":"capture_home","T09": "capture_group", "T10": "capture_pdo",
               "T11A": "capture_t11a", "T11B": "capture_t11b", "T12": "capture_t12", "T13": "capture_t13", "T14": "capture_t14", "T15": "capture_t15", "T15A": "capture_t15a", "T16": "capture_t16", "T18": "capture_t18", "T19": "capture_t19", "T20": "capture_t20", "T20C": "capture_t20c", "T21": "capture_t21", "T22": "capture_t22", "T23": "capture_t23"}[test]
     if not args.output:
-        args.output = Path(time.strftime(prefix+"_v048_%Y%m%d_%H%M%S.json"))
+        args.output = Path(time.strftime(prefix+"_v049_%Y%m%d_%H%M%S.json"))
     log = {"result": "FAIL", "stop_test": args.stop_test, "test": test}
     with args.output.open("x", encoding="utf-8") as fp:
         stop_requested = False

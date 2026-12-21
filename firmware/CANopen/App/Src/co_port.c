@@ -60,14 +60,24 @@ static volatile uint32_t slot_count, slot_misses, slot_late_max_us;
 static uint32_t rpdo_count, rpdo_gap_count, rpdo_gap_min_us, rpdo_gap_max_us;
 static uint16_t last_paired_rpdo_stamp,last_paired_sync_stamp;
 static volatile bool permit;
-#if CO_GROUP_BENCH
+#if CO_LOCAL_HOME
+static HomeSwitch start_switch;
+static bool servo_parking;
+static uint8_t servo_park_error;
+static uint32_t park_deadline, park_check;
+#endif
+#if CO_GROUP_BENCH && !CO_LOCAL_HOME
 static uint32_t crc_at_start;
+#endif
+#if CO_GROUP_BENCH
 static void drive_interlock(void)
 {
     if (probe.state>=P_RESTORE || probe.error) return;
+#if !CO_LOCAL_HOME
     if (!permit || HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)!=GPIO_PIN_RESET ||
         ms-probe.keep>=HOLD_KEEP_MS || PcLink_CrcErrors()!=crc_at_start)
         probe_fault(&probe,INTERLOCK,0);
+#endif
 }
 #endif
 
@@ -570,7 +580,7 @@ static void probe_service(uint32_t now, bool healthy)
         !bench.recovery &&
 #endif
         (probe.error || !healthy || bus_error ||
-        sync_event_lost || now-probe.keep>=500))
+        sync_event_lost || (!CO_LOCAL_HOME && now-probe.keep>=500)))
         hfdcan1.Instance->TXBCR=hfdcan1.Instance->TXBRP;
 #if CO_CSP_MODEL
     probe_trace_finish(); /* preserve the failing epoch before NMT recovery */
@@ -609,6 +619,10 @@ static void probe_service(uint32_t now, bool healthy)
 
 uint8_t port_probe_start(uint8_t mode)
 {
+#if CO_LOCAL_HOME
+    (void)mode;
+    return LOCKED;
+#else
     uint8_t result=LOCKED;
     if (mode>2 || (mode && !CO_HOME_WIRE) || (mode==2 && !CO_FEEDBACK_WINDOW)) return LOCKED;
     taskENTER_CRITICAL();
@@ -660,6 +674,7 @@ uint8_t port_probe_start(uint8_t mode)
     }
     taskEXIT_CRITICAL();
     return result;
+#endif
 }
 
 #if CO_GROUP_BENCH
@@ -667,7 +682,12 @@ uint8_t port_drive_report(uint8_t *out, bool stop)
 {
     taskENTER_CRITICAL();
     if (stop && probe_active()) {
-#if CO_GROUP_BENCH == 3
+#if CO_LOCAL_HOME
+        bench.run.start_request=false;
+        bench.run.park_request=false;
+        bench.run.cancel_request=true;
+        bench.run.stop_inhibit=true;
+#elif CO_GROUP_BENCH == 3
         if (bench.stage==H_SESSION_HOLD && bench.run.phase==HR_HOLD) bench.stop=true;
         else if (probe.state<P_RESTORE) probe_fault(&probe,INTERLOCK,0);
 #else
@@ -676,6 +696,15 @@ uint8_t port_drive_report(uint8_t *out, bool stop)
 #endif
     }
     uint8_t n=drive_report(&bench,&probe,out);
+#if CO_LOCAL_HOME
+    out[n++]=bench.run.enabled;
+    out[n++]=(permit?1u:0u)|(servo_parking?2u:0u)|(bench.run.parked?4u:0u);
+    out[n++]=(Servo_TorqueReady(SERVO_ID_J7)?1u:0u)|
+             (Servo_TorqueReady(SERVO_ID_GRIPPER)?2u:0u);
+    out[n++]=group.state;
+    out[n++]=group.error;
+    out[n++]=servo_park_error;
+#endif
     taskEXIT_CRITICAL();
     return n;
 }
@@ -710,14 +739,59 @@ uint8_t port_wire_page(uint8_t page,uint8_t *out)
 uint8_t port_probe_report(uint8_t *out)
 {
     taskENTER_CRITICAL();
-#if CO_GROUP_BENCH || CO_TRAJ_SHADOW || CO_HOME_WIRE
+#if !CO_LOCAL_HOME && (CO_GROUP_BENCH || CO_TRAJ_SHADOW || CO_HOME_WIRE)
     if (probe_active() && ms-probe.keep>=HOLD_KEEP_MS && probe.state<P_RESTORE)
         probe_fault(&probe,TIMEOUT,0);
 #endif
-    if (probe.state<P_RESTORE && !probe.error) probe.keep=ms;
+    if (!CO_LOCAL_HOME && probe.state<P_RESTORE && !probe.error) probe.keep=ms;
     uint8_t n=probe_pack(&probe,&sync_stats,out);
     taskEXIT_CRITICAL();
     return n;
+}
+#endif
+
+#if CO_LOCAL_HOME
+/* J1–J6 are already held at their measured zero after HOME. With no
+ * trajectory owner in this build, PARK only needs to return J7 to zero. */
+static void local_park_service(uint32_t now)
+{
+    const bool online=Servo_IsOnline(SERVO_ID_J7);
+    const uint16_t pwm=Servo_GetPwmLast(SERVO_ID_J7);
+    const unsigned delta=pwm>J7_CENTER_US?pwm-J7_CENTER_US:J7_CENTER_US-pwm;
+    taskENTER_CRITICAL();
+    HomeRun *home=&bench.run;
+    if(servo_parking && (probe.error || home->start_request ||
+                         home->stop_inhibit || !online)){
+        if(Servo_Stop(SERVO_ID_J7)){
+            servo_parking=false;
+            if(!online) servo_park_error=FEEDBACK;
+        }
+    } else if(servo_parking && (int32_t)(now-park_check)>=0 && delta<=7){
+        servo_parking=false;
+        home->parked=true;
+    } else if(servo_parking && (int32_t)(now-park_deadline)>=0){
+        if(Servo_Stop(SERVO_ID_J7)){
+            servo_parking=false;
+            servo_park_error=TIMEOUT;
+        }
+    } else if(home->park_request && !servo_parking && !probe.error){
+        home->park_request=false;
+        servo_park_error=0;
+        if(!online || pwm<SERVO_US_MIN || pwm>SERVO_US_MAX ||
+           !Servo_TorqueReady(SERVO_ID_J7)){
+            servo_park_error=INTERLOCK;
+        } else if(delta<=7){
+            home->parked=true;
+        } else {
+            uint16_t duration=(uint16_t)(delta*5u+200u);
+            if(Servo_Move(SERVO_ID_J7,J7_CENTER_US,duration)){
+                park_check=now+duration+200u;
+                park_deadline=park_check+1500u;
+                servo_parking=true;
+            } else servo_park_error=BUS;
+        }
+    }
+    taskEXIT_CRITICAL();
 }
 #endif
 
@@ -726,7 +800,11 @@ static void run(void *arg)
     (void)arg;
     configASSERT(HAL_FDCAN_Start(&hfdcan1) == HAL_OK);
     tick_start();
+#if CO_LOCAL_HOME
+    hr_switch_init(&start_switch,HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)==GPIO_PIN_RESET,ms);
+#else
     unsigned held = 0;
+#endif
     uint32_t last_telemetry = 0;
     for (;;)
     {
@@ -734,6 +812,13 @@ static void run(void *arg)
         if (ticks > 1)
             missed_ticks += ticks - 1;
         App_Heartbeat(APP_HB_CAN);
+#if CO_LOCAL_HOME
+        const bool start_on=HAL_GPIO_ReadPin(START_BTN_GPIO_Port,START_BTN_Pin)==GPIO_PIN_RESET;
+        taskENTER_CRITICAL();
+        hr_switch_tick(&start_switch,&bench.run,start_on,now);
+        permit=start_switch.stable;
+        taskEXIT_CRITICAL();
+#else
         if (HAL_GPIO_ReadPin(START_BTN_GPIO_Port, START_BTN_Pin) == GPIO_PIN_RESET)
         {
             if (held < 1000)
@@ -742,6 +827,7 @@ static void run(void *arg)
         else
             held = 0;
         permit = held >= 1000;
+#endif
         if (bus_error)
             co_fault(&master, BUS);
         bool testing = group.state==G_SCAN || group.state==G_RUN;
@@ -785,6 +871,10 @@ static void run(void *arg)
         uint8_t scan_before = scan.state;
         bool healthy = !bus_error && !rx_lost && !tx_errors && ticks==1 &&
                        preop_mask()==ALL_AXES && master.phase==IDLE;
+#if CO_LOCAL_HOME
+        if(healthy && group.state==G_IDLE && scan_start(&scan,now))
+            group.state=G_SCAN;
+#endif
         scan_tick(&scan, now, bus_error != 0 || (testing && (!healthy || group.state==G_FAIL)), port_send);
         if (scan_before == SCAN_RUNNING && scan.state != SCAN_RUNNING) {
             /* Stop a retained read request if CAN automatic retransmission stalls. */
@@ -835,6 +925,17 @@ static void run(void *arg)
             if (hold.stage==H_FAIL && hold.error==LATE && !control_deadline_misses)
                 control_deadline_misses++;
         }
+#if CO_LOCAL_HOME
+        if(probe.state==P_IDLE && group.state==G_DONE && healthy && hr_valid()){
+            taskENTER_CRITICAL();
+            if(!hfdcan1.Instance->TXBRP){
+                for(unsigned j=0;j<AXES;j++) probe.target[j]=group.position[j];
+                drive_start(&bench,&probe,now);
+            }
+            taskEXIT_CRITICAL();
+        }
+        local_park_service(now);
+#endif
 #if CO_PDO_PROBE || CO_GROUP_BENCH
         if (probe_active())
             probe_service(now,ticks==1 && live==ALL_AXES && !rx_lost && !tx_errors);
@@ -1094,6 +1195,35 @@ uint8_t port_report(uint8_t *p)
         master.seen1=(hold.seen&1)?master.mask:0;
         master.seen2=(hold.seen&2)?master.mask:0;
     }
+#if CO_LOCAL_HOME
+    if(probe.state!=P_IDLE || group.state==G_FAIL){
+        *p++=(probe.error || group.error)?FAULT:bench.stage!=H_SESSION_HOLD?SETUP:
+             bench.run.phase==HR_IDLE || bench.run.phase==HR_HOLD?HOLD:RUN;
+        *p++=probe.error?probe.error:group.error;
+        *p++=CSP;
+        *p++=bench.run.enabled;
+        *p++=bench.run.axis+1;
+        *p++=bench.run.phase;
+        *p++=0;
+        *p++=permit;
+        putle(p,probe.cycles,4);p+=4;
+        putle(p,0,4);p+=4;
+        for(unsigned j=0;j<AXES;j++){
+            putle(p,(uint32_t)probe.actual[j],4);p+=4;
+            putle(p,(uint32_t)probe.velocity[j],4);p+=4;
+            putle(p,probe.sw[j],2);p+=2;
+            putle(p,0,2);p+=2;
+        }
+        putle(p,probe.fault_id,2);p+=2;
+        *p++=bench.run.homed;
+        *p++=0;
+        *p++=probe.rx1;
+        *p++=probe.rx2;
+        *p++=live;
+        taskEXIT_CRITICAL();
+        return (uint8_t)(p-start);
+    }
+#endif
     *p++ = master.phase;
     *p++ = master.error;
     *p++ = master.mode;
@@ -1156,6 +1286,9 @@ void port_init(void)
 
 uint8_t port_group_start(void)
 {
+#if CO_LOCAL_HOME
+    return LOCKED;
+#else
     vTaskSuspendAll();
     uint8_t result = LOCKED;
 #if CO_GROUP_BENCH || CO_HOME_WIRE
@@ -1175,6 +1308,7 @@ uint8_t port_group_start(void)
     }
     xTaskResumeAll();
     return result;
+#endif
 }
 
 uint8_t port_robot_page(uint8_t page, uint8_t *out)

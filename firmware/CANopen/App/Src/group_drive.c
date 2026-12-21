@@ -40,6 +40,10 @@ static bool recover(GroupDrive *g, uint32_t now, bool idle, ProbeTx tx)
     if (!g->recovery) {
 #if CO_GROUP_BENCH == 3
         g->run.homed=0;
+        g->run.enabled=0;
+#if CO_LOCAL_HOME
+        g->run.parked=false;
+#endif
         for(unsigned j=0;j<AXES;j++)g->run.zero[j]=0;
 #endif
         g->recovery=1;
@@ -65,10 +69,13 @@ bool drive_service(GroupDrive *g, Probe *p, uint32_t now, bool idle, ProbeTx tx)
 {
     if (p->state>=P_RESTORE) return false;
     bool expired=now-g->started>=30000u;
-#if CO_GROUP_BENCH == 3
+#if CO_LOCAL_HOME
+    expired=g->run.phase!=HR_IDLE && g->run.phase!=HR_HOLD &&
+            now-g->run.home_started>=500000u;
+#elif CO_GROUP_BENCH == 3
     expired=g->run.phase!=HR_HOLD && now-g->started>=500000u;
 #endif
-    if (now-p->keep>=HOLD_KEEP_MS || expired)
+    if ((!CO_LOCAL_HOME && now-p->keep>=HOLD_KEEP_MS) || expired)
         probe_fault(p,TIMEOUT,0);
     if (p->error) return recover(g,now,idle,tx);
 #if CO_GROUP_BENCH == 3
@@ -188,7 +195,7 @@ bool drive_step(GroupDrive *g, Probe *p, uint32_t now)
         if(!hr_step(&g->run,p,now)) return true;
         if(g->run.phase==HR_HOLD){
             if(g->held<UINT16_MAX) ++g->held;
-            if(g->stop) change(g,H_DISABLE);
+            if(!CO_LOCAL_HOME && g->stop) change(g,H_DISABLE);
         }
         p->control=drive_control(g->stage);
         return false;
@@ -256,11 +263,16 @@ bool drive_step(GroupDrive *g, Probe *p, uint32_t now)
     }
     switch(g->stage) {
     case H_STATUS_R:
-        if(g->age>=10) change(g,CO_GROUP_BENCH==3?H_SESSION_HOLD:H_SHUT);
+        if(g->age>=10) change(g,CO_GROUP_BENCH==3 && !CO_LOCAL_HOME?H_SESSION_HOLD:H_SHUT);
         break;
     case H_SHUT: change(g,H_SWITCH); break;
     case H_SWITCH: change(g,H_ENABLE); break;
-    case H_ENABLE: change(g,H_SESSION_HOLD); break;
+    case H_ENABLE:
+#if CO_LOCAL_HOME
+        g->run.enabled=ALL_AXES;
+#endif
+        change(g,H_SESSION_HOLD);
+        break;
     case H_SESSION_HOLD:
         g->held++;
         if (!g->stop && CO_GROUP_BENCH==2 && !g->moved && g->age>=200) change(g,H_HOLD);
@@ -310,7 +322,7 @@ bool drive_step(GroupDrive *g, Probe *p, uint32_t now)
 uint8_t drive_report(const GroupDrive *g, const Probe *p, uint8_t *out)
 {
     uint8_t *q=out;
-    *q++=CO_GROUP_BENCH;
+    *q++=CO_LOCAL_HOME?4:CO_GROUP_BENCH;
 #if CO_GROUP_BENCH == 3
     *q++=g->stage;
     *q++=installed_mask;*q++=g->run.homed;*q++=g->run.phase;*q++=g->run.axis+1;

@@ -11,6 +11,7 @@
  *  KHÔNG dùng lệnh PSCK để "bám" vị trí: PSCK ghi lại gốc 0 vào bộ nhớ servo (xem README).
  */
 #include "zl_servo.h"
+#include "commission.h"
 #include "uart_dma.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -41,6 +42,11 @@ static uint8_t         s_rx_dma[128];
 static uint8_t         s_tx_buf[64];
 static QueueHandle_t   s_reqq;
 static ServoReplyHook  s_hook;
+#if CO_LOCAL_HOME
+static volatile uint8_t torque_ready;
+static bool torque_waiting, torque_ack;
+static TickType_t torque_retry[NUM_SERVOS];
+#endif
 
 static volatile uint16_t   s_pwm[NUM_SERVOS];            /* lần đọc gần nhất */
 static volatile TickType_t s_last_rx[NUM_SERVOS];
@@ -192,6 +198,9 @@ static int handle_line(const char *s, uint8_t n)
     uint8_t  id;
     uint16_t pwm;
     int ret = -1;
+#if CO_LOCAL_HOME
+    if(torque_waiting && n==2 && !memcmp(s,"OK",2)) torque_ack=true;
+#endif
     if (parse_position(s, n, &id, &pwm) && id < NUM_SERVOS) {
         s_pwm[id]     = pwm;
         s_last_rx[id] = xTaskGetTickCount();
@@ -645,6 +654,31 @@ static void ServoTask(void *arg)
         /* 1) lệnh thường */
         if (xQueueReceive(s_reqq, &r, 0) == pdTRUE) { process_request(&r); continue; }
 
+#if CO_LOCAL_HOME
+        bool locking=false;
+        for(uint8_t id=0;id<NUM_SERVOS;id++){
+            if(!online_raw(id)){
+                torque_ready&=(uint8_t)~(1u<<id);
+                continue;
+            }
+            if((torque_ready&(1u<<id)) || (int32_t)(now-torque_retry[id])<0) continue;
+            torque_retry[id]=now+pdMS_TO_TICKS(1000);
+            /* Dedicated request; no other command is sent until its reply window ends. */
+            pump_rx(0);
+            torque_ack=false;
+            torque_waiting=true;
+            bool sent_lock=tx_frame(s_out,build_cmd(s_out,id,"PULR!"),false,0xff);
+            TickType_t deadline=xTaskGetTickCount()+pdMS_TO_TICKS(SERVO_REPLY_TIMEOUT_MS);
+            while(sent_lock && !torque_ack && (int32_t)(deadline-xTaskGetTickCount())>0)
+                pump_rx(pdMS_TO_TICKS(1));
+            torque_waiting=false;
+            if(sent_lock && torque_ack) torque_ready|=1u<<id;
+            locking=true;
+            break;
+        }
+        if(locking) continue;
+#endif
+
         /* 2) hết điểm quỹ đạo -> hiệu chỉnh 1 lần ở đích */
         uint32_t hold = 2u * s_cfg.period_ms + 50u;
         if (hold < SERVO_STREAM_HOLD_MS) hold = SERVO_STREAM_HOLD_MS;
@@ -764,8 +798,21 @@ bool Servo_Move(uint8_t id, uint16_t pwm_us, uint16_t time_ms)
     return post(&r);
 }
 
+bool Servo_TorqueReady(uint8_t id)
+{
+#if CO_LOCAL_HOME
+    return id<NUM_SERVOS && online_raw(id) && (torque_ready&(1u<<id));
+#else
+    (void)id;
+    return false;
+#endif
+}
+
 bool Servo_Torque(uint8_t id, bool on)
 {
+#if CO_LOCAL_HOME
+    if(!on) return false;
+#endif
     ServoReq r = { .type = SREQ_TORQUE, .id = id, .on = on ? 1 : 0 };
     return post(&r);
 }
@@ -778,6 +825,7 @@ bool Servo_Stop(uint8_t id)
 
 bool Servo_SendRaw(const char *s, uint8_t len)
 {
+    if(CO_LOCAL_HOME) return false;
     if (len == 0 || len > SERVO_RAW_MAX) return false;
     ServoReq r = { .type = SREQ_RAW, .raw_len = len };
     memcpy(r.raw, s, len);

@@ -26,7 +26,11 @@ static void send_axis(Probe *p, ProbeTx tx)
     if(!bench.configured || p->error || p->control!=drive_control(bench.stage)){
         probe_fault(p,INTERLOCK,f.id);return;
     }
+#if CO_LOCAL_HOME
+    f.d[4]=bench.stage==H_SESSION_HOLD?hr_control(&bench.run,p->sent,p->control):p->control;
+#else
     f.d[4]=hr_control(&bench.run,p->sent,p->control);
+#endif
 #else
     if (!bench.configured || p->error || p->control!=drive_control(bench.stage) ||
         (CO_GROUP_BENCH==1 && p->target[p->sent]!=bench.axis[p->sent].ref) ||
@@ -56,7 +60,7 @@ void probe_tick(Probe *p, uint32_t now, uint32_t anchor, bool healthy, bool idle
     if (drive_service(&bench,p,now,idle,tx)) return;
 #endif
     if (p->state<P_RESTORE) {
-        if (now-p->keep>=500) probe_fault(p,TIMEOUT,0);
+        if (!CO_LOCAL_HOME && now-p->keep>=500) probe_fault(p,TIMEOUT,0);
         if (p->error) restore(p,now);
     }
     if (p->state!=P_RUN && now-p->since>=2500) {

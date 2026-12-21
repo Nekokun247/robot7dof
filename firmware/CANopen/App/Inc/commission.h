@@ -24,6 +24,9 @@
 #define CO_AUX 0
 #endif
 
+#ifndef CO_LOCAL_HOME
+#define CO_LOCAL_HOME 0
+#endif
 #ifndef CO_GROUP_BENCH
 #define CO_GROUP_BENCH 0
 #endif
@@ -60,6 +63,9 @@
 #error "Conflicting test builds"
 #endif
 
+#if CO_LOCAL_HOME && CO_GROUP_BENCH != 3
+#error "CO_LOCAL_HOME requires CO_GROUP_BENCH=3"
+#endif
 #if CO_GROUP_BENCH == 3 && (CO_ARM || CO_PROFILE || CO_AUX)
 #error "Exclusive HOME build required"
 #endif

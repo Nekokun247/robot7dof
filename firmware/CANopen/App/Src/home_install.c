@@ -9,6 +9,9 @@
 #define CO_HOME_MASK ALL_AXES
 #endif
 _Static_assert(CO_HOME_MASK > 0 && !(CO_HOME_MASK & ~ALL_AXES), "Invalid HOME axes");
+#if CO_LOCAL_HOME
+_Static_assert(CO_HOME_MASK == ALL_AXES, "Local HOME requires six enabled axes");
+#endif
 const uint8_t installed_mask=CO_HOME_MASK;
 
 /* Round the full joint span up in motor counts. Allow two samples of

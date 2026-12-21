@@ -12,22 +12,65 @@ static void scenario(unsigned fault)
     uint32_t now=UINT32_MAX-800;
     int32_t q[AXES], previous_target[AXES];uint8_t mode[AXES]={0};
     unsigned started=0, order=0, trigger=0, starts=0;
+    (void)trigger;
     uint32_t delay_until=0;
     bool awaiting_ack=false;
     Frame reply={0};
+#if CO_LOCAL_HOME
+    HomeSwitch sw;
+    hr_switch_init(&sw,true,now);
+    bool cancel_started=false, restarted=false;
+    uint32_t release_at=0, completion_at=0;
+#else
     unsigned hold_cycles=TEST_MASK==63?67000:50;
+#endif
     for(unsigned j=0;j<AXES;j++) q[j]=previous_target[j]=p.target[j]=777;
     assert(hr_valid());drive_start(&bench,&p,now);
     for(unsigned k=0;k<900000 && p.state<P_DONE;k++,now++){
         unsigned n=writes;
+#if CO_LOCAL_HOME
+        bool on=k<5000 || k>=5700;
+        if(k<5700) assert(starts==0);
+        if(fault && !restarted && bench.run.phase==HR_SEARCH &&
+           bench.run.age>=20 && !cancel_started){
+            cancel_started=true;
+            release_at=k;
+        }
+        if(cancel_started && !restarted){
+            on=false;
+            if(k>release_at+700 && bench.run.phase==HR_IDLE){
+                assert(!bench.run.homed && !bench.run.park_request && bench.run.enabled==63);
+                restarted=true;
+                order=0;
+                starts=started=0;
+                on=true;
+            }
+        }
+        if(bench.run.phase==HR_HOLD){
+            if(!completion_at) completion_at=k;
+            on=false;
+        }
+        hr_switch_tick(&sw,&bench.run,on,now);
+        if(completion_at && k>completion_at+800){
+            assert(p.state==P_RUN && p.error==0 && bench.run.park_request);
+            assert(bench.run.homed==63 && bench.run.enabled==63 && starts==63);
+            assert(!fault || restarted);
+            const int32_t expected[]={-21333,46933,39822,-33920,12693,12480};
+            for(unsigned j=0;j<6;j++) assert(bench.run.zero[j]==expected[j]);
+            return;
+        }
+#else
         if(!(fault==6 && trigger))p.keep=now;
+#endif
         if(awaiting_ack && now==delay_until){
             drive_sdo(&bench,&p,&reply,now);
             awaiting_ack=false;
         }
+#if !CO_LOCAL_HOME
         if(bench.run.phase==HR_HOLD && bench.held && p.paired>hold_cycles+10000){
             bench.stop=true;
         }
+#endif
         uint32_t us=now*1000u;
         probe_tick(&p,now,us,true,true,tx);
         if(p.state==P_OPERATIONAL || p.state==P_PREOP)
@@ -54,7 +97,7 @@ static void scenario(unsigned fault)
                 case 0x2004:
                     r.d[0]=sub==4?0x4b:sub==5?0x43:0x4f;
                     v=sub==2?3:sub==4?a->rpm:sub==5?50000:sub==3?a->origin_dir:0;
-                    if(fault==1 && sub==5 && (TEST_MASK&(1u<<j))){v=0;trigger++;}
+                    if(!CO_LOCAL_HOME && fault==1 && sub==5 && (TEST_MASK&(1u<<j))){v=0;trigger++;}
                     break;
                 default:assert(idx==0x606c);
                 }
@@ -65,7 +108,7 @@ static void scenario(unsigned fault)
                     if(mode[j]==HM){
                         while(!(TEST_MASK&(1u<<home_order[order])))order++;
                         assert(home_order[order++]==j);
-                        if(fault==2){trigger++;continue;}
+                        if(!CO_LOCAL_HOME && fault==2){trigger++;continue;}
                     }
                 }else if(idx==0x6040 && sent.d[4]==31){
                     assert(mode[j]==HM && !(starts&(1u<<j)));
@@ -87,8 +130,12 @@ static void scenario(unsigned fault)
             cw[j]=getle(sent.d+4,2);
             if(!(TEST_MASK&(1u<<j)))assert(!cw[j]);
             if(cw[j]==31)assert(mode[j]==HM && j==bench.run.axis && (starts&(1u<<j)));
+#if CO_LOCAL_HOME
+            if(bench.stage==H_SESSION_HOLD) assert(cw[j]==15 || cw[j]==31);
+#else
             if(bench.stage==H_SESSION_HOLD && j!=bench.run.axis)
                 assert(cw[j]==((bench.run.homed&(1u<<j))?15:0));
+#endif
             probe_event(&p,sent.id,6,p.cycles,stamp+110*j,us+220*(j+1),&stats,tx);
         }
         probe_compare(&p,us+2200,true,tx);assert(sent.id==0x80);
@@ -102,9 +149,14 @@ static void scenario(unsigned fault)
                 if(fault==8){trigger++;probe_fault(&p,INTERLOCK,0);}
                 if(fault==9){trigger++;sw=0x2237;}
                 if(fault==10){trigger++;q[j]+=600*installed_home[j].search_sign;}
-                if(fault==3 || (bench.run.age>=6 && fault!=11)){
+                if((!CO_LOCAL_HOME && fault==3) ||
+                   (bench.run.age>=6 && fault!=11
+#if CO_LOCAL_HOME
+                    && (!fault || restarted)
+#endif
+                   )){
                     sw=0x1637;q[j]=0;if(fault==3)trigger++;
-                }else q[j]+=(fault==4?-1:1)*((!fault && TEST_MASK==63)?2:20)*installed_home[j].search_sign;
+                }else q[j]+=(fault==4?-1:1)*((CO_LOCAL_HOME || (!fault && TEST_MASK==63))?2:20)*installed_home[j].search_sign;
                 if(fault==11){q[j]=bench.run.start;trigger++;}
                 if(fault==4 || fault==6)trigger++;
                 if(fault==5){trigger++;continue;}
@@ -115,6 +167,11 @@ static void scenario(unsigned fault)
             probe_rx(&p,&a,stamp+1300+j*200);probe_rx(&p,&b,stamp+1390+j*200);
         }
     }
+#if CO_LOCAL_HOME
+    fprintf(stderr,"local failure %u error %u id %x phase %u age %u stage %u, resumed %u\n",
+            fault,p.error,p.fault_id,bench.run.phase,bench.run.age,bench.stage,restarted);
+    assert(0);
+#else
     if(!fault && p.error)fprintf(stderr,"failure %d id %x phase %d age %d stage %d\n",p.error,p.fault_id,bench.run.phase,bench.run.age,bench.stage);
     assert(p.restored && bench.disabled==63);
     if(fault && (!trigger || p.state!=P_FAIL || !p.error || bench.finished)) fprintf(stderr,"fault case %u trigger %u state %u error %u phase %u age %u\n",fault,trigger,p.state,p.error,bench.run.phase,bench.run.age);
@@ -131,8 +188,15 @@ static void scenario(unsigned fault)
     const int32_t expected[]={-21333,46933,39822,-33920,12693,12480};
     for(unsigned j=0;j<6;j++)assert(bench.run.zero[j]==((TEST_MASK&(1u<<j))?expected[j]:0));
     uint8_t b[96];assert(drive_report(&bench,&p,b)==35 && b[34]==1);
+#endif
 }
 int main(void){
+#if CO_LOCAL_HOME
+    scenario(0);
+    scenario(1);
+    puts("PASS local HOME boot-held START suppression, full torque mask, debounce, release during HM, repeat and park without CAN disable");
+#else
     for(unsigned i=0;i<=11;i++)scenario(i);
     printf("PASS HOME mask %u actual profile, delayed SDO ACK, sequential enable, raw rebase, ordered HM, CSP offset/HOLD, disable, timeout mismatch, ACK loss, stale done, direction, missing TPDO, lease, tracking, stop, HM error, step, search timeout\n",TEST_MASK);
+#endif
 }
