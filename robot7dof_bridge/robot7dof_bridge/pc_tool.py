@@ -30,7 +30,7 @@ LEGACY_BAUD = 921600         # firmware v0.23 trở về trước
 CMD = dict(PING=0x01, GET_STATE=0x02, SET_TELEMETRY=0x03, ENABLE=0x10, MOVE_JOINTS=0x11,
            STOP=0x12, HOME=0x13, SET_ZERO=0x14, CLEAR_PROTECT=0x15, STREAM_SETUP=0x16,
            STREAM_POINT=0x17, SERVO_MOVE=0x18, SERVO_TORQUE=0x19, ZDT_RAW=0x20,
-           SERVO_RAW=0x21, SET_FORWARD=0x22, HOME_SEQ=0x23, MOVE_SYNC=0x24, BOOTLOADER=0x30,
+           SERVO_RAW=0x21, SET_FORWARD=0x22, HOME_SEQ=0x23, MOVE_SYNC=0x24, GRIPPER=0x25, SERVO_CFG=0x26, SERVO_LOG=0x27, BOOTLOADER=0x30,
            GET_DIAG=0x31, GET_TASKS=0x32,
            TRAJ_BEGIN=0x34, TRAJ_POINTS=0x35, TRAJ_END=0x36, TRAJ_STATUS=0x37,
            SAFETY_CFG=0x28, TRAJ_TRIM=0x29, TRAJ_SCALE=0x2A, LINK_DIAG=0x2B)
@@ -39,6 +39,12 @@ assert all(v < 0x40 for v in CMD.values()), "mã lệnh PC phải < 0x40"
 TRAJ_STATE = ["IDLE", "FILL", "RUN", "STARVED", "DONE", "ABORTED"]
 RESET_CAUSE = ["?", "nguồn/BOR", "chân NRST", "phần mềm", "IWDG (task treo)", "WWDG", "low-power"]
 HB_NAMES = ["servo", "poll", "tlm", "home", "traj"]       # bit trong "task treo" của GET_DIAG
+# Gripper (firmware v0.18): 3 trạng thái lệnh + trạng thái nhận biết từ vị trí đọc về
+GRIP_OPEN_US, GRIP_CLOSE_US, GRIP_NORMAL_US = 1500, 2300, 1800
+GRIP_CMDS = {"open": 0, "close": 1, "normal": 2}
+GRIP_STATE = ["chưa rõ", "đang chạy", "mở", "đóng (không có vật)", "bình thường", "ĐANG KẸP VẬT",
+              "đứng ở vị trí khác", "bị chặn"]
+FAULT_TYPE = ["", "HardFault", "tràn stack", "hết heap", "configASSERT", "Error_Handler (HAL)"]
 TRAJ_PT_FMT = "<7iH"                                       # 1 điểm: 7 x i32 (0.01°) + u16 gripper (0 = giữ)
 TRAJ_PTS_PER_FRAME = 3
 EVT_TELEMETRY, EVT_ZDT_RESP, EVT_SERVO_RESP, EVT_ZDT_STATUS, EVT_HOME_SEQ = 0xC0, 0xC1, 0xC2, 0xC3, 0xC4
@@ -80,6 +86,9 @@ def parse_telemetry(p: bytes) -> dict:
         ts, fill, und, played, nxt, j7cmd, rc, fl = struct.unpack_from("<BBHIIHBB", p, 64)
         d.update(traj=dict(state=ts, fill=fill, underruns=und, played=played, next_index=nxt),
                  j7_cmd_us=j7cmd, reset_cause=rc, flags2=fl)
+    if len(p) >= 84:                         # v0.18: gripper
+        gs, gcmd = struct.unpack_from("<BH", p, 80)
+        d.update(grip_state=gs, grip_cmd_us=gcmd)
     return d
 
 
@@ -305,6 +314,61 @@ class RobotLink:
 
     def servo_move(self, sid, pwm, t_ms): return self.request("SERVO_MOVE", struct.pack("<BHH", sid, pwm, t_ms))
     def servo_torque(self, sid, on):      return self.request("SERVO_TORQUE", bytes([sid, 1 if on else 0]))
+
+    def gripper(self, state, t_ms=0):
+        """state: 'open' / 'close' / 'normal' hoặc 0 / 1 / 2 (firmware >= v0.18). t_ms = 0: mặc định 400 ms."""
+        k = GRIP_CMDS[state] if isinstance(state, str) else int(state)
+        return self.request("GRIPPER", bytes([k]) + (struct.pack("<H", t_ms) if t_ms else b""))
+    # ---- v0.19: cấu hình servo khi đang chạy (không lưu flash, mất khi reset) + thống kê bus ----
+    SERVO_CFG_KEYS = ("period_ms", "lead_ms", "t_ms", "trim_mask", "trim_tol_us", "trim_max_us", "flags")
+
+    def servo_cfg(self, **changes):
+        """Không tham số: chỉ đọc. Có tham số (tên trong SERVO_CFG_KEYS, thêm echo=0/1, learn=0/1):
+        đọc cấu hình hiện tại, sửa các mục được nêu rồi ghi lại. Trả (trạng thái, dict)."""
+        st, p = self.request("SERVO_CFG")
+        if st != "OK" or len(p) < 43:
+            return st, None
+        cur = dict(zip(self.SERVO_CFG_KEYS, struct.unpack_from("<HHHBBBB", p, 0)))
+        if changes:
+            if "echo" in changes:
+                cur["flags"] = (cur["flags"] & ~1) | (1 if changes.pop("echo") else 0)
+            if "learn" in changes:
+                cur["flags"] = (cur["flags"] & ~2) | (2 if changes.pop("learn") else 0)
+            for k, v in changes.items():
+                if v is not None:
+                    cur[k] = int(v)
+            st, p = self.request("SERVO_CFG", struct.pack("<HHHBBBB", *[cur[k] for k in self.SERVO_CFG_KEYS]))
+            if st != "OK" or len(p) < 43:
+                return st, None
+        d = dict(zip(self.SERVO_CFG_KEYS, struct.unpack_from("<HHHBBBB", p, 0)))
+        d.update(zip(("echo_ok", "echo_bad", "resend", "trims", "trim_blocked", "read_timeouts", "uart_err"),
+                     struct.unpack_from("<7I", p, 10)))
+        d["echo_on"] = p[38]
+        b = struct.unpack_from("<4b", p, 39)
+        d["bias_us"] = dict(j7_down=b[0], j7_up=b[1], grip_down=b[2], grip_up=b[3])
+        return st, d
+
+    # ---- v0.20: nhật ký sự kiện servo (mất liên lạc, trả lời lại, tự gửi lại lệnh, không bám lệnh...) ----
+    SERVO_EVT = {1: "MẤT LIÊN LẠC", 2: "TRẢ LỜI LẠI", 3: "TỰ GỬI LẠI LỆNH CUỐI", 4: "KHÔNG BÁM LỆNH",
+                 5: "BỊ CHẶN SAU KHI CHẠY", 6: "LỆNH HỎNG (đã gửi lại vẫn hỏng)", 7: "MẠCH KHÔNG CÓ ECHO"}
+
+    def servo_log(self, clear=False):
+        """Trả (now_ms, tổng số sự kiện đã ghi, [(t_ms, id, loại, a, b), ...] từ cũ tới mới) hoặc None."""
+        out, frm, now, total = [], 0, 0, 0
+        while True:
+            st, p = self.request("SERVO_LOG", bytes([frm]))
+            if st != "OK" or len(p) < 6:
+                return None
+            now, total, n = struct.unpack_from("<IBB", p, 0)
+            for i in range(n):
+                out.append(struct.unpack_from("<IBBhh", p, 6 + 10 * i))
+            if n < 8:
+                break
+            frm += n
+        if clear:
+            self.request("SERVO_LOG", bytes([0, 1]))
+        return now, total, out
+
     def zdt_raw(self, addr, data: bytes): return self.request("ZDT_RAW", bytes([addr]) + data)
     def servo_raw(self, s: str):          return self.request("SERVO_RAW", s.encode("ascii"))
 
@@ -393,10 +457,18 @@ class RobotLink:
         keys = ["heap_min", "can_busoff", "can_txdrop", "pc_crc_err", "pc_frames", "servo_timeouts",
                 "servo_trims", "traj_underruns", "traj_late", "traj_txfail"]
         stacks = list(struct.unpack_from(f"<{nt}H", p, 48)) if len(p) >= 48 + 2 * nt else []
+        fault = None
+        o = 48 + 2 * nt
+        if len(p) >= o + 17:                                  # v0.18: lỗi nghiêm trọng trước lần reset
+            ft, pc, cfsr, lr = struct.unpack_from("<BIII", p, o)
+            nm = p[o + 13:o + 17].split(b"\0")[0].decode(errors="replace")
+            if ft:
+                fault = dict(type=ft, name=FAULT_TYPE[ft] if ft < len(FAULT_TYPE) else str(ft),
+                             pc=pc, cfsr=cfsr, lr=lr, where=nm)
         _, names = self.request("GET_TASKS")
         names = names.decode(errors="replace").split(",") if names else []
         return st, dict(uptime_s=up / 1000.0, reset_cause=rc, watchdog=bool(wdg), hung_before_reset=hbf,
-                        stacks=dict(zip(names, stacks)) if names else stacks, **dict(zip(keys, vals)))
+                        stacks=dict(zip(names, stacks)) if names else stacks, fault=fault, **dict(zip(keys, vals)))
 
 
 def print_event(cmd, p):
@@ -406,7 +478,8 @@ def print_event(cmd, p):
         tr = t.get("traj")
         tj = f" | traj {TRAJ_STATE[tr['state']]} {tr['played']}/{tr['next_index']}" if tr else ""
         print(f"\r[{t['tick']:>8} ms] online={t['online']:08b} reached={t['reached']:06b} "
-              f"J1-6: {js} | J7 {t['j7']:7.2f} | pwm {t['pwm']} | sys={t['sys']:02X}{tj}", end="")
+              f"J1-6: {js} | J7 {t['j7']:7.2f} | pwm {t['pwm']} | sys={t['sys']:02X}{tj}"
+              + (f" | gripper: {GRIP_STATE[t['grip_state']] if t['grip_state'] < len(GRIP_STATE) else t['grip_state']}" if 'grip_state' in t else ""), end="")
     elif cmd == EVT_ZDT_STATUS:
         print(f"\n[ZDT] addr={p[0]} code={p[1]:02X} status={p[2]:02X}")
     elif cmd == EVT_ZDT_RESP:
@@ -476,6 +549,19 @@ def main():
     s = sub.add_parser("servo");  s.add_argument("id", type=int); s.add_argument("pwm", type=int); s.add_argument("ms", type=int)
     s = sub.add_parser("zdtraw"); s.add_argument("addr", type=int); s.add_argument("hex", nargs="+")
     s = sub.add_parser("servoraw"); s.add_argument("text")
+    s.add_argument("--force", action="store_true", help="cho phép gửi PSCK (ghi lại gốc 0 trong servo)")
+    s = sub.add_parser("servo-log", help="v0.20: nhật ký sự kiện servo (32 mục gần nhất)")
+    s.add_argument("--clear", action="store_true", help="xóa nhật ký sau khi đọc")
+    s = sub.add_parser("servo-cfg", help="v0.19: đọc / chỉnh cấu hình servo khi đang chạy + thống kê bus")
+    s.add_argument("--period", type=int, help="J7 trong quỹ đạo: chu kỳ lệnh (ms, 20..500)")
+    s.add_argument("--lead", type=int, help="J7 trong quỹ đạo: đích ở trước bao xa (ms, >= period, <= 1000)")
+    s.add_argument("--t", type=int, help="J7 trong quỹ đạo: thời gian T của lệnh (ms), 0 = bằng lead")
+    s.add_argument("--trim-mask", type=int, help="bù vòng ngoài: 1 = J7, 2 = gripper, 3 = cả hai, 0 = tắt")
+    s.add_argument("--tol", type=int, help="sai lệch chấp nhận (us, 1..20)")
+    s.add_argument("--max", type=int, help="bù tối đa (us, 0..60)")
+    s.add_argument("--echo", type=int, choices=[0, 1], help="kiểm tra echo + gửi lại lệnh hỏng")
+    s.add_argument("--learn", type=int, choices=[0, 1], help="học phần bù theo chiều chạy")
+    s = sub.add_parser("gripper"); s.add_argument("state", choices=list(GRIP_CMDS)); s.add_argument("--ms", type=int, default=0)
     a = ap.parse_args()
 
     link = RobotLink(a.port, a.baud)
@@ -500,7 +586,18 @@ def main():
                       "traj_underruns", "traj_late", "traj_txfail"):
                 print(f"  {k:<15} {d[k]}")
             print("Stack trống (word):", d["stacks"])
+            f = d.get("fault")
+            if f:
+                if f["type"] == 4:
+                    print(f"LỖI TRƯỚC LẦN RESET: {f['name']} tại {f['where']}..., dòng {f['pc']}")
+                else:
+                    print(f"LỖI TRƯỚC LẦN RESET: {f['name']} - task '{f['where']}', PC=0x{f['pc']:08X}, "
+                          f"LR=0x{f['lr']:08X}, CFSR=0x{f['cfsr']:08X}")
+                    if f["pc"]:
+                        print(f"  tra dòng lệnh: arm-none-eabi-addr2line -f -e build/Debug/Control_My_Robot.elf "
+                              f"0x{f['pc']:08X} 0x{f['lr']:08X}")
     elif a.cmd == "state":    print(link.state())
+    elif a.cmd == "gripper":  print(link.gripper(a.state, a.ms))
     elif a.cmd == "enable":   print(link.enable(a.mask, a.en))
     elif a.cmd == "stop":     print(link.stop(a.mask))
     elif a.cmd == "home":     print(link.home(a.mask, a.mode))
@@ -512,12 +609,61 @@ def main():
         st, t = link.move_sync(a.j, a.pct, a.tmin, a.mask)
         print(st, f"T = {t} ms" if t is not None else "")
     elif a.cmd == "servo":    print(link.servo_move(a.id, a.pwm, a.ms))
+    elif a.cmd == "servo-log":
+        r = link.servo_log(a.clear)
+        if r is None:
+            print("không đọc được (firmware < v0.20?)")
+        else:
+            now, total, evs = r
+            print(f"MCU chạy {now / 1000:.1f} s, {total}{'+' if total == 255 else ''} sự kiện từ lúc khởi động"
+                  f"{' (chỉ giữ 32 mục cuối)' if total > len(evs) else ''}")
+            name = {0: "J7", 1: "gripper", 255: "bus"}
+            for t, sid, typ, va, vb in evs:
+                what = link.SERVO_EVT.get(typ, f"loại {typ}")
+                if typ == 1:   det = f"xung lệnh {va}, lần đọc cuối {vb}"
+                elif typ == 2: det = f"sau {va} ms, vị trí đọc {vb}" + ("  <- servo đã tự khởi động lại?" if abs(vb - 1485) < 15 else "")
+                elif typ == 3: det = f"gửi lại xung {va}, servo đang ở {vb}"
+                elif typ == 4: det = f"lệnh {va}, servo ở {vb} (lệch {vb - va:+d})"
+                elif typ == 5: det = f"đích {va}, servo dừng ở {vb} (lệch {vb - va:+d})"
+                elif typ == 6: det = f"xung {va}, đã gửi {vb} lần"
+                else:          det = ""
+                print(f"  {t / 1000:9.3f} s ({(now - t) / 1000:7.1f} s trước)  {name.get(sid, sid):8s} {what}: {det}")
+    elif a.cmd == "servo-cfg":
+        ch = dict(period_ms=a.period, lead_ms=a.lead, t_ms=a.t, trim_mask=a.trim_mask,
+                  trim_tol_us=a.tol, trim_max_us=a.max)
+        ch = {k: v for k, v in ch.items() if v is not None}
+        if a.echo is not None: ch["echo"] = a.echo
+        if a.learn is not None: ch["learn"] = a.learn
+        st, d = link.servo_cfg(**ch)
+        if d is None:
+            print(st, "(firmware < v0.19, hoặc đang chạy quỹ đạo khi đổi cấu hình -> BUSY)")
+        else:
+            print(st)
+            print(f"  J7 quỹ đạo: chu kỳ {d['period_ms']} ms, đích trước {d['lead_ms']} ms, "
+                  f"T {d['t_ms'] or d['lead_ms']} ms{' (= lead)' if not d['t_ms'] else ''}")
+            print(f"  bù vòng ngoài: {'J7 ' if d['trim_mask'] & 1 else ''}{'gripper' if d['trim_mask'] & 2 else ''}"
+                  f"{'TẮT' if not d['trim_mask'] else ''}, lệch cho phép ±{d['trim_tol_us']} us, bù tối đa "
+                  f"{d['trim_max_us']} us, học bù {'BẬT' if d['flags'] & 2 else 'TẮT'}")
+            print(f"  kiểm tra echo: {'BẬT' if d['flags'] & 1 else 'TẮT'}"
+                  f"{'' if d['echo_on'] or not d['flags'] & 1 else ' (mạch không có echo -> tự tắt)'}"
+                  f" | echo đúng {d['echo_ok']}, SAI {d['echo_bad']}, đã gửi lại {d['resend']}")
+            print(f"  số lần bù {d['trims']}, bỏ qua vì bị chặn/kẹp vật {d['trim_blocked']}, "
+                  f"đọc vị trí không trả lời {d['read_timeouts']}, lỗi UART {d['uart_err']}")
+            b = d["bias_us"]
+            print(f"  phần bù đã học (us): J7 xuống {b['j7_down']:+d} lên {b['j7_up']:+d} | "
+                  f"gripper xuống {b['grip_down']:+d} lên {b['grip_up']:+d}")
     elif a.cmd == "zdtraw":
         link.forward(0x01)
         print(link.zdt_raw(a.addr, bytes(int(h, 16) for h in a.hex)))
         time.sleep(0.3)
         link.forward(0x00)
     elif a.cmd == "servoraw":
+        if "PSCK" in a.text.upper() and not a.force:
+            print("DỪNG: PSCK không phải lệnh 'bám vị trí'. Nó GHI LẠI GỐC 0 vào bộ nhớ servo: vị trí hiện tại\n"
+                  "trở thành 1500 us, servo lập tức chạy tới đích cũ theo gốc mới (lệch thật bằng đúng sai số lúc đó),\n"
+                  "và mọi góc J7 / xung gripper đã lưu bị dời theo. Firmware v0.19 tự bù sai lệch (servo-cfg).\n"
+                  "Chỉ dùng PSCK khi hiệu chỉnh gốc 0 (tool homing). Muốn gửi thật: thêm --force.")
+            return 2
         link.forward(0x02)
         print(link.servo_raw(a.text))
         time.sleep(0.3)

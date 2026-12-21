@@ -9,6 +9,7 @@ Firmware CANopen (nhánh `gpt/main`, thư mục `firmware/CANopen`) là một fi
 | `Core/`, `Control_My_Robot.ioc`, `cmake/`, `CMakeLists.txt` | Do CubeMX sinh. Mã người dùng chỉ nằm trong các vùng `USER CODE`. |
 | `Drivers/`, `Middlewares/` | HAL, CMSIS, FreeRTOS. Chỉ gồm các file CubeMX đã chép (liệt kê trong `.mxproject`); bỏ CMSIS DSP/NN/docs. |
 | `tests/` | Test chạy trên máy tính cho các phần mã thuần (không cần board). |
+| `tools/` | `robot_gui.py`, `homing_tool.py`, `flash_uart.py` (xem `tools/README.md`). |
 | `CHANGES_v0.xx.md` | Nhật ký thay đổi từng phiên bản. |
 
 ## Build

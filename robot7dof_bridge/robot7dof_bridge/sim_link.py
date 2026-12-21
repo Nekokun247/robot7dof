@@ -35,8 +35,10 @@ class SimLink:
         self.v = np.zeros(NUM_JOINTS)
         self.target = self.q.copy()
         self.vcap = self.vmax.copy()
-        self.grip = 1800.0           # (robot7dof_bridge) gripper khởi động ở 1800 µs như servo thật
+        self.grip = 1800.0                                   # firmware v0.18: khởi động ở "bình thường" (1800 µs)
         self.grip_target = 1800.0
+        self.grip_cmd = 1800
+        self.grip_obj = None                                 # robot ảo: vật đang kẹp chặn gripper ở xung này
         self.homed = False
         self.seq_busy = False
         self.parking = False
@@ -58,6 +60,7 @@ class SimLink:
         self.mot_ccw = [0, 0, 0, 1, 0, 1]                    # driver J4, J6 đặt Dir = CCW (chỉ ảnh hưởng 1A)
         # servo J7: q[6] = góc THẬT của khớp; servo đọc về raw = MECH_ZERO + q/0.135 - cal, nhiễu ±5 us
         self.j7_cal = 0                                      # bù trong servo (PSCK đặt lại)
+        self.grip_cal = 0.0                                  # gripper: vị trí cơ khí = xung lệnh + grip_cal
         self.j7_torque = True
         self._last_srv = 0.0
         self.hp = [dict(mode=3, dir=0, speed=30, timeout=10000, sl_rpm=300, sl_ma=800, sl_ms=60, pot=0)
@@ -84,7 +87,10 @@ class SimLink:
                 over = np.abs(step) >= np.abs(err)
                 self.q = np.where(over, self.target, self.q + step)
                 self.v = np.where(over, 0.0, self.v)
-                self.grip += np.clip(self.grip_target - self.grip, -40, 40)
+                gt = self.grip_target
+                if self.grip_obj is not None and gt > self.grip_obj:
+                    gt = self.grip_obj                       # có vật: đóng tới đó thì dừng
+                self.grip += np.clip(gt - self.grip, -40, 40)
                 done_fd = []
                 for j in range(6):
                     if over[j] and abs(err[j]) > 0:
@@ -99,6 +105,7 @@ class SimLink:
             if self.fwd & 2 and now - self._last_srv >= 0.05:     # firmware đọc PRAD J7 mỗi 50 ms
                 self._last_srv = now
                 self._emit(EVT_SERVO_RESP, f"#000P{self._j7_prad():04d}!".encode())
+                self._emit(EVT_SERVO_RESP, f"#001P{self._grip_prad():04d}!".encode())
             if self._tlm_ms and now - last_tlm >= self._tlm_ms / 1000.0:
                 last_tlm = now
                 self._emit(EVT_TELEMETRY, self._telemetry())
@@ -112,10 +119,41 @@ class SimLink:
         for j in range(6):
             p += struct.pack("<iBBBB", int(round(self.q[j] * 100)), 0x01, self.oflags[j], *self.last[j])
         pwm0 = int(np.median([self._j7_prad() for _ in range(5)]))      # firmware: trung vị
-        p += struct.pack("<iHH", int(round((pwm0 - 1500) * 13.5)), pwm0, int(self.grip))
+        p += struct.pack("<iHH", int(round((pwm0 - 1500) * 13.5)), pwm0, self._grip_prad())
         p += struct.pack("<BBHIIHBB", self.tj_state, len(self.tj_buf), min(self.tj_under, 0xFFFF),
                          self.tj_played, self.tj_next, pwm0, 2, 0x03)          # phần mở rộng v0.14
+        p += struct.pack("<BHB", self._grip_state(), self.grip_cmd, 0)          # phần mở rộng v0.18
         return p
+
+    def _grip_state(self) -> int:
+        pos = self.grip - self.grip_cal
+        if abs(self.grip_target - self.grip) > 1 and (self.grip_obj is None or self.grip < self.grip_obj - 1):
+            return 1                                                        # đang chạy
+        err = self.grip_cmd - pos
+        if abs(err) <= 25:
+            return {1500: 2, 2300: 3, 1800: 4}.get(self.grip_cmd, 6)
+        return 5 if err > 40 else 7
+
+    # v0.19: cấu hình servo khi chạy (robot ảo chỉ lưu lại, không mô phỏng echo / bù)
+    _servo_cfg = dict(period_ms=100, lead_ms=200, t_ms=0, trim_mask=3, trim_tol_us=3, trim_max_us=15, flags=3)
+
+    def servo_cfg(self, **changes):
+        c = dict(self._servo_cfg)
+        if "echo" in changes:
+            c["flags"] = (c["flags"] & ~1) | (1 if changes.pop("echo") else 0)
+        if "learn" in changes:
+            c["flags"] = (c["flags"] & ~2) | (2 if changes.pop("learn") else 0)
+        c.update({k: int(v) for k, v in changes.items() if v is not None})
+        self._servo_cfg = c
+        d = dict(c, echo_ok=0, echo_bad=0, resend=0, trims=0, trim_blocked=0, read_timeouts=0, uart_err=0,
+                 echo_on=1, bias_us=dict(j7_down=0, j7_up=0, grip_down=0, grip_up=0))
+        return "OK", d
+
+    def gripper(self, state, t_ms=0):
+        k = {"open": 0, "close": 1, "normal": 2}[state] if isinstance(state, str) else int(state)
+        if k > 2:
+            return "ERR_PARAM", b""
+        return self.servo_move(1, (1500, 2300, 1800)[k], t_ms or 400)
 
     def _emit(self, cmd, payload: bytes):
         if self.on_event:
@@ -541,11 +579,15 @@ class SimLink:
         raw = J7_MECH_ZERO_US + self.q[6] / 0.135 - self.j7_cal
         return int(round(raw + self.rng.uniform(-5, 5)))
 
+    def _grip_prad(self) -> int:
+        return int(round(self.grip - self.grip_cal + self.rng.uniform(-4, 4)))
+
     def servo_move(self, sid, pwm, t_ms):
-        if sid == 1 and not 1400 <= pwm <= 2300:
+        if sid == 1 and not 1500 <= pwm <= 2300:
             return "ERR_LIMIT", b""
         if sid == 1:
-            self.grip_target = float(pwm)
+            self.grip_target = float(pwm) + self.grip_cal
+            self.grip_cmd = int(pwm)
         else:
             self.j7_torque = True
             with self._lock:
@@ -558,7 +600,11 @@ class SimLink:
         return "OK", b""
 
     def servo_raw(self, text):
-        if text.startswith("#000PSCK!"):
+        if text.startswith("#001PSCK!"):
+            self.grip_cal = self.grip - 1500                      # vị trí hiện tại đọc về = 1500
+        elif text.startswith("#001PRAD!") and self.fwd & 2:
+            self._emit(EVT_SERVO_RESP, f"#001P{self._grip_prad():04d}!".encode())
+        elif text.startswith("#000PSCK!"):
             self.j7_cal = J7_MECH_ZERO_US + self.q[6] / 0.135 - 1500      # vị trí hiện tại đọc về = 1500
         elif text.startswith("#000PRAD!") and self.fwd & 2:
             self._emit(EVT_SERVO_RESP, f"#000P{self._j7_prad():04d}!".encode())
