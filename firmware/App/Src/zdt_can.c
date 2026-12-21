@@ -7,6 +7,7 @@
 #include "queue.h"
 #include "semphr.h"
 #include "app_main.h"
+#include "app_time.h"
 #include <string.h>
 
 extern FDCAN_HandleTypeDef hfdcan1;
@@ -21,9 +22,10 @@ extern FDCAN_HandleTypeDef hfdcan1;
 #define TASK_PRIO_CAN_TX    (tskIDLE_PRIORITY + 4)
 
 typedef struct {
-    uint8_t addr;
-    uint8_t len;
-    uint8_t data[ZDT_CMD_MAX];
+    uint8_t  addr;
+    uint8_t  len;
+    uint8_t  data[ZDT_CMD_MAX];
+    uint32_t t_cyc;             /* v0.24: lúc vào hàng đợi (DWT), để đo độ trễ phát */
 } ZdtCmd;
 
 typedef struct {
@@ -48,6 +50,9 @@ static SemaphoreHandle_t s_tx_free;
 static volatile uint8_t  s_busoff_flag;
 static volatile uint32_t s_busoff_count;
 static volatile uint32_t s_tx_drop;
+static volatile uint32_t s_rx_q_drop, s_rx_fifo_lost;               /* v0.24 */
+static volatile uint32_t s_ctl_lat_max_us, s_ctl_lat_late, s_ctl_sent;
+static volatile uint8_t  s_txq_peak;
 static ZdtMotorState     s_state[ZDT_MAX_ADDR + 1];
 static Reasm             s_reasm[ZDT_MAX_ADDR + 1];
 static ZdtRespHook       s_hook;
@@ -90,7 +95,8 @@ static void can_hw_start(void)
                  FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE) == HAL_OK);
 
     configASSERT(HAL_FDCAN_ActivateNotification(&hfdcan1,
-                 FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_TX_FIFO_EMPTY | FDCAN_IT_BUS_OFF,
+                 FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST |
+                 FDCAN_IT_TX_FIFO_EMPTY | FDCAN_IT_BUS_OFF,
                  0) == HAL_OK);
 
     configASSERT(HAL_FDCAN_Start(&hfdcan1) == HAL_OK);
@@ -125,6 +131,7 @@ static bool can_tx_frame(uint32_t id, const uint8_t *d, uint8_t n)
 /* ------------------------------ ngắt HAL -------------------------------- */
 void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 {
+    if (RxFifo0ITs & FDCAN_IT_RX_FIFO0_MESSAGE_LOST) s_rx_fifo_lost++;   /* v0.24: FIFO phần cứng đã tràn */
     if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_NEW_MESSAGE) == 0u) return;
 
     BaseType_t woken = pdFALSE;
@@ -141,7 +148,7 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
         f.id  = rh.Identifier;
         f.dlc = (uint8_t)dlc;
         memcpy(f.data, raw, 8);
-        xQueueSendFromISR(s_rxq, &f, &woken);
+        if (xQueueSendFromISR(s_rxq, &f, &woken) != pdTRUE) s_rx_q_drop++;   /* v0.24: trước đây mất lặng lẽ */
     }
     portYIELD_FROM_ISR(woken);
 }
@@ -166,7 +173,7 @@ void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t ErrorSt
 
 /* ------------------------------ task TX --------------------------------- */
 /* Gửi một lệnh: chia gói [code][7 byte], gói sau lặp lại code, ID = (addr<<8)|pkt */
-static void send_cmd(const ZdtCmd *c)
+static bool send_cmd(const ZdtCmd *c)
 {
     uint8_t full[ZDT_CMD_MAX + 1];
     uint8_t fr[8];
@@ -181,9 +188,10 @@ static void send_cmd(const ZdtCmd *c)
         fr[0] = full[0];
         memcpy(&fr[1], &full[pos], n);
         pos = (uint8_t)(pos + n);
-        if (!can_tx_frame(((uint32_t)c->addr << 8) | pkt, fr, (uint8_t)(n + 1u))) break;
+        if (!can_tx_frame(((uint32_t)c->addr << 8) | pkt, fr, (uint8_t)(n + 1u))) return false;
         pkt++;
     } while (pos < total);
+    return true;
 }
 
 /* Lập lịch 2 mức:
@@ -203,8 +211,15 @@ static void CanTxTask(void *arg)
             CLEAR_BIT(hfdcan1.Instance->CCCR, FDCAN_CCCR_INIT);
         }
 
+        UBaseType_t waiting = uxQueueMessagesWaiting(s_txq);
+        if (waiting > s_txq_peak) s_txq_peak = (uint8_t)waiting;
         if (xQueueReceive(s_txq, &c, 0) == pdTRUE) {          /* 1. điều khiển */
-            send_cmd(&c);
+            if (send_cmd(&c)) {                                /* v0.24: đo độ trễ hàng đợi + FIFO */
+                uint32_t us = AppTime_CycToUs(AppTime_Cyc() - c.t_cyc);
+                if (us > s_ctl_lat_max_us) s_ctl_lat_max_us = us;
+                if (us > ZDT_CTL_LATE_US) s_ctl_lat_late++;
+                s_ctl_sent++;
+            }
             continue;
         }
         if (uxQueueMessagesWaiting(s_pollq) > 0u) {            /* 2. đọc định kỳ */
@@ -249,9 +264,14 @@ static void handle_response(uint8_t addr, const uint8_t *b, uint8_t len)
     case 0x36:                                   /* vị trí thực */
         if (len >= 7) {
             uint32_t v = get_be32(&b[2]);
+            TickType_t now = xTaskGetTickCount();
+            if (s->pos_valid) {                      /* v0.24: khoảng cách giữa 2 số đọc (tuổi lớn nhất) */
+                uint32_t gap = (uint32_t)(now - s->pos_tick) * portTICK_PERIOD_MS;
+                if (gap > s->pos_gap_max_ms) s->pos_gap_max_ms = gap;
+            }
             s->pos_raw   = b[1] ? -(int32_t)v : (int32_t)v;
             s->pos_valid = 1;
-            s->pos_tick  = xTaskGetTickCount();
+            s->pos_tick  = now;
         }
         break;
     case 0x35:                                   /* tốc độ thực */
@@ -354,6 +374,7 @@ bool Zdt_SendRaw(uint8_t addr, const uint8_t *bytes, uint8_t len, TickType_t wai
     c.addr = addr;
     c.len  = len;
     memcpy(c.data, bytes, len);
+    c.t_cyc = AppTime_Cyc();
     if (xQueueSend(s_txq, &c, wait) != pdTRUE) return false;
     xTaskNotifyGive(s_tx_task);
     return true;
@@ -522,6 +543,7 @@ bool Zdt_PollReq(uint8_t addr, uint8_t code)
     ZdtCmd c;
     c.addr = addr;
     c.len  = build_read(code, c.data);
+    c.t_cyc = AppTime_Cyc();
     if (xQueueSend(s_pollq, &c, 0) != pdTRUE) return false;   /* đầy -> bỏ lượt, không chặn */
     xTaskNotifyGive(s_tx_task);
     return true;
@@ -550,3 +572,33 @@ void Zdt_ClearStatus(uint8_t addr)
 
 uint32_t Zdt_BusOffCount(void) { return s_busoff_count; }
 uint32_t Zdt_TxDropCount(void) { return s_tx_drop; }
+
+/* ---- v0.24: chẩn đoán ---- */
+uint32_t Zdt_PosAgeMs(uint8_t addr)
+{
+    if (addr > ZDT_MAX_ADDR || !s_state[addr].pos_valid) return 0xFFFFFFFFu;
+    return (uint32_t)(xTaskGetTickCount() - s_state[addr].pos_tick) * portTICK_PERIOD_MS;
+}
+
+void Zdt_ClearPosGapMax(void)
+{
+    for (uint32_t a = 0; a <= ZDT_MAX_ADDR; a++) s_state[a].pos_gap_max_ms = 0;
+}
+
+void Zdt_GetCanStats(ZdtCanStats *o)
+{
+    o->rx_q_drop = s_rx_q_drop;
+    o->rx_fifo_lost = s_rx_fifo_lost;
+    o->ctl_lat_max_us = s_ctl_lat_max_us;
+    o->ctl_lat_late = s_ctl_lat_late;
+    o->ctl_sent = s_ctl_sent;
+    o->txq_peak = s_txq_peak;
+}
+
+void Zdt_ClearCanStats(uint8_t which)
+{
+    taskENTER_CRITICAL();
+    if (which & ZDT_CLR_RX)  { s_rx_q_drop = 0; s_rx_fifo_lost = 0; }
+    if (which & ZDT_CLR_CTL) { s_ctl_lat_max_us = 0; s_ctl_lat_late = 0; s_ctl_sent = 0; s_txq_peak = 0; }
+    taskEXIT_CRITICAL();
+}

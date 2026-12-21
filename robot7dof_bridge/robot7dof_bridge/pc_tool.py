@@ -3,8 +3,10 @@
 pc_tool.py - công cụ thử giao thức PC <-> STM32G474 của cánh tay robot 7 DOF.
 
 Cài đặt:  pip install pyserial
+Baud mặc định: DEFAULT_BAUD (460800 từ firmware v0.24; firmware cũ hơn dùng 921600: thêm --baud 921600).
 Ví dụ:
   python pc_tool.py COM5 ping
+  python pc_tool.py COM5 linkdiag                    # v0.24: lỗi UART/khung/CAN, nhịp quỹ đạo, tuổi vị trí
   python pc_tool.py COM5 monitor                     # in telemetry + sự kiện
   python pc_tool.py COM5 enable 0x3F 1               # bật giữ trục J1..J6
   python pc_tool.py COM5 move --j 0 10 -5 0 0 0 0    # góc khớp (độ), J1..J7
@@ -21,13 +23,17 @@ import time
 
 import serial
 
+# v0.24: baud USART1 phải khớp PC_UART_BAUD trong firmware/App/Inc/app_config.h
+DEFAULT_BAUD = 460800
+LEGACY_BAUD = 921600         # firmware v0.23 trở về trước
+
 CMD = dict(PING=0x01, GET_STATE=0x02, SET_TELEMETRY=0x03, ENABLE=0x10, MOVE_JOINTS=0x11,
            STOP=0x12, HOME=0x13, SET_ZERO=0x14, CLEAR_PROTECT=0x15, STREAM_SETUP=0x16,
            STREAM_POINT=0x17, SERVO_MOVE=0x18, SERVO_TORQUE=0x19, ZDT_RAW=0x20,
            SERVO_RAW=0x21, SET_FORWARD=0x22, HOME_SEQ=0x23, MOVE_SYNC=0x24, BOOTLOADER=0x30,
            GET_DIAG=0x31, GET_TASKS=0x32,
            TRAJ_BEGIN=0x34, TRAJ_POINTS=0x35, TRAJ_END=0x36, TRAJ_STATUS=0x37,
-           SAFETY_CFG=0x28, TRAJ_TRIM=0x29, TRAJ_SCALE=0x2A)
+           SAFETY_CFG=0x28, TRAJ_TRIM=0x29, TRAJ_SCALE=0x2A, LINK_DIAG=0x2B)
 # trả lời = CMD | 0x80 phải nằm trong 0x80..0xBF, nếu không sẽ bị hiểu nhầm là sự kiện (0xC0..)
 assert all(v < 0x40 for v in CMD.values()), "mã lệnh PC phải < 0x40"
 TRAJ_STATE = ["IDLE", "FILL", "RUN", "STARVED", "DONE", "ABORTED"]
@@ -73,6 +79,71 @@ def parse_telemetry(p: bytes) -> dict:
     return d
 
 
+LINK_DIAG_LAYOUT = 1
+_LD0_UART = ("ore", "fe", "ne", "pe", "dma", "rx_restarts", "rx_restart_fail", "rx_overflow", "rx_bad_event", "rx_bytes")
+_LD0_FRAME = ("frames_ok", "crc_err", "len_err", "skipped_bytes", "stale", "dup_dropped", "txq_drop")
+_LD0_SERVO = ("ore", "fe", "ne", "rx_restarts")
+_LD0_CAN = ("rx_q_drop", "rx_fifo_lost")
+_LD1_CYCLE = ("n", "min_us", "max_us", "mean_us", "late", "work_max_us")
+
+
+def parse_link_diag(p: bytes) -> dict:
+    """v0.24 LINK_DIAG (0x2B). Trang 0: đường truyền (90 byte). Trang 1: nhịp quỹ đạo + tuổi vị trí (70 byte).
+    Bố cục khớp build_link_diag() trong firmware/App/Src/pc_link.c."""
+    if len(p) < 6:
+        raise ProtocolMismatchError(f"LINK_DIAG quá ngắn: {len(p)}")
+    page, layout, up = struct.unpack_from("<BBI", p, 0)
+    if layout != LINK_DIAG_LAYOUT:
+        raise ProtocolMismatchError(f"LINK_DIAG: bố cục {layout} chưa hỗ trợ")
+    d = dict(page=page, uptime_s=up / 1000.0)
+    if page == 0:
+        if len(p) != 90:
+            raise ProtocolMismatchError(f"LINK_DIAG trang 0: {len(p)} byte, cần 90")
+        d["baud"], = struct.unpack_from("<I", p, 6)
+        u = struct.unpack_from("<10I", p, 10)
+        f = struct.unpack_from("<7I", p, 50)
+        sv = struct.unpack_from("<4H", p, 78)
+        c = struct.unpack_from("<2H", p, 86)
+        d.update(pc_uart=dict(zip(_LD0_UART, u)), pc_frame=dict(zip(_LD0_FRAME, f)),
+                 servo_uart=dict(zip(_LD0_SERVO, sv)), can=dict(zip(_LD0_CAN, c)))
+    elif page == 1:
+        if len(p) != 70:
+            raise ProtocolMismatchError(f"LINK_DIAG trang 1: {len(p)} byte, cần 70")
+        st, dt = struct.unpack_from("<BH", p, 6)
+        cyc = struct.unpack_from("<6I", p, 9)
+        age = struct.unpack_from("<6H", p, 33)
+        gap = struct.unpack_from("<6H", p, 45)
+        lat, late, sent, peak = struct.unpack_from("<IIIB", p, 57)
+        d.update(traj_state=st, dt_ms=dt, cycle=dict(zip(_LD1_CYCLE, cyc)),
+                 pos_age_ms=[None if a == 0xFFFF else a for a in age], pos_gap_max_ms=list(gap),
+                 can_ctl=dict(lat_max_us=lat, late=late, sent=sent, txq_peak=peak))
+    else:
+        raise ProtocolMismatchError(f"LINK_DIAG: trang {page} không tồn tại")
+    return d
+
+
+class TelemetryCounter:
+    """v0.24: firmware đánh số SEQ của gói telemetry (0..255, tăng dần, tăng cả khi gói bị bỏ trên MCU).
+    Đếm số gói nhận được và số gói mất. Firmware cũ luôn gửi SEQ = 0: không đếm được mất (lost = 0)."""
+
+    def __init__(self):
+        self.received = 0
+        self.lost = 0
+        self._last = None
+
+    def update(self, seq: int):
+        self.received += 1
+        if self._last is not None:
+            gap = (seq - self._last) & 0xFF
+            if gap > 1:                      # gap == 0: firmware cũ (SEQ luôn 0) hoặc gói lặp
+                self.lost += gap - 1
+        self._last = seq
+
+    def reset(self):
+        self.received = self.lost = 0
+        self._last = None
+
+
 def parse_traj_short(p: bytes) -> dict:
     """Khối trạng thái trả kèm TRAJ_POINTS / TRAJ_END."""
     st, fill, nxt, played = struct.unpack_from("<BBII", p, 0)
@@ -82,9 +153,10 @@ def parse_traj_short(p: bytes) -> dict:
 class RobotLink:
     """Kết nối tới STM32. An toàn khi gọi từ nhiều luồng (GUI + luồng stream quỹ đạo)."""
 
-    def __init__(self, port: str, baud: int = 921600):
+    def __init__(self, port: str, baud: int = DEFAULT_BAUD):
         self.ser = serial.Serial(port, baud, timeout=0.05)
         self.seq = 0
+        self.tlm = TelemetryCounter()            # v0.24: số gói telemetry nhận / mất
         self.replies = {}
         self.cv = threading.Condition()
         self._wlock = threading.Lock()          # khoá ghi cổng + cấp số SEQ
@@ -133,8 +205,11 @@ class RobotLink:
                         elif payload and payload[0] != 0:      # lệnh post() bị từ chối
                             name = self._post_names.get(seq, hex(cmd & 0x7F))
                             self.post_errors.append((name, STATUS.get(payload[0], payload[0])))
-                elif self.on_event:
-                    self.on_event(cmd, payload)
+                else:
+                    if cmd == EVT_TELEMETRY:
+                        self.tlm.update(seq)
+                    if self.on_event:
+                        self.on_event(cmd, payload)
 
     # ------------------------------------------------------------ gửi
     def _send(self, name: str, payload: bytes, wait: bool) -> int:
@@ -299,6 +374,12 @@ class RobotLink:
         return st, d
 
     # ---- chẩn đoán ----
+    def link_diag(self, page: int, clear: bool = False, timeout: float = 0.5):
+        """v0.24: LINK_DIAG trang 0 (đường truyền) hoặc 1 (nhịp quỹ đạo, tuổi vị trí). clear=True: MCU xoá bộ
+        đếm của trang đó sau khi trả lời. Firmware cũ trả ERR_UNKNOWN -> (trạng thái, None)."""
+        st, p = self.request("LINK_DIAG", bytes([page, 1 if clear else 0]), timeout=timeout)
+        return st, (parse_link_diag(p) if st == "OK" else None)
+
     def diag(self):
         st, p = self.request("GET_DIAG")
         if st != "OK" or len(p) < 48:
@@ -335,13 +416,41 @@ def print_event(cmd, p):
         print(f"\n[SERVO] #{p.decode(errors='replace')}!")
 
 
+def print_link_diag(link, clear=False):
+    st0, d0 = link.link_diag(0, clear)
+    st1, d1 = link.link_diag(1, clear)
+    if d0 is None or d1 is None:
+        print(f"LINK_DIAG: {st0}/{st1} (cần firmware >= v0.24)")
+        return
+    print(f"Thời gian chạy {d0['uptime_s']:.1f} s, baud {d0['baud']}")
+    print("UART PC   :", " ".join(f"{k}={v}" for k, v in d0["pc_uart"].items()))
+    print("Khung PC  :", " ".join(f"{k}={v}" for k, v in d0["pc_frame"].items()))
+    print("UART servo:", " ".join(f"{k}={v}" for k, v in d0["servo_uart"].items()))
+    print("CAN nhận  :", " ".join(f"{k}={v}" for k, v in d0["can"].items()))
+    c = d1["cycle"]
+    if c["n"]:
+        print(f"Nhịp quỹ đạo (dt {d1['dt_ms']} ms, {c['n']} chu kỳ): min {c['min_us'] / 1000:.3f} ms, "
+              f"trung bình {c['mean_us'] / 1000:.3f} ms, max {c['max_us'] / 1000:.3f} ms, lệch > 1 ms: {c['late']}, "
+              f"thời gian làm việc max {c['work_max_us']} µs")
+    else:
+        print("Nhịp quỹ đạo: chưa có phiên nào")
+    print("Tuổi vị trí (ms)        :", d1["pos_age_ms"])
+    print("Khoảng đọc lớn nhất (ms):", d1["pos_gap_max_ms"])
+    cc = d1["can_ctl"]
+    print(f"CAN lệnh điều khiển: {cc['sent']} lệnh, trễ max {cc['lat_max_us']} µs, > 2 ms: {cc['late']}, "
+          f"hàng đợi đỉnh {cc['txq_peak']}")
+    print(f"Telemetry trên PC: nhận {link.tlm.received}, mất {link.tlm.lost}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("port")
-    ap.add_argument("--baud", type=int, default=921600)
+    ap.add_argument("--baud", type=int, default=DEFAULT_BAUD,
+                    help=f"mặc định {DEFAULT_BAUD} (firmware >= v0.24); firmware cũ: {LEGACY_BAUD}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("ping")
     sub.add_parser("diag")
+    s = sub.add_parser("linkdiag"); s.add_argument("--clear", action="store_true", help="xoá bộ đếm sau khi đọc")
     sub.add_parser("state")
     sub.add_parser("monitor")
     s = sub.add_parser("enable"); s.add_argument("mask", type=lambda x: int(x, 0)); s.add_argument("en", type=int)
@@ -370,6 +479,7 @@ def main():
     time.sleep(0.1)
 
     if a.cmd == "ping":       print(link.ping())
+    elif a.cmd == "linkdiag": print_link_diag(link, a.clear)
     elif a.cmd == "diag":
         st, d = link.diag()
         if d is None:

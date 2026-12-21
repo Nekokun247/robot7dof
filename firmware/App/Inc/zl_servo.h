@@ -100,4 +100,9 @@ void     Servo_UartTxCplt(void);
 void     Servo_UartError(void);
 UART_HandleTypeDef *Servo_Huart(void);
 
+/* v0.24: bộ đếm lỗi UART của bus servo (LINK_DIAG) */
+#include "uart_dma.h"
+void Servo_GetUartStats(UartDmaStats *s);
+void Servo_ClearUartStats(void);
+
 #endif

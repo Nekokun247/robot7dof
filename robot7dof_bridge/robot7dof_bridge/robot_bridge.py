@@ -30,7 +30,7 @@ from typing import Callable, List, Optional, Sequence
 import numpy as np
 
 import trajectory as trj
-from pc_tool import EVT_TELEMETRY, parse_telemetry
+from pc_tool import DEFAULT_BAUD, EVT_TELEMETRY, parse_telemetry
 from traj_runner import OnlineRunner, StreamRunner
 from trajectory import JointLimits
 
@@ -272,7 +272,7 @@ def fir_smooth(qs: np.ndarray, dt: float, width_s: float = 0.2, passes: int = 2,
 
 
 class RobotBridge:
-    def __init__(self, port: Optional[str] = None, baud: int = 921600, sim: bool = False,
+    def __init__(self, port: Optional[str] = None, baud: int = DEFAULT_BAUD, sim: bool = False,
                  telemetry_ms: int = 20, dt: float = 0.02, timing: str = "moveit"):
         if sim:
             from sim_link import SimLink

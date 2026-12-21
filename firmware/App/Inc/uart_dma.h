@@ -30,9 +30,30 @@ typedef struct {
     uint16_t              tx_size;
     SemaphoreHandle_t     tx_idle;      /* "có sẵn" = không có lần truyền DMA nào đang chạy */
     volatile uint32_t     rx_overflow;  /* số byte bị mất do stream buffer đầy */
-    volatile uint32_t     err_count;
+    volatile uint32_t     err_count;    /* tổng số lần lỗi (giữ nghĩa cũ: báo trong SERVO_CFG) */
     volatile uint32_t     tx_bytes;
+    /* v0.24: tách theo loại (đọc từ huart->ErrorCode lúc HAL báo lỗi) */
+    volatile uint32_t     err_ore;      /* tràn: byte mới tới khi byte cũ chưa được DMA lấy */
+    volatile uint32_t     err_fe;       /* lỗi khung: không thấy bit stop (sai baud, nhiễu, đứt dây) */
+    volatile uint32_t     err_ne;       /* nhiễu trên đường RX */
+    volatile uint32_t     err_pe;       /* lỗi chẵn lẻ (không dùng parity: thường = 0) */
+    volatile uint32_t     err_dma;      /* lỗi DMA (RX hoặc TX) */
+    volatile uint32_t     rx_restarts;  /* số lần khởi động lại DMA RX (sau lỗi hoặc do UartDma_Service) */
+    volatile uint32_t     rx_restart_fail; /* HAL từ chối khởi động lại (sẽ thử lại ở UartDma_Service) */
+    volatile uint32_t     rx_bad_event; /* HAL báo vị trí ngoài bộ đệm (không được xảy ra) */
+    volatile uint32_t     rx_bytes;     /* số byte đã nhận (đưa vào stream buffer hoặc bị tràn) */
 } UartDma;
+
+/* v0.24: ảnh chụp bộ đếm để báo về PC (LINK_DIAG) */
+typedef struct {
+    uint32_t ore, fe, ne, pe, dma, restarts, restart_fail, rx_overflow, bad_event, rx_bytes, tx_bytes;
+} UartDmaStats;
+void   UartDma_GetStats(const UartDma *u, UartDmaStats *s);
+void   UartDma_ClearStats(UartDma *u);
+/* Gọi định kỳ từ task nhận (vd. mỗi lần UartDma_Read hết thời gian chờ): nếu việc nhận DMA đã dừng
+ * (HAL không còn ở trạng thái nhận tới IDLE) thì khởi động lại. Không có lệnh này, một lần khởi động
+ * lại thất bại trong ngắt lỗi sẽ làm MCU "điếc" vĩnh viễn trên cổng đó (PC thấy như mất kết nối). */
+void   UartDma_Service(UartDma *u);
 
 /* Gọi trước khi scheduler chạy */
 void   UartDma_Init(UartDma *u, UART_HandleTypeDef *huart,

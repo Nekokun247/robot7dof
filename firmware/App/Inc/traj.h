@@ -103,4 +103,12 @@ typedef struct {
 RbStatus Traj_SetScale(uint16_t permille, uint16_t ramp_ms, TrajScaleInfo *o);
 void     Traj_GetScale(TrajScaleInfo *o);
 
+/* v0.24: nhịp thật của vòng phát quỹ đạo, đo bằng DWT (cycle_stats.h). Đặt lại mỗi khi một quỹ đạo bắt đầu
+ * chạy (FILL -> RUN), nên luôn là số liệu của phiên gần nhất. Chu kỳ lệch khỏi dt quá TRAJ_CYCLE_TOL_US
+ * được đếm vào late. work = thời gian từ lúc thức dậy tới khi gửi xong lệnh của nhịp đó vào hàng đợi. */
+#include "cycle_stats.h"
+#define TRAJ_CYCLE_TOL_US   1000u
+void     Traj_GetCycleStats(CycleStats *o);
+void     Traj_ClearCycleStats(void);
+
 #endif /* TRAJ_H */

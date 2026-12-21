@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Chạy toàn bộ test trên máy tính (không cần STM32): gcc + AddressSanitizer + UndefinedBehaviorSanitizer,
+# cảnh báo là lỗi. Từ thư mục firmware:  bash tests/run.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+CC=${CC:-gcc}
+FLAGS="-std=c11 -O1 -g -Wall -Wextra -Wpedantic -Wconversion -Wno-sign-conversion -Werror \
+       -fsanitize=address,undefined -fno-sanitize-recover=all -I App/Inc -I tests"
+OUT=$(mktemp -d)
+trap 'rm -rf "$OUT"' EXIT
+
+run() {               # run <tên> <file...>
+    local name=$1; shift
+    $CC $FLAGS "$@" -o "$OUT/$name"
+    "$OUT/$name"
+}
+
+run test_uart_rx_span  tests/test_uart_rx_span.c
+run test_pc_frame      tests/test_pc_frame.c App/Src/pc_frame.c
+run test_cycle_stats   tests/test_cycle_stats.c
+echo "TẤT CẢ TEST ĐẠT"

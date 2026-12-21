@@ -605,6 +605,7 @@ static void ServoTask(void *arg)
 
     for (;;) {
         App_Heartbeat(APP_HB_SERVO);
+        UartDma_Service(&s_uart);                        /* v0.24: DMA RX đã dừng (lỗi) thì khởi động lại */
         TickType_t now = xTaskGetTickCount();
 
         /* 0) điểm quỹ đạo */
@@ -939,6 +940,9 @@ uint8_t Servo_BuildReport(uint8_t *out)
     *p++ = (uint8_t)s_bias[1][0]; *p++ = (uint8_t)s_bias[1][1];
     return (uint8_t)(p - out);
 }
+
+void Servo_GetUartStats(UartDmaStats *st) { UartDma_GetStats(&s_uart, st); }
+void Servo_ClearUartStats(void)            { UartDma_ClearStats(&s_uart); }
 
 void Servo_UartRxEvent(uint16_t pos) { UartDma_OnRxEvent(&s_uart, pos); }
 void Servo_UartTxCplt(void)          { UartDma_OnTxCplt(&s_uart); }
