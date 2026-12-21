@@ -54,6 +54,9 @@
                                            nguyên, gửi lại 1000 để chạy tiếp); r tiến về đích theo dốc ramp_ms cho cả
                                            quãng 0 <-> 1000 (0 = tức thì). -> [u8 state, u16 r hiện tại ‰, u16 đích ‰,
                                            u32 played, u8 fill]. Chỉ khi quỹ đạo TRAJ đang chạy; BEGIN đặt lại 1000. */
+#define PC_CMD_LINK_DIAG        0x2B    /* v0.24: [u8 page [, u8 clear]] -> chẩn đoán đường truyền (page 0) / nhịp quỹ đạo +
+                                           tuổi số đọc vị trí (page 1). clear = 1: xoá bộ đếm của trang SAU khi đọc.
+                                           Bố cục: xem PcLink_BuildLinkDiag trong pc_link.c và pc_tool.parse_link_diag */
 #define PC_CMD_MOVE_SYNC        0x24    /* mask, 7 x i32 pos, u8 speed_pct, u16 min_time_ms -> trả u32 T_ms */
 #define PC_CMD_BOOTLOADER       0x30    /* "BOOT" (4 byte) -> trả OK, dừng motor, nhảy vào bootloader ROM
                                            (nạp lại firmware qua USART1 bằng tools/flash_uart.py) */
@@ -69,7 +72,8 @@
 /* Mã trả lời = CMD | 0x80 phải nằm trong 0x80..0xBF (0xC0.. là sự kiện): mọi lệnh phải < 0x40.
  * (v0.14 đầu tiên dùng 0x40..0x43 -> trả lời 0xC0..0xC3 trùng mã sự kiện, PC không nhận được.) */
 _Static_assert(PC_CMD_TRAJ_STATUS < 0x40 && PC_CMD_GET_TASKS < 0x40 && PC_CMD_GRIPPER < 0x40 &&
-               PC_CMD_SERVO_CFG < 0x40 && PC_CMD_SERVO_LOG < 0x40 && PC_CMD_SAFETY_CFG < 0x40 && PC_CMD_TRAJ_TRIM < 0x40 && PC_CMD_TRAJ_SCALE < 0x40,
+               PC_CMD_SERVO_CFG < 0x40 && PC_CMD_SERVO_LOG < 0x40 && PC_CMD_SAFETY_CFG < 0x40 && PC_CMD_TRAJ_TRIM < 0x40 && PC_CMD_TRAJ_SCALE < 0x40 &&
+               PC_CMD_LINK_DIAG < 0x40,
                "ma lenh PC phai < 0x40");
 
 #define PC_EVT_TELEMETRY        0xC0
@@ -80,6 +84,9 @@ _Static_assert(PC_CMD_TRAJ_STATUS < 0x40 && PC_CMD_GET_TASKS < 0x40 && PC_CMD_GR
 
 void     PcLink_Init(void);
 bool     PcLink_Post(uint8_t cmd, uint8_t seq, const uint8_t *payload, uint8_t len);
+/* v0.24: gửi telemetry với SEQ là bộ đếm tăng dần (0..255): PC đếm được gói telemetry bị mất.
+ * (Trước v0.24 SEQ của telemetry luôn = 0; PC cũ bỏ qua SEQ của gói sự kiện nên vẫn tương thích.) */
+bool     PcLink_PostTelemetry(const uint8_t *payload, uint8_t len);
 uint16_t PcLink_TelemetryPeriod(void);
 TickType_t PcLink_LastRxTick(void);
 uint32_t PcLink_CrcErrors(void);

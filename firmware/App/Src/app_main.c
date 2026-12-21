@@ -25,6 +25,7 @@
 #include "home_seq.h"
 #include "traj.h"
 #include "main.h"
+#include "app_time.h"
 
 #define TASK_PRIO_POLL  (tskIDLE_PRIORITY + 1)
 #define TASK_PRIO_TLM   (tskIDLE_PRIORITY + 1)
@@ -127,7 +128,7 @@ static void TelemetryTask(void *arg)
         TickType_t now = xTaskGetTickCount();
         if (period != 0 && (int32_t)(now - next) >= 0) {
             uint8_t n = Robot_BuildState(buf);
-            PcLink_Post(PC_EVT_TELEMETRY, 0, buf, n);
+            PcLink_PostTelemetry(buf, n);              /* v0.24: SEQ = bộ đếm, PC đếm được gói mất */
             next += pdMS_TO_TICKS(period);
             if ((int32_t)(now - next) > 0) next = now + pdMS_TO_TICKS(period);   /* bị trễ: không gửi dồn */
         } else if (period == 0) {
@@ -182,6 +183,7 @@ void App_Init(void)
         jump_to_bootloader();                              /* chưa có task nào chạy, IWDG chưa bật */
     }
 
+    AppTime_Init();         /* v0.24: DWT->CYCCNT để đo nhịp / độ trễ */
     Robot_Init();           /* tạo mutex trước khi task nào chạy */
     Zdt_Init();
     Servo_Init();

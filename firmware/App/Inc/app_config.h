@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define FW_VERSION_MAJOR        0
-#define FW_VERSION_MINOR        23
+#define FW_VERSION_MINOR        24
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */
@@ -200,6 +200,18 @@
 #define SERVO_TRIM_STEP_MS      80      /* thời gian T của lệnh bù */
 
 /* ============================== Máy tính ================================= */
+/* v0.24: baud USART1 (PC <-> MCU qua WCH-LinkE). Đây là giá trị DUY NHẤT firmware dùng: nếu file sinh
+ * bởi CubeMX (usart.c / .ioc) khác, PcLink_Init tự cấu hình lại USART1 theo giá trị này.
+ * 460800: mỗi bit dài gấp đôi 921600 -> ít nhạy với sườn xung xấu / nhiễu, bộ chuyển USB-UART đỡ tải.
+ * Băng thông cần ở 100 Hz ~15 kB/s mỗi chiều, 460800 cho ~46 kB/s. Phía PC: pc_tool.DEFAULT_BAUD.     */
+#define PC_UART_BAUD            460800u
+
+/* v0.24: bỏ khung lệnh thay đổi trạng thái trùng hệt (cmd, seq, nội dung) một khung đã nhận trong 32 khung
+ * và PC_DUP_WINDOW_MS gần nhất (phòng vệ thứ hai cho lỗi phát lại bộ đệm UART; xem pc_frame.h).
+ * Lệnh đọc, PING, STOP không bao giờ bị lọc. PING xoá lịch sử (PC mở kết nối mới). 0 = tắt.          */
+#define PC_DUP_GUARD            1
+#define PC_DUP_WINDOW_MS        1000u
+
 #define PC_TELEMETRY_DEFAULT_MS 50      /* 0 = tắt gửi telemetry định kỳ */
 #define PC_WATCHDOG_MS          0       /* >0: mất liên lạc PC quá thời gian này -> dừng tất cả */
 

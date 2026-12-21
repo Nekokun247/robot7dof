@@ -2,7 +2,7 @@
 # Sửa xong chỉ cần chạy lại launch (build bằng --symlink-install).
 robot_bridge:
   ros__parameters:
-    baud: 921600
+    baud: 460800             # firmware >= v0.24 (PC_UART_BAUD). Firmware v0.23 trở về trước: 921600
     rate_hz: 50.0            # tần số phát /joint_states
     dt_ms: 20                # chu kỳ lấy mẫu quỹ đạo gửi xuống MCU (10..100)
 

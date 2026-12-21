@@ -67,6 +67,7 @@ typedef struct {
     volatile uint32_t   err_count;      /* số phản hồi E2/EE/9E */
     volatile TickType_t last_rx_tick;
     volatile TickType_t pos_tick;       /* lúc nhận số đọc vị trí 0x36 gần nhất */
+    volatile uint32_t   pos_gap_max_ms; /* v0.24: khoảng cách lớn nhất giữa 2 số đọc 0x36 liên tiếp (xoá được) */
 } ZdtMotorState;
 
 /* Hàm móc: gọi trong task CanRx mỗi khi ghép xong 1 phản hồi.
@@ -107,5 +108,22 @@ void  Zdt_ClearReached(uint8_t addr);
 void  Zdt_ClearStatus(uint8_t addr);       /* xoá last_code/last_status trước khi chờ một phản hồi mới */
 uint32_t Zdt_BusOffCount(void);
 uint32_t Zdt_TxDropCount(void);
+
+/* ---- v0.24: chẩn đoán (LINK_DIAG) ---- */
+uint32_t Zdt_PosAgeMs(uint8_t addr);       /* tuổi số đọc vị trí hiện tại (ms); 0xFFFFFFFF = chưa có */
+void     Zdt_ClearPosGapMax(void);
+typedef struct {
+    uint32_t rx_q_drop;         /* khung nhận bị bỏ vì hàng đợi canRx đầy */
+    uint32_t rx_fifo_lost;      /* khung bị mất trong FIFO phần cứng (FDCAN báo RF0L) */
+    uint32_t ctl_lat_max_us;    /* độ trễ lớn nhất: lệnh điều khiển vào hàng đợi -> khung cuối vào FIFO phát */
+    uint32_t ctl_lat_late;      /* số lệnh điều khiển có độ trễ > ZDT_CTL_LATE_US */
+    uint32_t ctl_sent;          /* số lệnh điều khiển đã đưa vào FIFO phát */
+    uint8_t  txq_peak;          /* số lệnh điều khiển chờ nhiều nhất trong hàng đợi */
+} ZdtCanStats;
+#define ZDT_CTL_LATE_US     2000u
+void     Zdt_GetCanStats(ZdtCanStats *s);
+#define ZDT_CLR_RX      0x01            /* xoá rx_q_drop, rx_fifo_lost */
+#define ZDT_CLR_CTL     0x02            /* xoá độ trễ lệnh điều khiển, ctl_sent, txq_peak */
+void     Zdt_ClearCanStats(uint8_t which);
 
 #endif /* ZDT_CAN_H */

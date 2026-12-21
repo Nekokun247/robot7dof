@@ -2,6 +2,7 @@
  * @file    uart_dma.c
  */
 #include "uart_dma.h"
+#include "uart_rx_span.h"
 #include <string.h>
 
 void UartDma_Init(UartDma *u, UART_HandleTypeDef *huart,
@@ -94,21 +95,24 @@ static void push_isr(UartDma *u, const uint8_t *p, size_t n, BaseType_t *woken)
 }
 
 /* Gọi khi: IDLE (hết một cụm byte), HT (nửa bộ đệm), TC (hết bộ đệm).
- * pos = vị trí ghi hiện tại của DMA trong bộ đệm vòng. */
+ * pos = vị trí ghi hiện tại của DMA trong bộ đệm vòng (0..size; size = vừa quay về đầu).
+ * v0.24: dùng uart_rx_span() - sửa lỗi phát lại cả bộ đệm khi TC và IDLE cùng báo pos = size
+ * (xem uart_rx_span.h). Mọi ngắt gọi hàm này của một cổng có cùng mức ưu tiên NVIC (USART1 và DMA
+ * kênh 1 = 7; USART2 và DMA kênh 3 = 6) nên không lồng nhau. */
+static void rx_event_isr(UartDma *u, uint16_t pos, BaseType_t *woken)
+{
+    UartRxSpan sp = uart_rx_span(u->rx_old_pos, pos, u->rx_dma_size);
+    if (sp.invalid) { u->rx_bad_event++; return; }
+    if (sp.first_len)  push_isr(u, &u->rx_dma_buf[sp.first_off], sp.first_len, woken);
+    if (sp.second_len) push_isr(u, u->rx_dma_buf, sp.second_len, woken);
+    u->rx_bytes += (uint32_t)sp.first_len + sp.second_len;
+    u->rx_old_pos = sp.new_old;
+}
+
 void UartDma_OnRxEvent(UartDma *u, uint16_t pos)
 {
     BaseType_t woken = pdFALSE;
-    uint16_t old = u->rx_old_pos;
-
-    if (pos != old) {
-        if (pos > old) {
-            push_isr(u, &u->rx_dma_buf[old], pos - old, &woken);
-        } else {                                /* DMA đã quay vòng */
-            push_isr(u, &u->rx_dma_buf[old], u->rx_dma_size - old, &woken);
-            if (pos > 0) push_isr(u, u->rx_dma_buf, pos, &woken);
-        }
-    }
-    u->rx_old_pos = (pos >= u->rx_dma_size) ? 0 : pos;
+    rx_event_isr(u, pos, &woken);
     portYIELD_FROM_ISR(woken);
 }
 
@@ -119,17 +123,60 @@ void UartDma_OnTxCplt(UartDma *u)
     portYIELD_FROM_ISR(woken);
 }
 
-void UartDma_OnError(UartDma *u)
+/* Khởi động lại việc nhận DMA từ đầu bộ đệm. Gọi trong ngắt, hoặc trong vùng găng ở task. */
+static void rx_restart(UartDma *u)
 {
-    /* Lỗi ORE/FE/NE: HAL có thể đã dừng DMA RX -> khởi động lại việc nhận.
-     * v0.19: trước đó chuyển nốt các byte DMA đã nhận mà chưa báo (trước đây bị bỏ mất, có thể
-     * là nửa câu trả lời của servo hoặc nửa khung lệnh từ PC). */
-    u->err_count++;
-    if (u->huart->hdmarx) {
-        uint16_t pos = (uint16_t)(u->rx_dma_size - __HAL_DMA_GET_COUNTER(u->huart->hdmarx));
-        if (pos <= u->rx_dma_size) UartDma_OnRxEvent(u, pos);
-    }
     HAL_UART_AbortReceive(u->huart);
     u->rx_old_pos = 0;
-    HAL_UARTEx_ReceiveToIdle_DMA(u->huart, u->rx_dma_buf, u->rx_dma_size);
+    u->rx_restarts++;
+    if (HAL_UARTEx_ReceiveToIdle_DMA(u->huart, u->rx_dma_buf, u->rx_dma_size) != HAL_OK)
+        u->rx_restart_fail++;                  /* UartDma_Service sẽ thử lại */
+}
+
+void UartDma_OnError(UartDma *u)
+{
+    /* Lỗi ORE/FE/NE/PE khi nhận bằng DMA: HAL coi là lỗi "chặn", đã dừng DMA RX -> khởi động lại.
+     * v0.19: trước đó chuyển nốt các byte DMA đã nhận mà chưa báo.
+     * v0.24: đếm theo loại lỗi; ErrorCode còn nguyên tới khi lần nhận mới bắt đầu. */
+    uint32_t ec = u->huart->ErrorCode;
+    u->err_count++;
+    if (ec & HAL_UART_ERROR_ORE) u->err_ore++;
+    if (ec & HAL_UART_ERROR_FE)  u->err_fe++;
+    if (ec & HAL_UART_ERROR_NE)  u->err_ne++;
+    if (ec & HAL_UART_ERROR_PE)  u->err_pe++;
+    if (ec & HAL_UART_ERROR_DMA) u->err_dma++;
+
+    BaseType_t woken = pdFALSE;
+    if (u->huart->hdmarx) {
+        uint16_t pos = (uint16_t)(u->rx_dma_size - __HAL_DMA_GET_COUNTER(u->huart->hdmarx));
+        rx_event_isr(u, pos, &woken);          /* pos ngoài khoảng: bị đếm rx_bad_event, bỏ qua */
+    }
+    rx_restart(u);
+    portYIELD_FROM_ISR(woken);
+}
+
+void UartDma_Service(UartDma *u)
+{
+    taskENTER_CRITICAL();                      /* che ngắt USART/DMA (ưu tiên 6, 7 > configMAX_SYSCALL 5) */
+    bool rx_dead = (u->huart->RxState != HAL_UART_STATE_BUSY_RX) ||
+                   (u->huart->ReceptionType != HAL_UART_RECEPTION_TOIDLE);
+    if (rx_dead) rx_restart(u);
+    taskEXIT_CRITICAL();
+}
+
+void UartDma_GetStats(const UartDma *u, UartDmaStats *s)
+{
+    s->ore = u->err_ore; s->fe = u->err_fe; s->ne = u->err_ne; s->pe = u->err_pe; s->dma = u->err_dma;
+    s->restarts = u->rx_restarts; s->restart_fail = u->rx_restart_fail;
+    s->rx_overflow = u->rx_overflow; s->bad_event = u->rx_bad_event;
+    s->rx_bytes = u->rx_bytes; s->tx_bytes = u->tx_bytes;
+}
+
+void UartDma_ClearStats(UartDma *u)
+{
+    taskENTER_CRITICAL();
+    u->err_ore = u->err_fe = u->err_ne = u->err_pe = u->err_dma = 0;
+    u->rx_restarts = u->rx_restart_fail = u->rx_overflow = u->rx_bad_event = 0;
+    u->rx_bytes = u->tx_bytes = 0;
+    taskEXIT_CRITICAL();                       /* err_count giữ nguyên (SERVO_CFG báo số tích luỹ) */
 }

@@ -19,6 +19,7 @@
 #include "zdt_can.h"
 #include "zl_servo.h"
 #include "pc_link.h"       /* v0.21: PcLink_LastRxTick cho watchdog liên lạc */
+#include "app_time.h"      /* v0.24: đo nhịp thật */
 #include <string.h>
 
 #define TASK_PRIO_TRAJ  (tskIDLE_PRIORITY + 4)
@@ -58,6 +59,23 @@ static uint32_t          s_frac;                                                
 static TrajPt            s_cur;
 static bool              s_have_cur;
 static inline bool r_is_zero(void) { return s_rate == 0u && s_rate_target == 0u; }
+
+/* v0.24: thống kê nhịp (chỉ task traj ghi; đọc/xoá trong vùng găng) */
+static CycleStats        s_cs;
+
+void Traj_GetCycleStats(CycleStats *o)
+{
+    taskENTER_CRITICAL();
+    *o = s_cs;
+    taskEXIT_CRITICAL();
+}
+
+void Traj_ClearCycleStats(void)
+{
+    taskENTER_CRITICAL();
+    cs_reset(&s_cs);
+    taskEXIT_CRITICAL();
+}
 
 /* ------------------------------ tiện ích -------------------------------- */
 static int32_t rd32le(const uint8_t *p)
@@ -440,6 +458,9 @@ static void TrajTask(void *arg)
         if (s_gen != gen || s_state != TRAJ_RUN) continue;
 
         const TickType_t period = pdMS_TO_TICKS(s_dt_ms);
+        const uint32_t nominal_us = (uint32_t)s_dt_ms * 1000u;
+        Traj_ClearCycleStats();                           /* v0.24: số liệu nhịp của phiên này */
+        Zdt_ClearPosGapMax();                             /* và tuổi số đọc vị trí lớn nhất */
         TickType_t wake = xTaskGetTickCount();
         bool first = true;
         s_have_cur = false;
@@ -451,6 +472,10 @@ static void TrajTask(void *arg)
                 if ((TickType_t)(xTaskGetTickCount() - wake) > pdMS_TO_TICKS(2)) s_late++;
             }
             first = false;
+            uint32_t c_wake = AppTime_Cyc();              /* v0.24: thời điểm thức dậy thật */
+            taskENTER_CRITICAL();
+            cs_period(&s_cs, c_wake, AppTime_CycPerUs(), nominal_us, TRAJ_CYCLE_TOL_US);
+            taskEXIT_CRITICAL();
             App_Heartbeat(APP_HB_TRAJ);
 
             /* v0.21: watchdog liên lạc (chỉ khi PC bật bằng SAFETY_CFG) */
@@ -519,6 +544,12 @@ static void TrajTask(void *arg)
             sls_clamp(&pt);
             j7_ahead(gen, &pt);
             if (!Robot_TrajSendPoint(pt.q, wmin, wmax, pt.grip)) break;   /* bị huỷ */
+            {
+                uint32_t work = AppTime_Cyc() - c_wake;
+                taskENTER_CRITICAL();
+                cs_work(&s_cs, work, AppTime_CycPerUs());
+                taskEXIT_CRITICAL();
+            }
             memcpy(s_sent_q, pt.q, sizeof s_sent_q);
             s_have_sent = true;
             if (popped) s_played++;                       /* v0.23: đếm điểm LẤY khỏi bộ đệm (như v0.22 khi r = 1) */
@@ -528,6 +559,7 @@ static void TrajTask(void *arg)
 
 void Traj_Init(void)
 {
+    cs_reset(&s_cs);
     TaskHandle_t h;
     configASSERT(xTaskCreate(TrajTask, "traj", 512, NULL, TASK_PRIO_TRAJ, &h) == pdPASS);
     s_task = h;

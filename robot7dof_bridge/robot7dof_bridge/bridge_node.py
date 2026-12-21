@@ -16,7 +16,7 @@ nên moveit_controllers.yaml giữ nguyên.
   /obstacles/json     (std_msgs/String JSON)         vật cản động cho tầng giám sát SSM (servo_guard.py)
 
 Tham số:
-  port (/dev/ttyUSB0), baud (921600), sim (false), rate_hz (50), dt_ms (20)
+  port (/dev/ttyUSB0), baud (460800 = pc_tool.DEFAULT_BAUD, firmware >= v0.24), sim (false), rate_hz (50), dt_ms (20)
   joint_names ([joint1..joint7]), finger_joint (right_joint), finger_mimic (left_joint)
   gripper_map_us, gripper_map_mm          - bảng quy đổi xung servo <-> độ mở MỖI NGÓN (right_joint, mm),
                                             nội suy tuyến tính từng đoạn. Mặc định đo trên gripper thật:
@@ -54,6 +54,7 @@ from std_msgs.msg import String, UInt16                              # noqa: E40
 from std_srvs.srv import Trigger                                     # noqa: E402
 
 from robot_bridge import RobotBridge                                 # noqa: E402
+from pc_tool import DEFAULT_BAUD                                     # noqa: E402
 
 import json                                                          # noqa: E402
 import threading                                                     # noqa: E402
@@ -74,7 +75,7 @@ class RobotBridgeNode(Node):
         # mọi tham số nhận cả số nguyên lẫn số thực (ghi "50" hay "50.0" trong bridge.yaml đều được); nơi dùng tự ép kiểu
         dp = lambda name, value: self.declare_parameter(name, value, _dyn)          # noqa: E731
         dp("port", "/dev/ttyUSB0")
-        dp("baud", 921600)
+        dp("baud", DEFAULT_BAUD)
         dp("sim", False)
         dp("joint_names", [f"joint{i}" for i in range(1, 8)])
         dp("rate_hz", 50.0)
