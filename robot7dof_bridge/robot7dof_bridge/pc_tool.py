@@ -101,11 +101,27 @@ _LD0_SERVO = ("ore", "fe", "ne", "rx_restarts")
 _LD0_CAN = ("rx_q_drop", "rx_fifo_lost")
 _LD1_CYCLE = ("n", "min_us", "max_us", "mean_us", "late", "work_max_us")
 _LD2_BATCH = ("n", "max_us", "mean_us", "late")
+_LD3_REC = ("t_ms", "tx_id", "lec", "act", "tec", "rec", "code", "pend")
+CAN_LEC = ["không lỗi", "stuff", "form", "ACK", "bit1", "bit0", "CRC", "không đổi"]
+CAN_ACT = ["đồng bộ", "rảnh", "đang nhận", "đang phát"]
+
+
+def describe_can_err(r):
+    """v0.25.1: một bản ghi lỗi CAN (trang 3) -> chuỗi dễ đọc."""
+    if r["tx_id"] == 0xFFFFFFFF:
+        frame = "không có khung chờ phát"
+    else:
+        a, k = r["tx_id"] >> 8, r["tx_id"] & 0xFF
+        dst = "broadcast" if a == 0 else f"driver {a}"
+        frame = f"khung MCU ID 0x{r['tx_id']:03X} ({dst}, gói {k}, mã 0x{r['code']:02X})"
+    return (f"t={r['t_ms']} ms, lỗi {CAN_LEC[r['lec'] & 7]}, MCU {CAN_ACT[r['act'] & 3]}, "
+            f"TEC {r['tec']} REC {r['rec']}, {frame}, FIFO chờ {r['pend']:03b}")
 
 
 def parse_link_diag(p: bytes) -> dict:
     """v0.24 LINK_DIAG (0x2B). Trang 0: đường truyền (90 byte). Trang 1: nhịp quỹ đạo + tuổi vị trí (70 byte).
     v0.25 trang 2: bus CAN, lô lệnh quỹ đạo, driver tự gửi vị trí (42 byte).
+    v0.25.1 trang 3: nhật ký lỗi giao thức CAN ghi trong ngắt (56 byte).
     Bố cục khớp build_link_diag() trong firmware/App/Src/pc_link.c."""
     if len(p) < 6:
         raise ProtocolMismatchError(f"LINK_DIAG quá ngắn: {len(p)}")
@@ -134,6 +150,14 @@ def parse_link_diag(p: bytes) -> dict:
         d.update(traj_state=st, dt_ms=dt, cycle=dict(zip(_LD1_CYCLE, cyc)),
                  pos_age_ms=[None if a == 0xFFFF else a for a in age], pos_gap_max_ms=list(gap),
                  can_ctl=dict(lat_max_us=lat, late=late, sent=sent, txq_peak=peak))
+    elif page == 3:
+        if len(p) != 56:
+            raise ProtocolMismatchError(f"LINK_DIAG trang 3: {len(p)} byte, cần 56")
+        patch, have_first, irq = struct.unpack_from("<BBI", p, 6)
+        lec = struct.unpack_from("<8H", p, 12)
+        recs = [dict(zip(_LD3_REC, struct.unpack_from("<IIBBBBBB", p, 28 + 14 * k))) for k in range(2)]
+        d.update(fw_patch=patch, irq_total=irq, lec_count=dict(zip(CAN_LEC, lec)),
+                 first=recs[0] if have_first else None, last=recs[1] if have_first else None)
     elif page == 2:
         if len(p) != 42:
             raise ProtocolMismatchError(f"LINK_DIAG trang 2: {len(p)} byte, cần 42")
@@ -560,6 +584,15 @@ def print_link_diag(link, clear=False):
         print(f"Bus CAN: lỗi giao thức {cb['err_total']}, TEC {cb['tec']} (max {cb['tec_max']}), "
               f"REC {cb['rec']} (max {cb['rec_max']}), warning {int(cb['warning'])}, passive {int(cb['passive'])}, "
               f"bus-off {cb['busoff_total']}")
+    st3, d3 = link.link_diag(3, clear)
+    if d3 is not None:
+        if d3["irq_total"] == 0:
+            print("Nhật ký lỗi CAN: không có lỗi")
+        else:
+            cnt = ", ".join(f"{k} {v}" for k, v in d3["lec_count"].items() if v)
+            print(f"Nhật ký lỗi CAN: {d3['irq_total']} lỗi ({cnt})")
+            print("  đầu tiên :", describe_can_err(d3["first"]))
+            print("  gần nhất :", describe_can_err(d3["last"]))
     print(f"Telemetry trên PC: nhận {link.tlm.received}, mất {link.tlm.lost}")
 
 

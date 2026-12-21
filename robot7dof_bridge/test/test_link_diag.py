@@ -43,7 +43,36 @@ def page2(batch, cfg_ms, mask, sends, err, tec, rec, tecm, recm, psr, boff, up_m
     return b
 
 
+def page3(irq, lec, first, last, patch=1, up_ms=3000):
+    """v0.25.1: trang 3. first/last: (t_ms, tx_id, lec, act, tec, rec, code, pend) hoặc None."""
+    b = struct.pack("<BBI", 3, 1, up_ms) + struct.pack("<BBI", patch, 1 if first else 0, irq)
+    b += struct.pack("<8H", *lec)
+    for r in (first or (0,) * 8, last or (0,) * 8):
+        b += struct.pack("<IIBBBBBB", *r)
+    return b
+
+
 class ParseTests(unittest.TestCase):
+    def test_page3_layout(self):
+        first = (1234, 0x300, 3, 3, 8, 0, 0xF1, 0b011)
+        last = (1300, 0xFFFFFFFF, 5, 2, 120, 1, 0, 0)
+        p = page3(16, (0, 0, 0, 15, 0, 1, 0, 0), first, last)
+        self.assertEqual(len(p), 56)
+        d = pc.parse_link_diag(p)
+        self.assertEqual((d["page"], d["fw_patch"], d["irq_total"]), (3, 1, 16))
+        self.assertEqual(d["lec_count"]["ACK"], 15)
+        self.assertEqual(d["lec_count"]["bit0"], 1)
+        self.assertEqual(d["first"], dict(t_ms=1234, tx_id=0x300, lec=3, act=3, tec=8, rec=0, code=0xF1, pend=3))
+        s = pc.describe_can_err(d["first"])
+        self.assertIn("ACK", s); self.assertIn("driver 3", s); self.assertIn("0xF1", s); self.assertIn("đang phát", s)
+        s = pc.describe_can_err(d["last"])
+        self.assertIn("không có khung chờ phát", s); self.assertIn("bit0", s)
+        self.assertIn("broadcast", pc.describe_can_err(dict(d["first"], tx_id=0x000, code=0xFF)))
+        d0 = pc.parse_link_diag(page3(0, (0,) * 8, None, None))
+        self.assertIsNone(d0["first"])
+        with self.assertRaises(pc.ProtocolMismatchError):
+            pc.parse_link_diag(p[:-1])
+
     def test_page2_layout(self):
         p = page2((5000, 1400, 600, 2), 10, 0b111101, 7, 123, 3, 4, 9, 10, 0b011, 1, trips=2)
         self.assertEqual(len(p), 42)
@@ -225,6 +254,9 @@ class FakeLink:
     def telemetry(self, ms): self.calls.append(("tlm", ms)); return "OK", b""
 
     def link_diag(self, page, clear=False):
+        if page == 3:
+            return "OK", pc.parse_link_diag(page3(2, (0, 0, 0, 2, 0, 0, 0, 0), (100, 0x200, 3, 3, 16, 0, 0xF1, 1),
+                                                  (110, 0x200, 3, 3, 127, 0, 0xF1, 1)))
         if page == 2:
             assert self.fw >= "0.25"
             return "OK", pc.parse_link_diag(page2((100, 900, 500, 0), 10, 0x3F, 6, 0, 0, 0, 0, 0, 0, 0))

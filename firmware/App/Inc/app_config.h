@@ -10,6 +10,7 @@
 
 #define FW_VERSION_MAJOR        0
 #define FW_VERSION_MINOR        25
+#define FW_VERSION_PATCH        1       /* v0.25.1; PING chỉ báo major.minor, patch nằm trong LINK_DIAG trang 3 */
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */
@@ -66,13 +67,15 @@
 
 /* v0.25: đo độ trễ của cả LÔ lệnh mỗi nhịp quỹ đạo: từ lúc task traj thức dậy tới khi khung FF (đồng bộ) cuối lô
  * đã vào FIFO phát. Lô trễ hơn mức này được đếm (LINK_DIAG trang 2). */
-#define ZDT_BATCH_LATE_US       1500u
-/* v0.25: bảo vệ. Driver trả lời bằng ĐÚNG ID mà MCU dùng để gửi lệnh tới nó, nên báo cáo tự gửi và lệnh của MCU
- * có thể cùng bắt đầu một khung cùng ID -> lỗi bit, cả hai phát lại, TEC tăng. Nếu trong 1 s có hơn
- * ZDT_AUTO_TRIP_ERRS lỗi giao thức CAN, hoặc TEC >= ZDT_AUTO_TRIP_TEC (mức Error Warning của CAN là 96), firmware
- * tự TẮT chế độ tự gửi (quay về hỏi 0x36 như v0.24) và giữ tắt tới khi PC bật lại bằng CAN_CFG. */
-#define ZDT_AUTO_TRIP_ERRS      20u
-#define ZDT_AUTO_TRIP_TEC       96u
+/* v0.25.1: 2500 (v0.25: 1500). Một lô = 6 khung FC (6 byte) + 1 khung FF (3 byte), ID mở rộng: ≈ 780 bit
+ * ≈ 1.56 ms truyền ở 500 kbit/s, chưa kể bit stuffing; đo trên robot: max 1.64 ms. Ngưỡng 1.5 ms đếm gần như mọi lô
+ * nên vô nghĩa; 2500 µs chỉ đếm lô bị kẹt thật (hàng đợi, phân xử, phát lại do lỗi). */
+#define ZDT_BATCH_LATE_US       2500u
+/* Bảo vệ: driver trả lời bằng ĐÚNG ID mà MCU dùng để gửi lệnh tới nó, nên báo cáo tự gửi và lệnh của MCU có thể
+ * va chạm cùng ID. v0.25.1: tự TẮT chế độ tự gửi khi có lỗi giao thức CAN trong ZDT_AUTO_TRIP_WINDOWS cửa sổ
+ * ZDT_AUTO_TRIP_WINDOW_MS liên tiếp (xem autotrip_step trong autorep.h), giữ tắt tới khi PC bật lại bằng CAN_CFG. */
+#define ZDT_AUTO_TRIP_WINDOW_MS 1000u
+#define ZDT_AUTO_TRIP_WINDOWS   3u
 
 /* ---------------- Quỹ đạo có bộ đệm trên MCU (traj.c, lệnh TRAJ_*) ---------------- */
 #define TRAJ_BUF_LEN            64      /* số điểm đệm (64 x 20 ms = 1.28 s) */

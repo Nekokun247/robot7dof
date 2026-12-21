@@ -123,6 +123,27 @@ bool     Zdt_AutoPosAlive(uint8_t addr);   /* đang nhận báo cáo tự gửi 
 void     Zdt_AutoConfigure(uint8_t ms);    /* đổi chu kỳ (0 = tắt); áp dụng cho cả 6 driver ở lần Zdt_AutoService kế */
 uint8_t  Zdt_AutoMs(void);
 uint8_t  Zdt_AutoTrips(void);              /* số lần firmware tự tắt chế độ tự gửi vì lỗi CAN (ZDT_AUTO_TRIP_*) */
+
+/* ---- v0.25.1: nhật ký lỗi giao thức CAN (ghi trong ngắt PEA) ---- */
+typedef struct {
+    uint32_t t_ms;      /* thời điểm (ms từ khởi động) */
+    uint32_t tx_id;     /* ID khung MCU đang phát lúc lỗi; 0xFFFFFFFF = không có khung chờ phát */
+    uint8_t  lec;       /* PSR.LEC: 0 không lỗi, 1 stuff, 2 form, 3 ACK, 4 bit1, 5 bit0, 6 CRC, 7 không đổi */
+    uint8_t  act;       /* PSR.ACT: 0 đồng bộ, 1 rảnh, 2 đang nhận, 3 đang phát */
+    uint8_t  tec, rec;  /* bộ đếm lỗi ngay sau lỗi */
+    uint8_t  code;      /* byte dữ liệu đầu của khung đang phát (mã lệnh ZDT) */
+    uint8_t  pend;      /* TXBRP: các phần tử Tx FIFO đang chờ */
+} ZdtCanErrRec;
+
+typedef struct {
+    uint32_t     irq_total;
+    uint16_t     lec_cnt[8];
+    uint8_t      have_first;
+    ZdtCanErrRec first, last;
+} ZdtCanErrLog;
+
+void Zdt_GetCanErrLog(ZdtCanErrLog *o);
+void Zdt_ClearCanErrLog(void);
 /* Gọi định kỳ (PollTask): gửi 0x11 cho driver nào chưa đúng trạng thái mong muốn (có giới hạn tần suất) */
 void     Zdt_AutoService(void);
 

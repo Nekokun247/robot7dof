@@ -43,4 +43,5 @@ py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 cancfg --auto 0   # tắt: 
 py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 linkdiag          # trang 2: lô lệnh, lỗi CAN, khớp đang tự gửi
 ```
 
-Firmware tự tắt chế độ này nếu lỗi bus CAN tăng nhanh (`ZDT_AUTO_TRIP_*`). Chi tiết: `CHANGES_v0.25.md`.
+Firmware tự tắt chế độ này nếu có lỗi CAN trong 3 giây liên tiếp (`ZDT_AUTO_TRIP_*`). `linkdiag` trang 3
+(v0.25.1) ghi loại lỗi CAN và khung đang phát lúc lỗi. Chi tiết: `CHANGES_v0.25.md`, `CHANGES_v0.25.1.md`.

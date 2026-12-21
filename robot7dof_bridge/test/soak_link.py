@@ -83,6 +83,7 @@ def main() -> int:
     link.link_diag(1, clear=True)
     if page2:
         link.link_diag(2, clear=True)
+        link.link_diag(3, clear=True)        # v0.25.1; firmware v0.25 trả ERR_PARAM -> bỏ qua
     time.sleep(0.2)
     link.tlm.reset()
     _, dg0 = link.diag()
@@ -256,6 +257,13 @@ def main() -> int:
         ok = passed(v, rule)
         all_ok &= ok
         print(f"{name:<42} {str(v):>14}  {rule:<12} {'—' if rule == 'info' else ('ĐẠT' if ok else 'KHÔNG ĐẠT')}")
+    if page2:                                     # v0.25.1: lỗi CAN đầu tiên / gần nhất kèm khung gây lỗi
+        d3 = link.link_diag(3)[1]
+        if d3 is not None and d3["first"] is not None:
+            cnt = ", ".join(f"{k} {v}" for k, v in d3["lec_count"].items() if v)
+            print(f"Nhật ký lỗi CAN: {d3['irq_total']} lỗi ({cnt})")
+            print("  đầu tiên :", pc.describe_can_err(d3["first"]))
+            print("  gần nhất :", pc.describe_can_err(d3["last"]))
     print(f"CSV: {csv_path}")
     print("KẾT LUẬN:", "ĐẠT" if all_ok else "KHÔNG ĐẠT")
     link.close()

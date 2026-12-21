@@ -51,6 +51,7 @@ static FrameBase         s_fbase;
 
 /* ------------------------------ tiện ích -------------------------------- */
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static uint8_t *wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); return p + 2; }
 static uint8_t *wr32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); return p + 4; }
 
 uint32_t PcLink_CrcErrors(void) { return s_parser.crc_err; }
@@ -107,6 +108,11 @@ bool PcLink_PostTelemetry(const uint8_t *payload, uint8_t len)
  *   driver tự gửi vị trí: u8 cfg_ms, u8 alive_mask, u32 số lệnh 0x11 đã gửi, u8 số lần tự tắt vì lỗi CAN
  *   lỗi CAN: u32 err_total (cộng dồn CEL), u8 tec, rec, tec_max, rec_max, u8 psr_seen (bit0 warning, bit1 passive,
  *   bit2 bus-off), u32 busoff (tích luỹ từ khởi động, không xoá)
+ * Trang 3 (v0.25.1: nhật ký lỗi giao thức CAN, ghi trong ngắt), 56 byte:
+ *   u8 page=3 | u8 layout=1 | u32 uptime_ms | u8 fw_patch | u8 have_first
+ *   u32 số ngắt lỗi | u16 đếm theo LEC 0..7 (8 x u16)
+ *   bản ghi đầu tiên, bản ghi gần nhất, mỗi bản 14 byte:
+ *     u32 t_ms | u32 tx_id (0xFFFFFFFF = không có khung chờ phát) | u8 lec | u8 act | u8 tec | u8 rec | u8 code | u8 pend
  * clear = 1: xoá bộ đếm của trang đó SAU khi đóng gói (GET_DIAG không bị ảnh hưởng). */
 #define LINK_DIAG_LAYOUT  1u
 static uint8_t *w16s(uint8_t *p, uint32_t v) { if (v > 0xFFFFu) v = 0xFFFFu; p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); return p + 2; }
@@ -153,6 +159,21 @@ static uint8_t build_link_diag(uint8_t page, bool clear, uint8_t *o)
             Zdt_ClearCanStats(ZDT_CLR_RX);
             s_fbase = now;
         }
+    } else if (page == 3) {
+        ZdtCanErrLog lg;
+        Zdt_GetCanErrLog(&lg);
+        *q++ = FW_VERSION_PATCH;
+        *q++ = lg.have_first;
+        q = wr32(q, lg.irq_total);
+        for (int i = 0; i < 8; i++) q = wr16(q, lg.lec_cnt[i]);
+        const ZdtCanErrRec *rr[2] = { &lg.first, &lg.last };
+        for (int k = 0; k < 2; k++) {
+            q = wr32(q, rr[k]->t_ms);
+            q = wr32(q, rr[k]->tx_id);
+            *q++ = rr[k]->lec; *q++ = rr[k]->act; *q++ = rr[k]->tec; *q++ = rr[k]->rec;
+            *q++ = rr[k]->code; *q++ = rr[k]->pend;
+        }
+        if (clear) Zdt_ClearCanErrLog();
     } else if (page == 2) {
         ZdtCanStats cs;
         Zdt_GetCanStats(&cs);
@@ -270,7 +291,7 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     }
     case PC_CMD_LINK_DIAG: {            /* v0.24: [u8 page [, u8 clear]] */
         if (len < 1 || len > 2) { st = RB_ERR_LEN; break; }
-        if (p[0] > 2) { st = RB_ERR_PARAM; break; }
+        if (p[0] > 3) { st = RB_ERR_PARAM; break; }
         uint8_t d[PC_MAX_PAYLOAD - 1];
         reply(cmd, seq, RB_OK, d, build_link_diag(p[0], len == 2 && p[1] != 0, d));
         return;

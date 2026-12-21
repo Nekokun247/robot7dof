@@ -66,7 +66,21 @@ static volatile uint8_t  s_auto_ms = ZDT_AUTO_POS_MS;
 static volatile bool     s_auto_force = true;          /* gửi cấu hình cho mọi driver ở lần service đầu */
 static AutoRepJoint      s_ar[ZDT_MAX_ADDR + 1];       /* chỉ PollTask (Zdt_AutoService) dùng */
 static volatile uint8_t  s_auto_trips;                 /* số lần tự tắt vì lỗi CAN */
-static uint32_t          s_trip_err0, s_trip_t0;       /* cửa sổ 1 s đếm lỗi (PollTask) */
+static AutoTrip          s_trip;                       /* cửa sổ đếm lỗi của bảo vệ (chỉ PollTask dùng) */
+
+/* v0.25.1: ghi lại lỗi giao thức CAN ngay trong ngắt (xem HAL_FDCAN_ErrorCallback) */
+static volatile uint32_t s_perr_irq;                   /* số ngắt PEA (lỗi giao thức, pha phân xử = cả khung CAN 2.0) */
+static volatile uint16_t s_lec_cnt[8];                 /* theo mã LEC 0..7 */
+static ZdtCanErrRec      s_perr_first, s_perr_last;
+static volatile uint8_t  s_perr_have_first;
+
+/* Cộng CEL (8 bit, tự xoá khi đọc ECR) vào tổng lỗi. Gọi được từ ngắt và từ task (task phải che ngắt). */
+static inline uint32_t cel_accum(void)
+{
+    uint32_t ecr = hfdcan1.Instance->ECR;
+    s_err_total += (ecr & FDCAN_ECR_CEL_Msk) >> FDCAN_ECR_CEL_Pos;
+    return ecr;
+}
 static ZdtMotorState     s_state[ZDT_MAX_ADDR + 1];
 static Reasm             s_reasm[ZDT_MAX_ADDR + 1];
 static ZdtRespHook       s_hook;
@@ -110,7 +124,8 @@ static void can_hw_start(void)
 
     configASSERT(HAL_FDCAN_ActivateNotification(&hfdcan1,
                  FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST |
-                 FDCAN_IT_TX_FIFO_EMPTY | FDCAN_IT_BUS_OFF,
+                 FDCAN_IT_TX_FIFO_EMPTY | FDCAN_IT_BUS_OFF |
+                 FDCAN_IT_ARB_PROTOCOL_ERROR,     /* v0.25.1: ghi mã lỗi + khung đang phát (HAL_FDCAN_ErrorCallback) */
                  0) == HAL_OK);
 
     configASSERT(HAL_FDCAN_Start(&hfdcan1) == HAL_OK);
@@ -176,6 +191,46 @@ void HAL_FDCAN_TxFifoEmptyCallback(FDCAN_HandleTypeDef *hfdcan)
     portYIELD_FROM_ISR(woken);
 }
 
+/* v0.25.1: lỗi giao thức CAN (PEA). Chạy trong ngắt, ngay khi FDCAN phát hiện lỗi, nên PSR.LEC/ACT còn là của
+ * lỗi này: LEC bị ghi đè thành 0 khi khung kế tiếp (thường là chính khung phát lại, sau ≥ 20 bit) thành công, và
+ * thành 7 khi PSR được đọc. Khung đang phát = phần tử ở chỉ số lấy ra (TFGI) của Tx FIFO, nếu còn chờ trong TXBRP
+ * (fdcan.c: TxFifoQueueMode = FIFO; khung bị lỗi được phát lại nên vẫn còn chờ).
+ * Lưu ý HAL: hfdcan->ErrorCode chỉ được HAL cộng dồn, không tự xoá, và HAL gọi ErrorCallback ở MỌI ngắt khi
+ * ErrorCode != 0. Vì vậy chỉ xử lý khi cờ PEA có trong ErrorCode rồi xoá cờ đó. */
+#define FDCAN_TXEL_SIZE   (18u * 4u)     /* RM0440: phần tử Tx buffer của FDCAN trên G4 = 18 word (cùng SRAMCAN_TFQ_SIZE của HAL) */
+void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef *hfdcan)
+{
+    if (hfdcan != &hfdcan1) return;
+    uint32_t ec = hfdcan->ErrorCode;
+    if ((ec & HAL_FDCAN_ERROR_PROTOCOL_ARBT) == 0u) return;
+    hfdcan->ErrorCode = ec & ~HAL_FDCAN_ERROR_PROTOCOL_ARBT;
+
+    uint32_t psr = hfdcan->Instance->PSR;             /* đọc trước: LEC của lỗi này */
+    uint32_t ecr = cel_accum();
+    uint8_t  lec = (uint8_t)((psr & FDCAN_PSR_LEC_Msk) >> FDCAN_PSR_LEC_Pos);
+    s_perr_irq++;
+    if (s_lec_cnt[lec] < 0xFFFFu) s_lec_cnt[lec]++;
+
+    ZdtCanErrRec r;
+    r.t_ms = (uint32_t)(xTaskGetTickCountFromISR() * portTICK_PERIOD_MS);
+    r.lec  = lec;
+    r.act  = (uint8_t)((psr & FDCAN_PSR_ACT_Msk) >> FDCAN_PSR_ACT_Pos);
+    r.tec  = (uint8_t)((ecr & FDCAN_ECR_TEC_Msk) >> FDCAN_ECR_TEC_Pos);
+    r.rec  = (uint8_t)((ecr & FDCAN_ECR_REC_Msk) >> FDCAN_ECR_REC_Pos);
+    r.pend = (uint8_t)(hfdcan->Instance->TXBRP & 0x7u);
+    r.tx_id = 0xFFFFFFFFu;
+    r.code = 0;
+    uint32_t gi = (hfdcan->Instance->TXFQS & FDCAN_TXFQS_TFGI_Msk) >> FDCAN_TXFQS_TFGI_Pos;
+    if (gi < 3u && (r.pend & (1u << gi))) {
+        const volatile uint32_t *el = (const volatile uint32_t *)(hfdcan->msgRam.TxFIFOQSA + gi * FDCAN_TXEL_SIZE);
+        uint32_t t0 = el[0];
+        r.tx_id = (t0 & (1u << 30)) ? (t0 & 0x1FFFFFFFu) : ((t0 >> 18) & 0x7FFu);   /* T0: XTD bit 30 */
+        r.code  = (uint8_t)(el[2] & 0xFFu);                                           /* byte dữ liệu đầu */
+    }
+    if (!s_perr_have_first) { s_perr_first = r; s_perr_have_first = 1; }
+    s_perr_last = r;
+}
+
 void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t ErrorStatusITs)
 {
     (void)hfdcan;
@@ -223,11 +278,13 @@ static void CanTxTask(void *arg)
     for (;;) {
         /* v0.25: lỗi giao thức CAN. CEL (8 bit) tự xoá khi đọc -> chỉ đọc ở đây và cộng dồn. */
         {
-            uint32_t ecr = hfdcan1.Instance->ECR;
+            taskENTER_CRITICAL();                              /* ngắt lỗi CAN cũng đọc ECR (CEL tự xoá khi đọc) */
+            uint32_t ecr = cel_accum();
+            taskEXIT_CRITICAL();
+            /* PSR: chỉ lấy EW/EP/BO. Đọc PSR làm LEC = 7; LEC của từng lỗi do ngắt PEA lấy (HAL_FDCAN_ErrorCallback). */
             uint32_t psr = hfdcan1.Instance->PSR;
             uint8_t tec = (uint8_t)((ecr & FDCAN_ECR_TEC_Msk) >> FDCAN_ECR_TEC_Pos);
             uint8_t rec = (uint8_t)((ecr & FDCAN_ECR_REC_Msk) >> FDCAN_ECR_REC_Pos);
-            s_err_total += (ecr & FDCAN_ECR_CEL_Msk) >> FDCAN_ECR_CEL_Pos;
             s_tec = tec; s_rec = rec;
             if (tec > s_tec_max) s_tec_max = tec;
             if (rec > s_rec_max) s_rec_max = rec;
@@ -664,20 +721,37 @@ void Zdt_AutoConfigure(uint8_t ms)
 
 uint8_t Zdt_AutoTrips(void) { return s_auto_trips; }
 
+void Zdt_GetCanErrLog(ZdtCanErrLog *o)
+{
+    taskENTER_CRITICAL();                              /* che ngắt FDCAN (ưu tiên 5) khi chép bản ghi nhiều byte */
+    o->irq_total = s_perr_irq;
+    for (int i = 0; i < 8; i++) o->lec_cnt[i] = s_lec_cnt[i];
+    o->have_first = s_perr_have_first;
+    o->first = s_perr_first;
+    o->last  = s_perr_last;
+    taskEXIT_CRITICAL();
+}
+
+void Zdt_ClearCanErrLog(void)
+{
+    taskENTER_CRITICAL();
+    s_perr_irq = 0;
+    for (int i = 0; i < 8; i++) s_lec_cnt[i] = 0;
+    s_perr_have_first = 0;
+    memset(&s_perr_first, 0, sizeof s_perr_first);
+    memset(&s_perr_last, 0, sizeof s_perr_last);
+    taskEXIT_CRITICAL();
+}
+
 uint8_t Zdt_AutoMs(void) { return s_auto_ms; }
 
 void Zdt_AutoService(void)
 {
     uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-    /* Bảo vệ: lỗi CAN tăng nhanh khi đang bật tự gửi -> tắt (xem ZDT_AUTO_TRIP_* trong app_config.h) */
-    if ((uint32_t)(now - s_trip_t0) >= 1000u) {
-        uint32_t e = s_err_total;
-        if (s_auto_ms != 0 && (e - s_trip_err0 > ZDT_AUTO_TRIP_ERRS || s_tec >= ZDT_AUTO_TRIP_TEC)) {
-            Zdt_AutoConfigure(0);
-            if (s_auto_trips < 255u) s_auto_trips++;
-        }
-        s_trip_err0 = e;
-        s_trip_t0 = now;
+    /* Bảo vệ: lỗi CAN kéo dài khi đang bật tự gửi -> tắt (ZDT_AUTO_TRIP_* trong app_config.h, autotrip_step) */
+    if (autotrip_step(&s_trip, now, s_err_total, s_auto_ms != 0, ZDT_AUTO_TRIP_WINDOW_MS, ZDT_AUTO_TRIP_WINDOWS)) {
+        Zdt_AutoConfigure(0);
+        if (s_auto_trips < 255u) s_auto_trips++;
     }
     taskENTER_CRITICAL();                            /* đọc + xoá cùng lúc: không mất yêu cầu của CAN_CFG (task PC) */
     uint8_t  ms  = s_auto_ms;
