@@ -543,7 +543,7 @@ def main():
     s.add_argument("--mask", type=lambda x: int(x, 0), default=0x7F)
     s = sub.add_parser("movesync")
     s.add_argument("--j", type=float, nargs=7, required=True, help="7 góc khớp (độ)")
-    s.add_argument("--pct", type=int, default=50, help="% tốc độ tối đa (1..100)")
+    s.add_argument("--pct", type=int, default=50, help="%% tốc độ tối đa (1..100)")
     s.add_argument("--tmin", type=int, default=0, help="thời gian tối thiểu (ms)")
     s.add_argument("--mask", type=lambda x: int(x, 0), default=0x7F)
     s = sub.add_parser("servo");  s.add_argument("id", type=int); s.add_argument("pwm", type=int); s.add_argument("ms", type=int)
