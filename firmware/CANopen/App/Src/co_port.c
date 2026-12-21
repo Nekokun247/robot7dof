@@ -684,7 +684,7 @@ uint8_t port_drive_report(uint8_t *out, bool stop)
     if (stop && probe_active()) {
 #if CO_LOCAL_HOME
         bench.run.start_request=false;
-        bench.run.park_request=false;
+        bench.run.park_request=bench.run.servo_request=false;
         bench.run.cancel_request=true;
         bench.run.stop_inhibit=true;
 #elif CO_GROUP_BENCH == 3
@@ -698,7 +698,7 @@ uint8_t port_drive_report(uint8_t *out, bool stop)
     uint8_t n=drive_report(&bench,&probe,out);
 #if CO_LOCAL_HOME
     out[n++]=bench.run.enabled;
-    out[n++]=(permit?1u:0u)|(servo_parking?2u:0u)|(bench.run.parked?4u:0u);
+    out[n++]=(permit?1u:0u)|((servo_parking || bench.run.parking || bench.run.servo_request)?2u:0u)|(bench.run.parked?4u:0u);
     out[n++]=(Servo_TorqueReady(SERVO_ID_J7)?1u:0u)|
              (Servo_TorqueReady(SERVO_ID_GRIPPER)?2u:0u);
     out[n++]=group.state;
@@ -787,8 +787,8 @@ static void local_park_service(uint32_t now)
             servo_parking=false;
             servo_park_error=TIMEOUT;
         }
-    } else if(home->park_request && !servo_parking && !probe.error){
-        home->park_request=false;
+    } else if(home->servo_request && !servo_parking && !probe.error){
+        home->servo_request=false;
         servo_park_error=0;
         /* Online position feedback is the movement admission and the
          * measured arrival is the success criterion, as in the legacy

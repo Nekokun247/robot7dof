@@ -100,6 +100,10 @@ uint8_t hr_control(const HomeRun *h,unsigned j,uint8_t group)
     if(group!=15) return group;
     if(j==h->axis){
         switch(h->phase){
+#if CO_LOCAL_HOME
+        case HR_PP_ARM: case HR_PP_RELEASE: case HR_OFFSET: case HR_ZERO: return 0x2f;
+        case HR_PP_ACK: return 0x3f;
+#endif
         case HR_SHUTDOWN: return 6;
         case HR_SWITCH_ON: return 7;
         case HR_ENABLE: return 15;
@@ -135,6 +139,7 @@ static void next_axis(HomeRun *h,Probe *p,uint32_t now)
     }
     enter(h,HR_HOLD);
 }
+#if !CO_LOCAL_HOME
 /* 400^5 * 46933 fits int64. Evaluate once per epoch with one rounding. */
 static int32_t ramp(int32_t from,int32_t to,int64_t k)
 {
@@ -142,9 +147,9 @@ static int32_t ramp(int32_t from,int32_t to,int64_t k)
     int64_t num=k*k*k*(10*n*n-15*n*k+6*k*k)*((int64_t)to-from);
     return (int32_t)(from+(num+(num<0?-den/2:den/2))/den);
 }
-#if CO_LOCAL_HOME
+#else
 /* Local operation is different from the diagnostic bench: the drive owns
- * the sensor search, the STM32 owns the operation, the envelope and CSP.
+ * the sensor search, the STM32 owns the operation, the envelope and mode transitions.
  * The existing operational CSP tracking bound (CO_FOLLOW_COUNTS) is used
  * for supervision; installed follow is the tighter arrival window.
  * Application faults return to controlled HOLD; transport/drive faults
@@ -167,8 +172,9 @@ static void local_cancel(HomeRun *h,Probe *p)
     unsigned j=h->axis;
     h->homed=0;
     h->park_request=false;
-    h->cancel_requires_csp=h->pending!=CSP && (h->mode[j]==HM || h->pending==HM ||
-                           (h->phase==HR_MODE_HM && !h->requested));
+    h->parking=h->servo_request=false;
+    h->cancel_requires_csp=h->pending!=CSP &&
+        (h->mode[j]!=CSP || h->pending || (h->phase==HR_MODE_HM && !h->requested));
     h->start_sent=false;
     if(!h->pending) h->requested=0;
     /* Stop the CSP plan at the measured position, not the next point. */
@@ -208,6 +214,37 @@ static bool local_step(HomeRun *h,Probe *p,uint32_t now)
         if(h->cancel_request){
             h->cancel_request=false;h->start_request=false;h->age=0;
         }
+        /* Local READY commands each learned zero continuously. There is
+         * no trajectory owner in this build. Verify zero in legacy park
+         * order before releasing J7, never report park on J7 alone. */
+        if(h->phase==HR_HOLD && h->park_request && !h->stop_inhibit){
+            h->park_request=false;
+            h->parking=true;
+            h->order=h->age=0;
+        }
+        if(h->parking){
+            if(h->start_request || h->stop_inhibit){
+                h->parking=false;
+                h->age=0;
+            }else{
+                if(++h->age<30)return true;
+                while(h->order<AXES){
+                    unsigned axis=h->order;
+                    if(p->target[axis]!=h->zero[axis] ||
+                       llabs((int64_t)p->actual[axis]-h->zero[axis])>counts(axis,10)){
+                        if(h->age>=330){
+                            h->parking=false;h->home_error=SETTLING_ERROR;
+                            h->fault_axis=axis+1;h->fault_phase=HR_HOLD;
+                            h->stop_inhibit=true;
+                        }
+                        return true;
+                    }
+                    h->order++;
+                }
+                h->parking=false;h->servo_request=true;h->age=0;
+                return true;
+            }
+        }
         if(!h->start_request || h->stop_inhibit)return true;
         if(h->config_bad){
             h->home_error=INTERLOCK;h->fault_axis=h->config_node;
@@ -245,7 +282,18 @@ static bool local_step(HomeRun *h,Probe *p,uint32_t now)
         /* Drop the HM start bit and request CSP no matter whether the
          * sensor is reached during cancellation. While HM is still
          * displayed, reseed from the latest position; then freeze. */
-        if(h->mode[j]==HM)p->target[j]=q;
+        if(h->mode[j]!=CSP)p->target[j]=q;
+        if(h->mode[j]==PP && h->cancel_requires_csp){
+            /* Halt and wait for a stationary window before handing back
+             * the actual position to CSP. */
+            if(!local_window(h,q,a->settle,5)){
+                if(h->age*PERIOD_MS>=LOCAL_CANCEL_MS){
+                    probe_fault(p,TIMEOUT,0x181+j);return false;
+                }
+                return true;
+            }
+            h->stable=0;
+        }
         if(h->cancel_requires_csp && !h->requested){
             h->requested=CSP;h->request_at=now;h->cancel_requires_csp=false;
         }
@@ -263,7 +311,7 @@ static bool local_step(HomeRun *h,Probe *p,uint32_t now)
         return true;
     }
 
-    if(h->mode[j]==HM && (p->sw[j]&0x2000))
+    if((h->mode[j]==HM || h->mode[j]==PP) && (p->sw[j]&0x2000))
         return local_abort(h,p,DRIVE);
     switch(h->phase){
     case HR_MODE_HM:
@@ -312,49 +360,65 @@ static bool local_step(HomeRun *h,Probe *p,uint32_t now)
                    (int64_t)h->goal+a->follow>a->offset_hi)
                     return local_abort(h,p,LIMIT);
                 h->anchor=p->target[j]=q;
-                h->requested=CSP;h->request_at=now;
-                enter(h,HR_MODE_CSP);
+                h->requested=PP;h->request_at=now;
+                enter(h,HR_MODE_PP);
             }
         }else h->stable=0;
         if(h->phase==HR_SETTLE && h->age*PERIOD_MS>=LOCAL_SETTLE_TIMEOUT_MS)
             return local_abort(h,p,SETTLING_ERROR);
         break;
+    case HR_MODE_PP:
+        if(h->age*PERIOD_MS>=LOCAL_MODE_MS)return local_abort(h,p,MODE_ERROR);
+        if(llabs((int64_t)q-h->anchor)>a->follow)return local_abort(h,p,FOLLOW);
+        if(h->mode[j]==PP && !h->requested){
+            p->target[j]=h->goal;
+            enter(h,HR_PP_ARM);
+        }
+        break;
+    case HR_PP_ARM: case HR_PP_ACK: case HR_PP_RELEASE:
+    case HR_OFFSET: case HR_ZERO:
+        if(h->mode[j]!=PP)return local_abort(h,p,MODE_ERROR);
+        /* The target is the endpoint, not a cyclic tracking reference. */
+        if(q<a->offset_lo || q>a->offset_hi ||
+           (int64_t)q<(h->anchor<h->goal?h->anchor:h->goal)-CO_FOLLOW_COUNTS ||
+           (int64_t)q>(h->anchor>h->goal?h->anchor:h->goal)+CO_FOLLOW_COUNTS)
+            return local_abort(h,p,LIMIT);
+        if(h->phase==HR_PP_ARM || h->phase==HR_PP_ACK || h->phase==HR_PP_RELEASE){
+            if(h->age*PERIOD_MS>=LOCAL_MODE_MS)return local_abort(h,p,TIMEOUT);
+            if(h->phase==HR_PP_ARM){
+                if(llabs((int64_t)q-h->anchor)>a->follow)return local_abort(h,p,FOLLOW);
+                if(!(flags&0x1000))enter(h,HR_PP_ACK);
+            }else if(h->phase==HR_PP_ACK){
+                if(flags&0x1000)enter(h,HR_PP_RELEASE);
+            }else if(!(flags&0x1000))enter(h,HR_OFFSET);
+        }else if(h->phase==HR_OFFSET){
+            if(h->age*PERIOD_MS>=LOCAL_SETTLE_TIMEOUT_MS)return local_abort(h,p,TIMEOUT);
+            if((flags&0x400) && llabs((int64_t)q-h->goal)<=a->follow)
+                enter(h,HR_ZERO);
+        }else{
+            if(h->age*PERIOD_MS>=LOCAL_ZERO_TIMEOUT_MS)return local_abort(h,p,SETTLING_ERROR);
+            if(!(flags&0x400) || llabs((int64_t)q-h->goal)>a->follow)h->stable=0;
+            else if(local_window(h,q,a->settle,LOCAL_ZERO_MS/PERIOD_MS)){
+                h->anchor=p->target[j]=q;
+                h->requested=CSP;h->request_at=now;
+                enter(h,HR_MODE_CSP);
+            }
+        }
+        break;
     case HR_MODE_CSP:
         if(h->age*PERIOD_MS>=LOCAL_MODE_MS)return local_abort(h,p,MODE_ERROR);
-        if(llabs((int64_t)q-h->anchor)>CO_FOLLOW_COUNTS)
-            return local_abort(h,p,FOLLOW);
+        if(llabs((int64_t)q-h->anchor)>a->follow)return local_abort(h,p,FOLLOW);
         if(h->mode[j]==CSP && !h->requested)enter(h,HR_SEED);
         break;
-    case HR_SEED: case HR_OFFSET: case HR_ZERO:
+    case HR_SEED:
         if(h->mode[j]!=CSP)return local_abort(h,p,MODE_ERROR);
-        if(q<a->offset_lo || q>a->offset_hi)return local_abort(h,p,LIMIT);
-        if(llabs((int64_t)q-p->target[j])>CO_FOLLOW_COUNTS+h->last_target_step)
-            return local_abort(h,p,FOLLOW);
-        if(h->phase==HR_SEED){
-            if(llabs((int64_t)q-h->anchor)<=a->follow){
-                if(local_window(h,q,a->follow,10))enter(h,HR_OFFSET);
-            }else h->stable=0;
-            if(h->phase==HR_SEED && h->age*PERIOD_MS>=LOCAL_MODE_MS)
-                return local_abort(h,p,SETTLING_ERROR);
-        }else if(h->phase==HR_OFFSET){
-            int32_t target=ramp(h->anchor,h->goal,h->age);
-            int64_t target_step=llabs((int64_t)target-p->target[j]);
-            if(target_step>a->max_step || target_step>UINT16_MAX)
-                return local_abort(h,p,LIMIT);
-            h->last_target_step=(uint16_t)target_step;p->target[j]=target;
-            if(h->age==RAMP)enter(h,HR_ZERO);
-        }else{
-            h->last_target_step=0;
-            if(llabs((int64_t)q-h->goal)<=a->follow){
-                if(local_window(h,q,a->follow,LOCAL_ZERO_MS/PERIOD_MS)){
-                    HomeAxisConfig c=config(j);CspMap map;
-                    if(!home_zero_map(&c,j,q,&map))return local_abort(h,p,LIMIT);
-                    h->zero[j]=p->target[j]=q;h->homed|=1u<<j;
-                    next_axis(h,p,now);
-                }
-            }else h->stable=0;
-            if(h->phase==HR_ZERO && h->age*PERIOD_MS>=LOCAL_ZERO_TIMEOUT_MS)
-                return local_abort(h,p,SETTLING_ERROR);
+        if(llabs((int64_t)q-h->goal)>a->follow)return local_abort(h,p,FOLLOW);
+        if(h->age*PERIOD_MS>=LOCAL_MODE_MS)return local_abort(h,p,SETTLING_ERROR);
+        if(local_window(h,q,a->settle,5)){
+            HomeAxisConfig c=config(j);CspMap map;
+            if(!home_zero_map(&c,j,q,&map))return local_abort(h,p,LIMIT);
+            h->zero[j]=p->target[j]=q;h->homed|=1u<<j;
+            next_axis(h,p,now);
         }
         break;
     default:return local_abort(h,p,SEQUENCE);
@@ -509,7 +573,7 @@ void hr_switch_tick(HomeSwitch *s, HomeRun *h, bool on, uint32_t now)
     if(on==s->stable || now-s->changed_at<(on?1000u:500u)) return;
     s->stable=on;
     if(on){
-        h->park_request=false;
+        h->park_request=h->servo_request=false;
         h->parked=false;
         h->stop_inhibit=false;
         h->start_request=true;

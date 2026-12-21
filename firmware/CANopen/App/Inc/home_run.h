@@ -15,7 +15,8 @@ extern const RunAxis installed_home[AXES];
 extern const uint8_t installed_mask;
 enum RunPhase { HR_IDLE, HR_MODE_HM, HR_ARM, HR_SEARCH, HR_SETTLE,
                 HR_MODE_CSP, HR_SEED, HR_OFFSET, HR_ZERO, HR_HOLD,
-                HR_SHUTDOWN, HR_SWITCH_ON, HR_ENABLE, HR_CANCEL };
+                HR_SHUTDOWN, HR_SWITCH_ON, HR_ENABLE, HR_CANCEL,
+                HR_MODE_PP, HR_PP_ARM, HR_PP_ACK, HR_PP_RELEASE };
 typedef struct {
     uint8_t phase, axis, order, homed, requested, pending, mode[AXES];
     uint16_t age, stable, last_target_step;
@@ -25,7 +26,7 @@ typedef struct {
     bool running;
 #if CO_LOCAL_HOME
     bool start_request, cancel_request, cancel_requires_csp;
-    bool stop_inhibit, parked, park_request;
+    bool stop_inhibit, parked, park_request, parking, servo_request;
     uint32_t home_started;
     int32_t stable_anchor;
     uint8_t config_bad, config_node, config_sub;

@@ -9,6 +9,9 @@ enum { CHECK, MODE_W, MODE_R, PERIOD_W, PERIOD_R, EXP_R, POS, VEL,
 #if CO_GROUP_BENCH == 3
        METHOD, ORIGIN, DIR, SPEED, TIME, AUTO_HOME, FAST, SLOW, PIN_MODE, SYSTEM_DIR, ERROR_CODE,
 #endif
+#if CO_LOCAL_HOME
+       PV_WRITE, PV_READ, PA_WRITE, PA_READ, PD_WRITE, PD_READ,
+#endif
        STEPS };
 typedef struct { uint16_t index; uint8_t sub, command, reply; } Transfer;
 static const Transfer setup[STEPS]={
@@ -20,9 +23,28 @@ static const Transfer setup[STEPS]={
     {0x6098,0,0x40,0x4f},{0x2004,2,0x40,0x4f},{0x2004,3,0x40,0x4f},
     {0x2004,4,0x40,0x4b},{0x2004,5,0x40,0x43},{0x2004,10,0x40,0x4f},
     {0x6099,1,0x40,0x43},{0x6099,2,0x40,0x43},
-    {0x2001,6,0x40,0x4f},{0x2001,9,0x40,0x4f},{0x603f,0,0x40,0x4b}
+    {0x2001,6,0x40,0x4f},{0x2001,9,0x40,0x4f},{0x603f,0,0x40,0x4b},
+#if CO_LOCAL_HOME
+    {0x6081,0,0x23,0x60},{0x6081,0,0x40,0x43},
+    {0x6083,0,0x23,0x60},{0x6083,0,0x40,0x43},
+    {0x6084,0,0x23,0x60},{0x6084,0,0x40,0x43},
+#endif
 #endif
 };
+
+#if CO_LOCAL_HOME
+#ifndef CO_PP_V_PER_RPM
+#define CO_PP_V_PER_RPM 0
+#endif
+#ifndef CO_PP_A_PER_RPM_S
+#define CO_PP_A_PER_RPM_S 0
+#endif
+static uint32_t profile_value(unsigned j,unsigned index)
+{
+    return index==0x6081 ? home_legacy[j].offset_rpm*(uint32_t)CO_PP_V_PER_RPM :
+                           home_legacy[j].offset_acc_rpm_s*(uint32_t)CO_PP_A_PER_RPM_S;
+}
+#endif
 
 void drive_start(GroupDrive *g, Probe *p, uint32_t now)
 {
@@ -95,6 +117,10 @@ bool drive_service(GroupDrive *g, Probe *p, uint32_t now, bool idle, ProbeTx tx)
     if (g->step==MODE_W) f.d[4]=CSP;
     if (g->step==PERIOD_W) f.d[4]=PERIOD_MS;
     if (g->step==SEED_W) putle(f.d+4,(uint32_t)p->target[g->node-1],4);
+#if CO_LOCAL_HOME
+    if(g->step>=PV_WRITE && t->command==0x23)
+        putle(f.d+4,profile_value(g->node-1,t->index),4);
+#endif
     g->pending=true;
     g->sent=now;
     if (!tx(&f,false,0)) probe_fault(p,BUS,f.id);
@@ -138,7 +164,14 @@ void drive_sdo(GroupDrive *g, Probe *p, const Frame *f, uint32_t now)
 #if CO_GROUP_BENCH == 3
     if(g->step>VERIFY){
         uint32_t v=getle(f->d+4,cmd==0x4f?1:cmd==0x4b?2:4);
-        if(!hr_setup(&g->run,j,index,t->sub,v)){
+        bool valid;
+#if CO_LOCAL_HOME
+        if(g->step>=PV_WRITE)
+            valid=cmd==0x60 || v==profile_value(j,index);
+        else
+#endif
+            valid=hr_setup(&g->run,j,index,t->sub,v);
+        if(!valid){
 #if CO_LOCAL_HOME
             /* A homing-only mismatch must not disable a valid CSP hold.
              * Actual drive error or offline automatic HOME remains a
@@ -169,6 +202,16 @@ void drive_sdo(GroupDrive *g, Probe *p, const Frame *f, uint32_t now)
         h->direction=-1;
     }
     g->pending=false;
+#if CO_LOCAL_HOME
+    if(g->step==ERROR_CODE && (!CO_PP_V_PER_RPM || !CO_PP_A_PER_RPM_S)){
+        if(!g->run.config_bad){
+            g->run.config_node=j+1;
+            g->run.config_index=!CO_PP_V_PER_RPM?0x6081:0x6083;
+        }
+        g->run.config_bad|=1u<<j;
+        g->step=PD_READ;
+    }
+#endif
     if (++g->step==STEPS) {
         g->step=0;
         if (++g->node>AXES) {

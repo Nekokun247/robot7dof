@@ -2,7 +2,11 @@
 #include "co.h"
 
 #define SCAN_PAGE_SIZE 8u
+#if CO_LOCAL_HOME
+#define SCAN_INTERVAL_MS 5u
+#else
 #define SCAN_INTERVAL_MS 20u
+#endif
 #define SCAN_TIMEOUT_MS 100u
 enum ScanState { SCAN_IDLE, SCAN_RUNNING, SCAN_DONE, SCAN_ABORTED };
 enum ScanResult { SCAN_UNREAD, SCAN_OK, SCAN_TIMEOUT, SCAN_SDO_ABORT, SCAN_FORMAT, SCAN_BUS };

@@ -28,6 +28,9 @@ static void send_axis(Probe *p, ProbeTx tx)
     }
 #if CO_LOCAL_HOME
     f.d[4]=bench.stage==H_SESSION_HOLD?hr_control(&bench.run,p->sent,p->control):p->control;
+    if(bench.stage==H_SESSION_HOLD && bench.run.axis==p->sent &&
+       bench.run.phase==HR_CANCEL && bench.run.mode[p->sent]==PP)
+        f.d[5]=1; /* PP Halt, controlword bit 8 */
 #else
     f.d[4]=hr_control(&bench.run,p->sent,p->control);
 #endif
@@ -194,9 +197,14 @@ void probe_event(Probe *p, uint16_t id, uint8_t len, uint8_t marker, uint16_t st
     sync_observe(stats,stamp,us);
     uint32_t gap=(uint16_t)(stamp-p->last)*2u;
     uint32_t span=(uint16_t)(stamp-p->first)*2u;
-    if (span>GROUP_LEAD_US+100 || gap<GROUP_GUARD_US || gap>=span ||
-        stats->excluded || (stats->periods && (stats->min_us<SYNC_PERIOD_MIN_US ||
-        stats->max_us>SYNC_PERIOD_MAX_US))) {
+    /* A frame already on the wire can defer SYNC even with highest
+     * priority. Local operation permits one classical CAN frame of
+     * arbitration delay at 500 kbit/s. Keep the RPDO guard and feedback
+     * deadlines, and retain the tighter diagnostic thresholds. */
+    const unsigned arbitration=CO_LOCAL_HOME?270u:0u;
+    if (span>GROUP_LEAD_US+100+arbitration || gap<GROUP_GUARD_US || gap>=span ||
+        stats->excluded || (stats->periods && (stats->min_us+arbitration<SYNC_PERIOD_MIN_US ||
+        stats->max_us>SYNC_PERIOD_MAX_US+arbitration))) {
 #if CO_CSP_MODEL
         if (stats->periods!=previous_periods)
             p->fault_period_us=(uint32_t)(uint16_t)(stamp-previous_stamp)*2u;
@@ -270,7 +278,8 @@ static void process_rx(Probe *p, const Frame *f, uint16_t stamp)
          * fault. Let the local owner abort HOME while retaining CSP. */
         if((p->sw[j]&8) || ((p->sw[j]&0x2000) &&
            !(f->d[2]==HM && j==bench.run.axis && bench.run.phase!=HR_IDLE && bench.run.phase!=HR_HOLD)) ||
-           (f->d[2]!=CSP && f->d[2]!=HM)) probe_fault(p,DRIVE,id);
+           (f->d[2]!=CSP && f->d[2]!=HM &&
+            !(f->d[2]==PP && j==bench.run.axis && bench.run.phase!=HR_IDLE && bench.run.phase!=HR_HOLD))) probe_fault(p,DRIVE,id);
 #else
         if((p->sw[j]&0x2008) || (f->d[2]!=CSP && f->d[2]!=HM)) probe_fault(p,DRIVE,id);
 #endif

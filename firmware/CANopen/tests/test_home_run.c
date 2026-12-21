@@ -17,6 +17,7 @@ static void scenario(unsigned fault)
     bool awaiting_ack=false;
     Frame reply={0};
 #if CO_LOCAL_HOME
+    unsigned pp_started=0;
     HomeSwitch sw;
     hr_switch_init(&sw,true,now);
     bool cancel_started=false, restarted=false;
@@ -35,7 +36,8 @@ static void scenario(unsigned fault)
 #if CO_LOCAL_HOME
         bool on=k<5000 || k>=5700;
         if(k<5700) assert(starts==0);
-        if(fault==1 && !restarted && bench.run.phase==HR_SEARCH &&
+        if(((fault==1 && bench.run.phase==HR_SEARCH) ||
+            (fault==14 && bench.run.phase==HR_OFFSET)) && !restarted &&
            bench.run.age>=20 && !cancel_started){
             cancel_started=true;
             release_at=k;
@@ -46,15 +48,17 @@ static void scenario(unsigned fault)
                 assert(!bench.run.homed && !bench.run.park_request && bench.run.enabled==63);
                 restarted=true;
                 order=0;
-                starts=started=0;
+                starts=started=pp_started=0;
                 on=true;
             }
         }
         if(fault>=2 && bench.run.home_error && bench.run.phase==HR_IDLE){
             assert(p.state==P_RUN && !p.error && bench.run.enabled==63 && !bench.run.homed);
             assert(bench.run.stop_inhibit && !bench.run.start_request);
-            assert(bench.run.home_error==(fault==2?DRIVE:fault==3?LIMIT:INTERLOCK));
-            if(fault==4)assert(bench.run.config_bad==8 && !starts);
+            assert(bench.run.home_error==(fault==2?DRIVE:fault==3?LIMIT:fault==12?TIMEOUT:INTERLOCK));
+            if(fault==12)assert(bench.run.fault_phase==HR_PP_ACK);
+            else if(fault==15)assert(bench.run.config_bad==63 && !starts);
+            else if(fault==4 || fault==13)assert(bench.run.config_bad==8 && !starts);
             else assert(bench.run.fault_axis==4 && bench.run.fault_phase==HR_SEARCH);
             if(!completion_at)completion_at=k;
             if(k>completion_at+800)return; /* still held without automatic retry */
@@ -65,7 +69,7 @@ static void scenario(unsigned fault)
         }
         hr_switch_tick(&sw,&bench.run,on,now);
         if(completion_at && k>completion_at+800){
-            assert(p.state==P_RUN && p.error==0 && bench.run.park_request);
+            assert(p.state==P_RUN && p.error==0 && bench.run.servo_request && pp_started==63);
             assert(bench.run.homed==63 && bench.run.enabled==63 && starts==63);
             assert(!fault || restarted);
             const int32_t expected[]={-21333,46933,39822,-33920,12693,12480};
@@ -99,6 +103,12 @@ static void scenario(unsigned fault)
             if(r.d[0]==0x40){
                 unsigned v=0;r.d[0]=0x43;
                 switch(idx){
+#if CO_LOCAL_HOME
+                case 0x6081:v=home_legacy[j].offset_rpm*2u;
+                    if(fault==13 && j==3)v++;
+                    break;
+                case 0x6083:case 0x6084:v=home_legacy[j].offset_acc_rpm_s*3u;break;
+#endif
                 case 0x6041:r.d[0]=0x4b;v=64;break;
                 case 0x6061:r.d[0]=0x4f;v=mode[j];break;
                 case 0x60c2:r.d[0]=0x4f;v=sub==1?10:253;break;
@@ -127,6 +137,10 @@ static void scenario(unsigned fault)
                 }else if(idx==0x6040 && sent.d[4]==31){
                     assert(mode[j]==HM && !(starts&(1u<<j)));
                     starts|=1u<<j;
+                }else if(idx==0x6081 || idx==0x6083 || idx==0x6084){
+                    assert(sent.d[0]==0x23 && !sub);
+                    assert(getle(sent.d+4,4)==(idx==0x6081?home_legacy[j].offset_rpm*2u:
+                                                            home_legacy[j].offset_acc_rpm_s*3u));
                 }else assert(idx==0x607a||idx==0x60c2||idx==0x6040);
                 r.d[0]=0x60;putle(r.d+4,0,4);
                 if(bench.configured && (idx==0x6060 || sent.d[4]==31)){
@@ -145,7 +159,8 @@ static void scenario(unsigned fault)
             if(!(TEST_MASK&(1u<<j)))assert(!cw[j]);
             if(cw[j]==31)assert(mode[j]==HM && j==bench.run.axis && (starts&(1u<<j)));
 #if CO_LOCAL_HOME
-            if(bench.stage==H_SESSION_HOLD) assert(cw[j]==15 || cw[j]==31);
+            if(bench.stage==H_SESSION_HOLD) assert(cw[j]==15 || cw[j]==31 ||
+                (mode[j]==PP && (cw[j]==47 || cw[j]==63)) || (bench.run.phase==HR_CANCEL && cw[j]==271));
 #else
             if(bench.stage==H_SESSION_HOLD && j!=bench.run.axis)
                 assert(cw[j]==((bench.run.homed&(1u<<j))?15:0));
@@ -156,6 +171,20 @@ static void scenario(unsigned fault)
         probe_event(&p,0x80,0,p.cycles,stamp+1100,us+2300,&stats,tx);
         for(unsigned j=0;j<6;j++){
             unsigned sw=cw[j]>=15?0x237:cw[j]==7?0x223:cw[j]==6?0x221:0x240;
+#if CO_LOCAL_HOME
+            if(mode[j]==PP){
+                if(cw[j]==63 && fault!=12){
+                    assert(!(pp_started&(1u<<j)));
+                    pp_started|=1u<<j;
+                    sw|=0x1000;
+                }
+                if((pp_started&(1u<<j)) && cw[j]!=271){
+                    int d=p.target[j]-q[j];
+                    q[j]+=d>300?300:d< -300?-300:d;
+                    if(q[j]==p.target[j])sw|=0x400;
+                }
+            }
+#endif
             if(mode[j]==CSP) q[j]=previous_target[j];
             previous_target[j]=p.target[j];
             if(cw[j]==31){
@@ -293,11 +322,26 @@ int main(void){
 #if CO_LOCAL_HOME
     boot_window();
     local_hm_evidence();
+    for(unsigned delay=0;delay<=500;delay+=250){
+        Probe p={.state=P_RUN,.phase=P_SYNC,.first=5000,.last=5550};
+        SyncStats stats={.valid=true,.previous_stamp=1100};
+        probe_event(&p,0x80,0,0,6100+delay/2,12200+delay,&stats,tx);
+        assert(p.error==(delay==500?LATE:OK));
+    }
+#if !CO_PP_V_PER_RPM || !CO_PP_A_PER_RPM_S
+    scenario(15);
+    puts("PASS uncalibrated profile inhibits HOME while maintaining boot HOLD");
+#else
     scenario(0);
     scenario(1);
     scenario(2);
     scenario(3);
     scenario(4);
+    scenario(12);
+    scenario(13);
+    scenario(14);
+#endif
+    puts("PASS PP profile readback, arm/ack/release, missed ACK and CSP handoff");
     puts("PASS local HM partial status, opposite raw direction, coarse step, homing error and gross travel cancellation, invalid HM profile boots HOLD");
     puts("PASS local HOME boot-held START suppression, full torque mask, debounce, release during HM, repeat and park without CAN disable");
 #else
