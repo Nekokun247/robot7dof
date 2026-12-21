@@ -32,16 +32,19 @@ bash tests/run.sh             # gcc + AddressSanitizer + UndefinedBehaviorSaniti
 USART1 (PA9/PA10), **460800 baud** từ v0.24 (`PC_UART_BAUD`). Công cụ phía PC nằm ở
 `robot7dof_bridge/robot7dof_bridge/pc_tool.py` (mặc định `DEFAULT_BAUD = 460800`).
 
-## Bus CAN (từ v0.25)
+## Bus CAN (từ v0.26)
 
-Mặc định cả 6 driver **tự gửi vị trí mỗi 10 ms** (lệnh ZDT `11 18 36`, `ZDT_AUTO_POS_MS`); MCU chỉ hỏi
-`0x36` cho khớp nào không tự gửi. Đọc / đổi lúc chạy (không lưu):
+Giao thức CAN của ZDT dùng **một ID cho cả hai chiều** (`(địa chỉ << 8) | gói`), nên MCU không được bắt đầu một
+khung tới driver k khi driver k có thể đang phát. Từ v0.26, MCU là bên khởi xướng duy nhất:
+
+- driver **không** tự gửi vị trí (`ZDT_AUTO_POS_MS = 0`; lúc khởi động firmware gửi lệnh tắt cho chắc);
+- sau mỗi lệnh tới driver k, MCU chờ k trả lời (tối đa `ZDT_REPLY_LOCK_MS`) rồi mới gửi tiếp tới k; sau lệnh
+  broadcast thì chờ cả 6;
+- khi chạy quỹ đạo, vị trí được đọc theo lịch ngay sau mỗi lô lệnh (`ZDT_PB_*`), mỗi khớp ≤ 20 ms ở dt 10 ms.
 
 ```
-py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 cancfg            # đọc
-py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 cancfg --auto 0   # tắt: hỏi 0x36 như v0.24
-py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 linkdiag          # trang 2: lô lệnh, lỗi CAN, khớp đang tự gửi
+py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 linkdiag   # trang 2: lô lệnh, lỗi CAN; 3: nhật ký lỗi; 4: lập lịch
 ```
 
-Firmware tự tắt chế độ này nếu có lỗi CAN trong 3 giây liên tiếp (`ZDT_AUTO_TRIP_*`). `linkdiag` trang 3
-(v0.25.1) ghi loại lỗi CAN và khung đang phát lúc lỗi. Chi tiết: `CHANGES_v0.25.md`, `CHANGES_v0.25.1.md`.
+`cancfg --auto N` vẫn bật lại được chế độ tự gửi để thử nghiệm, không dùng khi vận hành.
+Chi tiết: `CHANGES_v0.25.md`, `CHANGES_v0.25.1.md`, `CHANGES_v0.26.md`.

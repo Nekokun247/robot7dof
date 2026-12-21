@@ -9,8 +9,8 @@
 #include <stdint.h>
 
 #define FW_VERSION_MAJOR        0
-#define FW_VERSION_MINOR        25
-#define FW_VERSION_PATCH        1       /* v0.25.1; PING chỉ báo major.minor, patch nằm trong LINK_DIAG trang 3 */
+#define FW_VERSION_MINOR        26
+#define FW_VERSION_PATCH        0       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */
@@ -56,8 +56,13 @@
  *    thì MCU quay lại hỏi 0x36 như v0.24 và gửi lại 0x11 (tối đa mỗi ZDT_AUTO_RETRY_MS; sau ZDT_AUTO_RETRY_MAX lần
  *    liền không được thì giãn ra ZDT_AUTO_RETRY_SLOW_MS).
  *  - Đổi được khi đang chạy bằng lệnh CAN_CFG (0x2C) để so sánh A/B trên robot.
- *  0 = tắt (giống v0.24). Tải CAN: 6 khớp x 100 khung/s ~ 16 % bus 500 kbps.                                      */
-#define ZDT_AUTO_POS_MS         10
+ *  0 = tắt (giống v0.24). Tải CAN: 6 khớp x 100 khung/s ~ 16 % bus 500 kbps.
+ *  v0.26: MẶC ĐỊNH TẮT. Driver trả lời bằng đúng ID mà MCU dùng để ra lệnh cho nó, nên báo cáo tự gửi (theo đồng hồ
+ *  riêng của driver) va chạm với lệnh của MCU (đo 22/12/2026: 16 lỗi bit1, khung MCU 0x400, MCU vào Error Passive;
+ *  va chạm kéo dài khi robot rảnh). Vị trí khi chạy quỹ đạo nay do MCU đọc theo lịch (ZDT_PB_*). Lúc khởi động
+ *  firmware vẫn gửi 0x11 với chu kỳ 0 để tắt chắc chắn (chưa rõ driver có lưu cấu hình qua tắt nguồn không).
+ *  CAN_CFG vẫn bật lại được để thử nghiệm, KHÔNG dùng khi vận hành.                                               */
+#define ZDT_AUTO_POS_MS         0
 #define ZDT_AUTO_POS_MIN_MS     5
 #define ZDT_AUTO_POS_MAX_MS     100
 #define ZDT_AUTO_STALE_MS       60      /* > 5 chu kỳ báo cáo: coi như driver đã ngừng tự gửi */
@@ -71,6 +76,20 @@
  * ≈ 1.56 ms truyền ở 500 kbit/s, chưa kể bit stuffing; đo trên robot: max 1.64 ms. Ngưỡng 1.5 ms đếm gần như mọi lô
  * nên vô nghĩa; 2500 µs chỉ đếm lô bị kẹt thật (hàng đợi, phân xử, phát lại do lỗi). */
 #define ZDT_BATCH_LATE_US       2500u
+
+/* v0.26: MCU là bên khởi xướng duy nhất trên bus CAN (xem App/Inc/can_sched.h).
+ * ZDT_REPLY_LOCK_MS: sau khi gửi một lệnh tới driver k, chờ tối đa chừng này để k trả lời trước khi gửi lệnh kế
+ *   tới k (nhận được khung từ k thì mở khoá ngay). Lệnh broadcast khoá cả 6 driver. Thực tế chờ 3..4 ms (tick 1 ms).
+ * ZDT_PB_*: đọc theo lịch ngay sau mỗi lô lệnh quỹ đạo (FF), trễ ZDT_PB_DELAY_MS để mọi phản hồi của lô đã xong;
+ *   số khớp đọc vị trí mỗi nhịp = ceil(6 / floor(ZDT_PB_POS_GAP_MS / dt)) (pb_reads_per_cycle): dt 10 ms -> 3
+ *   khớp/nhịp (mỗi khớp 20 ms), dt 11..100 ms -> cả 6 (mỗi khớp mỗi nhịp). Thêm 1 khớp đọc cờ 0x3C sao cho mỗi khớp có cờ mới sau ~ZDT_PB_FLAGS_MS.
+ *   Tải thêm ở dt 10 ms: 3 x (lệnh đọc ~0.19 ms + trả lời ~0.27 ms) ≈ 1.4 ms / 10 ms. Trong lúc quỹ đạo chạy
+ *   (có lô trong ZDT_PB_ACTIVE_MS gần nhất) PollTask không đọc gì để khỏi chen vào giữa các lô. */
+#define ZDT_REPLY_LOCK_MS       3u
+#define ZDT_PB_DELAY_MS         3u
+#define ZDT_PB_POS_GAP_MS       20u
+#define ZDT_PB_FLAGS_MS         120u
+#define ZDT_PB_ACTIVE_MS        150u
 /* Bảo vệ: driver trả lời bằng ĐÚNG ID mà MCU dùng để gửi lệnh tới nó, nên báo cáo tự gửi và lệnh của MCU có thể
  * va chạm cùng ID. v0.25.1: tự TẮT chế độ tự gửi khi có lỗi giao thức CAN trong ZDT_AUTO_TRIP_WINDOWS cửa sổ
  * ZDT_AUTO_TRIP_WINDOW_MS liên tiếp (xem autotrip_step trong autorep.h), giữ tắt tới khi PC bật lại bằng CAN_CFG. */

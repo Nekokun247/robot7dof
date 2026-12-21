@@ -95,8 +95,24 @@ bool Zdt_FastSetup(uint8_t addr, uint16_t acc, uint16_t dec, uint16_t vmax_x10,
 bool Zdt_FastPos(uint8_t addr, int32_t pos);                                   /* FC */
 bool Zdt_DirectPos(uint8_t addr, int32_t pos, uint16_t vmax_x10, uint8_t mode, bool sync); /* FB */
 bool Zdt_SyncStart(void);                                                      /* 00 FF 66 */
-/* v0.25: FF cuối lô lệnh của một nhịp quỹ đạo; t0_cyc = lúc task traj thức dậy (DWT) -> đo độ trễ cả lô */
-bool Zdt_SyncStartBatch(uint32_t t0_cyc);
+/* v0.25: FF cuối lô lệnh của một nhịp quỹ đạo; t0_cyc = lúc task traj thức dậy (DWT) -> đo độ trễ cả lô.
+ * v0.26: pb_pos / pb_flags = lịch đọc sau lô (số khớp đọc vị trí, có đọc cờ 1 khớp không), xem can_sched.h. */
+bool Zdt_SyncStartBatch(uint32_t t0_cyc, uint8_t pb_pos, bool pb_flags);
+/* v0.26: nhịp quỹ đạo không có lô lệnh (chế độ 1/2 khi không khớp nào đổi): vẫn lên lịch đọc như sau một lô */
+bool Zdt_PostCycleReads(uint8_t pb_pos, bool pb_flags);
+/* v0.26: đang có lịch đọc sau lô (có lô / nhịp trong ZDT_PB_ACTIVE_MS gần nhất): PollTask không đọc */
+bool Zdt_PostBatchActive(void);
+
+typedef struct {
+    uint32_t defer_n, defer_max_us;    /* lệnh phải chờ vì driver đích đang khoá */
+    uint32_t timeout_read, timeout_ctl;/* hết giờ chờ trả lời: lệnh đọc (bất thường) / lệnh điều khiển */
+    uint32_t reply_n, reply_max_us, reply_mean_us;   /* từ lúc đưa lệnh vào FIFO phát tới lúc nhận đủ trả lời */
+    uint32_t unsol_n;                  /* khung driver tự phát (không có lệnh nào đang chờ) */
+    uint8_t  unsol_addr, unsol_code;   /* khung tự phát gần nhất */
+    uint32_t pb_cycles, pb_reads, pb_drop;
+} ZdtSchedStats;
+void Zdt_GetSchedStats(ZdtSchedStats *o);
+void Zdt_ClearSchedStats(void);
 bool Zdt_Stop(uint8_t addr, bool sync);                                        /* FE */
 bool Zdt_Home(uint8_t addr, uint8_t mode, bool sync);                          /* 9A */
 bool Zdt_HomeAbort(uint8_t addr);                                              /* 9C */

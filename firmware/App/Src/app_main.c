@@ -104,11 +104,14 @@ static void PollTask(void *arg)
         if (Traj_OnlinePoll()) period = ZDT_POLL_PERIOD_ONLINE_MS; /* v0.21: điều khiển trực tuyến 100 Hz */
         bool     read_flags = !streaming || (round % ZDT_POLL_FLAGS_DIV_STREAM) == 0;
 
-        Zdt_AutoService();                             /* v0.25: bật / giữ chế độ driver tự gửi vị trí */
+        Zdt_AutoService();                             /* v0.25: giữ cấu hình tự gửi (v0.26: mặc định tắt) */
         uint8_t addr = g_joint_cfg[joint].addr;
-        if (!Zdt_AutoPosAlive(addr)) Zdt_PollReq(addr, 0x36);   /* vị trí thực (chỉ khi driver không tự gửi) */
-        if (read_flags) Zdt_PollReq(addr, 0x3C);      /* cờ home + cờ motor */
-        if (!Zdt_State(addr)->drv_flags_valid) Zdt_PollReq(addr, 0x1A);   /* chưa biết chiều: đọc lại */
+        /* v0.26: khi quỹ đạo chạy, việc đọc do lịch sau lô đảm nhận (đúng pha, không chen giữa các lô) */
+        if (!Zdt_PostBatchActive()) {
+            if (!Zdt_AutoPosAlive(addr)) Zdt_PollReq(addr, 0x36);   /* vị trí thực (khi driver không tự gửi) */
+            if (read_flags) Zdt_PollReq(addr, 0x3C);  /* cờ home + cờ motor */
+            if (!Zdt_State(addr)->drv_flags_valid) Zdt_PollReq(addr, 0x1A);   /* chưa biết chiều: đọc lại */
+        }
 
         if (++joint >= NUM_STEPPERS) { joint = 0; round++; }
         App_Heartbeat(APP_HB_POLL);

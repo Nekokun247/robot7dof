@@ -52,7 +52,24 @@ def page3(irq, lec, first, last, patch=1, up_ms=3000):
     return b
 
 
+def page4(v8=(3, 2100, 0, 12, 9000, 900, 420, 1), ua=4, uc=0xFD, pb=(12000, 36000, 0), up_ms=4000):
+    """v0.26: trang 4."""
+    return struct.pack("<BBI", 4, 1, up_ms) + struct.pack("<8I", *v8) + struct.pack("<BB", ua, uc) + struct.pack("<3I", *pb)
+
+
 class ParseTests(unittest.TestCase):
+    def test_page4_layout(self):
+        p = page4()
+        self.assertEqual(len(p), 52)
+        d = pc.parse_link_diag(p)
+        self.assertEqual((d["page"], d["defer_n"], d["defer_max_us"], d["timeout_read"], d["timeout_ctl"]),
+                         (4, 3, 2100, 0, 12))
+        self.assertEqual((d["reply_n"], d["reply_max_us"], d["reply_mean_us"]), (9000, 900, 420))
+        self.assertEqual((d["unsol_n"], d["unsol_addr"], d["unsol_code"]), (1, 4, 0xFD))
+        self.assertEqual((d["pb_cycles"], d["pb_reads"], d["pb_drop"]), (12000, 36000, 0))
+        with self.assertRaises(pc.ProtocolMismatchError):
+            pc.parse_link_diag(p + b"\0")
+
     def test_page3_layout(self):
         first = (1234, 0x300, 3, 3, 8, 0, 0xF1, 0b011)
         last = (1300, 0xFFFFFFFF, 5, 2, 120, 1, 0, 0)
@@ -254,6 +271,10 @@ class FakeLink:
     def telemetry(self, ms): self.calls.append(("tlm", ms)); return "OK", b""
 
     def link_diag(self, page, clear=False):
+        if page == 4:
+            if self.fw < "0.26":
+                return "ERR_PARAM", None
+            return "OK", pc.parse_link_diag(page4())
         if page == 3:
             return "OK", pc.parse_link_diag(page3(2, (0, 0, 0, 2, 0, 0, 0, 0), (100, 0x200, 3, 3, 16, 0, 0xF1, 1),
                                                   (110, 0x200, 3, 3, 127, 0, 0xF1, 1)))
@@ -335,6 +356,28 @@ class SoakScriptTests(unittest.TestCase):
         head = rows[0].split(",")
         self.assertEqual(head[-5:], ["batch_max_us", "batch_late", "auto_mask", "can_err", "tec_max"])
         self.assertEqual(rows[1].split(",")[-5:], ["900", "0", "63", "0", "0"])
+
+    def test_hold_mode_offline_v026(self):
+        """v0.26: soak đọc trang 4 và in dòng lập lịch CAN; lỗi CAN trong lần chạy là tiêu chí ĐẠT."""
+        import contextlib
+        import importlib.util
+        import io
+        import tempfile
+        spec = importlib.util.spec_from_file_location("soak_link", Path(__file__).with_name("soak_link.py"))
+        soak = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(soak)
+        fake = FakeLink()
+        fake.fw = "0.26"
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(out), \
+                patch.object(soak.pc, "RobotLink", return_value=fake), \
+                patch.object(sys, "argv", ["soak", "FAKE", "--minutes", "0.03", "--hold", "--csv", f"{td}/o.csv"]):
+            rc = soak.main()
+        text = out.getvalue()
+        self.assertEqual(rc, 0, text)
+        self.assertIn("Lập lịch CAN", text)
+        self.assertIn("Lỗi giao thức CAN (trong lần chạy)", text)
+        self.assertIn("Tự gửi bị tắt vì lỗi CAN (tăng thêm)", text)
 
 
 if __name__ == "__main__":

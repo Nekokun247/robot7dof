@@ -113,6 +113,13 @@ bool PcLink_PostTelemetry(const uint8_t *payload, uint8_t len)
  *   u32 số ngắt lỗi | u16 đếm theo LEC 0..7 (8 x u16)
  *   bản ghi đầu tiên, bản ghi gần nhất, mỗi bản 14 byte:
  *     u32 t_ms | u32 tx_id (0xFFFFFFFF = không có khung chờ phát) | u8 lec | u8 act | u8 tec | u8 rec | u8 code | u8 pend
+ * Trang 4 (v0.26: lập lịch bus, MCU là bên khởi xướng duy nhất), 52 byte:
+ *   u8 page=4 | u8 layout=1 | u32 uptime_ms
+ *   u32 defer_n, defer_max_us (lệnh phải chờ vì driver đích đang khoá)
+ *   u32 timeout_read, timeout_ctl (hết giờ chờ trả lời: lệnh đọc / lệnh điều khiển)
+ *   u32 reply_n, reply_max_us, reply_mean_us
+ *   u32 unsol_n | u8 unsol_addr | u8 unsol_code (khung driver tự phát)
+ *   u32 pb_cycles, pb_reads, pb_drop (lịch đọc sau lô)
  * clear = 1: xoá bộ đếm của trang đó SAU khi đóng gói (GET_DIAG không bị ảnh hưởng). */
 #define LINK_DIAG_LAYOUT  1u
 static uint8_t *w16s(uint8_t *p, uint32_t v) { if (v > 0xFFFFu) v = 0xFFFFu; p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); return p + 2; }
@@ -159,6 +166,23 @@ static uint8_t build_link_diag(uint8_t page, bool clear, uint8_t *o)
             Zdt_ClearCanStats(ZDT_CLR_RX);
             s_fbase = now;
         }
+    } else if (page == 4) {
+        ZdtSchedStats ss;
+        Zdt_GetSchedStats(&ss);
+        q = wr32(q, ss.defer_n);
+        q = wr32(q, ss.defer_max_us);
+        q = wr32(q, ss.timeout_read);
+        q = wr32(q, ss.timeout_ctl);
+        q = wr32(q, ss.reply_n);
+        q = wr32(q, ss.reply_max_us);
+        q = wr32(q, ss.reply_mean_us);
+        q = wr32(q, ss.unsol_n);
+        *q++ = ss.unsol_addr;
+        *q++ = ss.unsol_code;
+        q = wr32(q, ss.pb_cycles);
+        q = wr32(q, ss.pb_reads);
+        q = wr32(q, ss.pb_drop);
+        if (clear) Zdt_ClearSchedStats();
     } else if (page == 3) {
         ZdtCanErrLog lg;
         Zdt_GetCanErrLog(&lg);
@@ -291,7 +315,7 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     }
     case PC_CMD_LINK_DIAG: {            /* v0.24: [u8 page [, u8 clear]] */
         if (len < 1 || len > 2) { st = RB_ERR_LEN; break; }
-        if (p[0] > 3) { st = RB_ERR_PARAM; break; }
+        if (p[0] > 4) { st = RB_ERR_PARAM; break; }
         uint8_t d[PC_MAX_PAYLOAD - 1];
         reply(cmd, seq, RB_OK, d, build_link_diag(p[0], len == 2 && p[1] != 0, d));
         return;

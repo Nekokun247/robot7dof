@@ -2,6 +2,7 @@
  * @file    robot.c
  */
 #include "robot.h"
+#include "can_sched.h"
 #include "traj.h"
 #include "zdt_can.h"
 #include "zl_servo.h"
@@ -659,6 +660,8 @@ static bool traj_send_axis(uint8_t j, const int32_t q[NUM_JOINTS], const int32_t
     return true;
 }
 
+static uint32_t s_pb_cyc;                           /* v0.26: đếm nhịp để rải lệnh đọc cờ */
+
 bool Robot_TrajSendPoint(const int32_t q[NUM_JOINTS], const int32_t wmin[NUM_STEPPERS],
                          const int32_t wmax[NUM_STEPPERS], uint16_t grip, uint32_t t0_cyc)
 {
@@ -669,7 +672,12 @@ bool Robot_TrajSendPoint(const int32_t q[NUM_JOINTS], const int32_t wmin[NUM_STE
     TickType_t now = xTaskGetTickCount();
     for (uint8_t j = 0; j < NUM_STEPPERS; j++)
         any |= traj_send_axis(j, q, wmin, wmax, now);
-    if (any) ok &= Zdt_SyncStartBatch(t0_cyc);      /* mọi khớp nhận lệnh mới cùng lúc; đo độ trễ lô (v0.25) */
+    /* v0.26: lịch đọc vị trí / cờ ngay sau lô (MCU là bên khởi xướng duy nhất trên bus, xem can_sched.h) */
+    uint8_t  pb_pos   = pb_reads_per_cycle(s_tp.dt_ms, NUM_STEPPERS, ZDT_PB_POS_GAP_MS);
+    uint16_t pb_every = pb_flags_every(s_tp.dt_ms, NUM_STEPPERS, ZDT_PB_FLAGS_MS);
+    bool     pb_flags = (++s_pb_cyc % pb_every) == 0u;
+    if (any) ok &= Zdt_SyncStartBatch(t0_cyc, pb_pos, pb_flags);   /* mọi khớp nhận lệnh mới cùng lúc (v0.25) */
+    else     ok &= Zdt_PostCycleReads(pb_pos, pb_flags);
 
     if (s_j7_period == 0) {                         /* không có thông tin nhìn trước: mỗi điểm một lệnh */
         uint16_t pwm = Robot_J7CdegToPwm(q[J7_INDEX]);

@@ -9,6 +9,7 @@
 #include "app_main.h"
 #include "app_time.h"
 #include "autorep.h"
+#include "can_sched.h"
 #include <string.h>
 
 extern FDCAN_HandleTypeDef hfdcan1;
@@ -29,7 +30,11 @@ typedef struct {
     uint32_t t_cyc;             /* v0.24: lúc vào hàng đợi (DWT), để đo độ trễ phát */
     uint32_t t_batch;           /* v0.25: lúc task traj thức dậy (chỉ với lệnh có batch = 1) */
     uint8_t  batch;             /* v0.25: 1 = FF cuối lô lệnh của một nhịp quỹ đạo */
+    uint8_t  pb_pos;            /* v0.26: sau lệnh này, lên lịch đọc vị trí pb_pos khớp (0 = không) */
+    uint8_t  pb_flags;          /* v0.26: ... và đọc cờ 1 khớp */
 } ZdtCmd;
+
+#define ZDT_ADDR_MARKER     0xFFu   /* v0.26: mục hàng đợi không gửi khung nào, chỉ mang lịch đọc (pb_*) */
 
 typedef struct {
     uint32_t id;
@@ -67,6 +72,22 @@ static volatile bool     s_auto_force = true;          /* gửi cấu hình cho 
 static AutoRepJoint      s_ar[ZDT_MAX_ADDR + 1];       /* chỉ PollTask (Zdt_AutoService) dùng */
 static volatile uint8_t  s_auto_trips;                 /* số lần tự tắt vì lỗi CAN */
 static AutoTrip          s_trip;                       /* cửa sổ đếm lỗi của bảo vệ (chỉ PollTask dùng) */
+
+/* v0.26: MCU là bên khởi xướng duy nhất (App/Inc/can_sched.h) */
+static TxLock            s_lock[ZDT_MAX_ADDR + 1];     /* đặt: CanTxTask; mở: CanRxTask; mọi truy cập trong critical */
+static uint32_t          s_lock_cyc[ZDT_MAX_ADDR + 1]; /* DWT lúc đặt khoá chờ trả lời (đo độ trễ trả lời) */
+static volatile uint32_t s_defer_n, s_defer_max_us;    /* lệnh phải chờ khoá: số lần, thời gian chờ lớn nhất */
+static volatile uint32_t s_to_read, s_to_ctl;          /* hết giờ chờ trả lời: lệnh đọc (bất thường) / lệnh điều khiển */
+static volatile uint32_t s_reply_n, s_reply_max_us;
+static volatile uint64_t s_reply_sum_us;
+static volatile uint32_t s_unsol_n;                    /* khung driver tự phát (không có lệnh nào đang chờ) */
+static volatile uint8_t  s_unsol_addr, s_unsol_code;
+static volatile uint32_t s_pb_cycles, s_pb_reads, s_pb_drop;
+static volatile TickType_t s_pb_last_tick;             /* lần lên lịch gần nhất (PollTask đọc) */
+/* trạng thái lịch đọc: chỉ CanTxTask dùng */
+static PbRead            s_pb_list[PB_MAX_READS];
+static uint8_t           s_pb_n, s_pb_i, s_pb_rr_pos, s_pb_rr_flags;
+static TickType_t        s_pb_t0;
 
 /* v0.25.1: ghi lại lỗi giao thức CAN ngay trong ngắt (xem HAL_FDCAN_ErrorCallback) */
 static volatile uint32_t s_perr_irq;                   /* số ngắt PEA (lỗi giao thức, pha phân xử = cả khung CAN 2.0) */
@@ -240,6 +261,81 @@ void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t ErrorSt
     }
 }
 
+static uint8_t build_read(uint8_t code, uint8_t *b);
+
+/* ------------------------------ khoá theo driver (v0.26) ----------------- */
+#define kLockTicks (ZDT_REPLY_LOCK_MS + 1u)          /* = txlock_ticks(ZDT_REPLY_LOCK_MS) */
+
+/* true = driver addr đang khoá (CanTxTask gọi trước khi gửi tới addr). Hết giờ chờ trả lời được đếm ở đây (một
+ * lần), phân theo loại lệnh đã đặt khoá. */
+static uint8_t s_lock_is_read[ZDT_MAX_ADDR + 1];
+
+static bool addr_locked_count(uint8_t addr)
+{
+    if (addr > ZDT_MAX_ADDR) return false;
+    bool timed_out;
+    taskENTER_CRITICAL();
+    bool l = txlock_check(&s_lock[addr], (uint32_t)xTaskGetTickCount(), kLockTicks, &timed_out);
+    taskEXIT_CRITICAL();
+    if (timed_out) { if (s_lock_is_read[addr]) s_to_read++; else s_to_ctl++; }
+    return l;
+}
+
+/* Đặt khoá TRƯỚC khi đưa lệnh vào FIFO phát: CanRxTask (ưu tiên cao hơn) có thể nhận trả lời ngay sau khi khung
+ * cuối được phát; nếu khoá đặt sau, trả lời có thể tới trước và bị tính là khung tự phát. Gửi lỗi -> lock_cancel. */
+static void lock_before_send(const ZdtCmd *c)
+{
+    uint32_t now = (uint32_t)xTaskGetTickCount();
+    if (c->addr == ZDT_BROADCAST) {                    /* broadcast: khoảng yên lặng cho mọi driver */
+        for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
+            uint8_t a = g_joint_cfg[j].addr;
+            if (a > ZDT_MAX_ADDR) continue;
+            (void)addr_locked_count(a);                /* đếm hết giờ của khoá cũ (nếu có) trước khi ghi đè */
+            taskENTER_CRITICAL();
+            txlock_set(&s_lock[a], now, true);
+            taskEXIT_CRITICAL();
+        }
+        return;
+    }
+    if (c->addr > ZDT_MAX_ADDR) return;
+    (void)addr_locked_count(c->addr);
+    s_lock_is_read[c->addr] = (c->len == 1u);          /* lệnh đọc = 1 byte mã (build_read): luôn có trả lời */
+    taskENTER_CRITICAL();
+    txlock_set(&s_lock[c->addr], now, false);
+    s_lock_cyc[c->addr] = AppTime_Cyc();
+    taskEXIT_CRITICAL();
+}
+
+/* CanRxTask: đã nhận đủ một khung trả lời từ addr. */
+static void lock_cancel(const ZdtCmd *c)
+{
+    if (c->addr == ZDT_BROADCAST || c->addr > ZDT_MAX_ADDR) return;   /* khoảng yên lặng tự hết, vô hại */
+    taskENTER_CRITICAL();
+    s_lock[c->addr].await = 0;
+    s_lock[c->addr].quiet = 0;
+    taskEXIT_CRITICAL();
+}
+
+static void lock_on_rx(uint8_t addr, uint8_t code)
+{
+    bool was_await, expected;
+    uint32_t t0 = 0;
+    taskENTER_CRITICAL();
+    expected = txlock_release(&s_lock[addr], &was_await);
+    if (was_await) t0 = s_lock_cyc[addr];
+    taskEXIT_CRITICAL();
+    if (was_await) {
+        uint32_t us = AppTime_CycToUs(AppTime_Cyc() - t0);
+        taskENTER_CRITICAL();
+        s_reply_n++;
+        s_reply_sum_us += us;
+        if (us > s_reply_max_us) s_reply_max_us = us;
+        taskEXIT_CRITICAL();
+        if (s_tx_task) xTaskNotifyGive(s_tx_task);     /* CanTxTask có thể đang chờ khoá này */
+    }
+    if (!expected) { s_unsol_n++; s_unsol_addr = addr; s_unsol_code = code; }
+}
+
 /* ------------------------------ task TX --------------------------------- */
 /* Gửi một lệnh: chia gói [code][7 byte], gói sau lặp lại code, ID = (addr<<8)|pkt */
 static bool send_cmd(const ZdtCmd *c)
@@ -270,10 +366,27 @@ static bool send_cmd(const ZdtCmd *c)
  *  2. Lệnh đọc (s_pollq) chỉ được đưa vào phần cứng khi TX FIFO (3 chỗ) TRỐNG HẲN,
  *     nên một lệnh điều khiển tới sau chỉ phải chờ tối đa 1 khung đọc (~0.2 ms).
  *  Task ngủ bằng task notification: bên gửi và ngắt "TX FIFO empty" đánh thức nó. */
+#define kPbDelayTicks (ZDT_PB_DELAY_MS + 1u)        /* đủ ZDT_PB_DELAY_MS dù lên lịch giữa tick */
+
+/* v0.26: lên lịch đọc sau một lô (hoặc nhịp không có lô). Lịch cũ chưa xong thì bỏ phần còn lại. */
+static void pb_schedule(uint8_t n_pos, bool flags)
+{
+    uint8_t addrs[NUM_STEPPERS];
+    for (uint8_t j = 0; j < NUM_STEPPERS; j++) addrs[j] = g_joint_cfg[j].addr;
+    if (s_pb_i < s_pb_n) s_pb_drop += (uint32_t)(s_pb_n - s_pb_i);
+    s_pb_n = pb_build(&s_pb_rr_pos, &s_pb_rr_flags, n_pos, flags, addrs, NUM_STEPPERS, s_pb_list);
+    s_pb_i = 0;
+    s_pb_t0 = xTaskGetTickCount();
+    s_pb_last_tick = s_pb_t0;
+    s_pb_cycles++;
+}
+
 static void CanTxTask(void *arg)
 {
     (void)arg;
     ZdtCmd c;
+    bool deferring = false;
+    uint32_t defer_t0 = 0;
 
     for (;;) {
         /* v0.25: lỗi giao thức CAN. CEL (8 bit) tự xoá khi đọc -> chỉ đọc ở đây và cộng dồn. */
@@ -299,8 +412,27 @@ static void CanTxTask(void *arg)
 
         UBaseType_t waiting = uxQueueMessagesWaiting(s_txq);
         if (waiting > s_txq_peak) s_txq_peak = (uint8_t)waiting;
-        if (xQueueReceive(s_txq, &c, 0) == pdTRUE) {          /* 1. điều khiển */
-            if (send_cmd(&c)) {                                /* v0.24: đo độ trễ hàng đợi + FIFO */
+        if (xQueuePeek(s_txq, &c, 0) == pdTRUE) {             /* 1. điều khiển (giữ đúng thứ tự hàng đợi) */
+            bool unicast = (c.len > 0u && c.addr != ZDT_BROADCAST && c.addr != ZDT_ADDR_MARKER);
+            if (unicast && addr_locked_count(c.addr)) {         /* v0.26: driver đích đang (có thể) phát */
+                if (!deferring) { deferring = true; defer_t0 = AppTime_Cyc(); }
+                ulTaskNotifyTake(pdTRUE, 1);                   /* RX mở khoá sẽ đánh thức; không thì 1 tick */
+                continue;
+            }
+            (void)xQueueReceive(s_txq, &c, 0);
+            if (deferring) {
+                uint32_t dus = AppTime_CycToUs(AppTime_Cyc() - defer_t0);
+                s_defer_n++;
+                if (dus > s_defer_max_us) s_defer_max_us = dus;
+                deferring = false;
+            }
+            bool sent = false;
+            if (c.len > 0u && c.addr != ZDT_ADDR_MARKER) {
+                lock_before_send(&c);
+                sent = send_cmd(&c);
+                if (!sent) lock_cancel(&c);
+            }
+            if (sent) {                                        /* v0.24: đo độ trễ hàng đợi + FIFO */
                 uint32_t now = AppTime_Cyc();
                 uint32_t us = AppTime_CycToUs(now - c.t_cyc);
                 if (us > s_ctl_lat_max_us) s_ctl_lat_max_us = us;
@@ -316,15 +448,37 @@ static void CanTxTask(void *arg)
                     taskEXIT_CRITICAL();
                 }
             }
+            if (c.pb_pos || c.pb_flags) pb_schedule(c.pb_pos, c.pb_flags != 0u);   /* v0.26: lịch đọc sau lô */
             continue;
         }
-        if (uxQueueMessagesWaiting(s_pollq) > 0u) {            /* 2. đọc định kỳ */
-            if (HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1) >= 3u &&
-                xQueueReceive(s_pollq, &c, 0) == pdTRUE) {
-                send_cmd(&c);
+        if (s_pb_i < s_pb_n) {                                 /* 2. v0.26: đọc theo lịch sau lô quỹ đạo */
+            if ((uint32_t)(xTaskGetTickCount() - s_pb_t0) < kPbDelayTicks) {
+                ulTaskNotifyTake(pdTRUE, 1);
                 continue;
             }
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2));        /* chờ FIFO trống / lệnh mới */
+            const PbRead *r = &s_pb_list[s_pb_i];
+            if (r->code == 0x36 && Zdt_AutoPosAlive(r->addr)) { s_pb_i++; continue; }   /* thử nghiệm CAN_CFG > 0 */
+            if (addr_locked_count(r->addr)) { ulTaskNotifyTake(pdTRUE, 1); continue; }
+            ZdtCmd rc;
+            memset(&rc, 0, sizeof rc);
+            rc.addr = r->addr;
+            rc.len = build_read(r->code, rc.data);
+            rc.t_cyc = AppTime_Cyc();
+            s_pb_i++;
+            lock_before_send(&rc);
+            if (send_cmd(&rc)) s_pb_reads++; else lock_cancel(&rc);
+            continue;
+        }
+        /* 3. đọc định kỳ (PollTask). v0.26: không chen vào lúc quỹ đạo chạy (lệnh đọc cũ còn trong hàng đợi chờ tới
+         * khi quỹ đạo dừng), để không khoá một driver ngay trước lô lệnh kế tiếp. */
+        if (!Zdt_PostBatchActive() && xQueuePeek(s_pollq, &c, 0) == pdTRUE) {
+            if (HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1) >= 3u && !addr_locked_count(c.addr) &&
+                xQueueReceive(s_pollq, &c, 0) == pdTRUE) {
+                lock_before_send(&c);
+                if (!send_cmd(&c)) lock_cancel(&c);
+                continue;
+            }
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2));        /* chờ FIFO trống / khoá mở / lệnh mới */
             continue;
         }
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));           /* không có việc: ngủ */
@@ -439,6 +593,7 @@ static void rx_process(const CanFrame *f)
     /* Gói cuối: DLC < 8, hoặc đã đủ số byte mong đợi */
     if (f->dlc < 8u || r->len >= r->expect) {
         r->active = 0;
+        lock_on_rx(addr, r->buf[0]);               /* v0.26: mở khoá chờ trả lời TRƯỚC khi xử lý (đánh thức TX sớm) */
         handle_response(addr, r->buf, r->len);
     }
 }
@@ -590,7 +745,7 @@ bool Zdt_SyncStart(void)
     return send(ZDT_BROADCAST, b, sizeof b);
 }
 
-bool Zdt_SyncStartBatch(uint32_t t0_cyc)
+bool Zdt_SyncStartBatch(uint32_t t0_cyc, uint8_t pb_pos, bool pb_flags)
 {
     ZdtCmd c;
     memset(&c, 0, sizeof c);
@@ -600,9 +755,60 @@ bool Zdt_SyncStartBatch(uint32_t t0_cyc)
     c.t_cyc = AppTime_Cyc();
     c.t_batch = t0_cyc;
     c.batch = 1;
+    c.pb_pos = pb_pos;
+    c.pb_flags = pb_flags ? 1u : 0u;
     if (xQueueSend(s_txq, &c, pdMS_TO_TICKS(10)) != pdTRUE) return false;
     xTaskNotifyGive(s_tx_task);
     return true;
+}
+
+bool Zdt_PostCycleReads(uint8_t pb_pos, bool pb_flags)
+{
+    if (pb_pos == 0u && !pb_flags) return true;
+    ZdtCmd c;
+    memset(&c, 0, sizeof c);
+    c.addr = ZDT_ADDR_MARKER;                       /* không gửi khung nào */
+    c.t_cyc = AppTime_Cyc();
+    c.pb_pos = pb_pos;
+    c.pb_flags = pb_flags ? 1u : 0u;
+    if (xQueueSend(s_txq, &c, pdMS_TO_TICKS(10)) != pdTRUE) return false;
+    xTaskNotifyGive(s_tx_task);
+    return true;
+}
+
+bool Zdt_PostBatchActive(void)
+{
+    TickType_t t = s_pb_last_tick;
+    return t != 0 && (TickType_t)(xTaskGetTickCount() - t) < pdMS_TO_TICKS(ZDT_PB_ACTIVE_MS);
+}
+
+void Zdt_GetSchedStats(ZdtSchedStats *o)
+{
+    taskENTER_CRITICAL();
+    o->defer_n = s_defer_n;
+    o->defer_max_us = s_defer_max_us;
+    o->timeout_read = s_to_read;
+    o->timeout_ctl = s_to_ctl;
+    o->reply_n = s_reply_n;
+    o->reply_max_us = s_reply_max_us;
+    o->reply_mean_us = s_reply_n ? (uint32_t)(s_reply_sum_us / s_reply_n) : 0u;
+    o->unsol_n = s_unsol_n;
+    o->unsol_addr = s_unsol_addr;
+    o->unsol_code = s_unsol_code;
+    o->pb_cycles = s_pb_cycles;
+    o->pb_reads = s_pb_reads;
+    o->pb_drop = s_pb_drop;
+    taskEXIT_CRITICAL();
+}
+
+void Zdt_ClearSchedStats(void)
+{
+    taskENTER_CRITICAL();
+    s_defer_n = 0; s_defer_max_us = 0; s_to_read = 0; s_to_ctl = 0;
+    s_reply_n = 0; s_reply_max_us = 0; s_reply_sum_us = 0;
+    s_unsol_n = 0; s_unsol_addr = 0; s_unsol_code = 0;
+    s_pb_cycles = 0; s_pb_reads = 0; s_pb_drop = 0;
+    taskEXIT_CRITICAL();
 }
 
 bool Zdt_SetPosReport(uint8_t addr, uint16_t ms)

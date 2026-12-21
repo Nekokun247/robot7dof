@@ -7,7 +7,7 @@ Baud mặc định: DEFAULT_BAUD (460800 từ firmware v0.24; firmware cũ hơn 
 Ví dụ:
   python pc_tool.py COM5 ping
   python pc_tool.py COM5 linkdiag                    # v0.24: lỗi UART/khung/CAN, nhịp quỹ đạo, tuổi vị trí
-  python pc_tool.py COM5 cancfg [--auto MS]          # v0.25: driver tự gửi vị trí: đọc / đặt chu kỳ (0 = tắt)
+  python pc_tool.py COM5 cancfg [--auto MS]          # v0.25: driver tự gửi vị trí: đọc / đặt (0 = tắt; v0.26: chỉ thử nghiệm)
   python pc_tool.py COM5 monitor                     # in telemetry + sự kiện
   python pc_tool.py COM5 enable 0x3F 1               # bật giữ trục J1..J6
   python pc_tool.py COM5 move --j 0 10 -5 0 0 0 0    # góc khớp (độ), J1..J7
@@ -122,6 +122,7 @@ def parse_link_diag(p: bytes) -> dict:
     """v0.24 LINK_DIAG (0x2B). Trang 0: đường truyền (90 byte). Trang 1: nhịp quỹ đạo + tuổi vị trí (70 byte).
     v0.25 trang 2: bus CAN, lô lệnh quỹ đạo, driver tự gửi vị trí (42 byte).
     v0.25.1 trang 3: nhật ký lỗi giao thức CAN ghi trong ngắt (56 byte).
+    v0.26 trang 4: lập lịch bus CAN, MCU là bên khởi xướng duy nhất (52 byte).
     Bố cục khớp build_link_diag() trong firmware/App/Src/pc_link.c."""
     if len(p) < 6:
         raise ProtocolMismatchError(f"LINK_DIAG quá ngắn: {len(p)}")
@@ -150,6 +151,16 @@ def parse_link_diag(p: bytes) -> dict:
         d.update(traj_state=st, dt_ms=dt, cycle=dict(zip(_LD1_CYCLE, cyc)),
                  pos_age_ms=[None if a == 0xFFFF else a for a in age], pos_gap_max_ms=list(gap),
                  can_ctl=dict(lat_max_us=lat, late=late, sent=sent, txq_peak=peak))
+    elif page == 4:
+        if len(p) != 52:
+            raise ProtocolMismatchError(f"LINK_DIAG trang 4: {len(p)} byte, cần 52")
+        v = struct.unpack_from("<8I", p, 6)
+        ua, uc = struct.unpack_from("<BB", p, 38)
+        pb = struct.unpack_from("<3I", p, 40)
+        d.update(defer_n=v[0], defer_max_us=v[1], timeout_read=v[2], timeout_ctl=v[3],
+                 reply_n=v[4], reply_max_us=v[5], reply_mean_us=v[6],
+                 unsol_n=v[7], unsol_addr=ua, unsol_code=uc,
+                 pb_cycles=pb[0], pb_reads=pb[1], pb_drop=pb[2])
     elif page == 3:
         if len(p) != 56:
             raise ProtocolMismatchError(f"LINK_DIAG trang 3: {len(p)} byte, cần 56")
@@ -584,6 +595,14 @@ def print_link_diag(link, clear=False):
         print(f"Bus CAN: lỗi giao thức {cb['err_total']}, TEC {cb['tec']} (max {cb['tec_max']}), "
               f"REC {cb['rec']} (max {cb['rec_max']}), warning {int(cb['warning'])}, passive {int(cb['passive'])}, "
               f"bus-off {cb['busoff_total']}")
+    st4, d4 = link.link_diag(4, clear)
+    if d4 is not None:
+        print(f"Lập lịch CAN: chờ khoá {d4['defer_n']} lần (max {d4['defer_max_us']} µs), "
+              f"hết giờ chờ trả lời: đọc {d4['timeout_read']} / điều khiển {d4['timeout_ctl']}")
+        print(f"  trả lời {d4['reply_n']}: trễ max {d4['reply_max_us']} µs, trung bình {d4['reply_mean_us']} µs; "
+              f"khung driver tự phát {d4['unsol_n']}"
+              + (f" (gần nhất: driver {d4['unsol_addr']}, mã 0x{d4['unsol_code']:02X})" if d4['unsol_n'] else ""))
+        print(f"  đọc sau lô: {d4['pb_cycles']} nhịp, {d4['pb_reads']} lệnh đọc, bỏ dở {d4['pb_drop']}")
     st3, d3 = link.link_diag(3, clear)
     if d3 is not None:
         if d3["irq_total"] == 0:
@@ -605,7 +624,8 @@ def main():
     sub.add_parser("ping")
     sub.add_parser("diag")
     s = sub.add_parser("linkdiag"); s.add_argument("--clear", action="store_true", help="xoá bộ đếm sau khi đọc")
-    s = sub.add_parser("cancfg"); s.add_argument("--auto", type=int, help="chu kỳ driver tự gửi vị trí (ms): 0 = tắt, 5..100")
+    s = sub.add_parser("cancfg"); s.add_argument("--auto", type=int, help="chu kỳ driver tự gửi vị trí (ms): 0 = tắt, 5..100. "
+                                                         "Từ firmware v0.26 mặc định 0; chỉ bật để thử nghiệm")
     sub.add_parser("state")
     sub.add_parser("monitor")
     s = sub.add_parser("enable"); s.add_argument("mask", type=lambda x: int(x, 0)); s.add_argument("en", type=int)

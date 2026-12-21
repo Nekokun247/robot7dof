@@ -84,6 +84,8 @@ def main() -> int:
     if page2:
         link.link_diag(2, clear=True)
         link.link_diag(3, clear=True)        # v0.25.1; firmware v0.25 trả ERR_PARAM -> bỏ qua
+        link.link_diag(4, clear=True)        # v0.26
+    trips0 = (link.link_diag(2)[1] or {}).get("auto", {}).get("trips", 0) if page2 else 0
     time.sleep(0.2)
     link.tlm.reset()
     _, dg0 = link.diag()
@@ -216,8 +218,9 @@ def main() -> int:
         au, cb = d2["auto"], d2["can_bus"]
         crit += [
             ("Driver tự gửi vị trí (cấu hình ms / mask)", f"{au['cfg_ms']} / {au['alive_mask']:06b}", "info"),
-            ("Tự gửi bị tắt vì lỗi CAN (lần)", au["trips"], "== 0"),
-            ("Lỗi giao thức CAN (CEL cộng dồn)", cb["err_total"], "info"),
+            ("Tự gửi bị tắt vì lỗi CAN (tăng thêm)", au["trips"] - trips0, "== 0"),
+            ("Lỗi giao thức CAN (trong lần chạy)", cb["err_total"],
+             "== 0" if fw_tuple(info["fw"]) >= (0, 26) else "info"),
             ("CAN TEC / REC max", f"{cb['tec_max']} / {cb['rec_max']}", "info"),
             ("CAN vào Error Passive", int(cb["passive"]), "== 0"),
         ]
@@ -257,6 +260,11 @@ def main() -> int:
         ok = passed(v, rule)
         all_ok &= ok
         print(f"{name:<42} {str(v):>14}  {rule:<12} {'—' if rule == 'info' else ('ĐẠT' if ok else 'KHÔNG ĐẠT')}")
+    d4 = link.link_diag(4)[1] if page2 else None  # v0.26: lập lịch bus
+    if d4 is not None:
+        print(f"Lập lịch CAN: chờ khoá {d4['defer_n']} (max {d4['defer_max_us']} µs), hết giờ đọc "
+              f"{d4['timeout_read']} / điều khiển {d4['timeout_ctl']}, trả lời max {d4['reply_max_us']} µs, "
+              f"khung tự phát {d4['unsol_n']}, đọc sau lô {d4['pb_reads']} (bỏ dở {d4['pb_drop']})")
     if page2:                                     # v0.25.1: lỗi CAN đầu tiên / gần nhất kèm khung gây lỗi
         d3 = link.link_diag(3)[1]
         if d3 is not None and d3["first"] is not None:
