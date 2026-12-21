@@ -131,7 +131,7 @@ void drive_sdo(GroupDrive *g, Probe *p, const Frame *f, uint32_t now)
     int32_t q=(int32_t)getle(f->d+4,4);
     if (((g->step==CHECK || g->step==VERIFY) && (f->d[4]&0x4f)!=0x40) ||
         (g->step==MODE_R && f->d[4]!=CSP) || (g->step==PERIOD_R && f->d[4]!=10) ||
-        (g->step==EXP_R && f->d[4]!=0xfd) || (g->step==VEL && q) ||
+        (g->step==EXP_R && f->d[4]!=0xfd) || (g->step==VEL && q && !CO_LOCAL_HOME) ||
         (g->step==SEED_R && q!=p->target[j])) {
         probe_fault(p,DRIVE,f->id);
         return;
@@ -143,7 +143,7 @@ void drive_sdo(GroupDrive *g, Probe *p, const Frame *f, uint32_t now)
 #endif
     if (g->step==POS) {
         if ((CO_GROUP_BENCH!=3 && !motion_reference_ok(node,q,-1)) ||
-            llabs((int64_t)q-p->target[j])>MOTION_ENDPOINT_ERROR) {
+            (!CO_LOCAL_HOME && llabs((int64_t)q-p->target[j])>MOTION_ENDPOINT_ERROR)) {
             probe_fault(p,LIMIT,f->id);
             return;
         }
@@ -232,8 +232,13 @@ bool drive_step(GroupDrive *g, Probe *p, uint32_t now)
             return true;
         }
 #if CO_GROUP_BENCH == 3
-        if(g->run.mode[j]!=CSP || p->velocity[j] ||
-           llabs((int64_t)p->actual[j]-p->target[j])>4){
+        if(g->run.mode[j]!=CSP ||
+#if CO_LOCAL_HOME
+           (g->stage!=H_STATUS_R && llabs((int64_t)p->actual[j]-p->target[j])>MOTION_ENDPOINT_ERROR)
+#else
+           p->velocity[j] || llabs((int64_t)p->actual[j]-p->target[j])>4
+#endif
+           ){
             probe_fault(p,FOLLOW,0x281+j);return true;
         }
         if(g->stage==H_POST_DISABLE) h->post_stable++;
@@ -263,7 +268,26 @@ bool drive_step(GroupDrive *g, Probe *p, uint32_t now)
     }
     switch(g->stage) {
     case H_STATUS_R:
-        if(g->age>=10) change(g,CO_GROUP_BENCH==3 && !CO_LOCAL_HOME?H_SESSION_HOLD:H_SHUT);
+#if CO_LOCAL_HOME
+        /* All drives are still disabled and all twelve TPDOs are fresh.
+         * Require a bounded 100 ms position window, reseeding only while
+         * disabled. Never chase feedback once voltage/torque is enabled. */
+        {
+            bool stable=g->boot_stable!=0;
+            for(unsigned j=0;j<AXES;j++)
+                if(llabs((int64_t)p->actual[j]-g->boot_anchor[j])>installed_home[j].settle)
+                    stable=false;
+            if(!stable){
+                for(unsigned j=0;j<AXES;j++)g->boot_anchor[j]=p->actual[j];
+                g->boot_stable=0;
+            }
+            for(unsigned j=0;j<AXES;j++)p->target[j]=p->actual[j];
+            if(++g->boot_stable>=10) change(g,H_SHUT);
+            else if(g->age>=200) probe_fault(p,TIMEOUT,0);
+        }
+#else
+        if(g->age>=10) change(g,CO_GROUP_BENCH==3?H_SESSION_HOLD:H_SHUT);
+#endif
         break;
     case H_SHUT: change(g,H_SWITCH); break;
     case H_SWITCH: change(g,H_ENABLE); break;

@@ -131,3 +131,8 @@ cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/
    App/Src/pdo_probe.c App/Src/co_hold.c App/Src/co_scan.c App/Src/home_sequence.c \
    App/Src/csp_reference.c App/Src/co.c -o "$d/local_home"
 "$d/local_home"
+
+# T24 local startup regression: real group scan path, not just synthetic drive setup.
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=undefined,address -no-pie -IApp/Inc \
+    -DCO_GROUP_BENCH=3 -DCO_LOCAL_HOME=1 tests/test_hold.c App/Src/co_group.c App/Src/co_hold.c App/Src/co_scan.c App/Src/co.c -o "$d/local_scan"
+"$d/local_scan"

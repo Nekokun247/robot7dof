@@ -25,6 +25,10 @@ static void scenario(unsigned fault)
     unsigned hold_cycles=TEST_MASK==63?67000:50;
 #endif
     for(unsigned j=0;j<AXES;j++) q[j]=previous_target[j]=p.target[j]=777;
+#if CO_LOCAL_HOME
+    const int32_t t24_positions[]={8,-3,-2,2992,0,0};
+    for(unsigned j=0;j<AXES;j++)q[j]=previous_target[j]=t24_positions[j];
+#endif
     assert(hr_valid());drive_start(&bench,&p,now);
     for(unsigned k=0;k<900000 && p.state<P_DONE;k++,now++){
         unsigned n=writes;
@@ -100,6 +104,7 @@ static void scenario(unsigned fault)
                     if(!CO_LOCAL_HOME && fault==1 && sub==5 && (TEST_MASK&(1u<<j))){v=0;trigger++;}
                     break;
                 default:assert(idx==0x606c);
+                    if(CO_LOCAL_HOME && j==3)v=2;
                 }
                 putle(r.d+4,v,4);
             }else{
@@ -164,6 +169,7 @@ static void scenario(unsigned fault)
             if(bench.run.phase==HR_OFFSET && j==bench.run.axis && fault==7){q[j]+=100;trigger++;}
             Frame a={.id=0x181+j,.len=3,.d={sw,sw>>8,mode[j]}},b={.id=0x281+j,.len=8};
             putle(b.d,q[j],4);
+            if(CO_LOCAL_HOME && j==3)putle(b.d+4,2,4);
             probe_rx(&p,&a,stamp+1300+j*200);probe_rx(&p,&b,stamp+1390+j*200);
         }
     }
@@ -190,8 +196,43 @@ static void scenario(unsigned fault)
     uint8_t b[96];assert(drive_report(&bench,&p,b)==35 && b[34]==1);
 #endif
 }
+#if CO_LOCAL_HOME
+static void boot_window(void)
+{
+    Probe p={.cycles=1};
+    GroupDrive g={.stage=H_STATUS_R,.configured=true};
+    for(unsigned j=0;j<AXES;j++){p.sw[j]=0x40;g.run.mode[j]=CSP;}
+    p.actual[3]=2992;p.velocity[3]=2;
+    for(unsigned i=0;i<9;i++){
+        p.actual[3]=2992+(int32_t)(i%3);
+        assert(!drive_step(&g,&p,i*10) && g.stage==H_STATUS_R && !p.control);
+    }
+    assert(!drive_step(&g,&p,90) && g.stage==H_SHUT && p.control==6);
+    int32_t frozen=p.target[3];
+    for(unsigned j=0;j<AXES;j++)p.sw[j]=0x21;
+    assert(!drive_step(&g,&p,100) && g.stage==H_SWITCH && p.target[3]==frozen);
+    for(unsigned j=0;j<AXES;j++)p.sw[j]=0x23;
+    assert(!drive_step(&g,&p,110) && g.stage==H_ENABLE && p.target[3]==frozen);
+    for(unsigned j=0;j<AXES;j++)p.sw[j]=0x27;
+    assert(!drive_step(&g,&p,120) && g.run.enabled==63 && p.target[3]==frozen);
+    p.actual[3]=frozen+65;
+    assert(drive_step(&g,&p,130) && p.error==FOLLOW);
+
+    p=(Probe){.cycles=1};
+    g=(GroupDrive){.stage=H_STATUS_R,.configured=true};
+    for(unsigned j=0;j<AXES;j++){p.sw[j]=0x40;g.run.mode[j]=CSP;}
+    for(unsigned i=0;i<200;i++){
+        p.actual[3]=(int32_t)i*10;
+        drive_step(&g,&p,i*10);
+        assert(!p.control && g.stage==H_STATUS_R);
+    }
+    assert(p.error==TIMEOUT && !g.run.enabled);
+    puts("PASS local boot: bounded position window, fixed hold target, moving-axis timeout and tracking fault");
+}
+#endif
 int main(void){
 #if CO_LOCAL_HOME
+    boot_window();
     scenario(0);
     scenario(1);
     puts("PASS local HOME boot-held START suppression, full torque mask, debounce, release during HM, repeat and park without CAN disable");

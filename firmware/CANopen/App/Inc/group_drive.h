@@ -10,6 +10,10 @@ typedef struct {
 #if CO_GROUP_BENCH == 3
     HomeRun run;
 #endif
+#if CO_LOCAL_HOME
+    int32_t boot_anchor[AXES];
+    uint8_t boot_stable;
+#endif
     uint8_t node, step, stage, reached, disabled, ack, recovery, fault_stage;
     uint16_t age, held, moved;
     uint32_t started, sent, recovery_at;

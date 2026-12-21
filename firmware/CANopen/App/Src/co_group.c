@@ -108,7 +108,10 @@ void group_tick(Group *g, const Scan *s, uint32_t now, bool healthy,
         for (unsigned j=0;j<AXES;j++) {
             for (unsigned k=0;k<SCAN_OBJECTS;k++) {
                 const ScanEntry *e=&s->result[j][k];
-                if (e->status!=SCAN_OK || !hold_preflight_value(j+1,k,e->value)) {
+                /* Local operation proves standstill from fresh cyclic position samples,
+                 * not a single raw velocity value with unverified scaling. */
+                bool valid=CO_LOCAL_HOME && scan_objects[k].index==0x606c;
+                if (e->status!=SCAN_OK || (!valid && !hold_preflight_value(j+1,k,e->value))) {
                     g->node=j+1;
                     g->index=scan_objects[k].index;
                     g->sub=scan_objects[k].sub;

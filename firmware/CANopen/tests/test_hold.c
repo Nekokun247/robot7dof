@@ -570,6 +570,20 @@ static void test_group(void)
             s.result[j][k]=(ScanEntry){value(scan_objects[k].index,scan_objects[k].sub),SCAN_OK};
     }
     h=(Hold){0};
+#if CO_LOCAL_HOME
+    /* T24: this exact raw velocity on J4 was rejected in v0.4.9. */
+    s.result[3][9].value=2;
+    s.result[3][8].value=2992;
+    Group local={.state=G_SCAN};
+    group_tick(&local,&s,1,true,scan_send);
+    assert(local.state==G_DONE && !local.error && local.position[3]==2992);
+    s.result[3][6].value=0x27;
+    local=(Group){.state=G_SCAN};
+    group_tick(&local,&s,1,true,scan_send);
+    assert(local.state==G_FAIL && local.error==INTERLOCK && local.index==0x6041);
+    puts("PASS T24 local scan accepts raw velocity 2, still rejects unsafe status");
+    return;
+#endif
     Group g={.state=G_SCAN};
     uint32_t start=UINT32_MAX-25;
     group_tick(&g,&s,start,true,scan_send);

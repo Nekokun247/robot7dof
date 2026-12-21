@@ -667,7 +667,11 @@ static void ServoTask(void *arg)
             pump_rx(0);
             torque_ack=false;
             torque_waiting=true;
-            bool sent_lock=tx_frame(s_out,build_cmd(s_out,id,"PULR!"),false,0xff);
+            /* PULR returns #OK!, not necessarily an echo of the request.
+             * Use the actual DMA result and that documented ACK. */
+            uint8_t len=build_cmd(s_out,id,"PULR!");
+            bool sent_lock=UartDma_Write(&s_uart,(const uint8_t *)s_out,len,
+                                         UartDma_TxTimeout(&s_uart,sizeof s_tx_buf));
             TickType_t deadline=xTaskGetTickCount()+pdMS_TO_TICKS(SERVO_REPLY_TIMEOUT_MS);
             while(sent_lock && !torque_ack && (int32_t)(deadline-xTaskGetTickCount())>0)
                 pump_rx(pdMS_TO_TICKS(1));

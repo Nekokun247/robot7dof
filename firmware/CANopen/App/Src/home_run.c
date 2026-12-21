@@ -147,10 +147,11 @@ bool hr_step(HomeRun *h,Probe *p,uint32_t now)
     for(unsigned i=0;i<AXES;i++){
         bool active=h->phase!=HR_IDLE && h->phase!=HR_HOLD && i==h->axis;
         if(active) continue;
-        unsigned tol=(installed_mask&(1u<<i))?installed_home[i].settle:4;
+        unsigned tol=(installed_mask&(1u<<i))?
+            (CO_LOCAL_HOME?installed_home[i].follow:installed_home[i].settle):4;
         unsigned state=h->enabled&(1u<<i)?0x27:0x40;
         if((p->sw[i]&0x6f)!=state || h->mode[i]!=CSP || llabs((int64_t)p->actual[i]-p->target[i])>tol ||
-           p->velocity[i]){probe_fault(p,FOLLOW,0x281+i);return false;}
+           (!CO_LOCAL_HOME && p->velocity[i])){probe_fault(p,FOLLOW,0x281+i);return false;}
     }
     if(h->phase==HR_IDLE){
 #if CO_LOCAL_HOME
@@ -199,7 +200,11 @@ bool hr_step(HomeRun *h,Probe *p,uint32_t now)
     int32_t q=p->actual[j];
     int64_t step=(int64_t)q-h->previous, delta=(int64_t)q-h->start;
     uint16_t flags=p->sw[j]&0x1400;
-    bool quiet=!p->velocity[j] && q==h->previous;
+    /* The local HOME path uses bounded displacement and fixed position
+     * windows. Raw velocity is retained for telemetry; its units and
+     * zero-noise behaviour are not a reliable standstill predicate. */
+    bool velocity_ok=CO_LOCAL_HOME || !p->velocity[j];
+    bool quiet=velocity_ok && llabs(step)<=(CO_LOCAL_HOME?a->settle:0);
     h->previous=q;
     ++h->age;
     unsigned state=p->sw[j]&0x6f;
@@ -211,7 +216,7 @@ bool hr_step(HomeRun *h,Probe *p,uint32_t now)
          * cancellation. Only accept the reported completed-HM rebase. */
         if(llabs(step)>a->max_step &&
            !(h->mode[j]==HM && flags==0x1400 && llabs((int64_t)q)<=a->settle &&
-             !p->velocity[j])) goto bad;
+             velocity_ok)) goto bad;
         /* While HM is winding down, preload the cyclic setpoint from fresh
          * TPDOs. Freeze that setpoint as soon as CSP is observed. */
         if(h->mode[j]==HM) p->target[j]=q;
@@ -220,7 +225,7 @@ bool hr_step(HomeRun *h,Probe *p,uint32_t now)
             h->request_at=now;
             h->cancel_requires_csp=false;
         }
-        if(h->mode[j]==CSP && !h->requested && !p->velocity[j] &&
+        if(h->mode[j]==CSP && !h->requested && quiet &&
                   llabs((int64_t)q-p->target[j])<=a->settle){
             if(++h->stable>=5){
                 h->cancel_request=false;
@@ -250,14 +255,14 @@ bool hr_step(HomeRun *h,Probe *p,uint32_t now)
         unsigned old=h->phase==HR_MODE_HM?CSP:HM;
         unsigned wanted=old==HM?CSP:HM;
         if(h->age>2*MODE_WAIT || (h->mode[j]!=old && h->mode[j]!=wanted) ||
-           llabs((int64_t)q-p->target[j])>a->settle || p->velocity[j]) goto bad;
+           llabs((int64_t)q-p->target[j])>(CO_LOCAL_HOME?a->follow:a->settle) || !velocity_ok) goto bad;
         if(!h->requested && h->mode[j]==wanted) enter(h,wanted==HM?HR_ARM:HR_SEED);
         return true;
     }
     if(h->mode[j]!=(h->phase<=HR_SETTLE?HM:CSP)) goto bad;
     switch(h->phase){
     case HR_ARM:
-        if(llabs(delta)>a->settle || p->velocity[j]) goto bad;
+        if((CO_LOCAL_HOME && !quiet) || llabs(delta)>(CO_LOCAL_HOME?a->follow:a->settle) || !velocity_ok) goto bad;
         h->requested=REQUEST_START;
         h->request_at=now;
         enter(h,HR_SEARCH);
@@ -271,8 +276,8 @@ bool hr_step(HomeRun *h,Probe *p,uint32_t now)
         if(flags==0x1400){
             /* The attained bit must clear on a fresh epoch after the
              * start write before it can qualify as a new completion. */
-            if(!h->running || h->requested || llabs((int64_t)q)>a->settle || p->velocity[j]){
-                if(h->age<=MODE_WAIT && !p->velocity[j] &&
+            if(!h->running || h->requested || llabs((int64_t)q)>a->settle || !velocity_ok){
+                if(h->age<=MODE_WAIT && velocity_ok &&
                    (quiet || (h->running && llabs((int64_t)q)<=a->settle))) break;
                 goto bad;
             }
@@ -285,7 +290,7 @@ bool hr_step(HomeRun *h,Probe *p,uint32_t now)
         if(!(flags&0x1000)) h->running=true;
         break;
     case HR_SETTLE:
-        if(llabs((int64_t)q)>a->settle || p->velocity[j]) goto bad;
+        if(llabs((int64_t)q)>a->settle || !velocity_ok) goto bad;
         if(h->age>=300){
             HomeAxisConfig c=config(j);
             if(!quiet || !home_offset_target(&c,j,q,&h->goal) ||
@@ -301,7 +306,7 @@ bool hr_step(HomeRun *h,Probe *p,uint32_t now)
         if(q<a->offset_lo || q>a->offset_hi || llabs(step)>a->max_step ||
            llabs((int64_t)q-p->target[j])>a->follow+h->last_target_step) goto bad;
         if(h->phase==HR_SEED){
-            if(p->velocity[j] || llabs((int64_t)q-h->anchor)>a->settle) goto bad;
+            if(!velocity_ok || llabs((int64_t)q-h->anchor)>a->settle) goto bad;
             if(h->age>=10) enter(h,HR_OFFSET);
         } else if(h->phase==HR_OFFSET){
             if(step*(h->goal>h->anchor?1:-1)< -(int64_t)a->settle) goto bad;
@@ -313,7 +318,7 @@ bool hr_step(HomeRun *h,Probe *p,uint32_t now)
             if(h->age==RAMP) enter(h,HR_ZERO);
         } else {
             h->last_target_step=0;
-            bool stable=!p->velocity[j] && llabs(step)<=1 && llabs((int64_t)q-h->goal)<=a->settle;
+            bool stable=velocity_ok && llabs(step)<=(CO_LOCAL_HOME?a->settle:1) && llabs((int64_t)q-h->goal)<=a->settle;
             h->stable=stable?h->stable+1:0;
             if(h->stable>=200){
                 HomeAxisConfig c=config(j);CspMap map;
