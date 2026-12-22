@@ -302,6 +302,21 @@ static bool addr_locked_count(uint8_t addr)
     return l;
 }
 
+/* v0.30: lệnh NHIỀU KHUNG (F1, FD, CD) tới driver k chờ các driver có ID CAO HƠN k trả lời xong. Khung của MCU tới ID thấp luôn
+ * thắng phân xử, nên một chuỗi lệnh nhiều khung J1..J6 (3-5 ms) giữ bus đủ lâu để khoá chờ của J5 / J6 hết hạn trong khi câu trả
+ * lời của chúng còn đang đợi bus; MCU gửi tiếp tới đúng driver đó -> hai bên cùng ID. Driver ID thấp hơn thì tự thắng phân xử nên
+ * không cần chờ; các chuỗi lệnh đều đi từ J1 tới J6 nên bình thường không tốn thêm thời gian. Lô quỹ đạo (FC, 1 khung) không chờ. */
+static bool higher_pending(const ZdtCmd *c)
+{
+    if (c->len < 8u) return false;                     /* mã + 7 byte (gồm 6B) = 1 khung */
+    bool any = false;
+    for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
+        uint8_t a = g_joint_cfg[j].addr;
+        if (a > c->addr && addr_locked_count(a)) any = true;
+    }
+    return any;
+}
+
 /* Đặt khoá TRƯỚC khi đưa lệnh vào FIFO phát: CanRxTask (ưu tiên cao hơn) có thể nhận trả lời ngay sau khi khung
  * cuối được phát; nếu khoá đặt sau, trả lời có thể tới trước và bị tính là khung tự phát. Gửi lỗi -> lock_cancel. */
 static void lock_before_send(const ZdtCmd *c)
@@ -453,6 +468,14 @@ static bool send_cmd(const ZdtCmd *c)
         if (!can_tx_frame(((uint32_t)c->addr << 8) | pkt, fr, (uint8_t)(n + 1u))) return false;
         pkt++;
     } while (pos < total);
+    /* v0.30: khoá được đặt TRƯỚC khi khung đầu vào FIFO; khi bus bận, chờ chỗ trong FIFO có thể mất vài ms và ăn hết thời gian
+     * chờ trả lời: khoá hết hạn, MCU gửi lệnh kế tới driver vẫn còn nợ câu trả lời của lệnh này. Tính lại từ lúc khung cuối đã
+     * vào FIFO. Trả lời đã tới rồi thì khoá đã mở, lệnh này không đặt lại. */
+    if (c->addr != ZDT_BROADCAST && c->addr <= ZDT_MAX_ADDR) {
+        taskENTER_CRITICAL();
+        txlock_refresh(&s_lock[c->addr], (uint32_t)xTaskGetTickCount());
+        taskEXIT_CRITICAL();
+    }
     return true;
 }
 
@@ -510,7 +533,7 @@ static void CanTxTask(void *arg)
         if (waiting > s_txq_peak) s_txq_peak = (uint8_t)waiting;
         if (xQueuePeek(s_txq, &c, 0) == pdTRUE) {             /* 1. điều khiển (giữ đúng thứ tự hàng đợi) */
             bool unicast = (c.len > 0u && c.addr != ZDT_BROADCAST && c.addr != ZDT_ADDR_MARKER);
-            if (unicast && addr_locked_count(c.addr)) {         /* v0.26: driver đích đang (có thể) phát */
+            if (unicast && (addr_locked_count(c.addr) || higher_pending(&c))) {   /* v0.26: driver đích đang (có thể) phát */
                 if (!deferring) { deferring = true; defer_t0 = AppTime_Cyc(); }
                 ulTaskNotifyTake(pdTRUE, 1);                   /* RX mở khoá sẽ đánh thức; không thì 1 tick */
                 continue;
@@ -1191,7 +1214,20 @@ void Zdt_AutoService(void)
 uint32_t Zdt_PosAgeMs(uint8_t addr)
 {
     if (addr > ZDT_MAX_ADDR || !s_state[addr].pos_valid) return 0xFFFFFFFFu;
-    return (uint32_t)(xTaskGetTickCount() - s_state[addr].pos_tick) * portTICK_PERIOD_MS;
+    TickType_t t = s_state[addr].pos_tick;      /* v0.30: đọc mốc TRƯỚC; đọc sau thì CanRxTask có thể cập nhật giữa chừng -> tuổi âm */
+    return (uint32_t)(xTaskGetTickCount() - t) * portTICK_PERIOD_MS;
+}
+
+bool Zdt_PosSnapshot(uint8_t addr, int32_t *raw, TickType_t *tick)
+{
+    *raw = 0; *tick = 0;
+    if (addr > ZDT_MAX_ADDR) return false;
+    taskENTER_CRITICAL();
+    *raw  = s_state[addr].pos_raw;
+    *tick = s_state[addr].pos_tick;
+    bool ok = s_state[addr].pos_valid != 0u;
+    taskEXIT_CRITICAL();
+    return ok;
 }
 
 void Zdt_ClearPosGapMax(void)

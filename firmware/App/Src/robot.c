@@ -9,6 +9,7 @@
 #include "app_main.h"
 #include "home_seq.h"
 #include "motion.h"
+#include "monitor.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "semphr.h"
@@ -522,6 +523,7 @@ void Robot_TrajStart(const TrajParams *p)
     s_traj_j7_pwm = 0;
     s_j7_cnt = 0; s_j7_sent = false; s_j7_period = 0;
     s_traj_grip   = 0;
+    Mon_TrajBegin(s_tp.dt_ms);                       /* v0.30: đo sai số bám của phiên này */
     xSemaphoreGive(s_mtx);
 }
 
@@ -720,6 +722,7 @@ bool Robot_TrajSendPoint(const int32_t q[NUM_JOINTS], const int32_t wmin[NUM_STE
         s_traj_grip = grip;
     }
     if (!ok) s_traj_tx_fail++;
+    Mon_TrajPoint(now, q);                          /* v0.30 */
     xSemaphoreGive(s_mtx);
     return true;
 }
@@ -803,6 +806,7 @@ RbStatus Robot_Enable(uint8_t mask, bool en)
 
 RbStatus Robot_Stop(uint8_t mask)
 {
+    if (Traj_Active() || HomeSeq_IsRunning()) Mon_Trigger(REC_STOP, 0);   /* v0.30: dừng khi đang đứng yên thì không có gì để xem */
     HomeSeq_Abort();                                   /* STOP luôn huỷ chuỗi homing, không cần xin quyền */
     Robot_Lock();
     RbStatus st = Robot_Stop_impl(mask);
@@ -923,6 +927,17 @@ int32_t Robot_JointCdeg(uint8_t j)
     return pwm ? Robot_J7PwmToCdeg(pwm) : 0;
 }
 
+/* v0.30: góc khớp kèm tuổi của ĐÚNG số đọc đó. J7: vị trí là trung vị các lần đọc / ước lượng khi servo đang chạy (zl_servo.c),
+ * tuổi tính từ lần servo trả lời gần nhất. */
+int32_t Robot_JointSample(uint8_t j, uint32_t *age_ms)
+{
+    if (j >= NUM_STEPPERS) { *age_ms = Servo_PosAgeMs(SERVO_ID_J7); return Robot_JointCdeg(j); }
+    int32_t raw; TickType_t t;
+    bool ok = Zdt_PosSnapshot(g_joint_cfg[j].addr, &raw, &t);
+    *age_ms = ok ? (uint32_t)(xTaskGetTickCount() - t) * portTICK_PERIOD_MS : 0xFFFFFFFFu;
+    return Robot_MotorReadToJoint(j, raw);
+}
+
 uint8_t Robot_ReachedMask(void)
 {
     uint8_t m = 0;
@@ -956,7 +971,7 @@ static uint8_t *w32(uint8_t *p, uint32_t v)
     return p + 4;
 }
 
-/* Telemetry (little-endian), 64 byte:
+/* Telemetry (little-endian), 92 byte (64 + 16 v0.14 + 4 v0.18 + 8 v0.30):
  *  u32 tick_ms | u8 online_mask | u8 sys_flags | u8 reached_mask | u8 homed_mask
  *  6 x { i32 joint_cdeg | u8 motor_flags | u8 org_flags | u8 last_code | u8 last_status }
  *  i32 j7_cdeg | u16 pwm_servo0 | u16 pwm_servo1
@@ -966,8 +981,9 @@ static uint8_t *w32(uint8_t *p, uint32_t v)
  *             bit7 đang về 0 (park)                                              */
 uint8_t Robot_BuildState(uint8_t *out)
 {
-    uint8_t *p = out;
-    p = w32(p, (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
+    uint8_t *p = out, age[NUM_JOINTS];
+    TickType_t t0 = xTaskGetTickCount();
+    p = w32(p, (uint32_t)(t0 * portTICK_PERIOD_MS));
     *p++ = Robot_OnlineMask();
     *p++ = (uint8_t)((s_stream_ready ? 0x01 : 0) | (Zdt_BusOffCount() ? 0x02 : 0) |
                      (Zdt_TxDropCount() ? 0x04 : 0) | (App_PcWatchdogTripped() ? 0x08 : 0) |
@@ -977,7 +993,12 @@ uint8_t Robot_BuildState(uint8_t *out)
     *p++ = Robot_HomedMask();
     for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
         const ZdtMotorState *s = Zdt_State(g_joint_cfg[j].addr);
-        p = w32(p, (uint32_t)Robot_JointCdeg(j));
+        /* v0.30: tuổi tính theo ĐÚNG mốc tick của gói này; số đọc vừa tới sau mốc đó thì tuổi = 0 */
+        int32_t raw; TickType_t tp;
+        bool ok = Zdt_PosSnapshot(g_joint_cfg[j].addr, &raw, &tp);
+        int32_t a = (int32_t)(t0 - tp);
+        age[j] = (!ok || a > 255) ? 255u : (uint8_t)(a < 0 ? 0 : a);
+        p = w32(p, (uint32_t)Robot_MotorReadToJoint(j, raw));
         *p++ = s->motor_flags;
         *p++ = s->org_flags;
         *p++ = s->last_code;
@@ -996,10 +1017,16 @@ uint8_t Robot_BuildState(uint8_t *out)
     p = w32(p, ts.next_index);
     p = w16(p, Servo_GetCmd(SERVO_ID_J7));          /* xung J7 đã ra lệnh gần nhất */
     *p++ = App_ResetCause();
-    *p++ = (uint8_t)((APP_WATCHDOG_ENABLE ? 0x01 : 0) | (Zdt_State(g_joint_cfg[0].addr)->drv_flags_valid ? 0x02 : 0));
+    *p++ = (uint8_t)((APP_WATCHDOG_ENABLE ? 0x01 : 0) | (Zdt_State(g_joint_cfg[0].addr)->drv_flags_valid ? 0x02 : 0) |
+                     (Mon_FaultPending() ? 0x04 : 0));          /* v0.30: hộp đen đang giữ một sự cố chưa đọc */
     /* ---- phần mở rộng (v0.18, 4 byte): gripper ---- */
     *p++ = Servo_GripState(SERVO_ID_GRIPPER);       /* GRIP_ST_* (zl_servo.h) */
     p = w16(p, Servo_GetCmd(SERVO_ID_GRIPPER));     /* xung gripper đã ra lệnh */
     *p++ = Motion_TlmByte();                        /* v0.29: trạng thái chuyển động + vì sao chưa chạy được quỹ đạo */
+    /* ---- phần mở rộng (v0.30, 8 byte): tuổi số đọc J1..J7 (ms, 255 = từ 255 trở lên / chưa có) | ms từ điểm quỹ đạo gần nhất */
+    uint32_t a7 = Servo_PosAgeMs(SERVO_ID_J7);
+    age[J7_INDEX] = (uint8_t)(a7 > 255u ? 255u : a7);
+    memcpy(p, age, NUM_JOINTS); p += NUM_JOINTS;
+    *p++ = Mon_CmdAge();
     return (uint8_t)(p - out);
 }

@@ -50,6 +50,7 @@ class SimLink:
         self.tj_state, self.tj_buf, self.tj_next, self.tj_played = 0, [], 0, 0
         self.tj_end, self.tj_gen, self.tj_dt, self.tj_under, self.tj_prefill = False, 0, 0.02, 0, 5
         self.tj_last = None
+        self.tj_cmd_t = 0.0                                  # v0.30: lúc phát điểm gần nhất
         self.tj_lock = threading.Lock()
         self.reached = 0
         self.post_errors = []
@@ -126,6 +127,8 @@ class SimLink:
         p += struct.pack("<BBHIIHBB", self.tj_state, len(self.tj_buf), min(self.tj_under, 0xFFFF),
                          self.tj_played, self.tj_next, pwm0, 2, 0x03)          # phần mở rộng v0.14
         p += struct.pack("<BHB", self._grip_state(), self.grip_cmd, self._motion()[0] | self._motion()[1] << 4)   # v0.18 / v0.29
+        ca = int((time.time() - self.tj_cmd_t) * 1000) if self.tj_state in (2, 3, 4) else 255
+        p += bytes([0] * 7 + [min(max(ca, 0), 255)])         # v0.30: vị trí của robot ảo luôn mới; ms từ điểm quỹ đạo gần nhất
         return p
 
     # ---- v0.29: trạng thái chuyển động (motion_gate.h)
@@ -153,6 +156,12 @@ class SimLink:
         return "OK", parse_motion_status(struct.pack("<BBBI5B2BH3BIH2BI", 1, 29, 0, up, st, h, 0x3F, h, 0, why,
                                                      0x3F if why == 5 else 0, n, act, rr, rj,
                                                      int(max(t - self._t0, 0.0) * 1000), 0, 0, 0, 0))
+
+    def traj_report(self, timeout=0.5):
+        return "ERR_UNKNOWN", None                           # robot ảo không có driver để đo sai số bám
+
+    def rec_info(self, op=0, timeout=0.5):
+        return "ERR_UNKNOWN", None
 
     def _grip_state(self) -> int:
         pos = self.grip - self.grip_cal
@@ -510,6 +519,7 @@ class SimLink:
                         self.tj_sls = getattr(self, "tj_sls", 0) + 1
                     q = qc
                 self.tj_sent = np.asarray(q, float).copy()
+                self.tj_cmd_t = time.time()
                 last_q = q
                 with self._lock:
                     if mode == 3:                            # F1/FC như v0.13: đích = điểm này, tốc độ F1

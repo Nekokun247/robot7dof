@@ -12,9 +12,13 @@ nên moveit_controllers.yaml giữ nguyên.
   /gripper_us                                  (std_msgs/UInt16, µs 1400..2300)    lệnh gripper trực tiếp
   /robot/home, /robot/park, /robot/stop        (std_srvs/Trigger)
   /robot/ready        (std_srvs/Trigger)             v0.29: chạy được quỹ đạo không; message = vì sao không
+  /robot/blackbox     (std_srvs/Trigger)             v0.30: tải hộp đen MCU (~5 s gần nhất) về ~/robot7dof_logs; sự cố thì tự tải
   /robot/servo_cmd    (sensor_msgs/JointState, rad)  giai đoạn 3: điểm đặt trực tuyến 100 Hz của online_exec
   /robot/servo_state  (std_msgs/String JSON)         q_sent (sau tầng giám sát SSM), mode, lead bộ đệm MCU, ...
   /obstacles/json     (std_msgs/String JSON)         vật cản động cho tầng giám sát SSM (servo_guard.py)
+
+Dấu thời gian (firmware >= v0.30): khi robot chạy, /joint_states mang thời điểm ĐO thật và 6 khớp được nội suy về cùng thời điểm đó;
+/robot_bridge/desired_joint_states mang lúc MCU gửi điểm. Khi đứng yên: giờ phát, như trước.
 
 Tham số:
   port (/dev/ttyUSB0), baud (460800 = pc_tool.DEFAULT_BAUD, firmware >= v0.24), sim (false), rate_hz (50), dt_ms (20)
@@ -46,6 +50,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rclpy                                                         # noqa: E402
 from rclpy.action import ActionServer, CancelResponse, GoalResponse  # noqa: E402
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup  # noqa: E402
+from rclpy.duration import Duration                                  # noqa: E402
 from rclpy.executors import MultiThreadedExecutor                    # noqa: E402
 from rclpy.node import Node                                          # noqa: E402
 
@@ -156,6 +161,8 @@ class RobotBridgeNode(Node):
         except Exception as e:                                       # noqa: BLE001
             self.get_logger().fatal(f"không mở được cổng {p('port')}: {e}")
             raise
+        self.br.on_log = lambda m, bad: (self.get_logger().error if bad else self.get_logger().info)(m)
+        self._last_stamp = 0.0
         self.br.quintic_max_ratio = float(p("quintic_max_ratio"))
         self.br.traj_mode = int(p("traj_mode"))
         self.ho_keep = float(p("handoff_keep_s"))
@@ -173,6 +180,7 @@ class RobotBridgeNode(Node):
         self.create_service(Trigger, "robot/park", self._srv_park, callback_group=self.cb)
         self.create_service(Trigger, "robot/stop", self._srv_stop, callback_group=self.cb)
         self.create_service(Trigger, "robot/ready", self._srv_ready, callback_group=self.cb)
+        self.create_service(Trigger, "robot/blackbox", self._srv_blackbox, callback_group=self.cb)
         self.create_service(Trigger, "robot/handoff", self._srv_handoff, callback_group=self.cb)
         # v0.23: chậm lại / dừng NGAY trên quỹ đạo nạp trước đang chạy (đường đi giữ nguyên) - JSON {"permille", "ramp_ms"}
         self.create_subscription(String, "robot/traj_scale", self._traj_scale, 10, callback_group=self.cb)
@@ -247,23 +255,32 @@ class RobotBridgeNode(Node):
             self.get_logger().info("telemetry đã trở lại")
             self._warned_stale = False
         g = self.us_to_m(s.gripper_us) if s.gripper_us else self.fmin
+        stamp, busy = time.time(), self.br.busy()
         q = list(s.position_deg)
         v = list(s.velocity_dps)
+        if busy and s.meas_stamp and stamp - s.meas_stamp < 0.3:     # v0.30: vị trí + thời điểm ĐO, cả 6 khớp cùng lúc
+            stamp, q = s.meas_stamp, list(s.meas_deg)
+        stamp = max(stamp, self._last_stamp + 2e-6)                  # luôn tăng: TF bỏ các mẫu trùng / lùi thời gian
+        self._last_stamp = stamp
         # J7 (servo): vị trí đọc về nhiễu ±1° kể cả khi đứng yên, lớn hơn dung sai điểm xuất phát
         # của MoveIt (0.01 rad = 0.57°) -> Execute bị từ chối ngẫu nhiên. Khi không chạy quỹ đạo: giữ giá trị,
         # chỉ cập nhật khi lệch quá j7_deadband_deg. Khi đang chạy: dùng giá trị đọc về.
-        if self.br.busy():
+        if busy:
             self.j7_hold = None
         else:
             if self.j7_hold is None or abs(q[6] - self.j7_hold) > self.j7_db:
                 self.j7_hold = q[6]
             q[6], v[6] = self.j7_hold, 0.0
         m = JointState()
-        m.header.stamp = self.get_clock().now().to_msg()
+        m.header.stamp = self._ros_time(stamp)
         m.name = self.names + [self.finger, self.mimic]
         m.position = [x * DEG for x in q] + [g, g]
         m.velocity = [x * DEG for x in v] + [0.0, 0.0]
         self.pub.publish(m)
+
+    def _ros_time(self, t_pc: float):
+        """time.time() -> dấu thời gian ROS (đúng cả khi đồng hồ ROS khác đồng hồ máy)"""
+        return (self.get_clock().now() - Duration(seconds=max(0.0, time.time() - t_pc))).to_msg()
 
     # ------------------------------------------------------------ giai đoạn 3: điểm đặt trực tuyến
     def _now(self):
@@ -388,6 +405,17 @@ class RobotBridgeNode(Node):
         res.success, res.message = bad is None, bad or "sẵn sàng"
         return res
 
+    def _srv_blackbox(self, _req, res):
+        if self.br.busy():
+            res.success, res.message = False, "robot đang chạy: chờ xong rồi gọi lại"
+            return res
+        try:
+            path, why = self.br.fetch_recorder(freeze=True)
+            res.success, res.message = True, f"{why}: {path}"
+        except Exception as e:                                       # noqa: BLE001
+            res.success, res.message = False, str(e)
+        return res
+
     def _grip_topic(self, msg):
         st, _ = self.br.gripper(int(msg.data), self.grip_ms)
         if st != "OK":
@@ -437,17 +465,24 @@ class RobotBridgeNode(Node):
         fb = FollowJointTrajectory.Feedback()
         fb.joint_names = self.names
 
+        last_cmd = [0.0]
+
         def progress(t, _total):
             tt = self.br.last_traj
             des = None
+            stamp = time.time()
+            s = self.br.state()
+            if tt is not None and s.cmd_stamp and s.raw.get("traj"):     # v0.30: điểm MCU vừa gửi và ĐÚNG lúc nó gửi
+                t, stamp = min(max(s.raw["traj"]["played"] - 1, 0) * self.br.dt, tt.duration), s.cmd_stamp
             if tt is not None:                                       # điểm MCU vừa phát (để đo sai lệch bám)
                 des = [float(np.interp(t, tt._t, tt._q[:, j])) * DEG for j in range(len(self.names))]
                 d = JointState()
-                d.header.stamp = self.get_clock().now().to_msg()
+                d.header.stamp = self._ros_time(stamp)
                 d.name = self.names
                 d.position = des
-                self.pub_des.publish(d)
-            s = self.br.state()
+                if stamp > last_cmd[0]:                              # telemetry chưa có điểm mới: không phát lại
+                    last_cmd[0] = stamp
+                    self.pub_des.publish(d)
             fb.actual.positions = [q * DEG for q in s.position_deg]
             if des is not None:
                 fb.desired.positions = des

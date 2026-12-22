@@ -1014,6 +1014,11 @@ uint16_t Servo_GetPwm(uint8_t id)
     return s_pwm_med[id];
 }
 uint16_t Servo_GetPwmLast(uint8_t id) { return (id < NUM_SERVOS) ? s_pwm[id] : 0; }
+uint32_t Servo_PosAgeMs(uint8_t id)
+{
+    TickType_t t = (id < NUM_SERVOS) ? s_last_rx[id] : 0;       /* đọc mốc trước (như Zdt_PosAgeMs) */
+    return t ? (uint32_t)(xTaskGetTickCount() - t) * portTICK_PERIOD_MS : 0xFFFFFFFFu;
+}
 
 bool Servo_IsOnline(uint8_t id)
 {

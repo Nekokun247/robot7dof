@@ -4,6 +4,7 @@
 #include "motion.h"
 #include "app_config.h"
 #include "home_seq.h"
+#include "monitor.h"
 #include "traj.h"
 #include "zdt_can.h"
 #include "zl_servo.h"
@@ -89,7 +90,11 @@ void Motion_ClearHomed(uint8_t mask)
 uint8_t Motion_HomedMask(void) { return s_homed; }
 bool    Motion_AllHomed(void)  { return s_homed == MG_STEPPERS; }
 
-void Motion_NoteStop(MgReason why, uint8_t joints) { note(&s_stop, 0, (uint8_t)why, joints); }
+void Motion_NoteStop(MgReason why, uint8_t joints)
+{
+    note(&s_stop, 0, (uint8_t)why, joints);
+    Mon_Trigger(why == MG_R_POWER_LOST ? REC_POWER_LOST : REC_SEQ, joints);     /* v0.30: hộp đen */
+}
 
 void Motion_Service(void)
 {

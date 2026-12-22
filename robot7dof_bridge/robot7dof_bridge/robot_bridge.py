@@ -29,8 +29,11 @@ from typing import Callable, List, Optional, Sequence
 
 import numpy as np
 
+import track_log
 import trajectory as trj
-from pc_tool import DEFAULT_BAUD, EVT_TELEMETRY, GRIP_STATE, MR_J7, MR_NOT_HOMED, parse_telemetry, reason_text
+from mcu_time import JointAligner, McuClock
+from pc_tool import (DEFAULT_BAUD, EVT_TELEMETRY, GRIP_STATE, MR_J7, MR_NOT_HOMED, parse_telemetry, rec_reason_text, reason_text,
+                     write_rec_csv)
 from traj_runner import OnlineRunner, StreamRunner
 from trajectory import JointLimits
 
@@ -48,6 +51,9 @@ class JointState:
     online: int = 0
     homed: bool = False
     traj_state: int = 0
+    meas_stamp: float = 0.0                  # v0.30: giờ máy tính của THỜI ĐIỂM ĐO ứng với meas_deg (0 = firmware cũ)
+    meas_deg: List[float] = field(default_factory=lambda: [0.0] * NJ)   # 6 khớp nội suy về cùng thời điểm đó
+    cmd_stamp: float = 0.0                   # v0.30: lúc MCU gửi điểm quỹ đạo gần nhất (0 = không có quỹ đạo)
     raw: dict = field(default_factory=dict)
 
 
@@ -285,6 +291,7 @@ class RobotBridge:
         self._state = JointState()
         self._prev = None
         self._runner: Optional[StreamRunner] = None
+        self.last_track: Optional[dict] = None          # v0.30: báo cáo bám của quỹ đạo gần nhất
         self._online: Optional[OnlineRunner] = None     # giai đoạn 3: phiên điểm đặt trực tuyến (servo_push)
         self._adopt: Optional[dict] = None              # v0.22: phiên TRAJ được chuyển giao, chờ điểm trực tuyến đầu
         self.traj_mode = 3                              # chế độ phát của quỹ đạo nạp trước (bridge.yaml traj_mode)
@@ -296,6 +303,20 @@ class RobotBridge:
         self.quintic_max_ratio = 1.5         # auto: bậc 5 chỉ khi không kéo dài quá 1.5 lần thời gian MoveIt
         self.fir_width_s = 0.2               # bề rộng mỗi lần lọc FIR
         self.fir_max_dev_deg = 0.5           # lọc FIR không được làm lệch đường quá mức này
+        # ---- v0.30: thời điểm đo thật, sai số bám, hộp đen
+        self.on_log: Callable[[str, bool], None] = lambda msg, bad: print(("LỖI " if bad else "") + msg, flush=True)
+        self.save_logs = not sim
+        self._clock = McuClock(wire_s=99 * 10 / baud)        # gói telemetry 92 + 7 byte
+        self._align = JointAligner()
+        self._trk_samples: list = []
+        self._trk_traj: Optional[TimedTrajectory] = None      # quỹ đạo nạp trước đang chạy (None: phiên trực tuyến / GUI)
+        self._trk_ok = True                                   # False: đã dùng TRAJ_SCALE, chỉ số điểm không còn là thời gian
+        self._trk_n: Optional[int] = None                     # số thứ tự báo cáo gần nhất đã đọc
+        self._trk_off = False                                 # firmware cũ: thôi không hỏi
+        self._last_tj = 0
+        self._bg = threading.Lock()                           # một việc nền (đọc báo cáo / tải hộp đen) mỗi lúc
+        self._rec_busy = False
+        self._rec_retry = 0.0
         self.link.on_event = self._on_event
         try:
             self.link.telemetry(telemetry_ms)
@@ -315,13 +336,106 @@ class RobotBridge:
         js = JointState(stamp=now, mcu_ms=t["tick"], position_deg=q, gripper_us=t["pwm"][1],
                         online=t["online"], homed=bool(t["sys"] & 0x40),
                         traj_state=(t.get("traj") or {}).get("state", 0), raw=t)
+        if "age_ms" in t:
+            ms = self._clock.update(now, t["tick"])
+            self._align.feed(ms, q[:6], t["age_ms"][:6])
+            snap = self._align.snapshot()
+            if snap is not None:
+                js.meas_stamp, js.meas_deg = min(self._clock.to_pc(snap[0]), now), list(snap[1]) + [q[6]]
+            if t["cmd_age_ms"] < 255:
+                js.cmd_stamp = self._clock.to_pc(ms - t["cmd_age_ms"])
+                k = t["traj"]["played"] - 1
+                if self._trk_traj is not None and snap is not None and k >= 0 and len(self._trk_samples) < 20000:
+                    self._trk_samples.append((snap[0], snap[1], ms - t["cmd_age_ms"], k))
         with self._lock:
             if self._prev is not None and t["tick"] != self._prev.mcu_ms:
                 dtm = (t["tick"] - self._prev.mcu_ms) / 1000.0
                 if 0 < dtm < 0.5:
                     js.velocity_dps = [(a - b) / dtm for a, b in zip(q, self._prev.position_deg)]
+                    if js.meas_stamp:                         # chia cho khoảng cách thật giữa hai lần ĐO, không phải hai lần gửi
+                        js.velocity_dps[:6] = self._align.velocity()
             self._prev = js
             self._state = js
+        self._watch(js)
+
+    # ------------------------------------------------------------ v0.30: báo cáo bám + hộp đen (luồng nền)
+    def _watch(self, js: JointState):
+        was, self._last_tj = self._last_tj, js.traj_state
+        if not js.meas_stamp or self._trk_off:
+            return
+        if was in (1, 2, 3) and js.traj_state in (4, 5):
+            traj, ok = self._trk_traj, self._trk_ok
+            self._trk_traj = None
+            threading.Thread(target=self._after_traj, args=(traj, self._trk_samples, ok), daemon=True).start()
+            self._trk_samples = []
+        if js.raw.get("rec_fault") and not self._rec_busy and time.time() >= self._rec_retry:
+            self._rec_busy = True
+            threading.Thread(target=self._fetch_rec, daemon=True).start()
+
+    def _after_traj(self, traj, samples, plain):
+        """Quỹ đạo vừa kết thúc: MCU cần ~0.3 s để thấy robot đứng yên rồi mới có báo cáo."""
+        try:
+            with self._bg:
+                if self._trk_n is None:                      # chưa biết số thứ tự: đợi chắc chắn là báo cáo của quỹ đạo này
+                    time.sleep(0.6)
+                t_end = time.time() + 1.5
+                while time.time() < t_end:
+                    time.sleep(0.1)
+                    st, r = self.link.traj_report(timeout=0.3)
+                    if st == "ERR_UNKNOWN":
+                        self._trk_off = True
+                        return
+                    if r is not None and r["n"] != self._trk_n:
+                        break
+                else:
+                    return
+                self._trk_n = r["n"]
+            tool = None
+            if traj is not None and plain and r["done"] and r["lag_ms"] is not None:
+                tool = track_log.tool_error(traj._t, traj._q, samples, r["lag_ms"])
+            self.last_track = dict(r, tool=tool)
+            if self.save_logs:
+                track_log.append(r, tool, "traj" if traj is not None else "online")
+            self.on_log(track_log.describe(r, tool), r["stall"] or r["silent"])
+        except Exception as e:                               # noqa: BLE001 - chỉ là số liệu, không được làm hỏng việc chạy robot
+            self.on_log(f"không đọc được báo cáo bám quỹ đạo: {e}", False)
+
+    def fetch_recorder(self, freeze: bool = False):
+        """Tải hộp đen về CSV rồi cho MCU ghi tiếp. Trả về (đường dẫn, câu mô tả)."""
+        with self._bg:
+            _, i = self.link.rec_info(0)
+            if i is None:
+                raise RuntimeError("firmware chưa có hộp đen (cần >= v0.30)")
+            if i["state"] == 0 and freeze:
+                _, i = self.link.rec_info(3)
+            t_end = time.time() + 3.0
+            while i["state"] == 1 and time.time() < t_end:
+                time.sleep(0.2)
+                _, i = self.link.rec_info(0)
+            info, items = self.link.rec_download()
+            d = track_log.log_dir()
+            d.mkdir(parents=True, exist_ok=True)
+            path = d / time.strftime(f"rec_%Y%m%d_%H%M%S_{info['reason']}.csv")
+            write_rec_csv(path, info, items)
+            self.link.rec_info(2)
+            return path, rec_reason_text(info)
+
+    def _fetch_rec(self):
+        """MCU báo có sự cố: chờ robot rảnh rồi tải về, không chen vào lúc đang nạp quỹ đạo."""
+        try:
+            t_end = time.time() + 120.0
+            while self.busy() and time.time() < t_end:
+                time.sleep(0.2)
+            if self.busy():
+                self._rec_retry = time.time() + 5.0
+                return
+            path, why = self.fetch_recorder()
+            self.on_log(f"SỰ CỐ trên MCU: {why}. Hộp đen đã lưu ở {path}", True)
+        except Exception as e:                               # noqa: BLE001
+            self._rec_retry = time.time() + 10.0
+            self.on_log(f"chưa tải được hộp đen: {e}", False)
+        finally:
+            self._rec_busy = False
 
     def state(self) -> JointState:
         with self._lock:
@@ -444,6 +558,7 @@ class RobotBridge:
         r = self._runner
         if r is None or not r.is_alive() or not hasattr(self.link, "traj_scale"):
             return "NO_TRAJ", {}
+        self._trk_ok = False
         try:
             st, d = self.link.traj_scale(permille, ramp_ms, timeout=0.3)
         except TimeoutError:
@@ -458,6 +573,7 @@ class RobotBridge:
         r = self._runner
         if r is None or not r.is_alive() or not hasattr(r, "handoff"):
             return False, "không có quỹ đạo nạp trước đang chạy", None
+        self._trk_traj = None                                 # từ đây các điểm không còn thuộc quỹ đạo nạp trước
         keep = int(round(keep_s / r.dt))
         # v0.23: robot đang bị TRAJ_SCALE làm chậm (giám sát lai phản ứng trước): nối tiếp -> báo hệ số để CBF-QP nhận
         # đúng vận tốc, rồi tăng lại 1000 ‰ theo dốc cho điểm trực tuyến; dừng êm -> bỏ hết điểm, dừng ngay tại chỗ.
@@ -597,6 +713,7 @@ class RobotBridge:
             self._done.set()
 
         self._adopt = None
+        self._trk_samples, self._trk_traj, self._trk_ok = [], tt, True
         self._runner = StreamRunner(self.link, tt, self.dt, on_progress=on_progress, on_done=done,
                                     mode=self.traj_mode)
         self._runner.start()

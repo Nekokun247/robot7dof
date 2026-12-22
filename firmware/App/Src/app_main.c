@@ -24,6 +24,7 @@
 #include "robot.h"
 #include "home_seq.h"
 #include "motion.h"
+#include "monitor.h"
 #include "traj.h"
 #include "main.h"
 #include "app_time.h"
@@ -103,6 +104,7 @@ static void PollTask(void *arg)
         bool     read_flags = !streaming || (round % ZDT_POLL_FLAGS_DIV_STREAM) == 0;
 
         Motion_Service();                              /* v0.29: driver mất nguồn -> bỏ homing, dừng robot */
+        Mon_Service();                                 /* v0.30: sai số bám + hộp đen (chỉ đo và ghi) */
         Zdt_AutoService();                             /* v0.25: giữ cấu hình tự gửi (v0.26: mặc định tắt) */
         uint8_t addr = g_joint_cfg[joint].addr;
         /* v0.26: khi quỹ đạo chạy, việc đọc do lịch sau lô đảm nhận (đúng pha, không chen giữa các lô) */
@@ -204,7 +206,7 @@ void App_Init(void)
     HomeSeq_Init();
 
     TaskHandle_t h;
-    configASSERT(xTaskCreate(PollTask, "poll", 256, NULL, TASK_PRIO_POLL, &h) == pdPASS);
+    configASSERT(xTaskCreate(PollTask, "poll", 384, NULL, TASK_PRIO_POLL, &h) == pdPASS);
     App_TrackTask(h);
     configASSERT(xTaskCreate(TelemetryTask, "tlm", 256, NULL, TASK_PRIO_TLM, &h) == pdPASS);
     App_TrackTask(h);

@@ -67,11 +67,12 @@ void     Robot_ClaimForSequence(void);    /* task home nhận quyền: huỷ qu�
 RbStatus Robot_SeqMoveJ7(int32_t cdeg, uint16_t time_ms);
 RbStatus Robot_ZdtRaw(uint8_t addr, const uint8_t *bytes, uint8_t len);
 int32_t  Robot_JointCdeg(uint8_t j);       /* góc khớp đọc về (0.01°) */
+int32_t  Robot_JointSample(uint8_t j, uint32_t *age_ms);   /* v0.30: kèm tuổi (ms) của đúng số đọc đó; 0xFFFFFFFF = chưa có */
 uint8_t  Robot_OnlineMask(void);
 uint8_t  Robot_ReachedMask(void);          /* bit j: khớp j đã nhận 9F kể từ lệnh gần nhất */
 uint8_t  Robot_HomedMask(void);           /* bit0..5 stepper, bit6 servo J7, bit7 gripper */
 uint8_t  Robot_BuildState(uint8_t *out);   /* đóng gói telemetry (80 byte), trả về số byte */
-#define  ROBOT_STATE_MAX  96
+#define  ROBOT_STATE_MAX  95      /* + 1 byte trạng thái của GET_STATE = PC_MAX_PAYLOAD */
 
 /* Dùng bởi traj.c (quỹ đạo có bộ đệm) */
 typedef struct {

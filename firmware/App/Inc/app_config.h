@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define FW_VERSION_MAJOR        0
-#define FW_VERSION_MINOR        29
+#define FW_VERSION_MINOR        30
 #define FW_VERSION_PATCH        0       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
 
 /* ============================== Số lượng ================================= */
@@ -282,6 +282,13 @@
 
 #define PC_TELEMETRY_DEFAULT_MS 50      /* 0 = tắt gửi telemetry định kỳ */
 #define PC_WATCHDOG_MS          0       /* >0: mất liên lạc PC quá thời gian này -> dừng tất cả */
+
+/* v0.30: đo và ghi việc thực hiện lệnh (monitor.h). Không giá trị nào ở đây làm robot dừng.
+ * Hộp đen: MON_REC_LEN bản ghi 46 byte = 11.8 KB RAM, 256 x 20 ms = 5.1 s. */
+#define MON_REC_MS              20
+#define MON_REC_LEN             256u
+#define MON_POST_MS             1000    /* ghi thêm chừng này sau sự cố rồi mới đóng băng */
+#define MON_TAIL_MS             300     /* phát hết điểm rồi còn theo dõi chừng này (robot đi nốt phần trễ) */
 
 /* ---------------- Chạy lâu dài ổn định ----------------
  * IWDG (watchdog độc lập, ~2 s): defaultTask chỉ "cho ăn" khi MỌI task được theo dõi (servo, poll,

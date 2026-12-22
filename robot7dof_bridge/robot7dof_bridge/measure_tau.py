@@ -6,6 +6,8 @@ Cách dùng: chạy lệnh này, rồi trong T giây cho robot chạy vài chuy�
 Nguồn số liệu (do bridge phát):
   /robot_bridge/desired_joint_states  điểm quỹ đạo MCU đang phát  (lệnh)
   /joint_states                       vị trí khớp đọc về từ driver (thực)
+Firmware >= v0.30: hai topic mang thời điểm đo / gửi thật (sai số vài ms thay cho tới 50 ms), và MCU tự báo τ cùng sai số bám sau MỖI
+quỹ đạo: xem `track_report`. Công cụ này còn dùng để đối chiếu độc lập.
 τ_cơ cấu = độ trễ làm tương quan chéo giữa vận tốc lệnh và vận tốc thực lớn nhất (từng khớp).
 Trễ tổng ở chế độ trực tuyến = τ_cơ cấu + thời gian bộ đệm PC→MCU (số điểm đặt trước × 20 ms, xem firmware).
 """

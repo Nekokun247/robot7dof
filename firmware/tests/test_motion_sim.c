@@ -17,6 +17,7 @@
 #include "../App/Inc/pc_link.h"
 #ifndef OLD_FW
 #include "../App/Inc/motion.h"
+#include "../App/Inc/monitor.h"
 #else
 #define UNHOMED_JOG_PCT 15
 #define MOTION_POS_FRESH_MS 500u
@@ -51,6 +52,7 @@ static ServoCfg g_scfg = { 100, 200, 0, 3, 3, 15, 0 };
 const ServoCfg *Servo_GetCfg(void) { return &g_scfg; }
 bool Servo_Usable(uint8_t id) { return id || g_j7_ok; }
 bool Servo_IsOnline(uint8_t id) { return Servo_Usable(id); }
+uint32_t Servo_PosAgeMs(uint8_t id) { (void)id; return 40; }
 uint16_t Servo_GetPwm(uint8_t id) { return (uint16_t)(g_sv_pos[id] + 0.5); }
 uint16_t Servo_GetCmd(uint8_t id) { return g_sv_cmd[id]; }
 static bool sv_go(uint8_t id, uint16_t p, uint16_t t)
@@ -98,6 +100,16 @@ static void invariants(void)
     g_fc_before = fc_total();
     if (Traj_Active() && Motion_HomedMask() != 0x3F) g_viol_b++;
 }
+#ifndef OLD_FW
+/* v0.30: "sự thật" để đối chiếu với báo cáo của MCU: vị trí THẬT của motor mỗi ms, không qua CAN, không làm tròn */
+static double g_truth[8000][6]; static uint32_t g_truth_t0, g_truth_n; static bool g_truth_on;
+static void track_truth(void)
+{
+    if (!g_truth_on || g_truth_n >= 8000) return;
+    for (int a = 1; a <= 6; a++) g_truth[g_truth_n][a - 1] = (D[a].phys - g_zero_phys[a]) / g_joint_cfg[a - 1].gear;
+    g_truth_n++;
+}
+#endif
 static void sim_step(void)
 {
     drv_motor_step();
@@ -106,6 +118,10 @@ static void sim_step(void)
     for (int i = 0; i < 2; i++)
         if (g_t[i].fn && g_us >= g_t[i].wake) { sem_post(&g_t[i].go); sem_wait(&g_back); }
     if (g_us % 8000u == 0) Motion_Service();                /* PollTask */
+#ifndef OLD_FW
+    if (g_us % 5000u == 0) Mon_Service();
+    track_truth();
+#endif
     invariants();
 }
 
@@ -355,13 +371,139 @@ static void s_coord_commands(void)
 #endif
     g_j7_ok = true; CHECK_EQ(traj_open(), RB_OK); Robot_Stop(0x7F); sim_run(50);
 }
+#ifndef OLD_FW
+/* ---------------- v0.30: đo và ghi ---------------- */
+typedef struct { uint16_t n; uint8_t end, dt, lag, fl; uint32_t dur; struct { uint16_t n, raw, comp, rms; int16_t fin; uint8_t lag, gap; uint16_t idx; } j[6]; } Rep;
+static uint16_t r16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t r32(const uint8_t *p) { return r16(p) | (uint32_t)r16(p + 2) << 16; }
+static Rep report(void)
+{
+    uint8_t b[MON_REPORT_LEN + 1]; memset(b, 0xA5, sizeof b); Rep r; memset(&r, 0, sizeof r);
+    CHECK(Mon_BuildReport(b)); CHECK_EQ(b[MON_REPORT_LEN], 0xA5); CHECK_EQ(b[0], 1);
+    r.n = r16(b + 1); r.end = b[3]; r.dt = b[4]; r.dur = r32(b + 5); r.lag = b[9]; r.fl = b[10];
+    for (int k = 0; k < 6; k++) { const uint8_t *p = b + 11 + 14 * k;
+        r.j[k].n = r16(p); r.j[k].raw = r16(p + 2); r.j[k].comp = r16(p + 4); r.j[k].rms = r16(p + 6); r.j[k].fin = (int16_t)r16(p + 8);
+        r.j[k].lag = p[10]; r.j[k].gap = p[11]; r.j[k].idx = r16(p + 12); }
+    return r;
+}
+typedef struct { uint8_t st, why, jn, len, per, gen, miss; uint32_t t, now; uint16_t n; } Inf;
+static Inf rinfo(void)
+{
+    uint8_t b[MON_INFO_LEN + 1]; b[MON_INFO_LEN] = 0xA5; Mon_RecInfo(b); CHECK_EQ(b[MON_INFO_LEN], 0xA5); CHECK_EQ(b[0], 1);
+    Inf i = { b[1], b[2], b[3], b[14], b[15], b[16], b[17], r32(b + 4), r32(b + 8), r16(b + 12) }; return i;
+}
+static RecItem g_rec[MON_REC_LEN];
+static uint16_t rec_dump(void)                              /* như PC: 2 bản ghi mỗi lần */
+{
+    uint16_t n = 0; uint8_t gen, k, g0 = rinfo().gen;
+    while ((k = Mon_RecRead(n, 2, (uint8_t *)&g_rec[n], &gen)) != 0) { CHECK_EQ(gen, g0); n = (uint16_t)(n + k); }
+    for (int i = 1; i < n; i++) CHECK(g_rec[i].t_ms > g_rec[i - 1].t_ms);
+    return n;
+}
+/* Quỹ đạo sin², dt ms, so báo cáo với sự thật tính độc lập: lệch lớn nhất giữa vị trí motor thật và đường ra lệnh lùi tau */
+static void s_track(uint16_t dt, int32_t amp, uint32_t n)
+{
+    int32_t base[6]; CHECK_EQ(Robot_StreamSetup(kV, kA), RB_OK); sim_run(4); CHECK_EQ(Traj_Begin(dt, 5, 0, 3, 0, 0), RB_OK); sim_run(6);
+    for (int j = 0; j < 6; j++) base[j] = Robot_JointCdeg((uint8_t)j);
+    uint32_t c0 = fc_total(); g_truth_on = true; g_truth_n = 0; g_truth_t0 = 0;
+    (void)c0; CHECK_EQ(traj_feed(amp, n, 0), n); CHECK_EQ(traj_state(), TRAJ_DONE); uint16_t n0 = report().n; sim_run(MON_TAIL_MS + 40); g_truth_on = false;
+    Rep r = report(); CHECK_EQ(r.n, (uint16_t)(n0 + 1)); CHECK_EQ(r.end, TRAJ_DONE); CHECK_EQ(r.dt, dt); CHECK_EQ(r.fl, 1);
+    CHECK(r.dur >= (n - 1) * dt + MON_TAIL_MS && r.dur <= (n + 1) * dt + MON_TAIL_MS + 20);
+    /* sự thật: thử mọi tau (1 ms) và mọi mốc bắt đầu, lấy cặp khớp nhất -> tau thật, lệch max thật */
+    double best = 1e18, em[6] = { 0 }; int bt = 0;
+    for (int sh = 0; sh < 400; sh++) {
+        double sse = 0, e6[6] = { 0 };
+        for (uint32_t i = 0; i < g_truth_n; i += 3) {
+            double u = ((double)i - sh) / (double)((n - 1) * dt); u = u < 0 ? 0 : u > 1 ? 1 : u; double s = sin(3.14159265 * u); s *= s;
+            for (int j = 0; j < 6; j++) { double e = g_truth[i][j] - base[j] - amp * s; sse += e * e; if (fabs(e) > e6[j]) e6[j] = fabs(e); }
+        }
+        if (sse < best) { best = sse; bt = sh; memcpy(em, e6, sizeof em); }
+    }
+    (void)bt;
+    double vmax = amp * 3.14159265 / ((n - 1) * dt), wr = 0, wt = 0;            /* 0.01°/ms */
+    for (int j = 0; j < 6; j++) {
+        CHECK(r.j[j].n * (dt < 20 ? 20u : dt) + 80u >= (n - 1) * dt); CHECK(r.j[j].gap <= (dt < 20 ? 20 : dt) + 25); CHECK(abs(r.j[j].fin) <= 2);
+        CHECK(fabs(r.j[j].comp - em[j]) <= vmax * 2.5 + 3.0);                    /* nửa bước tau 1 ms + 1 ms tick + làm tròn */
+        CHECK(fabs(r.j[j].raw - vmax * r.lag) <= vmax * 10.0 + 4.0);
+        if (r.j[j].comp > wr) wr = r.j[j].comp;
+        if (em[j] > wt) wt = em[j];
+    }
+    CHECK(abs(r.lag - (25 + dt / 2)) <= 8);                  /* mô hình driver trong bài thử: bám bậc nhất 25 ms, đích đổi theo bậc mỗi dt (trễ thêm dt / 2) */
+    printf("  sai số bám dt %u ms: tau %u ms, lệch đường max %.2f° (sự thật %.2f°), thô %.2f°\n", dt, r.lag, wr / 100, wt / 100, r.j[0].raw / 100.0);
+}
+static void s_recorder(void)
+{
+    Mon_RecClear(); CHECK_EQ(rinfo().st, REC_ST_RUN); CHECK_EQ(Mon_RecRead(0, 2, (uint8_t *)g_rec, &(uint8_t){ 0 }), 0);       /* đang ghi: không cho đọc */
+    CHECK_EQ(Robot_Stop(0xFF), RB_OK); CHECK_EQ(rinfo().st, REC_ST_RUN);        /* STOP lúc đứng yên: không đóng băng */
+
+    /* STOP giữa quỹ đạo -> đóng băng sau 1 s; dữ liệu khớp với thật; quỹ đạo mới tự ghi lại */
+    CHECK_EQ(traj_open(), RB_OK); traj_feed(1500, 400, 4600); uint32_t ts = g_us / 1000u; Robot_Stop(0xFF);
+    CHECK_EQ(rinfo().st, REC_ST_POST); CHECK_EQ(rinfo().why, REC_STOP); CHECK(!Mon_FaultPending()); sim_run(1100);
+    Inf i = rinfo(); CHECK_EQ(i.st, REC_ST_FROZEN); CHECK_EQ(i.t, ts); CHECK_EQ(i.len, sizeof(RecItem)); CHECK_EQ(i.n, MON_REC_LEN);
+    CHECK_EQ(rec_dump(), MON_REC_LEN);
+    uint32_t span = g_rec[MON_REC_LEN - 1].t_ms - g_rec[0].t_ms; CHECK(span >= 5000 && span <= 5400);
+    CHECK(g_rec[MON_REC_LEN - 1].t_ms >= ts + 960 && g_rec[MON_REC_LEN - 1].t_ms <= ts + 1010);
+    unsigned run = 0;
+    for (int k = 0; k < (int)MON_REC_LEN; k++) {
+        const RecItem *q = &g_rec[k]; bool in = (q->state >> 4) == TRAJ_RUN && q->q_cmd[0] != REC_NO_CMD;
+        if (q->t_ms > ts + 5) { CHECK_EQ(q->q_cmd[0], REC_NO_CMD); CHECK_EQ(q->cmd_age, 255); }
+        if (!in) continue;
+        run++; CHECK(q->cmd_age <= 21); CHECK_EQ(q->state & 15, MG_S_RUN);
+        for (int j = 0; j < 6; j++) { CHECK(q->age[j] <= 45); CHECK(abs(q->q_cmd[j] - q->q_meas[j]) <= 150); }
+        CHECK_EQ(q->age[6], 40); CHECK_EQ(q->stall, 0); CHECK_EQ(q->grip, 180);
+    }
+    CHECK(run > 120);
+    Rep r = report(); CHECK_EQ(r.end, TRAJ_ABORTED);
+    CHECK_EQ(traj_open(), RB_OK); traj_feed(1000, 100, 600); CHECK_EQ(rinfo().st, REC_ST_RUN);
+
+    /* driver báo kẹt giữa quỹ đạo: ghi lại nhưng KHÔNG dừng (v0.30 chỉ quan sát) */
+    D[3].mf |= ZDT_MF_STALL; traj_feed2(1000, 100, 0, true); CHECK_EQ(traj_state(), TRAJ_DONE); D[3].mf &= (uint8_t)~ZDT_MF_STALL;
+    i = rinfo(); CHECK_EQ(i.why, REC_STALL); CHECK_EQ(i.jn, 4); CHECK(Mon_FaultPending()); sim_run(1500); CHECK_EQ(rinfo().st, REC_ST_FROZEN);
+    CHECK_EQ(report().fl, 1 | 4); CHECK_EQ(Motion_HomedMask(), 0x3F);
+    /* sự cố chưa đọc: giữ qua quỹ đạo mới, STOP và sự cố sau */
+    CHECK_EQ(traj_open(), RB_OK); traj_feed(1000, 200, 900); drv_cable_cut(2, 900); traj_feed2(1000, 200, 0, true); CHECK_EQ(traj_state(), TRAJ_DONE);
+    CHECK_EQ(rinfo().why, REC_STALL); CHECK_EQ(rinfo().miss, 1); CHECK_EQ(rinfo().gen, i.gen); D[2].cable = 0; sim_run(1000);
+    CHECK_EQ(report().fl & 8, 8); CHECK_EQ(report().j[1].gap, 255);
+    Mon_RecClear(); CHECK(!Mon_FaultPending());
+    /* mất CAN 900 ms (còn điện) là sự cố đầu: lý do IM LẶNG, đúng khớp */
+    CHECK_EQ(traj_open(), RB_OK); traj_feed(1000, 200, 900); drv_cable_cut(2, 900); traj_feed2(1000, 200, 0, true); D[2].cable = 0;
+    CHECK_EQ(rinfo().why, REC_SILENT); CHECK_EQ(rinfo().jn, 2); sim_run(1500); Mon_RecClear();
+    /* sự cố ghi đè một lần STOP đang giữ */
+    CHECK_EQ(traj_open(), RB_OK); traj_feed(1000, 200, 500); Robot_Stop(0xFF); sim_run(1200); CHECK_EQ(rinfo().why, REC_STOP);
+    Mon_Trigger(REC_POWER_LOST, 1); CHECK_EQ(rinfo().why, REC_POWER_LOST); CHECK_EQ(rinfo().st, REC_ST_POST); sim_run(1100); CHECK_EQ(rinfo().st, REC_ST_FROZEN); Mon_RecClear();
+    sim_run(2000); Mon_Trigger(REC_MANUAL, 0); CHECK_EQ(rinfo().st, REC_ST_FROZEN); { uint16_t n = rec_dump(); CHECK(n >= 96 && n <= 102); } Mon_RecClear();
+    printf("  hộp đen: %u bản ghi, %u ms; kẹt / im lặng được ghi, robot không bị dừng\n", (unsigned)MON_REC_LEN, (unsigned)span);
+}
+/* STREAM_SETUP ở pha bất kỳ so với việc đọc vị trí định kỳ. v0.29: ~1 % số lần có va chạm cùng ID (J5 / J6 chờ bus quá lâu) */
+static void s_setup_vs_poll(void)
+{
+    int c0 = g_collisions; uint32_t worst = 0;
+    for (int k = 0; k < 700; k++) {
+        sim_run(20 + rnd_n(30)); for (uint32_t us = rnd_n(1000); us; us--) sim_run(0);
+        CHECK_EQ(Robot_StreamSetup(kV, kA), RB_OK); uint32_t t0 = g_us;
+        while (uxQueueMessagesWaiting(s_txq)) sim_run(1);
+        if (g_us - t0 > worst) worst = g_us - t0;
+    }
+    printf("  STREAM_SETUP 700 lần ở pha ngẫu nhiên: va chạm %d, gửi xong lâu nhất %u ms\n", g_collisions - c0, (unsigned)(worst / 1000u));
+    CHECK_EQ(g_collisions, c0); CHECK(worst <= 12000u);
+}
+static void s_telemetry(void)
+{
+    uint8_t b[ROBOT_STATE_MAX + 1]; memset(b, 0xA5, sizeof b);
+    for (int k = 0; k < 400; k++) {
+        sim_run(1 + rnd_n(9)); CHECK_EQ(Robot_BuildState(b), 92); CHECK_EQ(b[92], 0xA5);
+        for (int j = 0; j < 6; j++) CHECK_EQ(b[84 + j], g_us / 1000u - Zdt_State((uint8_t)(j + 1))->pos_tick);
+        CHECK_EQ(b[90], 40); CHECK_EQ(b[91], 255);
+    }
+    CHECK_EQ(traj_open(), RB_OK); traj_feed(1000, 100, 600); Robot_BuildState(b); CHECK(b[91] <= 20); Robot_Stop(0x7F); sim_run(50);
+}
+#endif
 /* PC gửi lệnh ngẫu nhiên, driver ngẫu nhiên mất nguồn: các bất biến phải giữ */
 static void s_fuzz(int steps)
 {
     unsigned done = 0;
-    /* Va chạm CAN: 0 ở mọi tình huống có chủ đích phía trên. Trong phần ngẫu nhiên chỉ ĐẾM: khoá trả lời 4 ms của v0.26 có thể
-     * hết hạn khi 12 khung F1 (ID thấp) giữ bus đúng lúc J5 / J6 đang chờ trả lời vị trí. Xem CHANGES_v0.29.md, "Hạn chế đã biết". */
-    CHECK_EQ(g_collisions, 0);
+    /* Va chạm CAN: 0 ở mọi tình huống. Tới v0.29, lệnh nhiều khung (F1, FD) có thể giữ bus đúng lúc J5 / J6 chờ trả lời (8 lần trong
+     * 24 hạt x 150 lệnh); v0.30: higher_pending() trong zdt_can.c. */
     for (int k = 0; k < steps; k++) {
         int32_t q[7]; uint32_t T; static const uint8_t z[] = { 0x0A, 0x6D };
         sim_run(12);                                        /* PC cần > 10 ms để biết quỹ đạo đã xong (TRAJ_STATUS mỗi 20 ms) */
@@ -385,6 +527,7 @@ static void s_fuzz(int steps)
     g_btn = 0; Robot_Stop(0xFF); sim_run(5000); Robot_Stop(0xFF); sim_run(100); scatter(); CHECK(home_ok());
     CHECK_EQ(traj_open(), RB_OK); traj_feed(500, 50, 0); CHECK_EQ(traj_state(), TRAJ_DONE);    /* robot vẫn dùng được */
     printf("  ngẫu nhiên %d lệnh: %u quỹ đạo chạy hết, vi phạm A %u, B %u, va chạm CAN %d\n", steps, done, g_viol_a, g_viol_b, g_collisions);
+    CHECK_EQ(g_collisions, 0);
 }
 
 int main(int argc, char **argv)
@@ -402,6 +545,9 @@ int main(int argc, char **argv)
         s_boot(); s_jog_unhomed(); s_homing(); s_traj_normal(); s_during_traj();
         s_home_during_traj(0); s_home_during_traj(1); s_stop_vs_homing();
         s_power_loss(3, 300); s_power_loss(1, 60); s_power_loss(6, 1800); s_cable(); s_no_mark(1); s_no_mark(2); s_coord_commands();
+#ifndef OLD_FW
+        s_track(20, 1500, 150); s_track(10, 2000, 200); s_track(40, 1500, 90); s_recorder(); s_telemetry(); s_setup_vs_poll();
+#endif
     } else { sim_run(3000); scatter(); CHECK(home_ok()); }
     s_fuzz(argc > 2 ? atoi(argv[2]) : 60);
     CHECK_EQ(g_viol_a, 0); CHECK_EQ(g_viol_b, 0);

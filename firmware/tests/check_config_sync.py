@@ -6,6 +6,7 @@ sẽ được sinh từ một nguồn; từ giờ tới lúc đó, lệch là te
 import ast
 import math
 import re
+import struct
 import sys
 from pathlib import Path
 
@@ -75,6 +76,21 @@ for py, c in (("GRIP_OPEN_US", "GRIPPER_OPEN_US"), ("GRIP_CLOSE_US", "GRIPPER_CL
 same("pc_tool DEFAULT_BAUD", [pyconst(pt, "DEFAULT_BAUD")], [cdef(cfg.replace("u\n", "\n"), "PC_UART_BAUD")])
 for name, first in (("MOTION_STATE", "MG_S_UNKNOWN"), ("MOTION_REASON", "MG_R_NONE"), ("MOTION_ACT", "MG_A_NONE")):
     same(f"pc_tool {name} (số phần tử)", [len(pyconst(pt, name))], [len(enum(gate, first))])
+
+# v0.30: hộp đen và báo cáo bám
+mon_h, mon_c = rd(FW / "App/Inc/monitor.h"), rd(FW / "App/Src/monitor.c")
+rec = re.findall(r"^\s*(REC_\w+)", re.sub(r"/\*.*?\*/", "", re.search(r"\{\s*(REC_NONE.*?)\}", mon_h, re.S).group(1), flags=re.S), re.M)
+same("pc_tool REC_REASON (số phần tử)", [len(pyconst(pt, "REC_REASON"))], [len(rec)])
+same("pc_tool REC_FAULT_MIN", [pyconst(pt, "REC_FAULT_MIN")], [rec.index(re.search(r"REC_IS_FAULT\(r\)\s+\(\(r\) >= (\w+)\)", mon_h).group(1))])
+same("pc_tool REC_ITEM_FMT", [struct.calcsize(pyconst(pt, "REC_ITEM_FMT"))], [cdef(mon_h.replace("46u", "46"), "REC_ITEM_LEN")])
+same("pc_tool REC_INFO_FMT", [struct.calcsize(pyconst(pt, "REC_INFO_FMT"))], [cdef(mon_h.replace("18u", "18"), "MON_INFO_LEN")])
+hd = re.search(r'^TRAJ_REPORT_HEAD, TRAJ_REPORT_JOINT = "(.*?)", "(.*?)"', rd(pt), re.M).groups()
+same("pc_tool TRAJ_REPORT", [struct.calcsize(hd[0]) + 6 * struct.calcsize(hd[1])], [cdef(mon_h.replace("95u", "95"), "MON_REPORT_LEN")])
+n += 1                                           # v0.30 chỉ đo và ghi: monitor.c không được gọi bất cứ hàm nào ra lệnh cho robot
+bad = re.findall(r"\b(Robot_Stop|Robot_Move\w*|Traj_(?!GetStatus|Active)\w+|Zdt_(?!State|PosSnapshot|PosAgeMs)\w+|Servo_(?!GetPwm)\w+|HomeSeq_\w+)\s*\(",
+                 re.sub(r"/\*.*?\*/", "", mon_c, flags=re.S))
+if bad:
+    errs.append(f"monitor.c gọi hàm điều khiển: {bad}")
 
 # Không lệnh chuyển động nào trong PollTask / App_Init: MCU khởi động lại thì robot phải đứng yên
 app = re.sub(r"/\*.*?\*/|//[^\n]*", "", rd(FW / "App/Src/app_main.c"), flags=re.S)

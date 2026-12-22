@@ -161,6 +161,7 @@ uint32_t Zdt_TxDropCount(void);
 
 /* ---- v0.24: chẩn đoán (LINK_DIAG) ---- */
 uint32_t Zdt_PosAgeMs(uint8_t addr);       /* tuổi số đọc vị trí hiện tại (ms); 0xFFFFFFFF = chưa có */
+bool     Zdt_PosSnapshot(uint8_t addr, int32_t *raw, TickType_t *tick);   /* v0.30: vị trí và ĐÚNG mốc của nó; false = chưa có */
 void     Zdt_ClearPosGapMax(void);
 /* ---- v0.25: driver tự gửi vị trí (xem ZDT_AUTO_* trong app_config.h) ---- */
 bool     Zdt_AutoPosAlive(uint8_t addr);   /* đang nhận báo cáo tự gửi trong ZDT_AUTO_STALE_MS gần nhất */

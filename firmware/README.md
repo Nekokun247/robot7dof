@@ -44,6 +44,18 @@ python3 robot7dof_bridge/robot7dof_bridge/pc_tool.py /dev/ttyACM0 motion   # đa
 
 Chi tiết và quy trình kiểm tra trên robot: `CHANGES_v0.29.md`.
 
+## Đo và ghi (từ v0.30)
+
+`App/Src/monitor.c` đo sai số bám của mỗi quỹ đạo và giữ hộp đen ~5 s. Module này không được gọi hàm nào ra lệnh cho robot
+(`tests/check_config_sync.py` kiểm điều đó). Bridge ghi vào `~/robot7dof_logs`.
+
+```
+ros2 run robot7dof_bridge track_report          # sai số bám nhiều lượt, so với e_track của CBF
+python3 robot7dof_bridge/robot7dof_bridge/pc_tool.py /dev/ttyACM0 rec       # tải hộp đen sau sự cố
+```
+
+Chi tiết: `CHANGES_v0.30.md`.
+
 ## Bus servo J7 + gripper (từ v0.28.1)
 
 v0.28.2: bus im lặng khi gripper chạy (`CHANGES_v0.28.2.md`).

@@ -34,7 +34,8 @@ CMD = dict(PING=0x01, GET_STATE=0x02, SET_TELEMETRY=0x03, ENABLE=0x10, MOVE_JOIN
            SERVO_RAW=0x21, SET_FORWARD=0x22, HOME_SEQ=0x23, MOVE_SYNC=0x24, GRIPPER=0x25, SERVO_CFG=0x26, SERVO_LOG=0x27, BOOTLOADER=0x30,
            GET_DIAG=0x31, GET_TASKS=0x32,
            TRAJ_BEGIN=0x34, TRAJ_POINTS=0x35, TRAJ_END=0x36, TRAJ_STATUS=0x37,
-           SAFETY_CFG=0x28, TRAJ_TRIM=0x29, TRAJ_SCALE=0x2A, LINK_DIAG=0x2B, CAN_CFG=0x2C, MOTION_STATUS=0x2D)
+           SAFETY_CFG=0x28, TRAJ_TRIM=0x29, TRAJ_SCALE=0x2A, LINK_DIAG=0x2B, CAN_CFG=0x2C, MOTION_STATUS=0x2D,
+           TRAJ_REPORT=0x2E, REC=0x2F)
 # trả lời = CMD | 0x80 phải nằm trong 0x80..0xBF, nếu không sẽ bị hiểu nhầm là sự kiện (0xC0..)
 assert all(v < 0x40 for v in CMD.values()), "mã lệnh PC phải < 0x40"
 TRAJ_STATE = ["IDLE", "FILL", "RUN", "STARVED", "DONE", "ABORTED"]
@@ -66,6 +67,17 @@ MR_NONE, MR_SEQ, MR_TRAJ, MR_OFFLINE, MR_DIR, MR_NOT_HOMED, MR_J7, MR_POWER_LOST
 MOTION_HINT = {MR_NOT_HOMED: "bật công tắc START hoặc gọi /robot/home", MR_OFFLINE: "kiểm tra nguồn và dây CAN",
                MR_DIR: "kiểm tra nguồn và dây CAN", MR_J7: "kiểm tra dây servo, chạy pc_tool linkdiag",
                MR_SEQ: "chờ chuỗi xong hoặc gửi STOP", MR_POWER_LOST: "kiểm tra nguồn driver rồi homing lại"}
+
+
+# v0.30: hộp đen. Thứ tự = RecReason trong firmware/App/Inc/monitor.h (check_config_sync.py đối chiếu)
+REC_REASON = ["", "STOP khi đang chạy", "homing / về 0 huỷ quỹ đạo", "người dùng yêu cầu", "driver mất nguồn", "mất liên lạc PC",
+              "driver báo kẹt", "driver im lặng > 0.5 s"]
+REC_FAULT_MIN = 4                                          # từ đây trở đi là sự cố
+REC_STATE = ["đang ghi", "vừa có sự kiện, đang ghi nốt 1 s", "ĐÃ ĐÓNG BĂNG"]
+REC_ITEM_FMT = "<IHBB7h7h7BBBB"                            # RecItem (monitor.h)
+REC_INFO_FMT = "<4BIIH4B"                                  # Mon_RecInfo (monitor.c)
+REC_NO_CMD = -32768
+TRAJ_REPORT_HEAD, TRAJ_REPORT_JOINT = "<BHBBIBB", "<4Hh2BH"     # Mon_BuildReport (monitor.c)
 
 
 def crc16_ccitt(data: bytes, crc: int = 0xFFFF) -> int:
@@ -103,6 +115,8 @@ def parse_telemetry(p: bytes) -> dict:
         gs, gcmd = struct.unpack_from("<BH", p, 80)
         d.update(grip_state=gs, grip_cmd_us=gcmd)
         d.update(motion_state=p[83] & 0x0F, motion_block=p[83] >> 4)       # v0.29; firmware cũ gửi 0
+    if len(p) >= 92:                         # v0.30: tuổi số đọc J1..J7 (ms, 255 = quá cũ / chưa có), ms từ điểm quỹ đạo gần nhất
+        d.update(age_ms=list(p[84:91]), cmd_age_ms=p[91], rec_fault=bool(d["flags2"] & 4))
     return d
 
 
@@ -155,6 +169,58 @@ def why_stopped(link, fresh_ms: int = 5000) -> str:
     if st != "OK" or not m or not m["stop"]["n"] or m["stop"]["age_ms"] > fresh_ms:
         return ""
     return f" ({reason_text(m['stop']['reason'], m['stop']['joints'])})"
+
+
+def parse_traj_report(p: bytes) -> dict:
+    """v0.30 TRAJ_REPORT: sai số bám của quỹ đạo gần nhất đã kết thúc (độ, ms). lag_ms None = chuyển động quá nhỏ để đo."""
+    h, j = struct.calcsize(TRAJ_REPORT_HEAD), struct.calcsize(TRAJ_REPORT_JOINT)
+    if len(p) != h + 6 * j or p[0] != 1:
+        raise ProtocolMismatchError(f"TRAJ_REPORT: {len(p)} byte, bố cục {p[0] if p else '-'}")
+    _, n, end, dt, dur, lag, fl = struct.unpack_from(TRAJ_REPORT_HEAD, p, 0)
+    joints = []
+    for k in range(6):
+        cnt, raw, dev, rms, fin, own, gap, idx = struct.unpack_from(TRAJ_REPORT_JOINT, p, h + k * j)
+        joints.append(dict(n=cnt, max_raw=raw / 100.0, max_dev=dev / 100.0, rms_dev=rms / 100.0, final_err=fin / 100.0,
+                           lag_ms=own, gap_ms=gap, idx=idx))
+    return dict(n=n, done=end == 4, dt_ms=dt, dur_ms=dur, lag_ms=lag if fl & 1 else None, lag_edge=bool(fl & 2),
+                stall=bool(fl & 4), silent=bool(fl & 8), joints=joints)
+
+
+def parse_rec_info(p: bytes) -> dict:
+    if len(p) != struct.calcsize(REC_INFO_FMT) or p[0] != 1:
+        raise ProtocolMismatchError(f"REC: {len(p)} byte, bố cục {p[0] if p else '-'}")
+    _, st, why, joints, t, now, n, size, per, gen, missed = struct.unpack(REC_INFO_FMT, p)
+    if size != struct.calcsize(REC_ITEM_FMT):
+        raise ProtocolMismatchError(f"REC: bản ghi {size} byte, pc_tool chờ {struct.calcsize(REC_ITEM_FMT)}")
+    return dict(state=st, reason=why, joints=joints, t_ms=t, now_ms=now, count=n, period_ms=per, gen=gen, missed=missed)
+
+
+def parse_rec_item(p: bytes) -> dict:
+    v = struct.unpack(REC_ITEM_FMT, p)
+    return dict(t_ms=v[0], point=v[1], state=v[2] & 15, traj=v[2] >> 4, cmd_age=v[3],
+                q_cmd=[None if x == REC_NO_CMD else x / 100.0 for x in v[4:11]], q_meas=[x / 100.0 for x in v[11:18]],
+                age=list(v[18:25]), stall=v[25], online=v[26], grip_us=v[27] * 10)
+
+
+def rec_reason_text(info: dict) -> str:
+    r = info["reason"]
+    t = REC_REASON[r] if r < len(REC_REASON) else f"lý do {r}"
+    return t + (f" ({joints_text(info['joints'])})" if info["joints"] else "")
+
+
+def write_rec_csv(path, info: dict, items) -> None:
+    """t = 0 là lúc xảy ra sự cố. Góc: độ. age = tuổi của số đọc (ms): vị trí thật ứng với thời điểm t - age."""
+    import csv
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        f.write(f"# {rec_reason_text(info)}; t = 0 lúc MCU chạy {info['t_ms'] / 1000:.3f} s; {info['missed']} sự cố sau đó không ghi được\n")
+        w = csv.writer(f)
+        w.writerow(["t_ms", "point", "motion", "traj", "cmd_age_ms"] + [f"cmd{j}" for j in range(1, 8)] + [f"q{j}" for j in range(1, 8)]
+                   + [f"age{j}" for j in range(1, 8)] + ["stall", "online", "grip_us"])
+        for r in items:
+            dt = (r["t_ms"] - info["t_ms"] + (1 << 31)) % (1 << 32) - (1 << 31)
+            w.writerow([dt, r["point"], r["state"], TRAJ_STATE[r["traj"]] if r["traj"] < len(TRAJ_STATE) else r["traj"], r["cmd_age"]]
+                       + ["" if x is None else x for x in r["q_cmd"]] + r["q_meas"] + r["age"]
+                       + [f"{r['stall']:02X}", f"{r['online']:02X}", r["grip_us"]])
 
 
 LINK_DIAG_LAYOUT = 1
@@ -374,10 +440,13 @@ class RobotLink:
         self._post_names = {}
         self.on_event = None
         self._run = True
-        threading.Thread(target=self._reader, daemon=True).start()
+        self._rx = threading.Thread(target=self._reader, daemon=True)
+        self._rx.start()
 
     def close(self):
         self._run = False
+        if self._rx is not threading.current_thread():
+            self._rx.join(0.5)               # luồng đọc thoát trong một lần chờ (0.05 s); đóng cổng khi nó còn đọc -> Bad file descriptor
         try:
             self.ser.close()
         except Exception:
@@ -661,6 +730,39 @@ class RobotLink:
         st, p = self.request("MOTION_STATUS", timeout=timeout)
         return st, (parse_motion_status(p) if st == "OK" else None)
 
+    def traj_report(self, timeout: float = 0.5):
+        """v0.30 TRAJ_REPORT (0x2E). ("ERR_PARAM", None): chưa có quỹ đạo nào; ("ERR_UNKNOWN", None): firmware cũ."""
+        st, p = self.request("TRAJ_REPORT", timeout=timeout)
+        return st, (parse_traj_report(p) if st == "OK" else None)
+
+    def rec_info(self, op: int = 0, timeout: float = 0.5):
+        """v0.30 hộp đen: op 0 = đọc thông tin, 2 = xoá và ghi tiếp, 3 = đóng băng ngay."""
+        st, p = self.request("REC", bytes([op]), timeout=timeout)
+        return st, (parse_rec_info(p) if st == "OK" else None)
+
+    def rec_download(self, retries: int = 5):
+        """Tải hộp đen đang đóng băng (~130 lần hỏi, < 1 s). Trả về (thông tin, [bản ghi cũ -> mới])."""
+        st, info = self.rec_info()
+        if info is None:
+            raise RuntimeError(f"REC: {st}" + (" (cần firmware >= v0.30)" if st == "ERR_UNKNOWN" else ""))
+        if info["state"] != 2:
+            raise RuntimeError(f"hộp đen chưa đóng băng ({REC_STATE[info['state']]})")
+        items, size, fails = [], struct.calcsize(REC_ITEM_FMT), 0
+        while len(items) < info["count"]:
+            try:
+                st, p = self.request("REC", struct.pack("<BH", 1, len(items)), timeout=0.2)
+            except TimeoutError:
+                fails += 1
+                if fails > retries:
+                    raise
+                continue
+            if st != "OK" or len(p) < 3 or p[2] != info["gen"] or len(p) == 3:
+                raise RuntimeError("hộp đen đã bị ghi lại trong lúc tải")
+            if struct.unpack_from("<H", p, 0)[0] != len(items) or (len(p) - 3) % size:
+                raise ProtocolMismatchError("REC: trả lời không khớp chỗ đang đọc")
+            items += [parse_rec_item(p[k:k + size]) for k in range(3, len(p), size)]
+        return info, items
+
     def diag(self):
         st, p = self.request("GET_DIAG")
         if st != "OK" or len(p) < 48:
@@ -813,6 +915,47 @@ def print_motion(link):
               f"{reason_text(s['reason'], s['joints'], hint=False)}")
 
 
+def print_track(link):
+    st, r = link.traj_report()
+    if r is None:
+        print({"ERR_UNKNOWN": "cần firmware >= v0.30", "ERR_PARAM": "chưa có quỹ đạo nào kết thúc từ lúc MCU khởi động"}.get(st, st))
+        return
+    print(f"Quỹ đạo thứ {r['n']}: {'chạy hết' if r['done'] else 'BỊ DỪNG GIỮA CHỪNG'}, {r['dur_ms'] / 1000:.2f} s, nhịp {r['dt_ms']} ms")
+    print("Độ trễ chung: " + (f"{r['lag_ms']} ms" + (" (chạm mép, có thể lớn hơn)" if r["lag_edge"] else "") if r["lag_ms"] is not None
+                              else "không đo được (chuyển động < 2°)"))
+    if r["stall"] or r["silent"]:
+        print("CẢNH BÁO: " + ", ".join(t for f, t in ((r["stall"], "driver báo kẹt"), (r["silent"], "có khớp im lặng > 0.5 s")) if f)
+              + " (xem: pc_tool rec)")
+    print(" khớp | lệch đường max | rms   | sai số thô max | sai số cuối | trễ riêng | khoảng đọc max | số mẫu")
+    for j, x in enumerate(r["joints"]):
+        print(f"  J{j + 1}  | {x['max_dev']:6.2f}° (đ.{x['idx']:<4}) | {x['rms_dev']:.2f}° | {x['max_raw']:13.2f}° | {x['final_err']:+10.2f}° | "
+              f"{x['lag_ms']:6} ms | {x['gap_ms']:11} ms | {x['n']}")
+
+
+def rec_command(link, out=None, freeze=False, clear=False):
+    st, i = link.rec_info(3 if freeze else 0)
+    if i is None:
+        print(st, "(cần firmware >= v0.30)" if st == "ERR_UNKNOWN" else "")
+        return
+    print(f"Hộp đen: {REC_STATE[i['state']]}, {i['count']} bản ghi x {i['period_ms']} ms"
+          + (f"; {rec_reason_text(i)}, {(i['now_ms'] - i['t_ms']) / 1000:.1f} s trước" if i["state"] else ""))
+    if i["state"] == 1:
+        time.sleep(1.2)
+        i = link.rec_info()[1]
+    if i["state"] == 2:
+        info, items = link.rec_download()
+        out = out or time.strftime("rec_%Y%m%d_%H%M%S.csv")
+        write_rec_csv(out, info, items)
+        print(f"Đã lưu {len(items)} bản ghi vào {out}")
+        if clear or freeze:
+            link.rec_info(2)
+            print("Đã xoá, MCU ghi tiếp")
+        else:
+            print("MCU vẫn giữ bản này; thêm --clear để ghi tiếp")
+    elif clear:
+        link.rec_info(2)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("port")
@@ -822,6 +965,11 @@ def main():
     sub.add_parser("ping")
     sub.add_parser("diag")
     sub.add_parser("motion", help="v0.29: robot đang ở trạng thái nào, vì sao quỹ đạo chưa chạy được")
+    sub.add_parser("track", help="v0.30: sai số bám của quỹ đạo gần nhất")
+    s = sub.add_parser("rec", help="v0.30: hộp đen. Có sự cố thì tải về CSV")
+    s.add_argument("--out", help="tên file CSV")
+    s.add_argument("--freeze", action="store_true", help="đóng băng ngay để xem ~5 s vừa qua, tải xong thì ghi tiếp")
+    s.add_argument("--clear", action="store_true", help="tải xong thì xoá, cho MCU ghi tiếp")
     s = sub.add_parser("linkdiag"); s.add_argument("--clear", action="store_true", help="xoá bộ đếm sau khi đọc")
     s = sub.add_parser("cancfg"); s.add_argument("--auto", type=int, help="chu kỳ driver tự gửi vị trí (ms): 0 = tắt, 5..100. "
                                                          "Từ firmware v0.26 mặc định 0; chỉ bật để thử nghiệm")
@@ -864,12 +1012,14 @@ def main():
     link = RobotLink(a.port, a.baud)
     # linkdiag/diag/ping chỉ in kết quả; telemetry (nếu MCU vẫn đang gửi) không in đè lên
     watch = a.cmd in ("monitor", "move", "movesync", "home", "homeseq")
-    link.on_event = None if a.cmd in ("linkdiag", "diag", "ping", "cancfg", "motion") else print_event if watch else print_reply_event
+    link.on_event = None if a.cmd in ("linkdiag", "diag", "ping", "cancfg", "motion", "track", "rec") else print_event if watch else print_reply_event
     time.sleep(0.1)
 
     if a.cmd == "ping":       print(link.ping())
     elif a.cmd == "linkdiag": print_link_diag(link, a.clear)
     elif a.cmd == "motion":   print_motion(link)
+    elif a.cmd == "track":    print_track(link)
+    elif a.cmd == "rec":      rec_command(link, a.out, a.freeze, a.clear)
     elif a.cmd == "cancfg":
         st, d = link.can_cfg(a.auto)
         if d is None:

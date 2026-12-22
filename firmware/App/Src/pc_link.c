@@ -8,6 +8,7 @@
 #include "zl_servo.h"
 #include "home_seq.h"
 #include "motion.h"
+#include "monitor.h"
 #include "task.h"
 #include "queue.h"
 #include "app_main.h"
@@ -358,6 +359,31 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         reply(cmd, seq, RB_OK, d, Motion_BuildStatus(d));
         return;
     }
+    case PC_CMD_TRAJ_REPORT: {          /* v0.30 */
+        if (len != 0) { st = RB_ERR_LEN; break; }
+        uint8_t d[MON_REPORT_LEN];
+        if (!Mon_BuildReport(d)) { st = RB_ERR_PARAM; break; }
+        reply(cmd, seq, RB_OK, d, sizeof d);
+        return;
+    }
+    case PC_CMD_REC: {                  /* v0.30: hộp đen */
+        if (len < 1 || len != (p[0] == 1 ? 3 : 1)) { st = RB_ERR_LEN; break; }
+        if (p[0] > 3) { st = RB_ERR_PARAM; break; }
+        if (p[0] == 1) {
+            enum { kItems = (PC_MAX_PAYLOAD - 1 - 3) / REC_ITEM_LEN };
+            uint8_t d[3 + kItems * REC_ITEM_LEN];
+            uint8_t n = Mon_RecRead(rd16(&p[1]), kItems, &d[3], &d[2]);
+            d[0] = p[1]; d[1] = p[2];
+            reply(cmd, seq, RB_OK, d, (uint8_t)(3u + n * REC_ITEM_LEN));
+            return;
+        }
+        if (p[0] == 2) Mon_RecClear();
+        if (p[0] == 3) Mon_Trigger(REC_MANUAL, 0);
+        uint8_t d[MON_INFO_LEN];
+        Mon_RecInfo(d);
+        reply(cmd, seq, RB_OK, d, sizeof d);
+        return;
+    }
     case PC_CMD_CAN_CFG: {              /* v0.25: [] đọc / [u8 auto_ms] đặt */
         if (len > 1) { st = RB_ERR_LEN; break; }
         if (len == 1) {
@@ -620,6 +646,7 @@ static bool dup_exempt(uint8_t cmd, uint8_t len)
     case PC_CMD_PING: case PC_CMD_GET_STATE: case PC_CMD_SET_TELEMETRY: case PC_CMD_GET_DIAG:
     case PC_CMD_GET_TASKS: case PC_CMD_TRAJ_STATUS: case PC_CMD_LINK_DIAG: case PC_CMD_SET_FORWARD:
     case PC_CMD_STOP: case PC_CMD_SERVO_LOG: case PC_CMD_MOTION_STATUS:
+    case PC_CMD_TRAJ_REPORT: case PC_CMD_REC:
         return true;
     case PC_CMD_SERVO_CFG: case PC_CMD_SAFETY_CFG: case PC_CMD_TRAJ_SCALE: case PC_CMD_CAN_CFG:
         return len == 0;                               /* dạng chỉ đọc */

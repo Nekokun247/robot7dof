@@ -16,6 +16,7 @@
 #include "task.h"
 #include "app_main.h"
 #include "motion.h"
+#include "monitor.h"
 #include "zdt_can.h"
 #include "zl_servo.h"
 #include "pc_link.h"       /* v0.21: PcLink_LastRxTick cho watchdog liên lạc */
@@ -306,6 +307,7 @@ static void halt_from_task(uint32_t gen, uint8_t reason)
         s_halt_reason = reason;
     }
     taskEXIT_CRITICAL();
+    if (reason == TRAJ_HALT_LINK_LOST) Mon_Trigger(REC_LINK_LOST, 0);           /* v0.30 */
 }
 
 /* SLS: kéo điểm về trong giới hạn vlim% x vmax x dt so với điểm đã gửi trước (chỉ khi phiên trực tuyến / vlim < 100) */

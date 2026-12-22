@@ -29,6 +29,7 @@ bool     Servo_SendRaw(const char *s, uint8_t len);    /* chuỗi ASCII bất k�
 
 uint16_t Servo_GetPwm(uint8_t id);                     /* trung vị các lần đọc gần nhất; 0 nếu chưa đọc được */
 uint16_t Servo_GetPwmLast(uint8_t id);                 /* lần đọc cuối cùng (chưa lọc) */
+uint32_t Servo_PosAgeMs(uint8_t id);                   /* v0.30: ms từ lần servo trả lời gần nhất; 0xFFFFFFFF = chưa có */
 uint16_t Servo_GetCmd(uint8_t id);                     /* xung đã ra lệnh gần nhất (0 = chưa) */
 
 /* Điểm quỹ đạo: "hộp thư" giữ điểm MỚI NHẤT, task servo gửi ngay (không xếp hàng sau lệnh khác,
