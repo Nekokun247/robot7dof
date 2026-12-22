@@ -118,11 +118,49 @@ def describe_can_err(r):
             f"TEC {r['tec']} REC {r['rec']}, {frame}, FIFO chờ {r['pend']:03b}")
 
 
+ZDT_RESPONSE = ["None", "Receive", "Reached", "Both", "Other"]
+RESP_RECEIVE = 1
+
+
+def _done_text(st: int, sh: int) -> str:
+    """Một lệnh (home: sh = 0, FD: sh = 4): MCU tự nhận biết hoàn thành có khớp với 9F của driver không."""
+    if sh == 0:
+        det, note, early, seen = st & 2, st & 4, st & 8, st & 1
+    else:
+        det, note, early, seen = st & 0x10, st & 0x20, st & 0x40, True
+    if early:
+        return "MCU kết luận TRƯỚC 9F (!)"
+    if det:
+        return "khớp với 9F" if note else "MCU tự nhận biết"
+    if note:
+        return "đã ở sẵn công tắc" if not seen else "có 9F nhưng MCU KHÔNG nhận biết được (!)"
+    return "chưa có / chưa xong"
+
+
+def response_verdict(drives):
+    """v0.27: (mức, câu kết luận) về chế độ Response của 6 driver. Mức: ok / ready / wait / bad."""
+    names = [f"J{i + 1}" for i in range(len(drives))]
+    if any(d["resp"] is None for d in drives):
+        miss = " ".join(n for n, d in zip(names, drives) if d["resp"] is None)
+        return "wait", f"chưa đọc được Response của {miss} (đợi ~10 s lúc robot rảnh rồi chạy lại)"
+    other = [n for n, d in zip(names, drives) if d["resp"] != RESP_RECEIVE]
+    if any(d["done"] & 0x48 for d in drives):
+        return "bad", "MCU kết luận xong TRƯỚC khi driver báo 9F: CHƯA được đổi Response, gửi lại kết quả này"
+    if not other:
+        return "ok", "cả 6 driver ở Receive: không còn khung 9F tự phát"
+    # đối chiếu với driver CÒN gửi 9F: home (thấy cờ đang home + kết luận + 9F) và FD (kết luận + 9F)
+    chk = [d["done"] & 0x37 == 0x37 for d in drives if d["resp"] in (2, 3)]
+    if chk and all(chk) and all(d["resp"] in (1, 2, 3) for d in drives):
+        return "ready", f"{' '.join(other)} còn gửi 9F (gây va chạm CAN). Đã đối chiếu đạt: CÓ THỂ đổi sang Receive"
+    return "wait", f"{' '.join(other)} chưa ở Receive (có thể gây va chạm CAN). Hãy homing đủ 6 khớp rồi xem lại trước khi đổi"
+
+
 def parse_link_diag(p: bytes) -> dict:
     """v0.24 LINK_DIAG (0x2B). Trang 0: đường truyền (90 byte). Trang 1: nhịp quỹ đạo + tuổi vị trí (70 byte).
     v0.25 trang 2: bus CAN, lô lệnh quỹ đạo, driver tự gửi vị trí (42 byte).
     v0.25.1 trang 3: nhật ký lỗi giao thức CAN ghi trong ngắt (56 byte).
     v0.26 trang 4: lập lịch bus CAN, MCU là bên khởi xướng duy nhất (52 byte).
+    v0.27 trang 5: Response của 6 driver + đối chiếu bộ nhận biết hoàn thành (30 byte).
     Bố cục khớp build_link_diag() trong firmware/App/Src/pc_link.c."""
     if len(p) < 6:
         raise ProtocolMismatchError(f"LINK_DIAG quá ngắn: {len(p)}")
@@ -151,6 +189,14 @@ def parse_link_diag(p: bytes) -> dict:
         d.update(traj_state=st, dt_ms=dt, cycle=dict(zip(_LD1_CYCLE, cyc)),
                  pos_age_ms=[None if a == 0xFFFF else a for a in age], pos_gap_max_ms=list(gap),
                  can_ctl=dict(lat_max_us=lat, late=late, sent=sent, txq_peak=peak))
+    elif page == 5:
+        if len(p) != 30:
+            raise ProtocolMismatchError(f"LINK_DIAG trang 5: {len(p)} byte, cần 30")
+        d["drives"] = []
+        for k in range(6):
+            r, st, win = struct.unpack_from("<BBH", p, 6 + 4 * k)
+            ok = r != 0xFF
+            d["drives"].append(dict(resp=r if ok else None, done=st, inpos_deg=win / 10.0 if ok else None))
     elif page == 4:
         if len(p) != 52:
             raise ProtocolMismatchError(f"LINK_DIAG trang 4: {len(p)} byte, cần 52")
@@ -603,6 +649,14 @@ def print_link_diag(link, clear=False):
               f"khung driver tự phát {d4['unsol_n']}"
               + (f" (gần nhất: driver {d4['unsol_addr']}, mã 0x{d4['unsol_code']:02X})" if d4['unsol_n'] else ""))
         print(f"  đọc sau lô: {d4['pb_cycles']} nhịp, {d4['pb_reads']} lệnh đọc, bỏ dở {d4['pb_drop']}")
+    st5, d5 = link.link_diag(5, clear)            # v0.27; firmware cũ trả ERR_PARAM
+    if d5 is not None:
+        print("Driver (Response, cửa sổ tới đích, nhận biết hoàn thành):")
+        for i, r in enumerate(d5["drives"]):
+            nm = "?" if r["resp"] is None else ZDT_RESPONSE[r["resp"]]
+            win = "" if r["inpos_deg"] is None else f"{r['inpos_deg']:.1f}°"
+            print(f"  J{i + 1}: {nm:<8} {win:<5} home: {_done_text(r['done'], 0)}; FD: {_done_text(r['done'], 4)}")
+        print("  ->", response_verdict(d5["drives"])[1])
     st3, d3 = link.link_diag(3, clear)
     if d3 is not None:
         if d3["irq_total"] == 0:

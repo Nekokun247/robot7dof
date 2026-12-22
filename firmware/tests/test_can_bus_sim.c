@@ -16,11 +16,19 @@ static uint32_t g_end_us;
 static int      g_notify;
 static jmp_buf  g_done;
 static void sim_until(uint32_t t, int stop_on_notify);
+#ifdef SIM_EMBED
+static bool sim_other_task(void);
+static uint32_t sim_other_sleep(TickType_t ticks);
+static void sim_task_created(void (*f)(void *), const char *n);
+static void sim_step(void);
+#endif
 
 FDCAN_GlobalTypeDef g_regs;
 FDCAN_HandleTypeDef hfdcan1 = { .Instance = &g_regs };
 StubCoreDebug g_stub_cd; StubDwt g_stub_dwt; uint32_t SystemCoreClock = 1000000u;
+#ifndef SIM_EMBED                    /* test_home_seq_sim.c nhúng file này và tự định nghĩa bảng khớp, task home, driver */
 const JointCfg g_joint_cfg[NUM_STEPPERS] = { {.addr=1},{.addr=2},{.addr=3},{.addr=4},{.addr=5},{.addr=6} };
+#endif
 void App_TrackTask(TaskHandle_t h) { (void)h; }
 void stub_assert(int ok, const char *w) { if (!ok) { fprintf(stderr, "configASSERT %s\n", w); abort(); } }
 TickType_t xTaskGetTickCount(void) { return g_us / 1000u; }
@@ -29,12 +37,21 @@ void vTaskNotifyGiveFromISR(TaskHandle_t t, BaseType_t *w) { (void)t; (void)w; g
 uint32_t ulTaskNotifyTake(BaseType_t c, TickType_t ticks)
 {
     (void)c;
+#ifdef SIM_EMBED
+    if (sim_other_task()) return sim_other_sleep(ticks);
+#endif
     if (!g_notify) sim_until((g_us / 1000u + ticks) * 1000u, 1);
     int n = g_notify; g_notify = 0;
     return (uint32_t)n;
 }
 BaseType_t xTaskCreate(void (*f)(void *), const char *n, unsigned s, void *a, unsigned p, TaskHandle_t *h)
-{ (void)f; (void)n; (void)s; (void)a; (void)p; *h = &g_us; return pdPASS; }
+{
+    (void)f; (void)n; (void)s; (void)a; (void)p; *h = &g_us;
+#ifdef SIM_EMBED
+    sim_task_created(f, n);
+#endif
+    return pdPASS;
+}
 QueueHandle_t xQueueCreate(UBaseType_t len, size_t item)
 {
     QueueHandle_t q = calloc(1, sizeof *q);
@@ -65,7 +82,9 @@ static Fr g_fifo[3]; static int g_fifo_n;                 /* FIFO phát của MC
 static Fr g_drv[7][8]; static int g_drv_n[7];             /* khung chờ phát của từng driver */
 static Fr g_cur; static int g_cur_src = -1; static uint32_t g_cur_end;   /* -1 rảnh, 0 MCU, 1..6 driver */
 static int g_collisions, g_ff, g_fc, g_r36, g_r3c, g_silent_mask;
-static int g_ack_fc = 1;                                  /* driver có trả "FC 02" không (Response Both / Reached) */
+static int g_ack_fc = 1;                                  /* driver có trả "FC 02" không (Response Both / Receive) */
+static int g_notify_9f;                                   /* driver tự gửi "FD 9F" khi tới đích (Response Both / Reached) */
+static int g_n9f;
 static uint32_t frame_us(uint8_t n) { return 2u * (67u + 8u * n + (54u + 8u * n) / 10u); }   /* 500 kbit/s, có bit nhồi TB */
 
 HAL_StatusTypeDef HAL_FDCAN_ConfigFilter(FDCAN_HandleTypeDef *h, FDCAN_FilterTypeDef *f) { (void)h; (void)f; return HAL_OK; }
@@ -86,14 +105,26 @@ HAL_StatusTypeDef HAL_FDCAN_AddMessageToTxFifoQ(FDCAN_HandleTypeDef *h, FDCAN_Tx
     memcpy(f->d, d, f->n);
     return HAL_OK;
 }
-static void drv_push(int a, const uint8_t *d, uint8_t n)
+static void drv_push_at(int a, const uint8_t *d, uint8_t n, uint32_t dly)
 {
     CHECK(g_drv_n[a] < 8);
     if (g_drv_n[a] >= 8) return;
     Fr *f = &g_drv[a][g_drv_n[a]++];
     f->id = (uint32_t)a << 8; f->n = n; memcpy(f->d, d, n);
-    f->t_ready = g_us + 150u + rnd_n(750u);
+    f->t_ready = g_us + dly;
 }
+static void drv_push(int a, const uint8_t *d, uint8_t n) { drv_push_at(a, d, n, 150u + rnd_n(750u)); }
+/* v0.27: lúc motor chạm đích không liên quan gì tới nhịp lệnh của MCU -> khung 9F ở thời điểm bất kỳ */
+static uint32_t g_9f_at[7];
+static void drv_9f_step(void)
+{
+    static const uint8_t r[] = { 0xFD, 0x9F, 0x6B };
+    for (int a = 1; a <= 6; a++)
+        if (g_9f_at[a] && g_us >= g_9f_at[a] && g_drv_n[a] < 7) { g_9f_at[a] = 0; g_n9f++; drv_push_at(a, r, 3, 0); }
+}
+#ifdef SIM_EMBED
+static void drv_rx(const Fr *f);
+#else
 static void drv_rx(const Fr *f)                            /* driver nhận khung của MCU */
 {
     int a = (int)(f->id >> 8);
@@ -102,8 +133,12 @@ static void drv_rx(const Fr *f)                            /* driver nhận khun
     if (g_silent_mask >> a & 1) return;
     if (f->d[0] == 0x36) { const uint8_t r[] = { 0x36, 0, 0, 0, 1, 2, 0x6B }; g_r36++; drv_push(a, r, 7); }
     else if (f->d[0] == 0x3C) { const uint8_t r[] = { 0x3C, 3, 3, 0x6B }; g_r3c++; drv_push(a, r, 4); }
-    else if (f->d[0] == 0xFC) { const uint8_t r[] = { 0xFC, 2, 0x6B }; g_fc++; if (g_ack_fc) drv_push(a, r, 3); }
+    else if (f->d[0] == 0x1A) { const uint8_t r[] = { 0x1A, 0x05, 0x6B }; drv_push(a, r, 3); }
+    else if (f->d[0] == 0x42) { const uint8_t r[] = { 0x42, 0xE2, 0x6B }; drv_push(a, r, 3); }   /* driver không hỗ trợ */
+    else if (f->d[0] == 0xFC) { const uint8_t r[] = { 0xFC, 2, 0x6B }; g_fc++; if (g_ack_fc) drv_push(a, r, 3);
+        if (g_notify_9f && !g_9f_at[a] && rnd_n(100u) < 10u) g_9f_at[a] = g_us + 2000u + rnd_n(30000u); }   /* ~10 % số điểm */
 }
+#endif
 static void bus_try_start(void)
 {
     if (g_cur_src >= 0) return;
@@ -155,7 +190,16 @@ static void traj_step(void)
 static void poll_step(void)                                 /* như PollTask trong app_main.c */
 {
     uint8_t a = (uint8_t)(1 + g_poll_j);
-    if (!Zdt_PostBatchActive()) { Zdt_PollReq(a, 0x36); Zdt_PollReq(a, 0x3C); }
+    if (!Zdt_PostBatchActive()) {
+        Zdt_PollReq(a, 0x36); Zdt_PollReq(a, 0x3C);
+        if (!Zdt_State(a)->drv_flags_valid) Zdt_PollReq(a, 0x1A);
+        for (uint8_t k = 1; k <= 6; k++) if (Zdt_HomeWaitBusy(k)) Zdt_PollReq(k, 0x3C);
+        if (g_poll_j == 0 && g_poll_r % ZDT_CFG_READ_DIV == 0) {
+            uint32_t k = (uint32_t)g_poll_r / ZDT_CFG_READ_DIV;
+            uint8_t ca = (uint8_t)(1u + k % 6u);
+            if (!Zdt_State(ca)->cfg_valid || (k / 6u) % 8u == 0) Zdt_PollReq(ca, 0x42);
+        }
+    }
     if (++g_poll_j == 6) { g_poll_j = 0; g_poll_r++; }
     g_next_poll = g_us + (traj_on() ? ZDT_POLL_PERIOD_ONLINE_MS : ZDT_POLL_PERIOD_MS) / 6u * 1000u;
 }
@@ -170,6 +214,10 @@ static void sim_until(uint32_t t, int stop)                 /* 1: dừng khi có
         if (g_us == g_next_traj) { if (traj_on()) { traj_step(); g_next_traj += g_dt; } }
         if (!g_ended && g_us >= g_traj_to) { g_ended = 1; (void)Zdt_PostCycleEnd(); }
         if (g_us == g_next_poll) poll_step();
+        drv_9f_step();
+#ifdef SIM_EMBED
+        sim_step();
+#endif
         bus_try_start();
         if ((stop == 1 && g_notify) || (stop == 2 && s_tx_free->n)) return;
     }
@@ -184,6 +232,15 @@ static void traj_plan(uint32_t dt_ms, uint32_t dur_ms)
     g_dt = dt_ms * 1000u; g_traj_from = (g_us / 1000u + 20u) * 1000u; g_next_traj = g_traj_from;
     g_traj_to = g_traj_from + dur_ms * 1000u; g_ended = 0;
 }
+#ifndef SIM_EMBED
+/* Nhảy đồng hồ để đổi pha PollTask / traj: chỉ khi bus đã rảnh, nếu không thì khung đang chờ của driver "treo" qua lúc
+ * nhảy, quá hạn khoá và sinh va chạm giả (test v0.26.1 mắc lỗi này, chỉ lộ ra với vài hạt ngẫu nhiên). */
+static void phase_jump(uint32_t us)
+{
+    g_next_poll = 0xFFFFFFFFu; sim_run(15u); sim_until(g_us + 5000u, 0);      /* CanTxTask đứng, driver gửi nốt */
+    for (int a = 1; a <= 6; a++) CHECK_EQ(g_drv_n[a], 0);
+    g_us += us; g_next_poll = g_us + 1000u;
+}
 static uint32_t gap_max(void)
 { uint32_t m = 0; for (int a = 1; a <= 6; a++) if (s_state[a].pos_gap_max_ms > m) m = s_state[a].pos_gap_max_ms; return m; }
 
@@ -191,7 +248,7 @@ static void run_case(uint32_t dt, int ack, uint32_t phase_us)
 {
     g_ack_fc = ack; g_stall_from = g_stall_to = -1;
     sim_run(100u);
-    g_us += phase_us; g_next_poll = g_us + 1000u;           /* đổi pha giữa PollTask và traj */
+    phase_jump(phase_us);                                   /* đổi pha giữa PollTask và traj */
     traj_plan(dt, 1500);
     sim_run(120u);                                          /* qua lúc chuyển chế độ */
     Zdt_ClearPosGapMax(); Zdt_ClearSchedStats(); Zdt_ClearCanStats(0xFF);
@@ -212,8 +269,9 @@ static void run_case(uint32_t dt, int ack, uint32_t phase_us)
                               (unsigned)dt, ack ? "có" : "không", (unsigned)end_gap, g_collisions);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 1) g_rng = (uint32_t)atoi(argv[1]) * 2654435761u + 1u;      /* hạt ngẫu nhiên khác: ./test_can_bus_sim 7 */
     Zdt_Init();
     g_us = 1000; g_next_poll = 2000; g_traj_from = g_traj_to = 0; g_ended = 1;
     sim_run(200);
@@ -224,14 +282,14 @@ int main(void)
     CHECK_EQ(g_collisions, 0);
 
     /* Hụt điểm 30 nhịp giữa phiên: PollTask phải tự đọc lại */
-    g_us += 10; g_next_poll = g_us + 1000u; traj_plan(10, 1000); g_stall_from = 40; g_stall_to = 70;
+    phase_jump(10); traj_plan(10, 1000); g_stall_from = 40; g_stall_to = 70;
     sim_run(200u); Zdt_ClearPosGapMax(); sim_run(900u);
     printf("  hụt điểm 300 ms: khoảng đọc max %u ms\n", (unsigned)gap_max());
     CHECK(gap_max() <= 80u);
 
     /* Driver 4 im lặng (mất nguồn): 5 driver kia và lô lệnh không bị chặn */
     g_silent_mask = 1 << 4; g_stall_from = g_stall_to = -1;
-    sim_run(100u); g_next_poll = g_us + 1000u; traj_plan(10, 1500); sim_run(200u);
+    sim_run(100u); phase_jump(0); traj_plan(10, 1500); sim_run(200u);
     Zdt_ClearPosGapMax(); Zdt_ClearSchedStats(); Zdt_ClearCanStats(0xFF); sim_run(1200u);
     ZdtSchedStats st; ZdtCanStats cs; Zdt_GetSchedStats(&st); Zdt_GetCanStats(&cs);
     uint32_t m = 0; for (int a = 1; a <= 6; a++) if (a != 4 && s_state[a].pos_gap_max_ms > m) m = s_state[a].pos_gap_max_ms;
@@ -240,5 +298,22 @@ int main(void)
     /* Khoá của lệnh đọc tới driver im lặng có thể kéo sang đầu lô kế tiếp: lô trễ thêm tối đa một khoá (4 ms) */
     CHECK(m <= 30u); CHECK(cs.batch_max_us < ZDT_BATCH_LATE_US + (ZDT_REPLY_LOCK_MS + 1u) * 1000u); CHECK(st.timeout_read > 0);
     CHECK_EQ(g_collisions, 0);
+    g_silent_mask = 0;
+
+    /* v0.27: tái hiện lỗi trên robot 22/12 (348 lỗi bit1 khi chạy quỹ đạo thật): driver tự gửi "FD 9F" khi chạm từng
+     * điểm. Khoá của MCU không chặn được vì khung này không trả lời lệnh nào. Response = Receive: không có 9F. */
+    static const struct { const char *name; int ack, n9f; } resp[] = { { "Both", 1, 1 }, { "Reached", 0, 1 }, { "Receive", 1, 0 } };
+    for (int i = 0; i < 3; i++) {
+        g_ack_fc = resp[i].ack; g_notify_9f = resp[i].n9f; g_collisions = 0; g_n9f = 0;
+        sim_run(100u); phase_jump(0); traj_plan(10, 60000); sim_run(200u);
+        Zdt_ClearSchedStats(); sim_run(60000u);
+        Zdt_GetSchedStats(&st);
+        printf("  Response = %-7s: 60 s quỹ đạo, 9F %d khung, tự phát (firmware đếm) %u, va chạm %d\n", resp[i].name, g_n9f,
+               (unsigned)st.unsol_n, g_collisions);
+        if (resp[i].n9f) CHECK(g_collisions > 0);
+        else { CHECK_EQ(g_collisions, 0); CHECK_EQ(st.unsol_n, 0); CHECK_EQ(st.timeout_ctl, 0); }
+        g_notify_9f = 0; memset(g_9f_at, 0, sizeof g_9f_at);
+    }
     return test_done("test_can_bus_sim");
 }
+#endif /* SIM_EMBED */

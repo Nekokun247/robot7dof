@@ -120,6 +120,10 @@ bool PcLink_PostTelemetry(const uint8_t *payload, uint8_t len)
  *   u32 reply_n, reply_max_us, reply_mean_us
  *   u32 unsol_n | u8 unsol_addr | u8 unsol_code (khung driver tự phát)
  *   u32 pb_cycles, pb_reads, pb_drop (lịch đọc sau lô)
+ * Trang 5 (v0.27: chế độ Response của driver + kiểm chứng bộ nhận biết hoàn thành), 30 byte:
+ *   u8 page=5 | u8 layout=1 | u32 uptime_ms
+ *   6 x { u8 Response (0 None, 1 Receive, 2 Reached, 3 Both, 4 Other, 0xFF chưa đọc được)
+ *         u8 DD_ST_* (done_detect.h) | u16 cửa sổ "tới đích" của driver, 0.1° trục motor }
  * clear = 1: xoá bộ đếm của trang đó SAU khi đóng gói (GET_DIAG không bị ảnh hưởng). */
 #define LINK_DIAG_LAYOUT  1u
 static uint8_t *w16s(uint8_t *p, uint32_t v) { if (v > 0xFFFFu) v = 0xFFFFu; p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); return p + 2; }
@@ -166,6 +170,14 @@ static uint8_t build_link_diag(uint8_t page, bool clear, uint8_t *o)
             Zdt_ClearCanStats(ZDT_CLR_RX);
             s_fbase = now;
         }
+    } else if (page == 5) {
+        for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
+            const ZdtMotorState *s = Zdt_State(g_joint_cfg[j].addr);
+            *q++ = s->cfg_valid ? s->resp_mode : 0xFFu;
+            *q++ = Zdt_DoneStatus(g_joint_cfg[j].addr);
+            q = wr16(q, s->cfg_valid ? s->inpos_x10 : 0u);
+        }
+        if (clear) Zdt_ClearDoneStatus();
     } else if (page == 4) {
         ZdtSchedStats ss;
         Zdt_GetSchedStats(&ss);
@@ -315,7 +327,7 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     }
     case PC_CMD_LINK_DIAG: {            /* v0.24: [u8 page [, u8 clear]] */
         if (len < 1 || len > 2) { st = RB_ERR_LEN; break; }
-        if (p[0] > 4) { st = RB_ERR_PARAM; break; }
+        if (p[0] > 5) { st = RB_ERR_PARAM; break; }
         uint8_t d[PC_MAX_PAYLOAD - 1];
         reply(cmd, seq, RB_OK, d, build_link_diag(p[0], len == 2 && p[1] != 0, d));
         return;
@@ -648,6 +660,14 @@ static void on_zdt_resp(uint8_t addr, const uint8_t *buf, uint8_t len)
     }
 }
 
+/* v0.27: MCU tự nhận biết lệnh đã xong (driver không gửi 9F): báo cho PC bằng đúng sự kiện như khi có 9F, để các công
+ * cụ đang chờ nó (homing_tool.py) chạy như cũ. Không chuyển tiếp vào ZDT_RESP vì đó là dữ liệu thô của driver. */
+static void on_zdt_done(uint8_t addr, uint8_t code)
+{
+    uint8_t e[3] = { addr, code, ZDT_ST_DONE };
+    PcLink_Post(PC_EVT_ZDT_STATUS, 0, e, 3);
+}
+
 static void on_servo_reply(const char *s, uint8_t len)
 {
     if (s_forward & FWD_SERVO) PcLink_Post(PC_EVT_SERVO_RESP, 0, (const uint8_t *)s, len);
@@ -670,6 +690,7 @@ void PcLink_Init(void)
     s_txq = xQueueCreate(PC_TXQ_LEN, sizeof(PcMsg));
     configASSERT(s_txq);
     Zdt_SetRespHook(on_zdt_resp);
+    Zdt_SetDoneHook(on_zdt_done);
     Servo_SetReplyHook(on_servo_reply);
     TaskHandle_t h;
     configASSERT(xTaskCreate(PcRxTask, "pcRx", 512, NULL, TASK_PRIO_PC_RX, &h) == pdPASS);

@@ -5,6 +5,7 @@
 typedef enum { HAL_OK = 0, HAL_ERROR = 1 } HAL_StatusTypeDef;
 typedef struct { volatile uint32_t ECR, PSR, CCCR, TXBRP, TXFQS; } FDCAN_GlobalTypeDef;
 typedef struct { FDCAN_GlobalTypeDef *Instance; volatile uint32_t ErrorCode; struct { uint32_t TxFIFOQSA; } msgRam; } FDCAN_HandleTypeDef;
+typedef struct { int dummy; } UART_HandleTypeDef;
 typedef struct { uint32_t IdType, FilterIndex, FilterType, FilterConfig, FilterID1, FilterID2; } FDCAN_FilterTypeDef;
 typedef struct { uint32_t Identifier, IdType, TxFrameType, DataLength, ErrorStateIndicator, BitRateSwitch, FDFormat,
                           TxEventFifoControl, MessageMarker; } FDCAN_TxHeaderTypeDef;

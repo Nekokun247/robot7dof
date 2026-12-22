@@ -52,12 +52,41 @@ def page3(irq, lec, first, last, patch=1, up_ms=3000):
     return b
 
 
+def page5(rows, up_ms=5000):
+    return struct.pack("<BBI", 5, 1, up_ms) + b"".join(struct.pack("<BBH", *r) for r in rows)
+
+
 def page4(v8=(3, 2100, 0, 12, 9000, 900, 420, 1), ua=4, uc=0xFD, pb=(12000, 36000, 0), up_ms=4000):
     """v0.26: trang 4."""
     return struct.pack("<BBI", 4, 1, up_ms) + struct.pack("<8I", *v8) + struct.pack("<BB", ua, uc) + struct.pack("<3I", *pb)
 
 
 class ParseTests(unittest.TestCase):
+    def test_page5_layout(self):
+        p = page5([(3, 0x37, 8), (2, 0x37, 8), (1, 0x13, 8), (0xFF, 0, 0), (0, 0, 8), (4, 0x4F, 20)])
+        self.assertEqual(len(p), 30)
+        d = pc.parse_link_diag(p)["drives"]
+        self.assertEqual([r["resp"] for r in d], [3, 2, 1, None, 0, 4])
+        self.assertEqual((d[0]["done"], d[0]["inpos_deg"], d[3]["inpos_deg"], d[5]["inpos_deg"]), (0x37, 0.8, None, 2.0))
+        with self.assertRaises(pc.ProtocolMismatchError):
+            pc.parse_link_diag(p[:-1])
+
+    def test_response_verdict(self):
+        def v(rows):
+            return pc.response_verdict(pc.parse_link_diag(page5(rows))["drives"])[0]
+        both, rec = (3, 0x37, 8), (1, 0x13, 8)
+        self.assertEqual(v([rec] * 6), "ok")
+        self.assertEqual(v([both] * 6), "ready")
+        self.assertEqual(v([both] * 5 + [rec]), "ready")                 # đổi dần từng driver
+        self.assertEqual(v([both] * 5 + [(2, 0x37, 8)]), "ready")        # J4 của robot đang ở Reached
+        self.assertEqual(v([both] * 5 + [(3, 0x00, 8)]), "wait")         # chưa homing
+        self.assertEqual(v([both] * 5 + [(3, 0x36, 8)]), "wait")         # driver không bao giờ báo cờ đang home
+        self.assertEqual(v([both] * 5 + [(3, 0x35, 8)]), "wait")         # có 9F mà MCU không nhận biết được
+        self.assertEqual(v([both] * 5 + [(3, 0x3F, 8)]), "bad")          # MCU kết luận trước 9F
+        self.assertEqual(v([rec] * 5 + [(1, 0x1B, 8)]), "bad")
+        self.assertEqual(v([both] * 5 + [(0xFF, 0, 0)]), "wait")
+        self.assertEqual(v([both] * 5 + [(0, 0, 8)]), "wait")
+
     def test_page4_layout(self):
         p = page4()
         self.assertEqual(len(p), 52)
@@ -271,6 +300,8 @@ class FakeLink:
     def telemetry(self, ms): self.calls.append(("tlm", ms)); return "OK", b""
 
     def link_diag(self, page, clear=False):
+        if page == 5:
+            return "OK", pc.parse_link_diag(page5([(3, 0x37, 8)] * 6))
         if page == 4:
             if self.fw < "0.26":
                 return "ERR_PARAM", None

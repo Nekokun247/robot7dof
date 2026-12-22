@@ -58,19 +58,15 @@ static bool             s_j7_last_valid;
  * Lệnh FD: byte hướng tuyệt đối (00 = CW) -> chiều lệnh chỉ phụ thuộc dir trong bảng.
  * Đọc 0x36: theo chiều dương ở menu Dir của driver -> driver Dir = CCW thì đọc về ngược dấu.
  * (Bản v0.10/v0.11 đảo cả lệnh lẫn đọc nên hai cái triệt tiêu nhau: sai, đã sửa ở v0.12.)        */
-static const int8_t s_read_sign_cfg[NUM_STEPPERS] = ZDT_READ_SIGN;
-
 static int32_t read_sign(uint8_t j)
 {
-    if (s_read_sign_cfg[j] != 0) return s_read_sign_cfg[j];
-    return (Zdt_State(g_joint_cfg[j].addr)->drv_flags & ZDT_DF_MOTDIR_CCW) ? -1 : 1;
+    return (Zdt_ReadSign(g_joint_cfg[j].addr) < 0) ? -1 : 1;      /* v0.27: một nguồn duy nhất, zdt_can.c */
 }
 
 bool Robot_DirKnown(uint8_t mask)
 {
     for (uint8_t j = 0; j < NUM_STEPPERS; j++)
-        if ((mask & (1u << j)) && s_read_sign_cfg[j] == 0 && !Zdt_State(g_joint_cfg[j].addr)->drv_flags_valid)
-            return false;
+        if ((mask & (1u << j)) && Zdt_ReadSign(g_joint_cfg[j].addr) == 0) return false;
     return true;
 }
 

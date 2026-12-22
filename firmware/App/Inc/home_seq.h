@@ -18,9 +18,10 @@
  *  Trình tự (lần lượt theo HOME_ORDER, khớp sau chỉ chạy khi khớp trước xong):
  *    1. Chờ HOME_START_DELAY_MS.
  *    2. Enable driver, gửi 9A (chế độ home_mode của khớp).
- *    3. Chờ "9A + 9F" (hoặc 12/22 = đã ở sẵn home). Lỗi: 9E, E2/EE, quá giờ.
+ *    3. Chờ home xong: "9A + 9F" / 12 / 22 của driver, hoặc (v0.27) MCU kết luận từ cờ Org_SF + motor đứng yên
+ *       (done_detect.h) khi driver không gửi 9F (Response = Receive). Lỗi: 9E, E2/EE, không chạy, quá giờ.
  *    4. Nếu home_offset_motor_cdeg != 0: chờ HOME_SETTLE_MS (3 s), rồi trục motor quay tương đối
- *       đúng góc đó (FD, mode 02, HOME_OFFSET_RPM_X10), chờ "FD + 9F".
+ *       đúng góc đó (FD, mode 02, HOME_OFFSET_RPM_X10), chờ "FD + 9F" hoặc motor đứng yên ở đích.
  *    5. Gửi 0A: vị trí hiện tại = 0 motor (= zero_offset_cdeg của khớp).
  *  Có lỗi ở bất kỳ bước nào: huỷ home (9C), dừng mọi motor, báo lỗi về PC.
  *  Lệnh STOP từ máy tính huỷ chuỗi bất cứ lúc nào.

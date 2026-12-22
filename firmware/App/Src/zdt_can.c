@@ -10,6 +10,7 @@
 #include "app_time.h"
 #include "autorep.h"
 #include "can_sched.h"
+#include "done_detect.h"
 #include <string.h>
 
 extern FDCAN_HandleTypeDef hfdcan1;
@@ -116,6 +117,10 @@ static inline uint32_t cel_accum(void)
 static ZdtMotorState     s_state[ZDT_MAX_ADDR + 1];
 static Reasm             s_reasm[ZDT_MAX_ADDR + 1];
 static ZdtRespHook       s_hook;
+static ZdtDoneHook       s_done_hook;
+static DoneDetect        s_dd[ZDT_MAX_ADDR + 1];       /* v0.27: đặt ở CanTxTask, xét ở CanRxTask; mọi truy cập trong critical */
+_Static_assert(DD_MF_ENABLED == ZDT_MF_ENABLED && DD_MF_REACHED == ZDT_MF_REACHED && DD_MF_PROT == ZDT_MF_STALL_PROT &&
+               DD_OF_HOMING == ZDT_OF_HOMING && DD_OF_FAIL == ZDT_OF_HOME_FAIL, "done_detect.h lệch zdt_can.h");
 
 static const uint32_t kDlc[9] = {
     FDCAN_DLC_BYTES_0, FDCAN_DLC_BYTES_1, FDCAN_DLC_BYTES_2,
@@ -347,6 +352,80 @@ static void lock_on_rx(uint8_t addr, uint8_t code)
     if (!expected) { s_unsol_n++; s_unsol_addr = addr; s_unsol_code = code; }
 }
 
+/* ---------------- v0.27: nhận biết hoàn thành (App/Inc/done_detect.h) ---------------- */
+static const int8_t s_read_sign_cfg[NUM_STEPPERS] = ZDT_READ_SIGN;
+
+/* Chiều của số đọc 0x36 so với chiều lệnh; 0 = chưa biết (chưa đọc được 1A) */
+int Zdt_ReadSign(uint8_t addr)
+{
+    if (addr > ZDT_MAX_ADDR) return 0;
+    for (uint8_t j = 0; j < NUM_STEPPERS; j++)
+        if (g_joint_cfg[j].addr == addr && s_read_sign_cfg[j] != 0) return s_read_sign_cfg[j];
+    if (!s_state[addr].drv_flags_valid) return 0;
+    return (s_state[addr].drv_flags & ZDT_DF_MOTDIR_CCW) ? -1 : 1;
+}
+
+static void dd_cancel(uint8_t addr)
+{
+    if (addr > ZDT_MAX_ADDR) return;
+    taskENTER_CRITICAL();
+    dd_stop(&s_dd[addr]);
+    taskEXIT_CRITICAL();
+}
+
+/* CanTxTask, sau lock_before_send, NGAY TRƯỚC khi gửi: driver không còn nợ trả lời nào, nên mọi số đọc nhận được từ
+ * đây đều được hỏi SAU lệnh này. Xem được cả lệnh thô từ PC (homing_tool). */
+static void dd_on_tx(const ZdtCmd *c)
+{
+    const uint8_t *b = c->data;
+    switch (b[0]) {
+    case 0x9A: case 0x9C: case 0xFD: case 0xFE: case 0xF3: case 0x0A:
+    case 0xF1: case 0xF5: case 0xF6: case 0xFB: case 0xFC: case 0xCB: case 0xCD: break;
+    default: return;                                            /* lệnh đọc, FF, cấu hình: không ảnh hưởng */
+    }
+    if (c->addr == ZDT_BROADCAST) {
+        for (uint8_t a = 0; a <= ZDT_MAX_ADDR; a++) dd_cancel(a);
+        return;
+    }
+    if (c->addr > ZDT_MAX_ADDR) return;
+    ZdtMotorState *s = &s_state[c->addr];
+    DoneDetect *d = &s_dd[c->addr];
+    uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    int sg = Zdt_ReadSign(c->addr);
+
+    taskENTER_CRITICAL();
+    dd_stop(d);
+    if (b[0] == 0x9A) {
+        s->homed = 0;                                           /* lệnh thô không qua Zdt_Home */
+        dd_start_home(d, now);
+    } else if (b[0] == 0xFD && c->len >= 14u && s->pos_valid && sg != 0 &&
+               (b[12] == ZDT_MODE_ABS || b[12] == ZDT_MODE_REL_NOW)) {
+        int64_t t = (int64_t)get_be32(&b[8]) * ZDT_POS_READ_SCALE / ZDT_POS_CMD_SCALE * sg;
+        if (b[1]) t = -t;
+        if (b[12] == ZDT_MODE_REL_NOW) t += s->pos_raw;
+        if (t >= INT32_MIN && t <= INT32_MAX) {
+            s->reached = 0;
+            dd_start_move(d, (int32_t)t, s->pos_raw, now);
+        }
+    }
+    taskEXIT_CRITICAL();
+}
+
+/* CanRxTask: bộ nhận biết vừa kết luận. Driver đã tự báo 9F rồi thì không báo lần nữa. */
+static void dd_done(uint8_t addr, uint8_t ev)
+{
+    ZdtMotorState *s = &s_state[addr];
+    if (ev & DD_EV_HOME) {
+        if (s->homed) return;
+        s->homed = 1;
+        if (s_done_hook) s_done_hook(addr, 0x9A);
+    } else if (ev & DD_EV_MOVE) {
+        if (s->reached) return;
+        s->reached = 1;
+        if (s_done_hook) s_done_hook(addr, 0xFD);
+    }
+}
+
 /* ------------------------------ task TX --------------------------------- */
 /* Gửi một lệnh: chia gói [code][7 byte], gói sau lặp lại code, ID = (addr<<8)|pkt */
 static bool send_cmd(const ZdtCmd *c)
@@ -441,6 +520,7 @@ static void CanTxTask(void *arg)
             bool sent = false;
             if (c.len > 0u && c.addr != ZDT_ADDR_MARKER) {
                 lock_before_send(&c);
+                dd_on_tx(&c);
                 sent = send_cmd(&c);
                 if (!sent) lock_cancel(&c);
             }
@@ -536,6 +616,10 @@ static void handle_response(uint8_t addr, const uint8_t *b, uint8_t len)
             s->pos_raw   = b[1] ? -(int32_t)v : (int32_t)v;
             s->pos_valid = 1;
             s->pos_tick  = now;
+            taskENTER_CRITICAL();
+            uint8_t ev = dd_on_pos(&s_dd[addr], s->pos_raw, (uint32_t)(now * portTICK_PERIOD_MS));
+            taskEXIT_CRITICAL();
+            if (ev) dd_done(addr, ev);
         }
         break;
     case 0x35:                                   /* tốc độ thực */
@@ -546,7 +630,23 @@ static void handle_response(uint8_t addr, const uint8_t *b, uint8_t len)
         break;
     case 0x3A: if (len >= 3) { s->motor_flags = b[1]; s->flags_tick = xTaskGetTickCount(); } break;
     case 0x3B: if (len >= 3) { s->org_flags   = b[1]; s->flags_tick = xTaskGetTickCount(); } break;
-    case 0x3C: if (len >= 4) { s->org_flags = b[1]; s->motor_flags = b[2]; s->flags_tick = xTaskGetTickCount(); } break;
+    case 0x3C:
+        if (len >= 4) {
+            s->org_flags = b[1]; s->motor_flags = b[2]; s->flags_tick = xTaskGetTickCount();
+            taskENTER_CRITICAL();
+            uint8_t ev = dd_on_flags(&s_dd[addr], b[1], b[2], (uint32_t)(s->flags_tick * portTICK_PERIOD_MS));
+            taskEXIT_CRITICAL();
+            if (ev) dd_done(addr, ev);
+        }
+        break;
+    case 0x42:   /* v0.27: cấu hình driver, X firmware (manual 5.8.3), b[n] = byte B(n+2). Chỉ tin khi độ dài, số tham
+                  * số, tốc độ CAN (07 = 500k: đang nói chuyện được) và kiểu checksum (00 = 6B) đều đúng như mong đợi. */
+        if (len == 36 && b[1] == 0x25 && b[2] == 0x18 && b[22] == 0x07 && b[23] == 0x00 && b[24] <= 4u) {
+            s->resp_mode = b[24];
+            s->inpos_x10 = get_be16(&b[33]);
+            s->cfg_valid = 1;
+        }
+        break;
     case 0x1F: if (len >= 6) s->fw_ver = get_be16(&b[1]); break;
     case 0x1A:   /* [1A][cờ][6B] hoặc [1A][cờ cao][cờ thấp][6B]: bit0..7 luôn là byte ngay trước 6B */
         if (len >= 3) { s->drv_flags = b[len - 2]; s->drv_flags_valid = 1; }
@@ -563,14 +663,19 @@ static void handle_response(uint8_t addr, const uint8_t *b, uint8_t len)
             if (code == 0x9A) {
                 /* 9F: home xong; 12/22: đã ở sẵn điểm home/công tắc đã kích, motor không chạy */
                 if (st == ZDT_ST_DONE || st == ZDT_ST_HOME_AT_ZERO || st == ZDT_ST_HOME_LIMIT)
+                {
                     s->homed = 1;
-                else if (st == ZDT_ST_HOME_FAIL)
+                    taskENTER_CRITICAL(); dd_note(&s_dd[addr], DD_HOME); taskEXIT_CRITICAL();
+                } else if (st == ZDT_ST_HOME_FAIL)
                     s->home_failed = 1;
             } else if (st == ZDT_ST_DONE) {
                 s->reached = 1;
+                if (code == 0xFD) { taskENTER_CRITICAL(); dd_note(&s_dd[addr], DD_MOVE); taskEXIT_CRITICAL(); }
             }
-            if (st == ZDT_ST_PARAM_ERR || st == ZDT_ST_FORMAT_ERR || st == ZDT_ST_HOME_FAIL)
+            if (st == ZDT_ST_PARAM_ERR || st == ZDT_ST_FORMAT_ERR || st == ZDT_ST_HOME_FAIL) {
                 s->err_count++;
+                if (code == 0x9A || code == 0xFD) dd_cancel(addr);   /* v0.27: lệnh bị từ chối / home hỏng */
+            }
         }
         break;
     }
@@ -605,6 +710,10 @@ static void rx_process(const CanFrame *f)
         r->active = 0;
         lock_on_rx(addr, r->buf[0]);               /* v0.26: mở khoá chờ trả lời TRƯỚC khi xử lý (đánh thức TX sớm) */
         handle_response(addr, r->buf, r->len);
+    } else {
+        taskENTER_CRITICAL();                      /* v0.27: trả lời nhiều gói (0x42 = 5 gói) chưa xong: khoá tính lại */
+        txlock_refresh(&s_lock[addr], (uint32_t)xTaskGetTickCount());
+        taskEXIT_CRITICAL();
     }
 }
 
@@ -636,6 +745,23 @@ void Zdt_Init(void)
 }
 
 void Zdt_SetRespHook(ZdtRespHook hook) { s_hook = hook; }
+void Zdt_SetDoneHook(ZdtDoneHook hook) { s_done_hook = hook; }
+
+uint8_t Zdt_DoneStatus(uint8_t addr) { return addr <= ZDT_MAX_ADDR ? s_dd[addr].st : 0u; }
+
+void Zdt_ClearDoneStatus(void)
+{
+    taskENTER_CRITICAL();
+    for (uint8_t a = 0; a <= ZDT_MAX_ADDR; a++) s_dd[a].st &= (uint8_t)~DD_ST_STICKY;
+    taskEXIT_CRITICAL();
+}
+
+bool Zdt_HomeBusySeen(uint8_t addr) { return (Zdt_DoneStatus(addr) & DD_ST_HOME_SF) != 0u; }
+
+bool Zdt_HomeWaitBusy(uint8_t addr)
+{
+    return addr <= ZDT_MAX_ADDR && s_dd[addr].mode == DD_HOME && !(s_dd[addr].st & DD_ST_HOME_SF);
+}
 
 bool Zdt_SendRaw(uint8_t addr, const uint8_t *bytes, uint8_t len, TickType_t wait)
 {
@@ -834,8 +960,11 @@ bool Zdt_Home(uint8_t addr, uint8_t mode, bool sync)
 {
     uint8_t b[] = { 0x9A, mode, sync ? 1 : 0 };
     ZdtMotorState *s = &s_state[addr <= ZDT_MAX_ADDR ? addr : 0];
+    taskENTER_CRITICAL();               /* v0.27: lần home cũ không được kết luận xen vào giữa lúc xếp hàng và lúc gửi */
+    if (addr <= ZDT_MAX_ADDR) dd_forget_home(&s_dd[addr]);
     s->homed = 0;
     s->home_failed = 0;
+    taskEXIT_CRITICAL();
     return send(addr, b, sizeof b);
 }
 
@@ -902,6 +1031,7 @@ bool Zdt_IsOnline(uint8_t addr)
 
 void Zdt_ClearReached(uint8_t addr)
 {
+    dd_cancel(addr);                    /* v0.27: như Zdt_Home */
     if (addr <= ZDT_MAX_ADDR) s_state[addr].reached = 0;
 }
 

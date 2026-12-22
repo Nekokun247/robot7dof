@@ -111,6 +111,16 @@ static void PollTask(void *arg)
             if (!Zdt_AutoPosAlive(addr)) Zdt_PollReq(addr, 0x36);   /* vị trí thực (khi driver không tự gửi) */
             if (read_flags) Zdt_PollReq(addr, 0x3C);  /* cờ home + cờ motor */
             if (!Zdt_State(addr)->drv_flags_valid) Zdt_PollReq(addr, 0x1A);   /* chưa biết chiều: đọc lại */
+            /* v0.27: vừa gửi 9A: đọc cờ dày (mỗi bước ~8 ms) cho tới khi thấy "đang home", để không bỏ sót lần home rất ngắn */
+            for (uint8_t j = 0; j < NUM_STEPPERS; j++)
+                if (Zdt_HomeWaitBusy(g_joint_cfg[j].addr)) Zdt_PollReq(g_joint_cfg[j].addr, 0x3C);
+            /* v0.27: đọc cấu hình driver (Response, cửa sổ tới đích) để chẩn đoán. Chỉ khi robot rảnh, mỗi lần 1 driver:
+             * chưa có thì hỏi lại sau ~1.5 s, có rồi thì làm mới sau ~12 s (người dùng có thể vừa đổi trên menu). */
+            if (joint == 0 && !streaming && !HomeSeq_IsRunning() && round % ZDT_CFG_READ_DIV == 0) {
+                uint32_t k = round / ZDT_CFG_READ_DIV;            /* +1 mỗi 250 ms */
+                uint8_t  a = g_joint_cfg[k % NUM_STEPPERS].addr;
+                if (!Zdt_State(a)->cfg_valid || (k / NUM_STEPPERS) % 8u == 0) Zdt_PollReq(a, 0x42);
+            }
         }
 
         if (++joint >= NUM_STEPPERS) { joint = 0; round++; }

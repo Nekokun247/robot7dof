@@ -25,6 +25,7 @@ void stub_assert(int ok, const char *what);
 TickType_t  xTaskGetTickCount(void);
 #define xTaskGetTickCountFromISR xTaskGetTickCount
 uint32_t    ulTaskNotifyTake(BaseType_t clear, TickType_t ticks);
+void        vTaskDelay(TickType_t t);
 BaseType_t  xTaskNotifyGive(TaskHandle_t t);
 void        vTaskNotifyGiveFromISR(TaskHandle_t t, BaseType_t *w);
 BaseType_t  xTaskCreate(void (*fn)(void *), const char *n, unsigned stack, void *arg, unsigned prio, TaskHandle_t *h);

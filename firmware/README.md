@@ -43,8 +43,12 @@ khung tới driver k khi driver k có thể đang phát. Từ v0.26, MCU là bê
 - khi chạy quỹ đạo, vị trí được đọc theo lịch ngay sau mỗi lô lệnh (`ZDT_PB_*`), mỗi khớp ≤ 20 ms ở dt 10 ms.
 
 ```
-py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 linkdiag   # trang 2: lô lệnh, lỗi CAN; 3: nhật ký lỗi; 4: lập lịch
+py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 linkdiag   # trang 2: lô lệnh, lỗi CAN; 3: nhật ký lỗi; 4: lập lịch; 5: driver
 ```
 
+**Từ v0.27: đặt `Response = Receive` trên cả 6 driver.** `Both` / `Reached` làm driver tự gửi khung `9F` khi tới đích,
+va chạm với lệnh quỹ đạo. Homing và về 0 không cần 9F nữa. Làm theo quy trình ở `CHANGES_v0.27.md` mục 3; `linkdiag`
+in Response của từng driver và cho biết đã đổi được chưa.
+
 `cancfg --auto N` vẫn bật lại được chế độ tự gửi để thử nghiệm, không dùng khi vận hành.
-Chi tiết: `CHANGES_v0.25.md`, `CHANGES_v0.25.1.md`, `CHANGES_v0.26.md`, `CHANGES_v0.26.1.md`.
+Chi tiết: `CHANGES_v0.25.md`, `CHANGES_v0.25.1.md`, `CHANGES_v0.26.md`, `CHANGES_v0.26.1.md`, `CHANGES_v0.27.md`.

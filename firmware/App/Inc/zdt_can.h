@@ -57,8 +57,10 @@ typedef struct {
     volatile uint8_t    org_flags;      /* 0x3B / 0x3C */
     volatile uint8_t    last_code;      /* mã lệnh của phản hồi trạng thái gần nhất */
     volatile uint8_t    last_status;    /* 02 / E2 / EE / 9F / 9E ... */
-    volatile uint8_t    reached;        /* đã nhận "FD/FC + 9F" kể từ lần xoá gần nhất */
-    volatile uint8_t    homed;          /* đã nhận "9A + 9F" hoặc "9A + 12/22" (đang ở sẵn điểm home) */
+    volatile uint8_t    reached;        /* đã nhận "FD/FC + 9F" kể từ lần xoá gần nhất, hoặc (v0.27)
+                                           MCU thấy motor đứng yên ở đích của lệnh FD (done_detect.h) */
+    volatile uint8_t    homed;          /* đã nhận "9A + 9F" hoặc "9A + 12/22" (đang ở sẵn điểm home),
+                                           hoặc (v0.27) MCU kết luận từ cờ 0x3C + vị trí */
     volatile uint8_t    home_failed;    /* đã nhận "9A + 9E" (home thất bại, vd quá thời gian) */
     volatile uint8_t    pos_valid;      /* đã đọc được vị trí ít nhất 1 lần */
     volatile uint16_t   fw_ver;         /* 0x1F */
@@ -71,14 +73,21 @@ typedef struct {
     volatile uint8_t    pos_req_pending;/* v0.25: đã gửi lệnh đọc 0x36, chờ trả lời */
     volatile TickType_t auto_tick;      /* v0.25: lúc nhận số đọc 0x36 do driver TỰ GỬI (không có lệnh đọc chờ) */
     volatile TickType_t flags_tick;     /* v0.25: lúc nhận cờ 0x3A/0x3B/0x3C gần nhất */
+    volatile uint8_t    cfg_valid;      /* v0.27: đã đọc được cấu hình 0x42 */
+    volatile uint8_t    resp_mode;      /* v0.27: Response: 0 None, 1 Receive, 2 Reached, 3 Both, 4 Other */
+    volatile uint16_t   inpos_x10;      /* v0.27: cửa sổ "tới đích" của driver, 0.1° trục motor */
 } ZdtMotorState;
 
 /* Hàm móc: gọi trong task CanRx mỗi khi ghép xong 1 phản hồi.
  * buf = [code][data...][6B] (không có địa chỉ). Không được chặn lâu. */
 typedef void (*ZdtRespHook)(uint8_t addr, const uint8_t *buf, uint8_t len);
+/* v0.27: MCU tự nhận biết lệnh code (0x9A / 0xFD) đã hoàn thành mà driver không gửi 9F (Response = Receive).
+ * Gọi trong task CanRx. */
+typedef void (*ZdtDoneHook)(uint8_t addr, uint8_t code);
 
 void Zdt_Init(void);                 /* tạo queue + task, gọi trước khi scheduler chạy */
 void Zdt_SetRespHook(ZdtRespHook hook);
+void Zdt_SetDoneHook(ZdtDoneHook hook);
 
 /* Gửi lệnh thô: bytes = mã lệnh + tham số (KHÔNG gồm 0x6B, module tự thêm) */
 bool Zdt_SendRaw(uint8_t addr, const uint8_t *bytes, uint8_t len, TickType_t wait);
@@ -130,6 +139,11 @@ bool Zdt_PollReq(uint8_t addr, uint8_t code);   /* đọc định kỳ, ưu tiê
 const ZdtMotorState *Zdt_State(uint8_t addr);
 bool  Zdt_IsOnline(uint8_t addr);
 void  Zdt_ClearReached(uint8_t addr);
+int   Zdt_ReadSign(uint8_t addr);          /* v0.27: +1 / -1; 0 = chưa đọc được chiều driver (1A) */
+uint8_t Zdt_DoneStatus(uint8_t addr);      /* v0.27: DD_ST_* (done_detect.h) */
+void  Zdt_ClearDoneStatus(void);           /* xoá các bit cộng dồn */
+bool  Zdt_HomeBusySeen(uint8_t addr);      /* v0.27: đã thấy cờ "đang home" kể từ lệnh 9A gần nhất */
+bool  Zdt_HomeWaitBusy(uint8_t addr);      /* v0.27: vừa gửi 9A, chưa thấy cờ "đang home" -> cần đọc cờ dày */
 void  Zdt_ClearStatus(uint8_t addr);       /* xoá last_code/last_status trước khi chờ một phản hồi mới */
 uint32_t Zdt_BusOffCount(void);
 uint32_t Zdt_TxDropCount(void);

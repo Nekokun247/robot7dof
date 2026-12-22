@@ -785,7 +785,7 @@ class HomingTool(tk.Tk):
         r.offset, r.exact, r.ref_motor = 0, True, None      # mốc mới: lấy ở telemetry kế tiếp
         self._show_offset(j)
         self.w[j]["state"].config(text="Đã home", foreground=OK_GREEN)
-        self.log(f"J{j + 1}: homing xong ({'đã ở sẵn điểm home' if how in ('12', '22') else '9F'}). "
+        self.log(f"J{j + 1}: homing xong{' (đã ở sẵn điểm home)' if how in ('12', '22') else ''}. "
                  "Mốc bù lệch đặt lại = 0. Quay CW/CCW để căn về vị trí 0 thật.")
 
     def _home_failed(self, j):

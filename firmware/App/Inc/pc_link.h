@@ -57,7 +57,7 @@
 #define PC_CMD_LINK_DIAG        0x2B    /* v0.24: [u8 page [, u8 clear]] -> chẩn đoán đường truyền (page 0) / nhịp quỹ đạo +
                                            tuổi số đọc vị trí (page 1) / v0.25: bus CAN, lô lệnh, driver tự gửi (page 2) /
                                            v0.25.1: nhật ký lỗi giao thức CAN (page 3).
-                                           v0.26: lập lịch bus CAN (page 4).
+                                           v0.26: lập lịch bus CAN (page 4). v0.27: Response của driver, kiểm chứng nhận biết hoàn thành (page 5).
                                            clear = 1: xoá bộ đếm của trang SAU khi đọc.
                                            Bố cục: xem build_link_diag trong pc_link.c và pc_tool.parse_link_diag */
 #define PC_CMD_CAN_CFG          0x2C    /* v0.25: [] đọc / [u8 auto_ms] đặt chu kỳ driver tự gửi vị trí (v0.26: mặc định 0, chỉ để thử nghiệm): 0 = tắt (MCU hỏi
@@ -86,7 +86,7 @@ _Static_assert(PC_CMD_TRAJ_STATUS < 0x40 && PC_CMD_GET_TASKS < 0x40 && PC_CMD_GR
 #define PC_EVT_TELEMETRY        0xC0
 #define PC_EVT_ZDT_RESP         0xC1
 #define PC_EVT_SERVO_RESP       0xC2
-#define PC_EVT_ZDT_STATUS       0xC3    /* addr, code, status (9F/E2/EE/9E) */
+#define PC_EVT_ZDT_STATUS       0xC3    /* addr, code, status (9F/E2/EE/9E). 9F: driver báo, hoặc MCU tự nhận biết (v0.27) */
 #define PC_EVT_HOME_SEQ         0xC4    /* state, joint (1..6), error (xem home_seq.h) */
 
 void     PcLink_Init(void);

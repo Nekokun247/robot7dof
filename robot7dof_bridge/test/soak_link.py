@@ -275,6 +275,13 @@ def main() -> int:
             print(f"Nhật ký lỗi CAN: {d3['irq_total']} lỗi ({cnt})")
             print("  đầu tiên :", pc.describe_can_err(d3["first"]))
             print("  gần nhất :", pc.describe_can_err(d3["last"]))
+    d5 = link.link_diag(5)[1] if fw_tuple(info["fw"]) >= (0, 27) else None
+    if d5 is not None:                            # v0.27: chế độ Response của driver (thông tin, không chấm điểm)
+        print("Response driver:", " ".join(f"J{i + 1}={'?' if r['resp'] is None else pc.ZDT_RESPONSE[r['resp']]}"
+                                           for i, r in enumerate(d5["drives"])))
+        print("  ->", pc.response_verdict(d5["drives"])[1])
+        if hold_q is not None:
+            print("  Lưu ý: --hold không làm motor di chuyển nên không lộ va chạm do 9F. Kiểm bằng quỹ đạo thật + linkdiag.")
     print(f"CSV: {csv_path}")
     print("KẾT LUẬN:", "ĐẠT" if all_ok else "KHÔNG ĐẠT")
     link.close()

@@ -117,11 +117,12 @@ static bool delay_abortable(uint32_t ms)
 /* ---- v0.25: phát hiện nhanh lệnh không được thực hiện ----
  * Driver ở Response = Reached không gửi E2 khi từ chối FD (đã thử trên J4, 21/12/2026), nên lệnh bù lệch /
  * park bị bỏ qua trước đây chỉ lộ ra khi hết giờ. s_mw theo dõi vị trí motor sau khi gửi FD (xem motion_watch.h).
- * Homing (9A) KHÔNG dùng cách này: khi khớp đã nằm sẵn ở công tắc, driver có thể xong ngay mà không chạy, và
- * chưa thử xem Reached có giữ phản hồi 9A 12/22 không. Với 9A dùng cờ Org_CF (0x3B bit3, "homing failed",
+ * Homing (9A) (v0.27): cũng dùng, với thời gian chờ dài MW_HOME_GRACE_MS và cờ "đang home" tính là đang chạy. Khớp
+ * nằm sẵn ở công tắc thì driver trả 9A 12/22 (manual 4.1.2) -> homed ngay. Ngoài ra với 9A dùng cờ Org_CF (0x3B bit3, "homing failed",
  * manual 5.4.4) đọc SAU lúc gửi lệnh: bắt được cả khi driver tự hết O_Tmo mà không gửi 9E. */
 #define HOME_FLAG_FRESH_MS   300u   /* cờ đọc sau mốc gửi 9A + chừng này mới được tin (driver đã xử lý lệnh) */
 #define MW_GRACE_MS          800u   /* chờ motor bắt đầu chạy sau FD; xem mw_arm_move() */
+#define MW_HOME_GRACE_MS     3000u  /* v0.27: sau 9A mà không chạy, không cờ "đang home", không trả lời xong */
 #define MW_MIN_MOVE_MAX      50u    /* 0.5° trục motor: nhỏ hơn nhiều so với mọi lần bù lệch / park, lớn hơn nhiễu */
 #define MW_MIN_DIST          10u    /* quãng đường < 0.1° trục motor: không theo dõi */
 
@@ -145,6 +146,8 @@ static void mw_arm_move(uint8_t addr, uint32_t dist_motor)
     mw_arm(&s_mw, s->pos_raw, tick_ms(s_cmd_tick), MW_GRACE_MS, mm);
 }
 
+/* v0.27: s->homed / s->reached được đặt bởi 9F của driver HOẶC bởi bộ nhận biết trong zdt_can.c (done_detect.h),
+ * nên chuỗi này chạy với mọi chế độ Response có xác nhận lệnh 0A (đã thử: Reached, Both; Receive theo manual). */
 static int check_homed(uint8_t addr, HomeSeqError *err)
 {
     const ZdtMotorState *s = Zdt_State(addr);
@@ -156,8 +159,14 @@ static int check_homed(uint8_t addr, HomeSeqError *err)
     /* v0.25: cờ Org_CF đọc sau khi driver đã nhận 9A */
     TickType_t ft = s->flags_tick;
     if ((int32_t)(ft - (s_cmd_tick + pdMS_TO_TICKS(HOME_FLAG_FRESH_MS))) >= 0 &&
-        (s->org_flags & (ZDT_OF_HOMING | ZDT_OF_HOME_FAIL)) == ZDT_OF_HOME_FAIL) {
+        ((s->org_flags & (ZDT_OF_HOMING | ZDT_OF_HOME_FAIL)) == ZDT_OF_HOME_FAIL ||
+         (s->motor_flags & ZDT_MF_STALL_PROT))) {          /* v0.27: bảo vệ kẹt đã ngắt lực motor */
         *err = HS_ERR_HOME_FAIL; return -1;
+    }
+    /* v0.27: driver không báo xong, không báo "đang home", motor cũng không nhúc nhích trong MW_HOME_GRACE_MS:
+     * không có căn cứ nào để coi là đã home -> báo lỗi (trước đây phải chờ hết home_timeout_s). */
+    if (mw_eval(&s_mw, tick_ms(xTaskGetTickCount()), s->pos_raw, tick_ms(s->pos_tick), Zdt_HomeBusySeen(addr))) {
+        *err = HS_ERR_NO_MOTION; return -1;
     }
     return 0;
 }
@@ -250,6 +259,9 @@ static void run_homing(void)
         vTaskDelay(pdMS_TO_TICKS(20));
         Zdt_ClearStatus(addr);
         s_cmd_tick = xTaskGetTickCount();
+        mw_disarm(&s_mw);
+        if (Zdt_State(addr)->pos_valid)
+            mw_arm(&s_mw, Zdt_State(addr)->pos_raw, tick_ms(s_cmd_tick), MW_HOME_GRACE_MS, MW_MIN_MOVE_MAX);
         Zdt_Home(addr, c->home_mode, false);
         r = wait_for(check_homed, addr, (uint32_t)c->home_timeout_s * 1000u, &err);
         if (r == -2) goto aborted;

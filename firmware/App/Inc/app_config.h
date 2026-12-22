@@ -9,8 +9,8 @@
 #include <stdint.h>
 
 #define FW_VERSION_MAJOR        0
-#define FW_VERSION_MINOR        26
-#define FW_VERSION_PATCH        1       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
+#define FW_VERSION_MINOR        27
+#define FW_VERSION_PATCH        0       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */
@@ -42,6 +42,7 @@
 #define ZDT_POLL_PERIOD_ONLINE_MS 30    /* trong phiên quỹ đạo, khi KHÔNG có lô lệnh (đang nạp / hụt điểm; v0.26.1). Lúc có
                                            lô thì vị trí do lịch sau lô đọc (ZDT_PB_*), PollTask nghỉ */
 #define ZDT_POLL_FLAGS_DIV_STREAM 4     /* khi stream: cờ 0x3C chỉ đọc 1 trong 4 vòng */
+#define ZDT_CFG_READ_DIV        5       /* v0.27: đọc cấu hình driver (0x42): xét 1 driver mỗi 5 vòng poll, khi rảnh */
 #define ZDT_STREAM_HOLD_MS      300     /* sau điểm stream cuối cùng bao lâu thì coi là hết stream */
 #define ZDT_ONLINE_TIMEOUT_MS   1000    /* quá thời gian này không có phản hồi => offline
                                            (phải lớn hơn chu kỳ poll khi stream) */

@@ -61,6 +61,12 @@ static inline bool txlock_release(TxLock *l, bool *was_await)
     return true;
 }
 
+/* v0.27: nhận được một gói chưa phải gói cuối của trả lời đang chờ: driver còn phát tiếp, tính lại giờ chờ. */
+static inline void txlock_refresh(TxLock *l, uint32_t now)
+{
+    if (l->await && !l->quiet) l->t_set = now;
+}
+
 /* true = còn khoá. Khi hết giờ: mở khoá; *timed_out = true nếu đó là khoá chờ trả lời (một lần). */
 static inline bool txlock_check(TxLock *l, uint32_t now, uint32_t ticks, bool *timed_out)
 {
