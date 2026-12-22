@@ -57,9 +57,15 @@ def main() -> int:
     ap.add_argument("--j7-deg", type=float, default=15.0)
     ap.add_argument("--ms", type=int, default=400, help="thời gian mỗi lần chạy")
     ap.add_argument("--phases", default="idle,grip,j7,both")
+    ap.add_argument("--grip-open", type=int, default=GRIP_OPEN, help="xung mở (gắp thả thật: 1952)")
+    ap.add_argument("--grip-close", type=int, default=GRIP_CLOSE, help="xung đóng (gắp thả thật: 2148)")
+    ap.add_argument("--dwell", type=float, default=0.6, help="đứng yên sau mỗi lần chạy (s)")
     a = ap.parse_args()
     if not 0 < a.j7_deg <= 45 or a.ms < 200:
         print("--j7-deg trong (0, 45], --ms >= 200")
+        return 2
+    if not 1500 <= a.grip_open < a.grip_close <= 2300 or a.dwell < 0.6:
+        print("cần 1500 <= --grip-open < --grip-close <= 2300 và --dwell >= 0.6")
         return 2
     try:
         link = pc.RobotLink(a.port, a.baud)
@@ -92,7 +98,7 @@ def run(link, a, rx) -> int:
     _, s = link.state()
     c7 = s["pwm"][0]
     d7 = int(round(a.j7_deg * US_PER_DEG))
-    print(f"J7 đang ở {c7} µs, sẽ quay ±{a.j7_deg:.0f}° (±{d7} µs). Gripper {GRIP_OPEN} <-> {GRIP_CLOSE} µs.")
+    print(f"J7 đang ở {c7} µs, sẽ quay ±{a.j7_deg:.0f}° (±{d7} µs). Gripper {a.grip_open} <-> {a.grip_close} µs.")
 
     volt_ok = [True]
 
@@ -120,18 +126,19 @@ def run(link, a, rx) -> int:
             up = k % 2 == 0
             res = []
             if ph in ("grip", "both"):
-                res.append(link.servo_move(1, GRIP_CLOSE if up else GRIP_OPEN, a.ms)[0])
+                res.append(link.servo_move(1, a.grip_close if up else a.grip_open, a.ms)[0])
             if ph in ("j7", "both"):
                 res.append(link.servo_move(0, c7 + (d7 if up else -d7), a.ms)[0])
             if any(r != "OK" for r in res):
                 print(f"  MCU từ chối lệnh: {res}")
                 return 2
-            time.sleep(0.5 if ph == "idle" else a.ms / 1000.0 + 0.6)
+            time.sleep(0.5 if ph == "idle" else a.ms / 1000.0 + a.dwell)
             h = dead()
             if h:
-                print(f"\n*** SERVO CHẾT ở pha '{ph}', chu kỳ {k + 1} ***\n    {pc.servo_verdict(h)[1]}")
+                print(f"\n*** SERVO CHẾT ở pha '{ph}', chu kỳ {k + 1}, lúc gripper {'ĐÓNG' if up else 'MỞ'} ***\n    {pc.servo_verdict(h)[1]}")
                 volts("sau khi chết")
-                print("    ĐỪNG tắt nguồn: đo điện áp tại chân servo, chạy linkdiag và servo-log.")
+                print("    ĐỪNG tắt nguồn: đo điện áp tại chân servo, chạy linkdiag và servo-log. "
+                      "Lay nhẹ dây servo ở cổ tay rồi xem servo-log có dòng TRẢ LỜI LẠI không.")
                 return 1
         volts(f"sau pha {ph}")
         h = health(link)
@@ -142,7 +149,7 @@ def run(link, a, rx) -> int:
                   f"{dn['moving_miss']}), mất liên lạc {dn['lost_n']}, gửi lại {dn['resend']}")
         prev = [dict(x) for x in h["servos"]]
     link.servo_move(0, c7, 800)
-    link.servo_move(1, GRIP_OPEN, 500)
+    link.servo_move(1, a.grip_open, 500)
     lvl, txt = pc.servo_verdict(health(link))
     print("KẾT LUẬN:", "không treo; " + txt)
     return 0 if lvl == "ok" else 1

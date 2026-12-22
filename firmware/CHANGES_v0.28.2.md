@@ -20,3 +20,12 @@ Nhiễu lúc motor gripper chạy làm hỏng byte trên dây DAT; bộ thu UART
 
 Kiểm trên máy tính: 0 khung phát trong 20 lần gripper chạy, 60 hạt ngẫu nhiên đạt, build 0 cảnh báo. **Chưa chạy trên robot.**
 Nếu vẫn treo: giả thuyết này sai hoặc chưa đủ, còn lại là nguồn / GND; khi đó cần tụ và dây EN để tự tắt / bật nguồn servo.
+
+## Kết quả trên robot (22/12/2026): VẪN TREO
+
+- Treo ở 580 s, bước 9 của pick_place (nhả vật), lệnh 1952, lần đọc cuối 2147. Người dùng xác nhận: luôn treo ở bước 9.
+- Giữ bus im lặng khi gripper chạy không ngăn được. Giả thuyết "đọc vị trí lúc có nhiễu làm kẹt UART" không đủ; ba lần đoán về
+  phía giao tiếp đều không đúng.
+- Bước 9 khác bài `servo_stress` (80 lần gripper chạy, không treo) ở: tư thế tay (chỗ thả), J7 ~1640-1694, gripper đã giữ lâu ở 2148.
+- Phép thử tiếp theo: chạy cùng chuyển động gripper 1952 <-> 2148 ở tư thế chỗ thả và ở tư thế home. Chỉ treo ở chỗ thả -> nghi dây / giắc
+  servo bị kéo ở tư thế đó.
