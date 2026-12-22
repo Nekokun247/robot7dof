@@ -124,6 +124,11 @@ bool PcLink_PostTelemetry(const uint8_t *payload, uint8_t len)
  *   u8 page=5 | u8 layout=1 | u32 uptime_ms
  *   6 x { u8 Response (0 None, 1 Receive, 2 Reached, 3 Both, 4 Other, 0xFF chưa đọc được)
  *         u8 DD_ST_* (done_detect.h) | u16 cửa sổ "tới đích" của driver, 0.1° trục motor }
+ * Trang 6 (v0.28: sức khoẻ bus servo J7 + gripper), 72 byte:
+ *   u8 page=6 | u8 layout=1 | u32 uptime_ms
+ *   u32 khung MCU phát, khung mất / sai echo, số lần khởi tạo lại USART2, trả lời muộn | u8 mức chân RX | u8 echo_on
+ *   2 x { u32 đọc được, u32 không trả lời, u32 lần mất dài nhất (ms), u32 trả lời max, trung bình (us),
+ *         u16 số lần liên tiếp không trả lời, u16 số lần mất liên lạc }
  * clear = 1: xoá bộ đếm của trang đó SAU khi đóng gói (GET_DIAG không bị ảnh hưởng). */
 #define LINK_DIAG_LAYOUT  1u
 static uint8_t *w16s(uint8_t *p, uint32_t v) { if (v > 0xFFFFu) v = 0xFFFFu; p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); return p + 2; }
@@ -170,6 +175,18 @@ static uint8_t build_link_diag(uint8_t page, bool clear, uint8_t *o)
             Zdt_ClearCanStats(ZDT_CLR_RX);
             s_fbase = now;
         }
+    } else if (page == 6) {
+        ServoBusHealth h;
+        Servo_GetHealth(&h);
+        q = wr32(q, h.frames); q = wr32(q, h.echo_bad); q = wr32(q, h.reinit); q = wr32(q, h.late);
+        *q++ = h.rx_level; *q++ = h.echo_on;
+        for (int i = 0; i < NUM_SERVOS; i++) {
+            const ServoHealth *s = &h.s[i];
+            q = wr32(q, s->reads_ok); q = wr32(q, s->reads_miss); q = wr32(q, s->lost_ms_max);
+            q = wr32(q, s->reply_max_us); q = wr32(q, s->reply_mean_us);
+            q = wr16(q, s->miss_run); q = wr16(q, s->lost_n);
+        }
+        if (clear) Servo_ClearHealth();
     } else if (page == 5) {
         for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
             const ZdtMotorState *s = Zdt_State(g_joint_cfg[j].addr);
@@ -327,7 +344,7 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     }
     case PC_CMD_LINK_DIAG: {            /* v0.24: [u8 page [, u8 clear]] */
         if (len < 1 || len > 2) { st = RB_ERR_LEN; break; }
-        if (p[0] > 5) { st = RB_ERR_PARAM; break; }
+        if (p[0] > 6) { st = RB_ERR_PARAM; break; }
         uint8_t d[PC_MAX_PAYLOAD - 1];
         reply(cmd, seq, RB_OK, d, build_link_diag(p[0], len == 2 && p[1] != 0, d));
         return;

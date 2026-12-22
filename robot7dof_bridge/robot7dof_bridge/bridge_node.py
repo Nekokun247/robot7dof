@@ -395,6 +395,10 @@ class RobotBridgeNode(Node):
         if self.require_homed and not s.homed:
             self.get_logger().error("từ chối goal: robot CHƯA HOMING (bật công tắc START hoặc gọi /robot/home)")
             return GoalResponse.REJECT
+        bad = self.br.servo_problem("j7")
+        if bad:
+            self.get_logger().error(f"từ chối goal: {bad}")
+            return GoalResponse.REJECT
         if self.br.busy():
             self.get_logger().warn("đang chạy quỹ đạo khác: từ chối goal mới")
             return GoalResponse.REJECT
@@ -473,6 +477,10 @@ class RobotBridgeNode(Node):
 
         ok, msg = self.br.result()
         res.error_string = msg
+        lost = self.br.servo_problem("j7")                           # v0.28: J7 chết giữa chừng thì MCU tự dừng quỹ đạo
+        if lost:
+            ok, msg = False, lost
+            res.error_string = msg
         if ok:
             err = self._settle(pos[-1])                              # đối chiếu vị trí thật với điểm cuối
             bad = [(self.names[j], e) for j, e in enumerate(err) if e > self.tol[j]]
@@ -510,6 +518,10 @@ class RobotBridgeNode(Node):
         if self.finger not in tr.joint_names or not tr.points:
             self.get_logger().error(f"goal gripper phải có khớp {self.finger}")
             return GoalResponse.REJECT
+        bad = self.br.servo_problem("gripper")
+        if bad:
+            self.get_logger().error(f"từ chối goal gripper: {bad}")
+            return GoalResponse.REJECT
         return GoalResponse.ACCEPT
 
     def _execute_gripper(self, gh):
@@ -534,6 +546,14 @@ class RobotBridgeNode(Node):
                 gh.canceled()
                 return res
             time.sleep(0.02)
+        ok, why = self.br.gripper_result()                           # v0.28: xác nhận bằng vị trí đọc về
+        if not ok:
+            res.error_code = FollowJointTrajectory.Result.GOAL_TOLERANCE_VIOLATED
+            res.error_string = why
+            self.get_logger().error(f"gripper: {why}")
+            gh.abort()
+            return res
+        self.get_logger().info(f"gripper: {why}")
         res.error_code = FollowJointTrajectory.Result.SUCCESSFUL
         gh.succeed()
         return res

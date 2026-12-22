@@ -30,7 +30,7 @@ from typing import Callable, List, Optional, Sequence
 import numpy as np
 
 import trajectory as trj
-from pc_tool import DEFAULT_BAUD, EVT_TELEMETRY, parse_telemetry
+from pc_tool import DEFAULT_BAUD, EVT_TELEMETRY, GRIP_STATE, parse_telemetry
 from traj_runner import OnlineRunner, StreamRunner
 from trajectory import JointLimits
 
@@ -335,6 +335,33 @@ class RobotBridge:
                 return s
             time.sleep(0.02)
         raise TimeoutError("chưa nhận được telemetry từ robot")
+
+    # ------------------------------------------------------------ v0.28: servo J7 / gripper còn sống không
+    def servo_problem(self, which: str, wait_s: float = 0.6) -> Optional[str]:
+        """which = 'j7' | 'gripper'. None = còn trả lời. Chờ tối đa wait_s: một vài lần đọc hụt không phải là chết."""
+        bit, name = {"j7": (6, "servo J7"), "gripper": (7, "servo gripper")}[which]
+        t_end = time.time() + wait_s
+        while not (self.state().online >> bit) & 1:
+            if time.time() >= t_end:
+                return f"{name} KHÔNG TRẢ LỜI (bus servo treo hoặc mất nguồn); xem pc_tool.py <cổng> linkdiag và servo-log"
+            time.sleep(0.02)
+        return None
+
+    def gripper_result(self, timeout_s: float = 1.0) -> tuple[bool, str]:
+        """Sau khi hết thời gian chạy: chờ firmware kết luận trạng thái gripper từ vị trí ĐỌC VỀ (không tin riêng thời gian)."""
+        t_end = time.time() + timeout_s
+        while True:
+            bad = self.servo_problem("gripper")
+            if bad:
+                return False, bad
+            g = (self.state().raw or {}).get("grip_state")
+            if g is None:
+                return True, "firmware không báo trạng thái gripper"
+            if g not in (0, 1):                                  # 0 chưa rõ, 1 đang chạy
+                return True, GRIP_STATE[g] if g < len(GRIP_STATE) else str(g)
+            if time.time() >= t_end:
+                return False, f"gripper không xác nhận tới vị trí (trạng thái: {GRIP_STATE[g]})"
+            time.sleep(0.02)
 
     # ------------------------------------------------------------ thực thi quỹ đạo
     def busy(self) -> bool:

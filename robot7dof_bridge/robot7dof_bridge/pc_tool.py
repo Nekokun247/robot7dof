@@ -155,12 +155,38 @@ def response_verdict(drives):
     return "wait", f"{' '.join(other)} chưa ở Receive (có thể gây va chạm CAN). Hãy homing đủ 6 khớp rồi xem lại trước khi đổi"
 
 
+_LD6_BUS = ("frames", "echo_bad", "reinit", "late")
+_LD6_SERVO = ("reads_ok", "reads_miss", "lost_ms_max", "reply_max_us", "reply_mean_us", "miss_run", "lost_n")
+SERVO_NAMES = ("J7", "gripper")
+SERVO_LOST_MISSES = 5                       # khớp app_config.h
+
+
+def servo_verdict(d6):
+    """v0.28: (mức ok/warn/bad, câu kết luận) về bus servo, từ LINK_DIAG trang 6."""
+    dead = [n for n, s in zip(SERVO_NAMES, d6["servos"]) if s["miss_run"] >= SERVO_LOST_MISSES]
+    if dead:
+        who = " và ".join(dead)
+        if not d6["echo_on"]:
+            return "bad", f"{who} KHÔNG TRẢ LỜI; mạch không có echo nên không biết khung của MCU có ra tới bus không"
+        if d6["reinit"] or d6["echo_bad"] > d6["frames"] // 2:
+            lvl = "đang ở mức THẤP (chập, hoặc servo / mạch 1 dây giữ dây)" if not d6["rx_level"] else \
+                  "ở mức cao (đứt dây TX/RX, hoặc servo giữ dây ở mức cao)"
+            return "bad", f"{who} KHÔNG TRẢ LỜI và MCU không thấy khung của chính mình: lỗi ở DÂY BUS / mạch 1 dây, chân RX {lvl}"
+        return "bad", (f"{who} KHÔNG TRẢ LỜI trong khi MCU vẫn phát và nghe lại đúng khung của mình: lỗi nằm SAU MCU "
+                       "(servo tự treo, nguồn servo, hoặc dây từ mạch 1 dây tới servo). Đo nguồn servo; tắt / bật nguồn servo để thử")
+    lost = [f"{n} {s['lost_n']} lần (dài nhất {s['lost_ms_max'] / 1000:.1f} s)" for n, s in zip(SERVO_NAMES, d6["servos"]) if s["lost_n"]]
+    if lost:
+        return "warn", "đang trả lời, nhưng đã từng mất liên lạc: " + ", ".join(lost)
+    return "ok", "cả hai servo trả lời bình thường"
+
+
 def parse_link_diag(p: bytes) -> dict:
     """v0.24 LINK_DIAG (0x2B). Trang 0: đường truyền (90 byte). Trang 1: nhịp quỹ đạo + tuổi vị trí (70 byte).
     v0.25 trang 2: bus CAN, lô lệnh quỹ đạo, driver tự gửi vị trí (42 byte).
     v0.25.1 trang 3: nhật ký lỗi giao thức CAN ghi trong ngắt (56 byte).
     v0.26 trang 4: lập lịch bus CAN, MCU là bên khởi xướng duy nhất (52 byte).
     v0.27 trang 5: Response của 6 driver + đối chiếu bộ nhận biết hoàn thành (30 byte).
+    v0.28 trang 6: sức khoẻ bus servo J7 + gripper (72 byte).
     Bố cục khớp build_link_diag() trong firmware/App/Src/pc_link.c."""
     if len(p) < 6:
         raise ProtocolMismatchError(f"LINK_DIAG quá ngắn: {len(p)}")
@@ -189,6 +215,12 @@ def parse_link_diag(p: bytes) -> dict:
         d.update(traj_state=st, dt_ms=dt, cycle=dict(zip(_LD1_CYCLE, cyc)),
                  pos_age_ms=[None if a == 0xFFFF else a for a in age], pos_gap_max_ms=list(gap),
                  can_ctl=dict(lat_max_us=lat, late=late, sent=sent, txq_peak=peak))
+    elif page == 6:
+        if len(p) != 72:
+            raise ProtocolMismatchError(f"LINK_DIAG trang 6: {len(p)} byte, cần 72")
+        d.update(zip(_LD6_BUS, struct.unpack_from("<4I", p, 6)))
+        d["rx_level"], d["echo_on"] = p[22], p[23]
+        d["servos"] = [dict(zip(_LD6_SERVO, struct.unpack_from("<5I2H", p, 24 + 24 * k))) for k in range(2)]
     elif page == 5:
         if len(p) != 30:
             raise ProtocolMismatchError(f"LINK_DIAG trang 5: {len(p)} byte, cần 30")
@@ -446,7 +478,8 @@ class RobotLink:
 
     # ---- v0.20: nhật ký sự kiện servo (mất liên lạc, trả lời lại, tự gửi lại lệnh, không bám lệnh...) ----
     SERVO_EVT = {1: "MẤT LIÊN LẠC", 2: "TRẢ LỜI LẠI", 3: "TỰ GỬI LẠI LỆNH CUỐI", 4: "KHÔNG BÁM LỆNH",
-                 5: "BỊ CHẶN SAU KHI CHẠY", 6: "LỆNH HỎNG (đã gửi lại vẫn hỏng)", 7: "MẠCH KHÔNG CÓ ECHO"}
+                 5: "BỊ CHẶN SAU KHI CHẠY", 6: "LỆNH HỎNG (đã gửi lại vẫn hỏng)", 7: "MẠCH KHÔNG CÓ ECHO",
+                 8: "KHỞI TẠO LẠI USART2", 9: "SERVO CHẾT", 10: "SỐNG LẠI, KHÔNG TỰ CHẠY VỀ LỆNH CŨ"}
 
     def servo_log(self, clear=False):
         """Trả (now_ms, tổng số sự kiện đã ghi, [(t_ms, id, loại, a, b), ...] từ cũ tới mới) hoặc None."""
@@ -649,6 +682,15 @@ def print_link_diag(link, clear=False):
               f"khung driver tự phát {d4['unsol_n']}"
               + (f" (gần nhất: driver {d4['unsol_addr']}, mã 0x{d4['unsol_code']:02X})" if d4['unsol_n'] else ""))
         print(f"  đọc sau lô: {d4['pb_cycles']} nhịp, {d4['pb_reads']} lệnh đọc, bỏ dở {d4['pb_drop']}")
+    st6, d6 = link.link_diag(6, clear)            # v0.28
+    if d6 is not None:
+        print(f"Bus servo : {d6['frames']} khung, mất/sai echo {d6['echo_bad']}, khởi tạo lại USART2 {d6['reinit']} lần, "
+              f"trả lời muộn {d6['late']}, chân RX mức {'cao' if d6['rx_level'] else 'THẤP'}")
+        for n, s in zip(SERVO_NAMES, d6["servos"]):
+            print(f"  {n:<8}: đọc được {s['reads_ok']}, không trả lời {s['reads_miss']} (liên tiếp {s['miss_run']}), "
+                  f"mất liên lạc {s['lost_n']} lần (dài nhất {s['lost_ms_max'] / 1000:.1f} s), "
+                  f"trả lời max {s['reply_max_us']} µs, trung bình {s['reply_mean_us']} µs")
+        print("  ->", servo_verdict(d6)[1])
     st5, d5 = link.link_diag(5, clear)            # v0.27; firmware cũ trả ERR_PARAM
     if d5 is not None:
         print("Driver (Response, cửa sổ tới đích, nhận biết hoàn thành):")
@@ -787,6 +829,9 @@ def main():
                 elif typ == 4: det = f"lệnh {va}, servo ở {vb} (lệch {vb - va:+d})"
                 elif typ == 5: det = f"đích {va}, servo dừng ở {vb} (lệch {vb - va:+d})"
                 elif typ == 6: det = f"xung {va}, đã gửi {vb} lần"
+                elif typ == 8: det = f"MCU không thấy khung của chính mình, chân RX mức {'cao' if va else 'THẤP'}, lần thứ {vb}"
+                elif typ == 9: det = ("MCU vẫn thấy khung của mình" if va else "MCU KHÔNG thấy khung của mình") + (", CẢ HAI servo cùng chết" if vb else "")
+                elif typ == 10: det = f"lệnh cũ {va}, servo đang ở {vb}"
                 else:          det = ""
                 print(f"  {t / 1000:9.3f} s ({(now - t) / 1000:7.1f} s trước)  {name.get(sid, sid):8s} {what}: {det}")
     elif a.cmd == "servo-cfg":

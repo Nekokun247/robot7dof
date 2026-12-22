@@ -53,13 +53,20 @@ static void acquire_tx(UartDma *u, TickType_t wait_prev)
     if (xSemaphoreTake(u->tx_idle, wait_prev) != pdTRUE) {
         HAL_UART_AbortTransmit(u->huart);
         u->err_count++;
+        (void)xSemaphoreTake(u->tx_idle, 0);   /* v0.28: ngắt TC có thể vừa trả quyền ngay trước Abort: bỏ lần trả đó */
         /* semaphore vẫn ở trạng thái "đang bận"; lần truyền mới sẽ trả lại khi xong */
     }
 }
 
 static bool start_dma(UartDma *u, const uint8_t *buf, uint16_t len)
 {
-    if (HAL_UART_Transmit_DMA(u->huart, (uint8_t *)buf, len) != HAL_OK) {
+    HAL_StatusTypeDef st = HAL_UART_Transmit_DMA(u->huart, (uint8_t *)buf, len);
+    if (st != HAL_OK) {                        /* v0.28: HAL / DMA kẹt ở trạng thái bận: huỷ hẳn rồi thử lại một lần. Trước đây
+                                                * chỉ trả quyền, nên nếu kẹt thật thì mọi lần gửi sau đều thất bại mãi */
+        HAL_UART_AbortTransmit(u->huart);
+        st = HAL_UART_Transmit_DMA(u->huart, (uint8_t *)buf, len);
+    }
+    if (st != HAL_OK) {
         u->err_count++;
         xSemaphoreGive(u->tx_idle);            /* không khởi động được -> trả quyền */
         return false;
@@ -188,6 +195,20 @@ void UartDma_Service(UartDma *u)
                    (u->huart->ReceptionType != HAL_UART_RECEPTION_TOIDLE);
     if (rx_dead) rx_restart(u);
     taskEXIT_CRITICAL();
+}
+
+bool UartDma_Reinit(UartDma *u)
+{
+    (void)HAL_UART_Abort(u->huart);
+    (void)HAL_UART_DeInit(u->huart);           /* MspDeInit: tắt ngắt, DMA, trả chân */
+    bool ok = HAL_UART_Init(u->huart) == HAL_OK;   /* MspInit: cấu hình lại chân, DMA, ngắt; giữ nguyên huart->Init */
+    xStreamBufferReset(u->rx_sb);
+    (void)xSemaphoreTake(u->tx_idle, 0);
+    xSemaphoreGive(u->tx_idle);
+    u->rx_old_pos = 0;
+    if (ok) ok = rx_begin(u) == HAL_OK;
+    if (!ok) u->rx_restart_fail++;             /* UartDma_Service thử lại phần nhận */
+    return ok;
 }
 
 void UartDma_GetStats(const UartDma *u, UartDmaStats *s)

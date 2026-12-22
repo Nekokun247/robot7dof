@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define FW_VERSION_MAJOR        0
-#define FW_VERSION_MINOR        27
+#define FW_VERSION_MINOR        28
 #define FW_VERSION_PATCH        0       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
 
 /* ============================== Số lượng ================================= */
@@ -151,6 +151,17 @@
 #define SERVO_US_MAX            2500
 #define SERVO_POLL_PERIOD_MS    50      /* chu kỳ đọc vị trí (#iiiPRAD!) mỗi servo */
 #define SERVO_REPLY_TIMEOUT_MS  20      /* chờ phản hồi của servo */
+/* v0.28: kỷ luật bus 1 dây. Trước đây MCU phát khung kế tiếp ~0.15 ms sau byte cuối của servo (đo bằng mô phỏng
+ * tests/test_servo_bus_sim.c), lúc servo có thể chưa kịp chuyển từ phát sang nhận, và có lúc phát đè lên câu trả lời.
+ * SERVO_BUS_GAP_MS: bus phải yên ít nhất chừng này trước MỌI khung MCU phát. 3 ms cũng dài hơn xung PWM lớn nhất
+ * (2.5 ms): servo ZP nhận cả PWM lẫn UART trên cùng dây (manual, chương 6), nên tránh tạo khoảng mức cao 0.5-2.5 ms. */
+#define SERVO_BUS_GAP_MS        3
+#define SERVO_LOST_MISSES       5       /* chừng này lần đọc liền không trả lời: coi như servo đã CHẾT */
+#define SERVO_LOST_POLL_MS      500     /* servo đã chết: chỉ thăm dò thưa, để bus yên cho servo có dịp tự hồi phục */
+#define SERVO_BUS_FAIL_N        3       /* chừng này khung liền không thấy echo của chính MCU: khởi tạo lại USART2 */
+#define SERVO_REINIT_MIN_MS     500     /* giãn cách tối thiểu giữa 2 lần khởi tạo lại (gấp đôi sau mỗi lần, tối đa 8 s) */
+#define SERVO_RESTORE_MAX_MS    3000    /* servo sống lại sau khi mất lâu hơn mức này: KHÔNG tự chạy về lệnh cũ */
+#define TRAJ_REQUIRE_J7         1       /* 1: J7 không trả lời thì từ chối quỹ đạo mới, đang chạy thì dừng có điều khiển */
 #define SERVO_ONLINE_TIMEOUT_MS 300
 
 /* Gripper (servo ID 1): 3 trạng thái. Đóng = TĂNG xung (1500 -> 2300). */

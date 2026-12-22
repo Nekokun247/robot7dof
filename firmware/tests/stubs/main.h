@@ -5,7 +5,7 @@
 typedef enum { HAL_OK = 0, HAL_ERROR = 1 } HAL_StatusTypeDef;
 typedef struct { volatile uint32_t ECR, PSR, CCCR, TXBRP, TXFQS; } FDCAN_GlobalTypeDef;
 typedef struct { FDCAN_GlobalTypeDef *Instance; volatile uint32_t ErrorCode; struct { uint32_t TxFIFOQSA; } msgRam; } FDCAN_HandleTypeDef;
-typedef struct { int dummy; } UART_HandleTypeDef;
+typedef struct { struct { uint32_t BaudRate; } Init; } UART_HandleTypeDef;
 typedef struct { uint32_t IdType, FilterIndex, FilterType, FilterConfig, FilterID1, FilterID2; } FDCAN_FilterTypeDef;
 typedef struct { uint32_t Identifier, IdType, TxFrameType, DataLength, ErrorStateIndicator, BitRateSwitch, FDFormat,
                           TxEventFifoControl, MessageMarker; } FDCAN_TxHeaderTypeDef;
@@ -52,6 +52,10 @@ uint32_t HAL_FDCAN_GetTxFifoFreeLevel(FDCAN_HandleTypeDef *h);
 HAL_StatusTypeDef HAL_FDCAN_AddMessageToTxFifoQ(FDCAN_HandleTypeDef *h, FDCAN_TxHeaderTypeDef *th, uint8_t *d);
 uint32_t HAL_FDCAN_GetRxFifoFillLevel(FDCAN_HandleTypeDef *h, uint32_t fifo);
 HAL_StatusTypeDef HAL_FDCAN_GetRxMessage(FDCAN_HandleTypeDef *h, uint32_t fifo, FDCAN_RxHeaderTypeDef *rh, uint8_t *d);
+#define GPIOA ((void *)0)
+#define GPIO_PIN_3 8u
+typedef enum { GPIO_PIN_RESET = 0, GPIO_PIN_SET } GPIO_PinState;
+GPIO_PinState HAL_GPIO_ReadPin(void *port, uint16_t pin);
 /* DWT: 1 "chu kỳ" = 1 µs */
 typedef struct { volatile uint32_t DEMCR; } StubCoreDebug;
 typedef struct { volatile uint32_t CYCCNT, CTRL; } StubDwt;

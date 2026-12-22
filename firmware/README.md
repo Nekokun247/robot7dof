@@ -32,6 +32,12 @@ bash tests/run.sh             # gcc + AddressSanitizer + UndefinedBehaviorSaniti
 USART1 (PA9/PA10), **460800 baud** từ v0.24 (`PC_UART_BAUD`). Công cụ phía PC nằm ở
 `robot7dof_bridge/robot7dof_bridge/pc_tool.py` (mặc định `DEFAULT_BAUD = 460800`).
 
+## Bus servo J7 + gripper (từ v0.28)
+
+Bus 1 dây: chỉ một bên được nói. MCU chờ bus yên ≥ `SERVO_BUS_GAP_MS` (3 ms) trước mọi khung và không phát khi servo còn nợ
+trả lời. J7 không trả lời thì quỹ đạo bị từ chối / dừng. Servo treo: **đừng tắt nguồn vội**, chạy `linkdiag` (mục "Bus servo")
+và `servo-log` để biết lỗi ở dây / MCU hay ở servo. Chi tiết: `CHANGES_v0.28.md`.
+
 ## Bus CAN (từ v0.26)
 
 Giao thức CAN của ZDT dùng **một ID cho cả hai chiều** (`(địa chỉ << 8) | gói`), nên MCU không được bắt đầu một
@@ -43,7 +49,7 @@ khung tới driver k khi driver k có thể đang phát. Từ v0.26, MCU là bê
 - khi chạy quỹ đạo, vị trí được đọc theo lịch ngay sau mỗi lô lệnh (`ZDT_PB_*`), mỗi khớp ≤ 20 ms ở dt 10 ms.
 
 ```
-py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 linkdiag   # trang 2: lô lệnh, lỗi CAN; 3: nhật ký lỗi; 4: lập lịch; 5: driver
+py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 linkdiag   # trang 2: lô lệnh, lỗi CAN; 3: nhật ký lỗi; 4: lập lịch; 5: driver; 6: bus servo
 ```
 
 **Từ v0.27: đặt `Response = Receive` trên cả 6 driver.** `Both` / `Reached` làm driver tự gửi khung `9F` khi tới đích,

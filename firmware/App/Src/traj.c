@@ -115,6 +115,9 @@ RbStatus Traj_Begin(uint16_t dt_ms, uint8_t prefill, uint16_t vel_gain_x100,
         if (!Zdt_IsOnline(g_joint_cfg[j].addr) || !s->pos_valid) return RB_ERR_OFFLINE;
     }
     if (!Robot_DirKnown(0x3F)) return RB_ERR_OFFLINE;
+#if TRAJ_REQUIRE_J7
+    if (!Servo_IsOnline(SERVO_ID_J7)) return RB_ERR_OFFLINE;       /* v0.28: J7 chết thì đường đi thật khác đường đã kiểm va chạm */
+#endif
 
     if (!Robot_PrepareTraj(mode)) return RB_ERR_PARAM;   /* chế độ 3 mà chưa STREAM_SETUP */
 
@@ -483,6 +486,10 @@ static void TrajTask(void *arg)
                 if (rx != 0 && (TickType_t)(xTaskGetTickCount() - rx) > pdMS_TO_TICKS(wd))
                     halt_from_task(gen, TRAJ_HALT_LINK_LOST);
             }
+
+#if TRAJ_REQUIRE_J7
+            if (!s_end && Servo_IsLost(SERVO_ID_J7)) halt_from_task(gen, TRAJ_HALT_J7_LOST);   /* v0.28 */
+#endif
 
             /* v0.23: hệ số thời gian tiến về đích theo dốc */
             {

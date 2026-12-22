@@ -54,6 +54,8 @@ void   UartDma_ClearStats(UartDma *u);
  * (HAL không còn ở trạng thái nhận tới IDLE) thì khởi động lại. Không có lệnh này, một lần khởi động
  * lại thất bại trong ngắt lỗi sẽ làm MCU "điếc" vĩnh viễn trên cổng đó (PC thấy như mất kết nối). */
 void   UartDma_Service(UartDma *u);
+/* v0.28: khởi tạo lại hẳn UART + DMA + chân (HAL DeInit / Init). Chỉ gọi từ task DUY NHẤT vừa gửi vừa nhận trên cổng đó. */
+bool   UartDma_Reinit(UartDma *u);
 
 /* Gọi trước khi scheduler chạy */
 void   UartDma_Init(UartDma *u, UART_HandleTypeDef *huart,

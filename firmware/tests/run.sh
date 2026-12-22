@@ -27,6 +27,7 @@ run test_done_detect   tests/test_done_detect.c
 FLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror -Wno-int-to-pointer-cast -Wno-unused-function \
        -ftrivial-auto-var-init=pattern -fsanitize=address,undefined -fno-sanitize-recover=all \
        -I tests/stubs -I App/Inc -I tests"
+run test_servo_bus_sim tests/test_servo_bus_sim.c
 run test_can_bus_sim   tests/test_can_bus_sim.c
 run test_home_seq_sim  -Wno-unused-variable tests/test_home_seq_sim.c App/Src/home_seq.c -pthread
 echo "TẤT CẢ TEST ĐẠT"

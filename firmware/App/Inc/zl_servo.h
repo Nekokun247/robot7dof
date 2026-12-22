@@ -56,6 +56,24 @@ uint8_t  Servo_GripState(uint8_t id);
 uint32_t Servo_TimeoutCount(void);                     /* số lần đọc vị trí không có trả lời */
 uint32_t Servo_TrimCount(void);
 bool     Servo_IsOnline(uint8_t id);
+bool     Servo_IsLost(uint8_t id);                     /* v0.28: >= SERVO_LOST_MISSES lần đọc liền không trả lời */
+
+/* v0.28: sức khoẻ bus servo (LINK_DIAG trang 6) */
+typedef struct {
+    uint32_t reads_ok, reads_miss;     /* số lần PRAD có / không trả lời */
+    uint32_t lost_ms_max;              /* lần mất liên lạc dài nhất (kể cả lần đang mất) */
+    uint32_t reply_max_us, reply_mean_us; /* từ lúc phát PRAD tới lúc nhận đủ trả lời (gồm thời gian truyền ~1.7 ms) */
+    uint16_t miss_run;                 /* số lần liên tiếp không trả lời hiện tại */
+    uint16_t lost_n;                   /* số lần mất liên lạc (>= SERVO_OFFLINE_MISSES) */
+} ServoHealth;
+typedef struct {
+    uint32_t frames, echo_bad;         /* khung MCU đã phát; khung không thấy / sai echo */
+    uint32_t reinit, late;             /* số lần khởi tạo lại USART2; trả lời tới khi không ai chờ */
+    uint8_t  rx_level, echo_on;        /* mức chân RX lúc này (rảnh = 1); kiểm tra echo đang bật */
+    ServoHealth s[NUM_SERVOS];
+} ServoBusHealth;
+void     Servo_GetHealth(ServoBusHealth *o);
+void     Servo_ClearHealth(void);
 /* Giới hạn xung của từng servo: lệnh move và phần hiệu chỉnh đều bị kẹp trong khoảng này */
 void     Servo_SetLimits(uint8_t id, uint16_t min_us, uint16_t max_us);
 
@@ -87,6 +105,9 @@ enum {
     SVEV_BLOCKED = 5,   /* sau khi chạy xong còn lệch > SERVO_TRIM_BLOCK_US: a = đích, b = vị trí */
     SVEV_TXFAIL  = 6,   /* lệnh vẫn hỏng sau khi gửi lại: a = xung lệnh, b = số lần gửi  */
     SVEV_ECHOOFF = 7,   /* không thấy echo -> tắt kiểm tra echo                       */
+    SVEV_REINIT  = 8,   /* v0.28: mất echo liên tiếp -> khởi tạo lại USART2: a = mức chân RX lúc đó, b = lần thứ mấy */
+    SVEV_LOST    = 9,   /* v0.28: SERVO_LOST_MISSES lần đọc liền không trả lời: a = khung MCU vẫn có echo (1/0), b = 1 nếu CẢ HAI servo cùng chết */
+    SVEV_NORESTORE = 10,/* v0.28: sống lại sau khi mất quá lâu, không tự chạy về lệnh cũ: a = lệnh cũ, b = vị trí đọc */
 };
 typedef struct { uint32_t t_ms; uint8_t id, type; int16_t a, b; } ServoEvt;
 /* Đóng gói cho PC: u32 now_ms, u8 tổng số sự kiện đã ghi (bão hòa 255), u8 số mục trả về (<= 8),

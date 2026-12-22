@@ -86,6 +86,8 @@ def main() -> int:
         link.link_diag(2, clear=True)
         link.link_diag(3, clear=True)        # v0.25.1; firmware v0.25 trả ERR_PARAM -> bỏ qua
         link.link_diag(4, clear=True)        # v0.26
+        if fw_tuple(info["fw"]) >= (0, 28):
+            link.link_diag(6, clear=True)    # bus servo
     trips0 = (link.link_diag(2)[1] or {}).get("auto", {}).get("trips", 0) if page2 else 0
     time.sleep(0.2)
     link.tlm.reset()
@@ -275,6 +277,13 @@ def main() -> int:
             print(f"Nhật ký lỗi CAN: {d3['irq_total']} lỗi ({cnt})")
             print("  đầu tiên :", pc.describe_can_err(d3["first"]))
             print("  gần nhất :", pc.describe_can_err(d3["last"]))
+    d6 = link.link_diag(6)[1] if fw_tuple(info["fw"]) >= (0, 28) else None
+    if d6 is not None:                            # v0.28: servo chết trong lần chạy = KHÔNG ĐẠT
+        lvl, txt = pc.servo_verdict(d6)
+        all_ok &= (lvl == "ok")
+        print(f"Bus servo ({'ĐẠT' if lvl == 'ok' else 'KHÔNG ĐẠT'}):", txt)
+        for n, s in zip(pc.SERVO_NAMES, d6["servos"]):
+            print(f"  {n}: đọc được {s['reads_ok']}, không trả lời {s['reads_miss']}, trả lời max {s['reply_max_us']} µs")
     d5 = link.link_diag(5)[1] if fw_tuple(info["fw"]) >= (0, 27) else None
     if d5 is not None:                            # v0.27: chế độ Response của driver (thông tin, không chấm điểm)
         print("Response driver:", " ".join(f"J{i + 1}={'?' if r['resp'] is None else pc.ZDT_RESPONSE[r['resp']]}"
