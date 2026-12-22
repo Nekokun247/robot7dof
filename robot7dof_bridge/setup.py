@@ -27,6 +27,7 @@ setup(
             "move_pose = robot7dof_bridge.move_pose:main",
             "scene = robot7dof_bridge.scene:main",
             "pick_place = robot7dof_bridge.pick_place:main",
+            "pick_loop = robot7dof_bridge.pick_loop:main",
             "ik_bench = robot7dof_bridge.ik_bench:main",
             "measure_tau = robot7dof_bridge.measure_tau:main",
             "stop_test = robot7dof_bridge.stop_test:main",
