@@ -23,6 +23,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
+from pc_tool import why_rejected, why_stopped
 from trajectory import Trajectory
 
 DRIVER_VEL_FACTOR = 1.3      # vmax driver = 1.3 x đỉnh vận tốc của quỹ đạo
@@ -71,7 +72,7 @@ class LegacyStreamRunner(threading.Thread):
         except Exception as e:                       # noqa: BLE001
             return self._finish(False, f"STREAM_SETUP lỗi: {e}")
         if st != "OK":
-            return self._finish(False, f"STREAM_SETUP bị từ chối: {st}")
+            return self._finish(False, f"STREAM_SETUP bị từ chối: {st}{why_rejected(self.link)}")
 
         self.link.post_errors.clear()
         events = sorted(tr.events)
@@ -205,7 +206,7 @@ class StreamRunner(threading.Thread):
                 acc = lim.amax[:6] * DRIVER_ACC_FACTOR
                 st = L.stream_setup(list(vel), list(acc))[0]
                 if st != "OK":
-                    return self._finish(False, f"STREAM_SETUP bị từ chối: {st}")
+                    return self._finish(False, f"STREAM_SETUP bị từ chối: {st}{why_rejected(L)}")
             st, info = L.traj_begin(self.dt_ms, self.prefill, self.gain, self.mode, self.look, self.fb_pct)
         except Exception as e:                       # noqa: BLE001
             return self._finish(False, f"TRAJ_BEGIN lỗi: {e}")
@@ -216,7 +217,8 @@ class StreamRunner(threading.Thread):
             return self._finish(False, "TRAJ_BEGIN: firmware trên STM32 cũ hơn v0.15, chưa có chọn chế độ phát. "
                                        "Hãy nạp firmware v0.15.")
         if st != "OK":
-            return self._finish(False, f"TRAJ_BEGIN bị từ chối: {st} (firmware < v0.14? robot chưa sẵn sàng?)")
+            return self._finish(False, f"TRAJ_BEGIN bị từ chối: {st}"
+                                       f"{why_rejected(L) or ' (firmware < v0.14? robot chưa sẵn sàng?)'}")
         per = (info or {}).get("per_frame", 3) or 3
         ahead = max(self.prefill + 2, int(round(self.ahead_s / self.dt)))
 
@@ -303,7 +305,8 @@ class StreamRunner(threading.Thread):
                         self.final_status = ss
                         break
                     if state in (0, 5):                             # IDLE / ABORTED: bị huỷ bên MCU
-                        return self._finish(False, f"Quỹ đạo bị huỷ trên MCU tại t = {played * self.dt:.2f} s")
+                        return self._finish(False, f"Quỹ đạo bị huỷ trên MCU tại t = {played * self.dt:.2f} s"
+                                                   f"{why_stopped(L)}")
 
                 if self.on_progress and played != last_prog:
                     last_prog = played
@@ -435,10 +438,10 @@ class OnlineRunner(threading.Thread):
                 if self.mode == 3:                              # F1: tốc độ / gia tốc tối đa của driver cho mọi điểm
                     st = L.stream_setup(list(self.vmax[:6]), list(self.amax[:6] * self.acc_factor))[0]
                     if st != "OK":
-                        return self._finish(False, f"STREAM_SETUP bị từ chối: {st}")
+                        return self._finish(False, f"STREAM_SETUP bị từ chối: {st}{why_rejected(L)}")
                 st, info = L.traj_begin(self.dt_ms, self.prefill, 0, self.mode, 0, FB_PCT_DEFAULT)
                 if st != "OK":
-                    return self._finish(False, f"TRAJ_BEGIN bị từ chối: {st}")
+                    return self._finish(False, f"TRAJ_BEGIN bị từ chối: {st}{why_rejected(L)}")
             except Exception as e:                              # noqa: BLE001
                 return self._finish(False, f"TRAJ_BEGIN lỗi: {e}")
         with self._cv:
@@ -513,7 +516,7 @@ class OnlineRunner(threading.Thread):
                         continue
                     self._upd(ss)
                     if ss and ss["state"] in (0, 5):
-                        return self._finish(False, "phiên trực tuyến bị huỷ trên MCU")
+                        return self._finish(False, f"phiên trực tuyến bị huỷ trên MCU{why_stopped(L)}")
             L.stop()
             return self._finish(False, "đã dừng")
         except Exception as e:                                  # noqa: BLE001

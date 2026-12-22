@@ -58,7 +58,7 @@ GEAR = [50, 50, 50, 30, 15, 15]
 DIR = [+1, +1, +1, +1, +1, +1]
 ACC_DPS2 = [60, 60, 90, 120, 180, 180]            # gia tốc mặc định khớp (°/s²), như firmware
 HOME_MODE = [3, 3, 3, 3, 3, 3]                     # chế độ 9A trong robot.c
-OFFSET_TABLE = [-15000, 36000, 28000, -23000, 8200, -9200]   # home_offset_motor_cdeg hiện tại trong robot.c
+OFFSET_TABLE = [-15000, 33000, 28000, -23850, 8925, -8775]   # = home_offset_motor_cdeg trong robot.c (tests/check_config_sync.py đối chiếu)
 HOME_MODES = ["0 Đơn vòng gần nhất", "1 Đơn vòng theo chiều", "2 Va chạm", "3 Công tắc", "4 Về gốc toạ độ"]
 STEP_CHOICES = ["0.5", "1", "5", "10", "25", "45", "90", "180", "360"]
 JSTEP_CHOICES = ["0.5", "1", "2", "5", "10", "15", "30", "45", "90"]     # bước theo độ khớp

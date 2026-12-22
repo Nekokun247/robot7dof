@@ -15,7 +15,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "app_main.h"
-#include "home_seq.h"
+#include "motion.h"
 #include "zdt_can.h"
 #include "zl_servo.h"
 #include "pc_link.h"       /* v0.21: PcLink_LastRxTick cho watchdog liên lạc */
@@ -105,21 +105,16 @@ RbStatus Traj_Begin(uint16_t dt_ms, uint8_t prefill, uint16_t vel_gain_x100,
         uint32_t n = (TRAJ_LOOK_MS + dt_ms - 1) / dt_ms + 1;
         look = (uint8_t)((n > TRAJ_LOOKAHEAD_MAX) ? TRAJ_LOOKAHEAD_MAX : n);
     }
-    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;
     if (dt_ms < TRAJ_DT_MIN_MS || dt_ms > TRAJ_DT_MAX_MS) return RB_ERR_PARAM;
     if (prefill == 0 || prefill > TRAJ_BUF_LEN / 2) return RB_ERR_PARAM;
     if (vel_gain_x100 == 0) vel_gain_x100 = TRAJ_VEL_GAIN_X100;
     if (vel_gain_x100 < 100 || vel_gain_x100 > 200) return RB_ERR_PARAM;
-    for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
-        const ZdtMotorState *s = Zdt_State(g_joint_cfg[j].addr);
-        if (!Zdt_IsOnline(g_joint_cfg[j].addr) || !s->pos_valid) return RB_ERR_OFFLINE;
-    }
-    if (!Robot_DirKnown(0x3F)) return RB_ERR_OFFLINE;
-#if TRAJ_REQUIRE_J7
-    if (!Servo_Usable(SERVO_ID_J7)) return RB_ERR_OFFLINE;       /* v0.28: J7 chết thì đường đi thật khác đường đã kiểm va chạm */
-#endif
 
-    if (!Robot_PrepareTraj(mode)) return RB_ERR_PARAM;   /* chế độ 3 mà chưa STREAM_SETUP */
+    /* v0.29: mọi điều kiện của robot (homing, driver, chiều, J7) nằm ở motion_gate.h. Giữ khoá tới khi phiên đã mở. */
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_TRAJ, 0x7F, NULL);
+    if (st == RB_OK && !Robot_PrepareTraj(mode)) st = RB_ERR_PARAM;   /* chế độ 3 mà chưa STREAM_SETUP */
+    if (st != RB_OK) { Robot_Unlock(); return st; }
 
     taskENTER_CRITICAL();
     s_gen++;
@@ -142,6 +137,7 @@ RbStatus Traj_Begin(uint16_t dt_ms, uint8_t prefill, uint16_t vel_gain_x100,
     s_rate_step = RATE_ONE;
     s_state = TRAJ_FILL;
     taskEXIT_CRITICAL();
+    Robot_Unlock();
     wake_task();
     return RB_OK;
 }

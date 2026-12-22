@@ -13,6 +13,7 @@
 
 #include "app_config.h"
 #include "FreeRTOS.h"
+#include "power_mark.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -39,6 +40,7 @@
 #define ZDT_MF_REACHED      0x02
 #define ZDT_MF_STALL        0x04
 #define ZDT_MF_STALL_PROT   0x08
+#define ZDT_MF_POWER_MARK   0x80    /* Oac_TF: đặt bằng lệnh 50, tự về 0 khi driver mất nguồn (power_mark.h) */
 /* Bit của cờ trạng thái về home (lệnh 0x3B/0x3C) */
 #define ZDT_OF_ENC_RDY      0x01
 #define ZDT_OF_CAL_RDY      0x02
@@ -76,6 +78,8 @@ typedef struct {
     volatile uint8_t    cfg_valid;      /* v0.27: đã đọc được cấu hình 0x42 */
     volatile uint8_t    resp_mode;      /* v0.27: Response: 0 None, 1 Receive, 2 Reached, 3 Both, 4 Other */
     volatile uint16_t   inpos_x10;      /* v0.27: cửa sổ "tới đích" của driver, 0.1° trục motor */
+    volatile uint8_t    coord_check;    /* v0.29: vừa có lại liên lạc sau khi mất > ZDT_ONLINE_TIMEOUT_MS, chưa đọc được cờ
+                                           mất nguồn: chưa biết gốc toạ độ còn đúng không */
 } ZdtMotorState;
 
 /* Hàm móc: gọi trong task CanRx mỗi khi ghép xong 1 phản hồi.
@@ -128,6 +132,13 @@ void Zdt_ClearSchedStats(void);
 bool Zdt_Stop(uint8_t addr, bool sync);                                        /* FE */
 bool Zdt_Home(uint8_t addr, uint8_t mode, bool sync);                          /* 9A */
 bool Zdt_HomeAbort(uint8_t addr);                                              /* 9C */
+/* v0.29: phát hiện driver mất nguồn (power_mark.h). Mark: gửi 50 01 và bắt đầu theo dõi; Unmark: thôi theo dõi (không gửi
+ * gì). Service: gọi định kỳ từ một task, gửi lại 50 nếu cần; trả về true ĐÚNG MỘT LẦN khi driver vừa bị kết luận đã mất
+ * nguồn từ lúc Mark. */
+void    Zdt_PowerMark(uint8_t addr);
+void    Zdt_PowerUnmark(uint8_t addr);
+uint8_t Zdt_PowerState(uint8_t addr);                                          /* PmState */
+bool    Zdt_PowerService(uint8_t addr);
 bool Zdt_ZeroPosition(uint8_t addr);                                           /* 0A */
 bool Zdt_ClearProtect(uint8_t addr);                                           /* 0E */
 bool Zdt_SetHeartbeat(uint8_t addr, uint32_t ms, bool store);                  /* 68 */

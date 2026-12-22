@@ -28,7 +28,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
 import trajectory as trj
-from pc_tool import DEFAULT_BAUD, EVT_HOME_SEQ, EVT_TELEMETRY, HOME_ERR, HOME_STATE, parse_telemetry, GRIP_STATE
+from pc_tool import DEFAULT_BAUD, EVT_HOME_SEQ, EVT_TELEMETRY, HOME_ERR, HOME_STATE, MR_NOT_HOMED, parse_telemetry, reason_text, GRIP_STATE
 from traj_runner import LegacyStreamRunner, StreamRunner
 
 PLAY_MODES = [
@@ -470,6 +470,9 @@ class RobotGUI(tk.Tk):
             flags.append("Đã homing" if s & 0x40 else "CHƯA HOMING")
             if s & 0x20:
                 flags.append("đang về 0" if s & 0x80 else "đang homing")
+            block = t.get("motion_block", 0)                     # v0.29: vì sao MCU chưa nhận quỹ đạo
+            if block and block != MR_NOT_HOMED and not s & 0x20:
+                flags.append(reason_text(block, hint=False))
             if s & 0x10:
                 flags.append("đang stream")
             if s & 0x02:

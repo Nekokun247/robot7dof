@@ -43,6 +43,7 @@ enum { FDCAN_EXTENDED_ID = 1, FDCAN_FILTER_MASK, FDCAN_FILTER_TO_RXFIFO0, FDCAN_
 #define FDCAN_TXFQS_TFGI_Pos 8
 #define FDCAN_TXFQS_TFGI_Msk 0x300u
 #define FDCAN_CCCR_INIT 1u
+#define __DMB() ((void)0)
 #define CLEAR_BIT(r, b) ((r) &= ~(b))
 HAL_StatusTypeDef HAL_FDCAN_ConfigFilter(FDCAN_HandleTypeDef *h, FDCAN_FilterTypeDef *f);
 HAL_StatusTypeDef HAL_FDCAN_ConfigGlobalFilter(FDCAN_HandleTypeDef *h, uint32_t a, uint32_t b, uint32_t c, uint32_t d);

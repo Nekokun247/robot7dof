@@ -501,6 +501,11 @@ static bool tx_frame(const char *f, uint8_t n, bool retry, uint8_t stream_id)
     }
 }
 
+/* v0.29: J7 đã bị STOP, hoặc servo đã được nhả lực: lệnh cuối không còn hiệu lực, servo có mất rồi có lại liên lạc cũng không
+ * được tự chạy về nó. Gripper bị STOP thì KHÔNG tính: STOP dừng tay robot, còn tự kẹp lại sau khi chớp nguồn là thứ giữ cho
+ * vật khỏi rơi. */
+static bool s_stopped[NUM_SERVOS];
+
 static bool all_missing(void)
 {
     for (int i = 0; i < NUM_SERVOS; i++) if (s_miss[i] < SERVO_OFFLINE_MISSES) return false;
@@ -514,7 +519,7 @@ static void servo_back(uint8_t id, uint16_t pos)
     log_ev(id, SVEV_ONLINE, (int32_t)dur, pos);
     if (dur > s_lost_ms_max[id]) s_lost_ms_max[id] = dur;
     int32_t d = (int32_t)pos - (int32_t)s_cmd[id];
-    if (!s_cmd[id] || (d <= SERVO_TRIM_BLOCK_US && d >= -SERVO_TRIM_BLOCK_US)) return;
+    if (!s_cmd[id] || s_stopped[id] || (d <= SERVO_TRIM_BLOCK_US && d >= -SERVO_TRIM_BLOCK_US)) return;
     if (dur <= SERVO_RESTORE_MAX_MS) { s_restore[id] = 1; return; }
     /* v0.28: mất lâu rồi mới sống lại: robot / vật / người có thể đã ở chỗ khác. Không tự chạy; coi vị trí hiện tại là
      * lệnh, PC phải ra lệnh mới. */
@@ -663,7 +668,7 @@ static void process_request(const ServoReq *rq)
         uint16_t cmd;
         r.pwm = clamp_us(r.id < NUM_SERVOS ? r.id : 0, r.pwm);
         if (r.id < NUM_SERVOS) {
-            s_box[r.id].active = 0; s_box[r.id].pending = 0; s_cmd[r.id] = r.pwm;
+            s_box[r.id].active = 0; s_box[r.id].pending = 0; s_cmd[r.id] = r.pwm; s_stopped[r.id] = false;
             /* v0.28.1: bus không có echo nên không biết lệnh có tới servo không; so với vị trí trước lệnh. Chỉ khi servo
              * đang đứng đúng lệnh trước (gripper đang kẹp vật thì "không nhúc nhích" là bình thường). */
             uint16_t was = s_pwm_med[r.id], prev = s_last_target[r.id];
@@ -681,11 +686,12 @@ static void process_request(const ServoReq *rq)
     case SREQ_TORQUE:
         n = build_cmd(s_out, r.id, r.on ? "PULR!" : "PULK!");
         trim_cancel(r.id);
+        if (r.id < NUM_SERVOS && !r.on) s_stopped[r.id] = true;
         break;
     case SREQ_STOP:
         n = build_cmd(s_out, r.id, "PDST!");
         trim_cancel(r.id);
-        if (r.id < NUM_SERVOS) { s_box[r.id].active = 0; s_box[r.id].pending = 0; }
+        if (r.id < NUM_SERVOS) { s_box[r.id].active = 0; s_box[r.id].pending = 0; if (r.id == SERVO_ID_J7) s_stopped[r.id] = true; }
         break;
     case SREQ_RAW:
         memcpy(s_out, r.raw, r.raw_len); n = r.raw_len;
@@ -811,6 +817,7 @@ static void ServoTask(void *arg)
             }
             if (s_cmd[id] && pwm != s_cmd[id]) s_stream_dir[id] = (pwm > s_cmd[id]) ? 1 : -1;
             s_cmd[id] = pwm;
+            s_stopped[id] = false;
             note_move(id, t);
             if (tx_frame(s_out, build_move(s_out, id, pwm, t), true, id)) {
                 s_stream_requeue[id] = 0;
@@ -858,7 +865,7 @@ static void ServoTask(void *arg)
         for (uint8_t id = 0; id < NUM_SERVOS; id++) {
             if (!s_restore[id]) continue;
             s_restore[id] = 0;
-            if (s_box[id].active || !s_cmd[id]) continue;   /* trong quỹ đạo: điểm kế tiếp sẽ sửa */
+            if (s_box[id].active || !s_cmd[id] || s_stopped[id]) continue;   /* trong quỹ đạo: điểm kế tiếp sẽ sửa */
             log_ev(id, SVEV_RESTORE, s_cmd[id], s_pwm[id]);
             uint16_t c = trim_arm(id, s_cmd[id], SERVO_RESTORE_MS, false, 0);
             note_move(id, SERVO_RESTORE_MS);

@@ -7,6 +7,7 @@
 #include "zdt_can.h"
 #include "zl_servo.h"
 #include "home_seq.h"
+#include "motion.h"
 #include "task.h"
 #include "queue.h"
 #include "app_main.h"
@@ -351,6 +352,12 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         reply(cmd, seq, RB_OK, d, build_link_diag(p[0], len == 2 && p[1] != 0, d));
         return;
     }
+    case PC_CMD_MOTION_STATUS: {        /* v0.29 */
+        if (len != 0) { st = RB_ERR_LEN; break; }
+        uint8_t d[MOTION_STATUS_LEN];
+        reply(cmd, seq, RB_OK, d, Motion_BuildStatus(d));
+        return;
+    }
     case PC_CMD_CAN_CFG: {              /* v0.25: [] đọc / [u8 auto_ms] đặt */
         if (len > 1) { st = RB_ERR_LEN; break; }
         if (len == 1) {
@@ -566,7 +573,7 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
 
     case PC_CMD_ZDT_RAW:                /* addr | code + params (không gồm 6B) */
         if (len < 2 || len > ZDT_CMD_MAX + 1) { st = RB_ERR_LEN; break; }
-        st = Zdt_SendRaw(p[0], &p[1], (uint8_t)(len - 1u), pdMS_TO_TICKS(10)) ? RB_OK : RB_ERR_BUSY;
+        st = Robot_ZdtRaw(p[0], &p[1], (uint8_t)(len - 1u));   /* v0.29: lệnh làm motor chạy phải xin quyền */
         break;
 
     case PC_CMD_SERVO_RAW:              /* chuỗi ASCII, ví dụ "#000PVER!" */
@@ -577,10 +584,9 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     case PC_CMD_HOME_SEQ:               /* 1 = homing, 2 = về 0, 0 = huỷ */
         if (len != 1) { st = RB_ERR_LEN; break; }
         if (p[0] == 1) {
-            st = HomeSeq_Request() ? RB_OK : RB_ERR_HOMING;
+            st = HomeSeq_Request();
         } else if (p[0] == 2) {
-            HomeSeqError e = HomeSeq_RequestPark();
-            st = (e == HS_ERR_NONE) ? RB_OK : (e == HS_ERR_NOT_HOMED ? RB_ERR_NOT_HOMED : RB_ERR_HOMING);
+            st = HomeSeq_RequestPark();
         } else {
             Robot_Stop(0xFF);          /* huỷ = dừng tất cả */
         }
@@ -613,7 +619,7 @@ static bool dup_exempt(uint8_t cmd, uint8_t len)
     switch (cmd) {
     case PC_CMD_PING: case PC_CMD_GET_STATE: case PC_CMD_SET_TELEMETRY: case PC_CMD_GET_DIAG:
     case PC_CMD_GET_TASKS: case PC_CMD_TRAJ_STATUS: case PC_CMD_LINK_DIAG: case PC_CMD_SET_FORWARD:
-    case PC_CMD_STOP: case PC_CMD_SERVO_LOG:
+    case PC_CMD_STOP: case PC_CMD_SERVO_LOG: case PC_CMD_MOTION_STATUS:
         return true;
     case PC_CMD_SERVO_CFG: case PC_CMD_SAFETY_CFG: case PC_CMD_TRAJ_SCALE: case PC_CMD_CAN_CFG:
         return len == 0;                               /* dạng chỉ đọc */

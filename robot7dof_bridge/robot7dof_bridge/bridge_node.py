@@ -11,6 +11,7 @@ nên moveit_controllers.yaml giữ nguyên.
   /gripper_controller/follow_joint_trajectory  (control_msgs/FollowJointTrajectory) right_joint (m) -> xung servo
   /gripper_us                                  (std_msgs/UInt16, µs 1400..2300)    lệnh gripper trực tiếp
   /robot/home, /robot/park, /robot/stop        (std_srvs/Trigger)
+  /robot/ready        (std_srvs/Trigger)             v0.29: chạy được quỹ đạo không; message = vì sao không
   /robot/servo_cmd    (sensor_msgs/JointState, rad)  giai đoạn 3: điểm đặt trực tuyến 100 Hz của online_exec
   /robot/servo_state  (std_msgs/String JSON)         q_sent (sau tầng giám sát SSM), mode, lead bộ đệm MCU, ...
   /obstacles/json     (std_msgs/String JSON)         vật cản động cho tầng giám sát SSM (servo_guard.py)
@@ -171,6 +172,7 @@ class RobotBridgeNode(Node):
         self.create_service(Trigger, "robot/home", self._srv_home, callback_group=self.cb)
         self.create_service(Trigger, "robot/park", self._srv_park, callback_group=self.cb)
         self.create_service(Trigger, "robot/stop", self._srv_stop, callback_group=self.cb)
+        self.create_service(Trigger, "robot/ready", self._srv_ready, callback_group=self.cb)
         self.create_service(Trigger, "robot/handoff", self._srv_handoff, callback_group=self.cb)
         # v0.23: chậm lại / dừng NGAY trên quỹ đạo nạp trước đang chạy (đường đi giữ nguyên) - JSON {"permille", "ramp_ms"}
         self.create_subscription(String, "robot/traj_scale", self._traj_scale, 10, callback_group=self.cb)
@@ -381,6 +383,11 @@ class RobotBridgeNode(Node):
         res.success, res.message = True, "đã dừng"
         return res
 
+    def _srv_ready(self, _req, res):
+        bad = self.br.ready_problem(self.stale_s, self.require_homed)
+        res.success, res.message = bad is None, bad or "sẵn sàng"
+        return res
+
     def _grip_topic(self, msg):
         st, _ = self.br.gripper(int(msg.data), self.grip_ms)
         if st != "OK":
@@ -388,14 +395,7 @@ class RobotBridgeNode(Node):
 
     # ------------------------------------------------------------ arm: FollowJointTrajectory
     def _goal(self, goal):
-        s = self.br.state()
-        if not s.stamp or time.time() - s.stamp > self.stale_s:
-            self.get_logger().error("từ chối goal: không có telemetry mới từ MCU")
-            return GoalResponse.REJECT
-        if self.require_homed and not s.homed:
-            self.get_logger().error("từ chối goal: robot CHƯA HOMING (bật công tắc START hoặc gọi /robot/home)")
-            return GoalResponse.REJECT
-        bad = self.br.servo_problem("j7")
+        bad = self.br.ready_problem(self.stale_s, self.require_homed)      # v0.29: cùng lý do với /robot/ready
         if bad:
             self.get_logger().error(f"từ chối goal: {bad}")
             return GoalResponse.REJECT

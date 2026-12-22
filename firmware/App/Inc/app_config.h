@@ -9,8 +9,8 @@
 #include <stdint.h>
 
 #define FW_VERSION_MAJOR        0
-#define FW_VERSION_MINOR        28
-#define FW_VERSION_PATCH        2       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
+#define FW_VERSION_MINOR        29
+#define FW_VERSION_PATCH        0       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */
@@ -175,10 +175,9 @@
 /* Gripper (servo ID 1): 3 trạng thái. Đóng = TĂNG xung (1500 -> 2300). */
 #define GRIPPER_OPEN_US         1500    /* mở hoàn toàn */
 #define GRIPPER_CLOSE_US        2300    /* đóng hoàn toàn (khi không có vật) */
-#define GRIPPER_NORMAL_US       1800    /* bình thường (vị trí khởi động) */
+#define GRIPPER_NORMAL_US       1800    /* bình thường (servo tự về đây khi được cấp nguồn; MCU không ra lệnh lúc khởi động) */
 #define GRIPPER_MIN_US          GRIPPER_OPEN_US     /* lệnh gripper ngoài khoảng này bị từ chối */
 #define GRIPPER_MAX_US          GRIPPER_CLOSE_US
-#define GRIPPER_INIT_US         GRIPPER_NORMAL_US   /* gửi 1 lần sau khi khởi động; 0 = không gửi */
 #define GRIPPER_MOVE_MS         400     /* thời gian chuyển trạng thái của lệnh GRIPPER (0x25) mặc định */
 /* Nhận biết trạng thái gripper từ vị trí đọc về (PRAD) */
 #define GRIPPER_TOL_US          25      /* lệch <= 25 us so với lệnh: đã tới vị trí */
@@ -199,11 +198,11 @@
  * Nếu sau này hiệu chỉnh gốc bằng PSCK (vị trí 0 thật đọc về 1500) thì đổi lại thành 1500.          */
 #define J7_CENTER_US            1485
 
-/* Khi khởi động, servo tự chạy về "vị trí khởi động" lưu trong servo (PCSD, 设置初始), có thể khác
- * J7_CENTER_US vài us. Bật mục này để firmware chủ động đưa J7 về đúng góc 0 (J7_CENTER_US) sau khi
- * khởi động; vòng hiệu chỉnh (trung vị 7 lần đọc) sẽ bù phần lệch còn lại.                        */
-#define J7_INIT_AT_BOOT         1
-#define J7_INIT_TIME_MS         1000    /* chạy chậm về 0 trong 1 s */
+/* Khi được cấp nguồn, servo tự chạy về "vị trí khởi động" lưu trong servo (PCSD, 设置初始), có thể khác J7_CENTER_US vài us.
+ * v0.29: MCU KHÔNG ra lệnh cho J7 lúc khởi động nữa. Bước đầu của homing đưa J7 về đúng góc 0 (J7_CENTER_US), vòng hiệu
+ * chỉnh (trung vị 7 lần đọc) bù phần lệch còn lại.                                                                        */
+#define HOME_J7_FIRST           1       /* 1: homing bắt đầu bằng J7 về 0°, trước các khớp bước */
+#define HOME_J7_MIN_MS          1000    /* không nhanh hơn chừng này (như lúc khởi động trước v0.29) */
 
 /* Hiệu chỉnh vòng ngoài (manual servo KHÔNG có lệnh này - do firmware tự làm):
  * sau khi servo chạy xong, đọc lại vị trí (trung vị của SERVO_TRIM_READS lần đọc để lọc nhiễu);
@@ -303,6 +302,12 @@
 #define PARK_SPEED_PCT          30      /* tốc độ về 0: % của vmax / acc trong bảng khớp */
 #define PARK_ORDER              { 0, 1, 2, 3, 4, 5 }   /* thứ tự về 0: J1..J6 (chỉ số 0..5) */
 #define PARK_J7                 1       /* 1: sau J6, đưa J7 về 0°. Gripper không bị điều khiển */
+/* v0.29: chỉ mở quỹ đạo khi vị trí của cả 6 khớp được đọc trong chừng này gần nhất. ZDT_ONLINE_TIMEOUT_MS (1 s) quá dài cho
+ * việc này: driver vừa mất điện vẫn được coi là "còn đó" suốt 1 s. Lúc rảnh mỗi khớp được đọc mỗi 50 ms, stream kiểu cũ 200 ms. */
+#define MOTION_POS_FRESH_MS     500u
+/* v0.29: khớp CHƯA homing vẫn chạy được bằng MOVE_JOINTS / MOVE_SYNC (để đưa tay ra khỏi chỗ vướng trước khi homing),
+ * nhưng chỉ ở chừng này % của vmax và gia tốc trong bảng khớp: J1/J2 6 °/s = tốc độ mặc định của homing_tool. */
+#define UNHOMED_JOG_PCT         15
 #define PARK_TOL_CDEG           10      /* khớp lệch <= 0.10° coi như đã ở 0 */
 #define HOME_START_DELAY_MS     2000    /* chờ thêm trước khi chạy (người vận hành lùi ra) */
 #define HOME_OFFSET_RPM_X10     10      /* tốc độ khi chạy bù lệch sau homing: 1.0 RPM (đơn vị 0.1 RPM) */

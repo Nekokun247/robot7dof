@@ -222,6 +222,18 @@ int main(int argc, char **argv)
     /* mất ngắn (servo tự khởi động lại, về 1485): tự gửi lại lệnh cuối như v0.20 */
     S[0].alive = 0; run(500); S[0].alive = 1; S[0].to = 1485; S[0].T = 0; run(2500);
     CHECK(sv_pos(&S[0]) >= 1697 && sv_pos(&S[0]) <= 1703);
+    /* v0.29: J7 đã bị STOP thì chớp nguồn / lỏng dây không được làm nó tự chạy về lệnh cũ; lệnh mới thì chạy lại bình thường */
+    Servo_Move(0, 1900, 3000); run(700); Servo_Stop(0); run(3500);   /* hết thời gian của lệnh cũ: trong lúc đó không đếm đọc hụt */
+    Servo_ClearHealth();
+    S[0].alive = 0; run(500); S[0].alive = 1; S[0].to = 1485; S[0].T = 0; S[0].n_move = 0; run(3000); CHECK_EQ(S[0].n_move, 0);
+    Servo_GetHealth(&h); CHECK_EQ(h.s[0].lost_n, 1);                   /* firmware phải thật sự thấy J7 mất, nếu không test này vô nghĩa */
+    Servo_Move(0, 1700, 300); run(1500); CHECK(sv_pos(&S[0]) >= 1697 && sv_pos(&S[0]) <= 1703);
+    S[0].alive = 0; run(500); S[0].alive = 1; S[0].to = 1485; S[0].T = 0; run(2500); CHECK(sv_pos(&S[0]) >= 1697 && sv_pos(&S[0]) <= 1703);
+    /* gripper đang giữ vật, STOP rồi chớp nguồn (servo tự về 1800): phải tự kẹp lại */
+    Servo_Move(1, 2148, 400); run(2000); Servo_Stop(1); run(500); Servo_ClearHealth();
+    S[1].alive = 0; run(500); S[1].alive = 1; S[1].to = 1800; S[1].T = 0; run(2500); CHECK(sv_pos(&S[1]) >= 2140);
+    Servo_GetHealth(&h); CHECK_EQ(h.s[1].lost_n, 1);
+    Servo_Move(1, 1500, 400); run(2000);
     /* --- chỉ với mạch CÓ echo: bật kiểm tra echo --- */
     { ServoCfg c = *Servo_GetCfg(); c.flags |= SERVO_CFG_ECHO; g_echo = 1; CHECK(Servo_SetCfg(&c)); Servo_Move(0, 1600, 200); run(1500); }
     /* --- UART của MCU kẹt: không phát được khung nào -> tự khởi tạo lại --- */

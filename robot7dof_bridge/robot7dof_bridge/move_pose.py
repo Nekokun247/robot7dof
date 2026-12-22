@@ -236,6 +236,7 @@ class MovePose(Node):
         self.scale_pub = self.create_publisher(String, "/robot/traj_scale", 10)   # v0.23: chậm lại / dừng trên đường
         self.stop_cli = self.create_client(Trigger, "/robot/stop")   # dừng ngay qua bridge (huỷ goal của MoveIt
                                                                       # ExecuteTrajectory không dừng được robot)
+        self.ready_cli = self.create_client(Trigger, "/robot/ready")  # v0.29: vì sao robot không nhận quỹ đạo
         self.monitor_events = []        # các lần giám sát phát hiện vật cản mới chắn đường và dừng robot
         self.move = ActionClient(self, MoveGroup, "move_action")
         self.exe = ActionClient(self, ExecuteTrajectory, "execute_trajectory")
@@ -863,12 +864,30 @@ class MovePose(Node):
                       f"{ev['t_check_ms']:.0f} ms sau khi cảnh đổi ở {100 * ev['progress']:.0f} % đường, đang cách vật cản "
                       + (f"{ev['d_stop_mm']:.0f} mm" if ev["d_stop_mm"] is not None else "> 60 mm"))
                 return MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE
-        code = self.wait(fut, timeout=float(duration) + 60.0).result.error_code.val
+        code = self._explain_control_failed(self.wait(fut, timeout=float(duration) + 60.0).result.error_code.val)
         jt = goal.trajectory.joint_trajectory
         if code == MoveItErrorCodes.SUCCESS and jt.points:
             end = dict(zip(jt.joint_names, jt.points[-1].positions))
             if all(j in end for j in ARM_JOINTS):
                 self.wait_reached([end[j] for j in ARM_JOINTS])
+        return code
+
+    def robot_problem(self, wait_s: float = 0.5):
+        """Hỏi bridge: robot chạy được quỹ đạo không. None = được, hoặc không có dịch vụ (mock, Gazebo, bridge cũ)."""
+        if not self.ready_cli.wait_for_service(timeout_sec=wait_s):
+            return None
+        try:
+            r = self.wait(self.ready_cli.call_async(Trigger.Request()), timeout=3.0)
+        except (RuntimeError, TimeoutError):
+            return None
+        return None if r.success else r.message
+
+    def _explain_control_failed(self, code):
+        """MoveIt chỉ trả CONTROL_FAILED khi bridge từ chối; lý do thật trước đây chỉ có trong cửa sổ của bridge."""
+        if code == MoveItErrorCodes.CONTROL_FAILED:
+            why = self.robot_problem()
+            if why:
+                print(f"  !! {why}")
         return code
 
     def _traj_scale(self, r, ramp_ms=None):
@@ -997,7 +1016,7 @@ class MovePose(Node):
         gh = self.wait(self.move.send_goal_async(g))
         if not gh.accepted:
             raise RuntimeError("move_group từ chối goal")
-        code = self.wait(gh.get_result_async(), timeout=180.0).result.error_code.val
+        code = self._explain_control_failed(self.wait(gh.get_result_async(), timeout=180.0).result.error_code.val)
         if code == MoveItErrorCodes.SUCCESS and not plan_only and group == GROUP and joints is None:
             self.wait_reached(q)
         return code

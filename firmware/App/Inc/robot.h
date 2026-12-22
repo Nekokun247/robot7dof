@@ -29,7 +29,7 @@ typedef enum {
     RB_ERR_UNKNOWN,
     RB_ERR_OFFLINE,
     RB_ERR_HOMING,      /* đang chạy chuỗi homing/park: chỉ nhận STOP, CLEAR_PROTECT, lệnh servo */
-    RB_ERR_NOT_HOMED    /* yêu cầu park khi chưa homing thành công */
+    RB_ERR_NOT_HOMED    /* chưa homing thành công: không nhận quỹ đạo (v0.29) và lệnh về 0 */
 } RbStatus;
 
 void     Robot_Init(void);
@@ -60,7 +60,12 @@ RbStatus Robot_ServoTorque(uint8_t id, bool on);
 
 bool     Robot_StreamActive(void);        /* đã STREAM_SETUP, sẵn sàng nhận điểm */
 bool     Robot_IsStreaming(void);         /* có điểm stream trong ZDT_STREAM_HOLD_MS gần nhất */
-void     Robot_CancelStream(void);        /* huỷ chế độ stream (không gửi lệnh nào) */
+/* v0.29: xem motion.h. Robot_Lock chỉ dành cho traj.c / home_seq.c / motion.c: giữ quyền từ lúc hỏi tới lúc thực hiện */
+void     Robot_Lock(void);
+void     Robot_Unlock(void);
+void     Robot_ClaimForSequence(void);    /* task home nhận quyền: huỷ quỹ đạo, dừng mọi motor */
+RbStatus Robot_SeqMoveJ7(int32_t cdeg, uint16_t time_ms);
+RbStatus Robot_ZdtRaw(uint8_t addr, const uint8_t *bytes, uint8_t len);
 int32_t  Robot_JointCdeg(uint8_t j);       /* góc khớp đọc về (0.01°) */
 uint8_t  Robot_OnlineMask(void);
 uint8_t  Robot_ReachedMask(void);          /* bit j: khớp j đã nhận 9F kể từ lệnh gần nhất */
@@ -86,7 +91,7 @@ typedef struct {
 } TrajTrack;
 
 bool     Robot_InLimit(uint8_t j, int32_t cdeg);
-bool     Robot_PrepareTraj(uint8_t mode);  /* chế độ 0-2: huỷ STREAM (F1/FC); chế độ 3: cần STREAM_SETUP trước */
+bool     Robot_PrepareTraj(uint8_t mode);  /* giữ Robot_Lock khi gọi. Chế độ 0-2: huỷ STREAM (F1/FC); chế độ 3: cần STREAM_SETUP trước */
 void     Robot_TrajStart(const TrajParams *p);   /* lấy vị trí thực hiện tại làm điểm xuất phát */
 /* q: điểm phát ở nhịp này; wmin/wmax: nhỏ nhất / lớn nhất của từng khớp bước trong cửa sổ nhìn trước
  * (gồm cả q). false nếu quỹ đạo đã bị huỷ. */

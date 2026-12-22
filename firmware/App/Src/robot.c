@@ -8,6 +8,7 @@
 #include "zl_servo.h"
 #include "app_main.h"
 #include "home_seq.h"
+#include "motion.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "semphr.h"
@@ -143,6 +144,17 @@ static uint16_t j7_time_ms(int32_t target, uint16_t vel_x10dps)
     return (uint16_t)((t > 9999u) ? 9999u : t);
 }
 
+void Robot_Lock(void)   { xSemaphoreTake(s_mtx, portMAX_DELAY); }
+void Robot_Unlock(void) { xSemaphoreGive(s_mtx); }
+
+/* v0.29: khớp chưa homing chỉ được chạy chậm: giới hạn khớp không có nghĩa khi gốc toạ độ chưa đúng */
+static uint32_t slow_cap(uint32_t v, bool slow)
+{
+    if (!slow) return v;
+    v = v * UNHOMED_JOG_PCT / 100u;
+    return v ? v : 1u;
+}
+
 /* Lệnh chuyển động mới / dừng / home huỷ mọi chế độ quỹ đạo (STREAM cũ và TRAJ có bộ đệm) */
 static void cancel_motion_streams(void)
 {
@@ -164,11 +176,10 @@ void Robot_Init(void)
 }
 
 static RbStatus Robot_MoveJoints_impl(uint8_t mask, const int32_t pos[NUM_JOINTS],
-                          const uint16_t vel[NUM_JOINTS], const uint16_t acc[NUM_STEPPERS])
+                          const uint16_t vel[NUM_JOINTS], const uint16_t acc[NUM_STEPPERS], bool slow)
 {
     for (uint8_t j = 0; j < NUM_JOINTS; j++)
         if ((mask & (1u << j)) && !in_limit(j, pos[j])) return RB_ERR_LIMIT;
-    if (!Robot_DirKnown(mask)) return RB_ERR_OFFLINE;   /* chưa đọc được chiều driver (1A) */
 
     cancel_motion_streams();                       /* lệnh FD huỷ chế độ stream / quỹ đạo */
     bool ok = true;
@@ -177,8 +188,9 @@ static RbStatus Robot_MoveJoints_impl(uint8_t mask, const int32_t pos[NUM_JOINTS
     for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
         if (!(mask & (1u << j))) continue;
         const JointCfg *c = &g_joint_cfg[j];
-        uint16_t v  = (vel[j] == 0 || vel[j] > c->vmax_x10dps) ? c->vmax_x10dps : vel[j];
-        uint16_t a  = (acc[j] == 0) ? c->acc_default_dps2 : acc[j];
+        uint16_t vcap = (uint16_t)slow_cap(c->vmax_x10dps, slow), acap = (uint16_t)slow_cap(c->acc_default_dps2, slow);
+        uint16_t v  = (vel[j] == 0 || vel[j] > vcap) ? vcap : vel[j];
+        uint16_t a  = (acc[j] == 0 || (slow && acc[j] > acap)) ? acap : acc[j];
         uint16_t am = Robot_JointAccToMotor(j, a);
         Zdt_ClearReached(c->addr);
         ok &= Zdt_MoveTrap(c->addr, Robot_JointToMotorCmd(j, pos[j]), am, am,
@@ -198,7 +210,6 @@ static RbStatus Robot_MoveJoints_impl(uint8_t mask, const int32_t pos[NUM_JOINTS
 
 static RbStatus Robot_StreamSetup_impl(const uint16_t vel[NUM_STEPPERS], const uint16_t acc[NUM_STEPPERS])
 {
-    if (!Robot_DirKnown(0x3F)) return RB_ERR_OFFLINE;
     Traj_Abort();
     bool ok = true;
     for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
@@ -347,9 +358,10 @@ static int32_t j7_current_cdeg(void)
 }
 
 static RbStatus Robot_MoveJointsSync_impl(uint8_t mask, const int32_t pos[NUM_JOINTS],
-                                          uint8_t speed_pct, uint16_t min_time_ms, uint32_t *out_ms)
+                                          uint8_t speed_pct, uint16_t min_time_ms, uint32_t *out_ms, bool slow)
 {
     if (speed_pct == 0 || speed_pct > 100) return RB_ERR_PARAM;
+    if (slow && speed_pct > UNHOMED_JOG_PCT) speed_pct = UNHOMED_JOG_PCT;    /* T trả về cho PC là thời gian thật */
     for (uint8_t j = 0; j < NUM_JOINTS; j++)
         if ((mask & (1u << j)) && !in_limit(j, pos[j])) return RB_ERR_LIMIT;
 
@@ -477,12 +489,9 @@ bool Robot_InLimit(uint8_t j, int32_t cdeg) { return in_limit(j, cdeg); }
 
 bool Robot_PrepareTraj(uint8_t mode)
 {
-    bool ok = true;
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    if (mode == 3) ok = s_stream_ready;      /* chế độ 3 dùng F1 đã đặt bằng STREAM_SETUP ngay trước đó */
-    else           s_stream_ready = false;   /* chế độ FB/FD không dùng chung với F1/FC */
-    xSemaphoreGive(s_mtx);
-    return ok;
+    if (mode == 3) return s_stream_ready;    /* chế độ 3 dùng F1 đã đặt bằng STREAM_SETUP ngay trước đó */
+    s_stream_ready = false;                  /* chế độ FB/FD không dùng chung với F1/FC */
+    return true;
 }
 
 /* vị trí đọc về (0x36) đổi sang đơn vị lệnh motor */
@@ -741,78 +750,116 @@ uint32_t Robot_TrajTxFailCount(void) { return s_traj_tx_fail; }
 void     Robot_TrajGetTrack(TrajTrack *t) { *t = s_track; }
 
 /* ------------------------------ API có khoá ------------------------------
- * Lệnh có thể đến từ task pcRx và từ watchdog (task tlm): mutex đảm bảo
- * một lệnh nhiều khớp được đưa vào hàng đợi CAN liền mạch, không xen kẽ. */
+ * Lệnh có thể đến từ task pcRx, home, poll và từ watchdog (task tlm): mutex đảm bảo một lệnh nhiều khớp được đưa vào
+ * hàng đợi CAN liền mạch, không xen kẽ. v0.29: việc xin quyền (Motion_Check, bảng luật ở motion_gate.h) nằm TRONG mutex,
+ * cùng với việc thực hiện: chuỗi homing không thể chiếm quyền vào giữa. */
 RbStatus Robot_MoveJoints(uint8_t mask, const int32_t pos[NUM_JOINTS], const uint16_t vel[NUM_JOINTS], const uint16_t acc[NUM_STEPPERS])
 {
-    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;   /* đang chạy chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_MoveJoints_impl(mask, pos, vel, acc);
-    xSemaphoreGive(s_mtx);
+    bool slow;
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_MOVE, mask, &slow);
+    if (st == RB_OK) st = Robot_MoveJoints_impl(mask, pos, vel, acc, slow);
+    Robot_Unlock();
     return st;
 }
 
 RbStatus Robot_MoveJointsSync(uint8_t mask, const int32_t pos[NUM_JOINTS], uint8_t speed_pct,
                               uint16_t min_time_ms, uint32_t *out_ms)
 {
-    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;   /* đang chạy chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_MoveJointsSync_impl(mask, pos, speed_pct, min_time_ms, out_ms);
-    xSemaphoreGive(s_mtx);
+    bool slow;
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_MOVE, mask, &slow);
+    if (st == RB_OK) st = Robot_MoveJointsSync_impl(mask, pos, speed_pct, min_time_ms, out_ms, slow);
+    Robot_Unlock();
     return st;
 }
 
 RbStatus Robot_StreamSetup(const uint16_t vel[NUM_STEPPERS], const uint16_t acc[NUM_STEPPERS])
 {
-    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;   /* đang chạy chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_StreamSetup_impl(vel, acc);
-    xSemaphoreGive(s_mtx);
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_TRAJ, 0x7F, NULL);
+    if (st == RB_OK) st = Robot_StreamSetup_impl(vel, acc);
+    Robot_Unlock();
     return st;
 }
 
 RbStatus Robot_StreamPoint(const int32_t pos[NUM_JOINTS], uint16_t j7_time)
 {
-    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;   /* đang chạy chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_StreamPoint_impl(pos, j7_time);
-    xSemaphoreGive(s_mtx);
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_TRAJ, 0x7F, NULL);
+    if (st == RB_OK) st = Robot_StreamPoint_impl(pos, j7_time);
+    Robot_Unlock();
     return st;
 }
 
 RbStatus Robot_Enable(uint8_t mask, bool en)
 {
-    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;   /* đang chạy chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_Enable_impl(mask, en);
-    xSemaphoreGive(s_mtx);
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_ENABLE, mask, NULL);
+    if (st == RB_OK) st = Robot_Enable_impl(mask, en);
+    Robot_Unlock();
     return st;
 }
 
 RbStatus Robot_Stop(uint8_t mask)
 {
-    HomeSeq_Abort();                                   /* STOP luôn huỷ chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    HomeSeq_Abort();                                   /* STOP luôn huỷ chuỗi homing, không cần xin quyền */
+    Robot_Lock();
     RbStatus st = Robot_Stop_impl(mask);
-    xSemaphoreGive(s_mtx);
+    Robot_Unlock();
     return st;
+}
+
+/* Chuỗi homing / về 0 (task home) nhận quyền chuyển động: HomeSeq_IsRunning() đã là true nên mọi lệnh khác bị từ chối kể
+ * từ đây; huỷ quỹ đạo đang chạy và dừng mọi motor trước khi chuỗi gửi lệnh đầu tiên. Trước v0.29 homing không làm việc
+ * này: các điểm còn trong bộ đệm tiếp tục được gửi tới driver đang home. */
+void Robot_ClaimForSequence(void)
+{
+    Robot_Lock();
+    if (Traj_Active()) Motion_NoteStop(MG_R_SEQ, 0);
+    cancel_motion_streams();
+    Zdt_Stop(ZDT_BROADCAST, false);
+    Servo_StreamEnd(SERVO_ID_J7);
+    Robot_Unlock();
 }
 
 RbStatus Robot_Home(uint8_t mask, uint8_t mode)
 {
-    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;   /* đang chạy chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_Home_impl(mask, mode);
-    xSemaphoreGive(s_mtx);
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_HOME_ONE, mask, NULL);
+    if (st == RB_OK) st = Robot_Home_impl(mask, mode);
+    if (st != RB_ERR_HOMING && st != RB_ERR_PARAM) Motion_ClearHomed(mask & STEPPER_MASK);   /* 9A đặt lại gốc của driver, chưa có bù lệch */
+    Robot_Unlock();
     return st;
 }
 
 RbStatus Robot_SetZero(uint8_t mask)
 {
-    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;   /* đang chạy chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_SetZero_impl(mask);
-    xSemaphoreGive(s_mtx);
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_SET_ZERO, mask, NULL);
+    if (st == RB_OK) {
+        Motion_ClearHomed(mask & STEPPER_MASK);        /* gốc toạ độ không còn là gốc của homing */
+        st = Robot_SetZero_impl(mask);
+    }
+    Robot_Unlock();
+    return st;
+}
+
+/* Lệnh thô từ PC. Lệnh đọc / dừng: gửi thẳng như trước. Lệnh làm motor chạy hoặc đổi toạ độ: phải xin quyền. */
+RbStatus Robot_ZdtRaw(uint8_t addr, const uint8_t *bytes, uint8_t len)
+{
+    uint8_t cls = mg_raw_class(bytes[0]);
+    if (cls == 0) return Zdt_SendRaw(addr, bytes, len, pdMS_TO_TICKS(10)) ? RB_OK : RB_ERR_BUSY;
+    uint8_t mask = 0;
+    for (uint8_t j = 0; j < NUM_STEPPERS; j++)
+        if (addr == ZDT_BROADCAST || g_joint_cfg[j].addr == addr) mask |= (uint8_t)(1u << j);
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_RAW, mask, NULL);
+    if (st == RB_OK) {
+        if (cls & MG_RAW_COORD) Motion_ClearHomed(mask);
+        st = Zdt_SendRaw(addr, bytes, len, pdMS_TO_TICKS(10)) ? RB_OK : RB_ERR_BUSY;
+    }
+    Robot_Unlock();
     return st;
 }
 
@@ -831,11 +878,22 @@ RbStatus Robot_Gripper(uint8_t state, uint16_t time_ms)
     return Robot_ServoMove(SERVO_ID_GRIPPER, us[state], time_ms ? time_ms : GRIPPER_MOVE_MS);
 }
 
+/* Gripper: luôn được (kể cả khi quỹ đạo / homing chạy). J7 là một khớp: chỉ khi không ai khác đang điều khiển nó. */
 RbStatus Robot_ServoMove(uint8_t id, uint16_t pwm_us, uint16_t time_ms)
 {
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_ServoMove_impl(id, pwm_us, time_ms);
-    xSemaphoreGive(s_mtx);
+    Robot_Lock();
+    RbStatus st = (id == SERVO_ID_J7) ? Motion_Check(MG_A_SERVO_J7, J7_BIT, NULL) : RB_OK;
+    if (st == RB_OK) st = Robot_ServoMove_impl(id, pwm_us, time_ms);
+    Robot_Unlock();
+    return st;
+}
+
+/* Chỉ cho task home, khi chuỗi homing / về 0 đang giữ quyền */
+RbStatus Robot_SeqMoveJ7(int32_t cdeg, uint16_t time_ms)
+{
+    Robot_Lock();
+    RbStatus st = Robot_ServoMove_impl(SERVO_ID_J7, Robot_J7CdegToPwm(cdeg), time_ms);
+    Robot_Unlock();
     return st;
 }
 
@@ -849,8 +907,6 @@ RbStatus Robot_ServoTorque(uint8_t id, bool on)
 
 /* ------------------------------ trạng thái ------------------------------ */
 bool Robot_StreamActive(void) { return s_stream_ready; }
-
-void Robot_CancelStream(void) { cancel_motion_streams(); }
 
 bool Robot_IsStreaming(void)
 {
@@ -916,7 +972,7 @@ uint8_t Robot_BuildState(uint8_t *out)
     *p++ = (uint8_t)((s_stream_ready ? 0x01 : 0) | (Zdt_BusOffCount() ? 0x02 : 0) |
                      (Zdt_TxDropCount() ? 0x04 : 0) | (App_PcWatchdogTripped() ? 0x08 : 0) |
                      (Robot_IsStreaming() ? 0x10 : 0) | (HomeSeq_IsRunning() ? 0x20 : 0) |
-                     (HomeSeq_DoneOk() ? 0x40 : 0) | (HomeSeq_IsParking() ? 0x80 : 0));
+                     (Motion_AllHomed() ? 0x40 : 0) | (HomeSeq_IsParking() ? 0x80 : 0));
     *p++ = Robot_ReachedMask();
     *p++ = Robot_HomedMask();
     for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
@@ -944,6 +1000,6 @@ uint8_t Robot_BuildState(uint8_t *out)
     /* ---- phần mở rộng (v0.18, 4 byte): gripper ---- */
     *p++ = Servo_GripState(SERVO_ID_GRIPPER);       /* GRIP_ST_* (zl_servo.h) */
     p = w16(p, Servo_GetCmd(SERVO_ID_GRIPPER));     /* xung gripper đã ra lệnh */
-    *p++ = 0;                                       /* dự phòng */
+    *p++ = Motion_TlmByte();                        /* v0.29: trạng thái chuyển động + vì sao chưa chạy được quỹ đạo */
     return (uint8_t)(p - out);
 }

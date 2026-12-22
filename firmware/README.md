@@ -32,6 +32,18 @@ bash tests/run.sh             # gcc + AddressSanitizer + UndefinedBehaviorSaniti
 USART1 (PA9/PA10), **460800 baud** từ v0.24 (`PC_UART_BAUD`). Công cụ phía PC nằm ở
 `robot7dof_bridge/robot7dof_bridge/pc_tool.py` (mặc định `DEFAULT_BAUD = 460800`).
 
+## Quyền chuyển động (từ v0.29)
+
+Mọi lệnh gây chuyển động đi qua một bảng luật (`App/Inc/motion_gate.h`). MCU không ra lệnh chuyển động nào lúc khởi động; quỹ đạo chỉ
+được nhận sau khi homing; HOME huỷ quỹ đạo đang chạy trước; driver mất nguồn thì robot dừng và phải homing lại.
+Thêm lệnh PC mới có thể làm robot chạy: thêm vào `MgAct` và gọi `Motion_Check()` trong `Robot_Lock()`, đừng tự kiểm riêng.
+
+```
+python3 robot7dof_bridge/robot7dof_bridge/pc_tool.py /dev/ttyACM0 motion   # đang ở trạng thái nào, vì sao chưa chạy được
+```
+
+Chi tiết và quy trình kiểm tra trên robot: `CHANGES_v0.29.md`.
+
 ## Bus servo J7 + gripper (từ v0.28.1)
 
 v0.28.2: bus im lặng khi gripper chạy (`CHANGES_v0.28.2.md`).

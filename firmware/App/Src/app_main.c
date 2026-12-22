@@ -23,6 +23,7 @@
 #include "pc_link.h"
 #include "robot.h"
 #include "home_seq.h"
+#include "motion.h"
 #include "traj.h"
 #include "main.h"
 #include "app_time.h"
@@ -79,12 +80,9 @@ static void PollTask(void *arg)
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(ZDT_BOOT_DELAY_MS));
 
-#if GRIPPER_INIT_US > 0
-    Servo_Move(SERVO_ID_GRIPPER, GRIPPER_INIT_US, 500);   /* gripper về vị trí bắt đầu */
-#endif
-#if J7_INIT_AT_BOOT
-    Robot_ServoMove(SERVO_ID_J7, J7_CENTER_US, J7_INIT_TIME_MS);   /* J7 về đúng góc 0 + hiệu chỉnh */
-#endif
+    /* v0.29: KHÔNG gửi lệnh chuyển động nào lúc khởi động. MCU có thể khởi động lại (watchdog, lỗi, nạp firmware) khi robot
+     * đang kẹp vật ở tư thế bất kỳ; trước đây gripper bị đưa về 1800 us và J7 về 0 ngay lúc này. J7 về 0 nay là bước đầu
+     * của homing (home_seq.c). */
 
     /* Đọc phiên bản firmware driver (F1/FC cần >= V2.0.0) */
     for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
@@ -104,6 +102,7 @@ static void PollTask(void *arg)
         if (Traj_Active()) period = ZDT_POLL_PERIOD_ONLINE_MS;
         bool     read_flags = !streaming || (round % ZDT_POLL_FLAGS_DIV_STREAM) == 0;
 
+        Motion_Service();                              /* v0.29: driver mất nguồn -> bỏ homing, dừng robot */
         Zdt_AutoService();                             /* v0.25: giữ cấu hình tự gửi (v0.26: mặc định tắt) */
         uint8_t addr = g_joint_cfg[joint].addr;
         /* v0.26: khi quỹ đạo chạy, việc đọc do lịch sau lô đảm nhận (đúng pha, không chen giữa các lô) */

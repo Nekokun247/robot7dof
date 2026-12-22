@@ -30,7 +30,7 @@ from typing import Callable, List, Optional, Sequence
 import numpy as np
 
 import trajectory as trj
-from pc_tool import DEFAULT_BAUD, EVT_TELEMETRY, GRIP_STATE, parse_telemetry
+from pc_tool import DEFAULT_BAUD, EVT_TELEMETRY, GRIP_STATE, MR_J7, MR_NOT_HOMED, parse_telemetry, reason_text
 from traj_runner import OnlineRunner, StreamRunner
 from trajectory import JointLimits
 
@@ -346,6 +346,28 @@ class RobotBridge:
                 return f"{name} KHÔNG TRẢ LỜI (bus servo treo hoặc mất nguồn); xem pc_tool.py <cổng> linkdiag và servo-log"
             time.sleep(0.02)
         return None
+
+    # ------------------------------------------------------------ v0.29: robot có chạy được quỹ đạo lúc này không
+    def ready_problem(self, stale_s: float = 0.5, require_homed: bool = True) -> Optional[str]:
+        """None = chạy được. Ngược lại: một câu nói rõ vì sao, khớp nào, làm gì. Firmware >= v0.29 tự báo lý do trong
+        telemetry (cùng bảng luật mà MCU dùng để nhận / từ chối); firmware cũ: chỉ xét cờ homing và servo J7."""
+        s = self.state()
+        if not s.stamp or time.time() - s.stamp > stale_s:
+            return "không có telemetry mới từ MCU: kiểm tra cáp UART / nguồn STM32"
+        block = s.raw.get("motion_block", 0) if s.raw.get("motion_state", 0) else (0 if s.homed else MR_NOT_HOMED)
+        if block == MR_NOT_HOMED and not require_homed and not s.raw.get("motion_state", 0):
+            block = 0                                        # robot ảo / firmware cũ: MCU không chặn
+        if block and block != MR_J7:
+            joints = 0
+            if s.raw.get("motion_state", 0):
+                try:
+                    _, m = self.link.motion_status(timeout=0.3)
+                    if m and m["block"] == block:
+                        joints = m["block_joints"]
+                except Exception:                            # noqa: BLE001 - chỉ thiếu tên khớp
+                    pass
+            return "robot chưa sẵn sàng, " + reason_text(block, joints)
+        return self.servo_problem("j7")                      # có chờ: một vài lần đọc hụt không phải là chết
 
     def gripper_result(self, timeout_s: float = 3.0) -> tuple[bool, str]:
         """Sau khi hết thời gian chạy: chờ firmware kết luận trạng thái gripper từ vị trí ĐỌC VỀ (không tin riêng thời gian)."""

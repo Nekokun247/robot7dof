@@ -122,6 +122,11 @@ static DoneDetect        s_dd[ZDT_MAX_ADDR + 1];       /* v0.27: đặt ở CanT
 _Static_assert(DD_MF_ENABLED == ZDT_MF_ENABLED && DD_MF_REACHED == ZDT_MF_REACHED && DD_MF_PROT == ZDT_MF_STALL_PROT &&
                DD_OF_HOMING == ZDT_OF_HOMING && DD_OF_FAIL == ZDT_OF_HOME_FAIL, "done_detect.h lệch zdt_can.h");
 
+/* v0.29: Mark/Unmark từ task home, pcRx, poll; xét ở CanRxTask; mọi truy cập trong critical */
+static PwrMark           s_pm[ZDT_MAX_ADDR + 1];
+static volatile uint8_t  s_pm_lost[ZDT_MAX_ADDR + 1], s_pm_reread[ZDT_MAX_ADDR + 1];
+_Static_assert(PM_FLAG == ZDT_MF_POWER_MARK, "power_mark.h lệch zdt_can.h");
+
 static const uint32_t kDlc[9] = {
     FDCAN_DLC_BYTES_0, FDCAN_DLC_BYTES_1, FDCAN_DLC_BYTES_2,
     FDCAN_DLC_BYTES_3, FDCAN_DLC_BYTES_4, FDCAN_DLC_BYTES_5,
@@ -592,11 +597,27 @@ static uint8_t resp_expected_len(const uint8_t *d, uint8_t dlc)
     return dlc;
 }
 
+/* v0.29: byte trạng thái motor (3A / 3C) vừa nhận */
+static void on_motor_flags(uint8_t addr, uint8_t mf)
+{
+    ZdtMotorState *s = &s_state[addr];
+    s->motor_flags = mf;
+    s->flags_tick  = xTaskGetTickCount();
+    taskENTER_CRITICAL();
+    PmEvent ev = pm_on_flags(&s_pm[addr], mf);
+    if (ev == PM_EV_LOST)        s_pm_lost[addr] = 1;
+    else if (ev == PM_EV_REREAD) s_pm_reread[addr] = 1;         /* chưa chắc: Zdt_PowerService đọc lại ngay */
+    else                         s->coord_check = 0;            /* cờ còn nguyên, hoặc khớp không được theo dõi */
+    if (ev == PM_EV_LOST)        s->coord_check = 1;            /* chặn quỹ đạo mới tới khi Motion_Service xử lý xong */
+    taskEXIT_CRITICAL();
+}
+
 static void handle_response(uint8_t addr, const uint8_t *b, uint8_t len)
 {
     if (len < 2 || b[len - 1] != ZDT_CHECKSUM) return;
 
     ZdtMotorState *s = &s_state[addr];
+    if (s->last_rx_tick != 0 && !Zdt_IsOnline(addr)) s->coord_check = 1;
     s->last_rx_tick = xTaskGetTickCount();
     uint8_t code = b[0];
     bool unsolicited = false;
@@ -628,11 +649,12 @@ static void handle_response(uint8_t addr, const uint8_t *b, uint8_t len)
             s->vel_x10 = b[1] ? -(int16_t)v : (int16_t)v;
         }
         break;
-    case 0x3A: if (len >= 3) { s->motor_flags = b[1]; s->flags_tick = xTaskGetTickCount(); } break;
+    case 0x3A: if (len >= 3) on_motor_flags(addr, b[1]); break;
     case 0x3B: if (len >= 3) { s->org_flags   = b[1]; s->flags_tick = xTaskGetTickCount(); } break;
     case 0x3C:
         if (len >= 4) {
-            s->org_flags = b[1]; s->motor_flags = b[2]; s->flags_tick = xTaskGetTickCount();
+            s->org_flags = b[1];
+            on_motor_flags(addr, b[2]);
             taskENTER_CRITICAL();
             uint8_t ev = dd_on_flags(&s_dd[addr], b[1], b[2], (uint32_t)(s->flags_tick * portTICK_PERIOD_MS));
             taskEXIT_CRITICAL();
@@ -654,6 +676,12 @@ static void handle_response(uint8_t addr, const uint8_t *b, uint8_t len)
     case 0x11:   /* v0.25: xác nhận cấu hình tự gửi. Không ghi đè last_code/last_status: lệnh 0x11 có thể được gửi
                   * lại bất cứ lúc nào (Zdt_AutoService) và không được che phản hồi 0A / FD / 9A mà homing đang chờ. */
         if (len == 3 && (b[1] == ZDT_ST_PARAM_ERR || b[1] == ZDT_ST_FORMAT_ERR)) s->err_count++;
+        break;
+    case 0x50:   /* v0.29: xác nhận đặt cờ mất nguồn. Như 0x11: không ghi đè last_code / last_status */
+        if (len == 3 && (b[1] == ZDT_ST_PARAM_ERR || b[1] == ZDT_ST_FORMAT_ERR)) {
+            s->err_count++;
+            taskENTER_CRITICAL(); pm_reject(&s_pm[addr]); taskEXIT_CRITICAL();
+        }
         break;
     default:
         if (len == 3) {                          /* phản hồi trạng thái [code][st][6B] */
@@ -972,6 +1000,49 @@ bool Zdt_HomeAbort(uint8_t addr)
 {
     uint8_t b[] = { 0x9C, 0x48 };
     return send(addr, b, sizeof b);
+}
+
+static bool send_power_mark(uint8_t addr)
+{
+    uint8_t b[] = { 0x50, 0x01 };                                /* manual 5.6.3: Addr 50 01 6B */
+    return send(addr, b, sizeof b);
+}
+
+void Zdt_PowerMark(uint8_t addr)
+{
+    if (addr > ZDT_MAX_ADDR) return;
+    taskENTER_CRITICAL();
+    pm_start(&s_pm[addr], (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
+    s_pm_lost[addr] = 0; s_pm_reread[addr] = 0;
+    s_state[addr].coord_check = 0;
+    taskEXIT_CRITICAL();
+    (void)send_power_mark(addr);                                 /* hàng đợi đầy: Zdt_PowerService gửi lại */
+}
+
+void Zdt_PowerUnmark(uint8_t addr)
+{
+    if (addr > ZDT_MAX_ADDR) return;
+    taskENTER_CRITICAL();
+    pm_off(&s_pm[addr]);
+    s_pm_lost[addr] = 0; s_pm_reread[addr] = 0;
+    s_state[addr].coord_check = 0;
+    taskEXIT_CRITICAL();
+}
+
+uint8_t Zdt_PowerState(uint8_t addr) { return (addr <= ZDT_MAX_ADDR) ? s_pm[addr].st : (uint8_t)PM_OFF; }
+
+bool Zdt_PowerService(uint8_t addr)
+{
+    if (addr > ZDT_MAX_ADDR) return false;
+    taskENTER_CRITICAL();
+    bool resend = pm_tick(&s_pm[addr], (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
+    bool reread = s_pm_reread[addr] != 0, lost = s_pm_lost[addr] != 0;
+    s_pm_reread[addr] = 0;
+    s_pm_lost[addr] = 0;
+    taskEXIT_CRITICAL();
+    if (resend) (void)send_power_mark(addr);
+    if (reread) (void)Zdt_PollReq(addr, 0x3C);
+    return lost;
 }
 
 bool Zdt_ZeroPosition(uint8_t addr)

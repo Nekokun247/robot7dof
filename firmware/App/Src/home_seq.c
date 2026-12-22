@@ -8,6 +8,8 @@
 #include "app_main.h"
 #include "zdt_can.h"
 #include "robot.h"
+#include "motion.h"
+#include "zl_servo.h"
 #include "pc_link.h"
 #include "main.h"
 #include "FreeRTOS.h"
@@ -21,7 +23,6 @@ static volatile HomeSeqState s_state = HS_IDLE;
 static volatile uint8_t      s_joint;
 static volatile bool         s_running;       /* đang chạy homing HOẶC park */
 static volatile bool         s_parking;       /* đang chạy park */
-static volatile bool         s_done_ok;
 static volatile bool         s_start_req;     /* yêu cầu homing */
 static volatile bool         s_park_req;      /* yêu cầu park */
 static volatile bool         s_abort_req;
@@ -52,7 +53,7 @@ static void on_button_edge(bool on)
     } else {
         s_start_req = false;
         if (s_running && !s_parking) s_abort_req = true;
-        else if (!s_running && s_done_ok) s_park_req = true;
+        else if (!s_running && Motion_AllHomed()) s_park_req = true;
     }
 }
 
@@ -195,6 +196,7 @@ static int check_zero_ack(uint8_t addr, HomeSeqError *err)
 
 static void stop_all(uint8_t addr, bool homing)
 {
+    if (s_joint == 7) Servo_Stop(SERVO_ID_J7);
     if (homing && addr) Zdt_HomeAbort(addr);  /* 9C: thoát chế độ home của khớp đang chạy */
     Zdt_Stop(ZDT_BROADCAST, false);           /* FE: dừng mọi motor */
 }
@@ -228,6 +230,22 @@ static int32_t motor_cdeg_to_cmd(int32_t motor_cdeg)
     return (int32_t)((int64_t)motor_cdeg * ZDT_POS_CMD_SCALE / 100);
 }
 
+/* Đưa J7 về 0°. min_ms: không nhanh hơn chừng này. false = bị huỷ. */
+static bool j7_to_zero(uint32_t min_ms, uint8_t st)
+{
+    s_joint = 7;
+    report((HomeSeqState)st, 7, HS_ERR_NONE);
+    int32_t  cur = Robot_JointCdeg(J7_INDEX);
+    uint32_t d   = (uint32_t)((cur < 0) ? -cur : cur);
+    uint32_t v   = (uint32_t)g_j7_cfg.vmax_x10dps * PARK_SPEED_PCT / 100u;
+    if (v < 1u) v = 1u;
+    uint32_t t = d * 100u / v;                    /* d[0.01°] * 100 / v[0.1°/s] = ms */
+    if (t < min_ms) t = min_ms;
+    if (t > 9999u) t = 9999u;
+    Robot_SeqMoveJ7(0, (uint16_t)t);
+    return delay_abortable(t + 300u);
+}
+
 static void run_homing(void)
 {
     static const uint8_t order[NUM_STEPPERS] = HOME_ORDER;
@@ -235,14 +253,23 @@ static void run_homing(void)
     uint8_t addr = 0;
     int r;
 
-    s_running = true;
-    s_parking = false;
-    s_done_ok = false;
-    s_joint   = 0;
+    s_joint = 0;                              /* s_running / s_parking: take_request() đã đặt */
+    Motion_ClearHomed(MG_STEPPERS);
+    Robot_ClaimForSequence();                 /* v0.29: huỷ quỹ đạo đang chạy, dừng mọi motor trước */
     report(HS_DELAY, 0, HS_ERR_NONE);
 
     /* 1. chờ người vận hành lùi ra */
     if (!delay_abortable(HOME_START_DELAY_MS)) goto aborted;
+
+#if HOME_J7_FIRST
+    /* v0.29: J7 về 0 TRƯỚC khi các khớp bước chạy, để tay homing ở đúng tư thế cổ tay như từ trước tới nay (trước đây J7
+     * được đưa về 0 ngay lúc khởi động). J7 không trả lời thì bỏ qua: homing 6 khớp bước vẫn đúng, còn quỹ đạo sẽ bị
+     * từ chối với lý do J7. */
+    if (Servo_Usable(SERVO_ID_J7)) {
+        if (!j7_to_zero(HOME_J7_MIN_MS, HS_HOMING)) goto aborted;
+        report(HS_JOINT_DONE, 7, HS_ERR_NONE);
+    }
+#endif
 
     for (uint8_t k = 0; k < NUM_STEPPERS; k++) {
         uint8_t j = order[k];
@@ -293,12 +320,12 @@ static void run_homing(void)
         r = wait_for(check_zero_ack, addr, HOME_ZERO_ACK_MS, &err);
         if (r == -2) goto aborted;
         if (r <= 0)  { if (r == 0) err = HS_ERR_ZERO; goto failed; }
+        Motion_SetHomed(j);                   /* v0.29: từ đây driver này mất nguồn là bị phát hiện */
 
         report(HS_JOINT_DONE, s_joint, HS_ERR_NONE);
     }
 
-    s_done_ok = true;
-    s_joint   = 0;
+    s_joint = 0;
     report(HS_DONE, 0, HS_ERR_NONE);
     s_running = false;
     return;
@@ -323,14 +350,11 @@ static void run_park(void)
     uint8_t addr = 0;
     int r;
 
-    s_running = true;
-    s_parking = true;
-    s_joint   = 0;
+    s_joint = 0;
     report(HS_PARK_START, 0, HS_ERR_NONE);
 
     /* dừng chuyển động đang dở (vd đang stream) trước khi về 0 */
-    Robot_CancelStream();
-    Zdt_Stop(ZDT_BROADCAST, false);
+    Robot_ClaimForSequence();
     if (!delay_abortable(300)) goto aborted;
 
     for (uint8_t k = 0; k < NUM_STEPPERS; k++) {
@@ -368,18 +392,9 @@ static void run_park(void)
 
 #if PARK_J7
     {
-        s_joint = 7;
         int32_t cur = Robot_JointCdeg(J7_INDEX);
-        uint32_t d  = (uint32_t)((cur < 0) ? -cur : cur);
-        if (d > PARK_TOL_CDEG) {
-            report(HS_PARK_MOVE, 7, HS_ERR_NONE);
-            uint32_t v = (uint32_t)g_j7_cfg.vmax_x10dps * PARK_SPEED_PCT / 100u;
-            if (v < 1u) v = 1u;
-            uint32_t t = d * 100u / v;
-            if (t > 9999u) t = 9999u;
-            Robot_ServoMove(SERVO_ID_J7, Robot_J7CdegToPwm(0), (uint16_t)t);
-            if (!delay_abortable(t + 300u)) goto aborted;
-        }
+        if (((cur < 0) ? -cur : cur) > PARK_TOL_CDEG && !j7_to_zero(0, HS_PARK_MOVE)) goto aborted;
+        s_joint = 7;
         report(HS_JOINT_DONE, 7, HS_ERR_NONE);
     }
 #endif
@@ -405,6 +420,22 @@ aborted:
 }
 
 /* ------------------------------ task ------------------------------------ */
+/* Nhận một yêu cầu: chuyển "đang chờ" -> "đang chạy" trong một bước. Trước v0.29 cờ yêu cầu được xoá trước rồi mới đặt
+ * s_running; STOP (task pcRx, ưu tiên cao hơn) rơi đúng vào giữa thì không thấy gì để huỷ và chuỗi vẫn khởi động. */
+static bool take_request(volatile bool *req, bool parking)
+{
+    taskENTER_CRITICAL();
+    bool got = *req;
+    if (got) {
+        s_running   = true;
+        s_parking   = parking;
+        s_abort_req = false;
+        *req        = false;
+    }
+    taskEXIT_CRITICAL();
+    return got;
+}
+
 static void HomeTask(void *arg)
 {
     (void)arg;
@@ -415,17 +446,11 @@ static void HomeTask(void *arg)
     s_btn_on = button_raw();
 
     for (;;) {
-        if (s_start_req) {
-            s_start_req = false;
-            s_abort_req = false;
+        if (take_request(&s_start_req, false)) {
             run_homing();
-            s_abort_req = false;
             s_state = HS_IDLE;
-        } else if (s_park_req) {
-            s_park_req  = false;
-            s_abort_req = false;
+        } else if (take_request(&s_park_req, true)) {
             run_park();
-            s_abort_req = false;
             s_state = HS_IDLE;
         }
         tick();
@@ -441,35 +466,33 @@ void HomeSeq_Init(void)
     App_TrackTask(h);
 }
 
-bool HomeSeq_Request(void)
+/* Yêu cầu từ PC. Xin quyền và đặt cờ yêu cầu trong cùng một lần giữ khoá: từ lúc nhả khoá, HomeSeq_IsRunning() đã là true
+ * nên không quỹ đạo nào mở được nữa. Quỹ đạo ĐANG chạy thì không cản homing: run_homing() huỷ nó trước. */
+static RbStatus request(MgAct act, volatile bool *req)
 {
-    if (s_running) return false;
-    s_park_req  = false;
-    s_start_req = true;
-    if (s_task) xTaskNotifyGive(s_task);
-    return true;
+    Robot_Lock();
+    RbStatus st = Motion_Check(act, 0x7F, NULL);
+    if (st == RB_OK) *req = true;
+    Robot_Unlock();
+    if (st == RB_OK && s_task) xTaskNotifyGive(s_task);
+    return st;
 }
 
-HomeSeqError HomeSeq_RequestPark(void)
-{
-    if (s_running || s_start_req) return HS_ERR_BUSY;
-    if (!s_done_ok)               return HS_ERR_NOT_HOMED;
-    s_park_req = true;
-    if (s_task) xTaskNotifyGive(s_task);
-    return HS_ERR_NONE;
-}
+RbStatus HomeSeq_Request(void)     { return request(MG_A_SEQ_HOME, &s_start_req); }
+RbStatus HomeSeq_RequestPark(void) { return request(MG_A_SEQ_PARK, &s_park_req); }
 
 void HomeSeq_Abort(void)
 {
+    taskENTER_CRITICAL();
     s_start_req = false;
     s_park_req  = false;
-    if (!s_running) return;
-    s_abort_req = true;
-    if (s_task) xTaskNotifyGive(s_task);
+    bool run = s_running;
+    if (run) s_abort_req = true;
+    taskEXIT_CRITICAL();
+    if (run && s_task) xTaskNotifyGive(s_task);
 }
 
 bool         HomeSeq_IsRunning(void) { return s_running || s_start_req || s_park_req; }
-bool         HomeSeq_IsParking(void) { return s_parking; }
-bool         HomeSeq_DoneOk(void)    { return s_done_ok; }
+bool         HomeSeq_IsParking(void) { return s_parking || s_park_req; }
 HomeSeqState HomeSeq_State(void)     { return s_state; }
 uint8_t      HomeSeq_Joint(void)     { return s_joint; }

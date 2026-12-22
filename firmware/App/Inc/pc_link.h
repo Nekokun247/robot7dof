@@ -64,6 +64,8 @@
                                            0x36 như v0.24), 5..100 ms. Không lưu khi tắt nguồn; từ chối khi quỹ đạo
                                            đang chạy. -> [u8 auto_ms, u8 alive_mask (bit j = khớp J(j+1) đang tự gửi)].
                                            Firmware tự đặt 0 nếu có lỗi CAN kéo dài (ZDT_AUTO_TRIP_*). */
+#define PC_CMD_MOTION_STATUS    0x2D    /* v0.29: [] -> trạng thái chuyển động, vì sao quỹ đạo chưa chạy được, lần từ chối và
+                                           lần firmware tự dừng gần nhất. Bố cục: Motion_BuildStatus (motion.c) */
 #define PC_CMD_MOVE_SYNC        0x24    /* mask, 7 x i32 pos, u8 speed_pct, u16 min_time_ms -> trả u32 T_ms */
 #define PC_CMD_BOOTLOADER       0x30    /* "BOOT" (4 byte) -> trả OK, dừng motor, nhảy vào bootloader ROM
                                            (nạp lại firmware qua USART1 bằng tools/flash_uart.py) */
@@ -80,7 +82,7 @@
  * (v0.14 đầu tiên dùng 0x40..0x43 -> trả lời 0xC0..0xC3 trùng mã sự kiện, PC không nhận được.) */
 _Static_assert(PC_CMD_TRAJ_STATUS < 0x40 && PC_CMD_GET_TASKS < 0x40 && PC_CMD_GRIPPER < 0x40 &&
                PC_CMD_SERVO_CFG < 0x40 && PC_CMD_SERVO_LOG < 0x40 && PC_CMD_SAFETY_CFG < 0x40 && PC_CMD_TRAJ_TRIM < 0x40 && PC_CMD_TRAJ_SCALE < 0x40 &&
-               PC_CMD_LINK_DIAG < 0x40 && PC_CMD_CAN_CFG < 0x40,
+               PC_CMD_LINK_DIAG < 0x40 && PC_CMD_CAN_CFG < 0x40 && PC_CMD_MOTION_STATUS < 0x40,
                "ma lenh PC phai < 0x40");
 
 #define PC_EVT_TELEMETRY        0xC0

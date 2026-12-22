@@ -108,11 +108,11 @@ def main() -> int:
         print("Giữ tư thế (độ):", " ".join(f"{v:.2f}" for v in hold_q))
         st = link.stream_setup([HOLD_VEL_DPS] * 6, [HOLD_ACC_DPS2] * 6)[0]
         if st != "OK":
-            print(f"STREAM_SETUP bị từ chối: {st}")
+            print(f"STREAM_SETUP bị từ chối: {st}{pc.why_rejected(link)}")
             return 2
         st, _ = link.traj_begin(HOLD_DT_MS, 4, 0, 3, 0, 0)
         if st != "OK":
-            print(f"TRAJ_BEGIN bị từ chối: {st} (robot đã enable / homing chưa?)")
+            print(f"TRAJ_BEGIN bị từ chối: {st} {pc.why_rejected(link)}")
             return 2
         st, _ = link.safety_cfg(HOLD_WD_MS, 100, 1)
         if st != "OK":

@@ -40,6 +40,9 @@ class SimLink:
         self.grip_cmd = 1800
         self.grip_obj = None                                 # robot ảo: vật đang kẹp chặn gripper ở xung này
         self.homed = False
+        self.require_homed = False                           # True: từ chối quỹ đạo khi chưa homing như firmware >= v0.29
+        self._rej = [0, 0, 0, 0, 0.0]                        # MOTION_STATUS: n, act, reason, joints, lúc
+        self._t0 = time.time()
         self.seq_busy = False
         self.parking = False
         self.stream_ready = False
@@ -122,8 +125,34 @@ class SimLink:
         p += struct.pack("<iHH", int(round((pwm0 - 1500) * 13.5)), pwm0, self._grip_prad())
         p += struct.pack("<BBHIIHBB", self.tj_state, len(self.tj_buf), min(self.tj_under, 0xFFFF),
                          self.tj_played, self.tj_next, pwm0, 2, 0x03)          # phần mở rộng v0.14
-        p += struct.pack("<BHB", self._grip_state(), self.grip_cmd, 0)          # phần mở rộng v0.18
+        p += struct.pack("<BHB", self._grip_state(), self.grip_cmd, self._motion()[0] | self._motion()[1] << 4)   # v0.18 / v0.29
         return p
+
+    # ---- v0.29: trạng thái chuyển động (motion_gate.h)
+    def _motion(self):
+        """(trạng thái, vì sao quỹ đạo chưa chạy được)"""
+        if self.seq_busy:
+            return (4 if self.parking else 3), 1
+        need = self.require_homed and not self.homed
+        return (6 if self.tj_state in (1, 2, 3) else 2 if need else 5), (5 if need else 0)
+
+    def _reject(self, act):
+        """None nếu được phép, ngược lại mã trả lời như firmware (và ghi lại lý do)."""
+        why = self._motion()[1]
+        if not why:
+            return None
+        self._rej = [self._rej[0] + 1, act, why, 0x3F if why == 5 else 0, time.time()]
+        return "ERR_HOMING" if why == 1 else "ERR_NOT_HOMED"
+
+    def motion_status(self, timeout=0.5):
+        from pc_tool import parse_motion_status
+        st, why = self._motion()
+        n, act, rr, rj, t = self._rej
+        up = int((time.time() - self._t0) * 1000)
+        h = 0x3F if self.homed else 0
+        return "OK", parse_motion_status(struct.pack("<BBBI5B2BH3BIH2BI", 1, 29, 0, up, st, h, 0x3F, h, 0, why,
+                                                     0x3F if why == 5 else 0, n, act, rr, rj,
+                                                     int(max(t - self._t0, 0.0) * 1000), 0, 0, 0, 0))
 
     def _grip_state(self) -> int:
         pos = self.grip - self.grip_cal
@@ -269,8 +298,9 @@ class SimLink:
         return dict(state=self.tj_state, fill=len(self.tj_buf), next_index=self.tj_next, played=self.tj_played)
 
     def traj_begin(self, dt_ms=20, prefill=5, gain_x100=0, mode=None, look=0, fb_pct=None):
-        if self.seq_busy:
-            return "ERR_HOMING", None
+        bad = self._reject(1)
+        if bad:
+            return bad, None
         if not 10 <= dt_ms <= 100 or not 1 <= prefill <= 32:
             return "ERR_PARAM", None
         if mode is not None and (mode > 3 or look > 16 or (fb_pct or 0) > 100):
@@ -557,8 +587,9 @@ class SimLink:
         return st, b""
 
     def stream_setup(self, vel_dps, acc_dps2):
-        if self.seq_busy:
-            return "ERR_HOMING", b""
+        bad = self._reject(1)
+        if bad:
+            return bad, b""
         with self._lock:
             self.vcap[:6] = np.minimum(np.asarray(vel_dps, float), self.vmax[:6])
             self.vcap[6] = self.vmax[6]

@@ -34,7 +34,7 @@ CMD = dict(PING=0x01, GET_STATE=0x02, SET_TELEMETRY=0x03, ENABLE=0x10, MOVE_JOIN
            SERVO_RAW=0x21, SET_FORWARD=0x22, HOME_SEQ=0x23, MOVE_SYNC=0x24, GRIPPER=0x25, SERVO_CFG=0x26, SERVO_LOG=0x27, BOOTLOADER=0x30,
            GET_DIAG=0x31, GET_TASKS=0x32,
            TRAJ_BEGIN=0x34, TRAJ_POINTS=0x35, TRAJ_END=0x36, TRAJ_STATUS=0x37,
-           SAFETY_CFG=0x28, TRAJ_TRIM=0x29, TRAJ_SCALE=0x2A, LINK_DIAG=0x2B, CAN_CFG=0x2C)
+           SAFETY_CFG=0x28, TRAJ_TRIM=0x29, TRAJ_SCALE=0x2A, LINK_DIAG=0x2B, CAN_CFG=0x2C, MOTION_STATUS=0x2D)
 # trả lời = CMD | 0x80 phải nằm trong 0x80..0xBF, nếu không sẽ bị hiểu nhầm là sự kiện (0xC0..)
 assert all(v < 0x40 for v in CMD.values()), "mã lệnh PC phải < 0x40"
 TRAJ_STATE = ["IDLE", "FILL", "RUN", "STARVED", "DONE", "ABORTED"]
@@ -55,6 +55,17 @@ HOME_ERR = ["", "OFFLINE", "TIMEOUT", "HOME_FAIL(9E)", "REJECTED(E2/EE)", "ZERO_
             "NO_MOTION"]   # v0.25: motor không chạy sau lệnh (driver bỏ qua lệnh / kẹt)
 STATUS = {0: "OK", 1: "ERR_LEN", 2: "ERR_PARAM", 3: "ERR_LIMIT", 4: "ERR_BUSY",
           5: "ERR_UNKNOWN", 6: "ERR_OFFLINE", 7: "ERR_HOMING", 8: "ERR_NOT_HOMED"}
+# v0.29: trạng thái chuyển động. Thứ tự = MgState / MgReason / MgAct trong firmware/App/Inc/motion_gate.h
+# (firmware/tests/check_config_sync.py đối chiếu số lượng).
+MOTION_STATE = ["?", "chưa đủ 6 driver", "CHƯA HOMING", "đang homing", "đang về 0", "sẵn sàng", "đang chạy quỹ đạo"]
+MOTION_REASON = ["", "đang chạy chuỗi homing / về 0", "đang chạy quỹ đạo", "driver không trả lời", "chưa đọc được chiều driver",
+                 "CHƯA HOMING", "servo J7 không trả lời", "driver đã mất nguồn, gốc toạ độ không còn đúng"]
+MOTION_ACT = ["", "quỹ đạo", "di chuyển khớp", "homing", "về 0", "home từng driver", "đặt 0", "bật/tắt giữ trục",
+              "lệnh thô driver", "servo J7"]
+MR_NONE, MR_SEQ, MR_TRAJ, MR_OFFLINE, MR_DIR, MR_NOT_HOMED, MR_J7, MR_POWER_LOST = range(8)
+MOTION_HINT = {MR_NOT_HOMED: "bật công tắc START hoặc gọi /robot/home", MR_OFFLINE: "kiểm tra nguồn và dây CAN",
+               MR_DIR: "kiểm tra nguồn và dây CAN", MR_J7: "kiểm tra dây servo, chạy pc_tool linkdiag",
+               MR_SEQ: "chờ chuỗi xong hoặc gửi STOP", MR_POWER_LOST: "kiểm tra nguồn driver rồi homing lại"}
 
 
 def crc16_ccitt(data: bytes, crc: int = 0xFFFF) -> int:
@@ -91,7 +102,59 @@ def parse_telemetry(p: bytes) -> dict:
     if len(p) >= 84:                         # v0.18: gripper
         gs, gcmd = struct.unpack_from("<BH", p, 80)
         d.update(grip_state=gs, grip_cmd_us=gcmd)
+        d.update(motion_state=p[83] & 0x0F, motion_block=p[83] >> 4)       # v0.29; firmware cũ gửi 0
     return d
+
+
+def joints_text(mask: int) -> str:
+    """bit 0..6 = J1..J7"""
+    return ", ".join(f"J{j + 1}" for j in range(7) if mask >> j & 1)
+
+
+def reason_text(reason: int, joints: int = 0, hint: bool = True) -> str:
+    """Câu tiếng Việt cho người dùng: vì sao, khớp nào, làm gì."""
+    t = MOTION_REASON[reason] if reason < len(MOTION_REASON) else f"lý do {reason}"
+    if joints and joints & 0x7F != 0x3F and reason != MR_J7:
+        t += f" ({joints_text(joints)})"
+    if hint and reason in MOTION_HINT:
+        t += f": {MOTION_HINT[reason]}"
+    return t
+
+
+MOTION_STATUS_FMT = "<BBBI5B2BH3BIH2BI"                      # Motion_BuildStatus (firmware/App/Src/motion.c)
+
+
+def parse_motion_status(p: bytes) -> dict:
+    if len(p) != struct.calcsize(MOTION_STATUS_FMT) or p[0] != 1:
+        raise ProtocolMismatchError(f"MOTION_STATUS: {len(p)} byte, bố cục {p[0] if p else '-'}")
+    (_, mn, pt, up, st, homed, online, armed, unsup, br, bj, rn, ra, rr, rj, rt, sn, sr, sj, stt) = \
+        struct.unpack(MOTION_STATUS_FMT, p)
+    return dict(fw=f"0.{mn}.{pt}", uptime_ms=up, state=st, homed=homed, online=online, mark_armed=armed, mark_unsup=unsup,
+                block=br, block_joints=bj,
+                reject=dict(n=rn, act=ra, reason=rr, joints=rj, age_ms=(up - rt) & 0xFFFFFFFF),
+                stop=dict(n=sn, reason=sr, joints=sj, age_ms=(up - stt) & 0xFFFFFFFF))
+
+
+def why_rejected(link, fresh_ms: int = 2000) -> str:
+    """Sau khi MCU vừa từ chối một lệnh: ' (vì sao)' hoặc '' (firmware cũ, robot ảo, mất trả lời)."""
+    try:
+        st, m = link.motion_status(timeout=0.3)
+    except Exception:                                        # noqa: BLE001 - chỉ để giải thích, không được làm hỏng luồng chính
+        return ""
+    if st != "OK" or not m or not m["reject"]["n"] or m["reject"]["age_ms"] > fresh_ms:
+        return ""
+    return f" ({reason_text(m['reject']['reason'], m['reject']['joints'])})"
+
+
+def why_stopped(link, fresh_ms: int = 5000) -> str:
+    """Sau khi phiên quỹ đạo bị huỷ trên MCU: ' (vì sao)' nếu chính firmware tự dừng, '' nếu không rõ."""
+    try:
+        st, m = link.motion_status(timeout=0.3)
+    except Exception:                                        # noqa: BLE001
+        return ""
+    if st != "OK" or not m or not m["stop"]["n"] or m["stop"]["age_ms"] > fresh_ms:
+        return ""
+    return f" ({reason_text(m['stop']['reason'], m['stop']['joints'])})"
 
 
 LINK_DIAG_LAYOUT = 1
@@ -593,6 +656,11 @@ class RobotLink:
             return st, None
         return st, dict(auto_ms=p[0], alive_mask=p[1])
 
+    def motion_status(self, timeout: float = 0.5):
+        """v0.29 MOTION_STATUS (0x2D). Firmware cũ: ("ERR_UNKNOWN", None)."""
+        st, p = self.request("MOTION_STATUS", timeout=timeout)
+        return st, (parse_motion_status(p) if st == "OK" else None)
+
     def diag(self):
         st, p = self.request("GET_DIAG")
         if st != "OK" or len(p) < 48:
@@ -724,6 +792,27 @@ def print_link_diag(link, clear=False):
     print(f"Telemetry trên PC: nhận {link.tlm.received}, mất {link.tlm.lost}")
 
 
+def print_motion(link):
+    st, m = link.motion_status()
+    if m is None:
+        print(st, "(cần firmware >= v0.29)" if st == "ERR_UNKNOWN" else "")
+        return
+    print(f"Firmware {m['fw']}, chạy {m['uptime_ms'] / 1000:.1f} s")
+    print(f"Trạng thái : {MOTION_STATE[m['state']] if m['state'] < len(MOTION_STATE) else m['state']}")
+    print("Quỹ đạo    : " + ("chạy được" if not m["block"] else "CHƯA chạy được, " + reason_text(m["block"], m["block_joints"])))
+    print(f"Đã homing  : {joints_text(m['homed']) or '-'}")
+    print(f"Cờ báo mất nguồn driver: đã đặt {joints_text(m['mark_armed']) or '-'}"
+          + (f"; driver KHÔNG hỗ trợ: {joints_text(m['mark_unsup'])}" if m["mark_unsup"] else ""))
+    r, s = m["reject"], m["stop"]
+    if r["n"]:
+        act = MOTION_ACT[r["act"]] if r["act"] < len(MOTION_ACT) else r["act"]
+        print(f"Từ chối    : {r['n']} lần; gần nhất {r['age_ms'] / 1000:.1f} s trước, lệnh {act}: "
+              f"{reason_text(r['reason'], r['joints'], hint=False)}")
+    if s["n"]:
+        print(f"Tự dừng    : {s['n']} lần; gần nhất {s['age_ms'] / 1000:.1f} s trước: "
+              f"{reason_text(s['reason'], s['joints'], hint=False)}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("port")
@@ -732,6 +821,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("ping")
     sub.add_parser("diag")
+    sub.add_parser("motion", help="v0.29: robot đang ở trạng thái nào, vì sao quỹ đạo chưa chạy được")
     s = sub.add_parser("linkdiag"); s.add_argument("--clear", action="store_true", help="xoá bộ đếm sau khi đọc")
     s = sub.add_parser("cancfg"); s.add_argument("--auto", type=int, help="chu kỳ driver tự gửi vị trí (ms): 0 = tắt, 5..100. "
                                                          "Từ firmware v0.26 mặc định 0; chỉ bật để thử nghiệm")
@@ -774,11 +864,12 @@ def main():
     link = RobotLink(a.port, a.baud)
     # linkdiag/diag/ping chỉ in kết quả; telemetry (nếu MCU vẫn đang gửi) không in đè lên
     watch = a.cmd in ("monitor", "move", "movesync", "home", "homeseq")
-    link.on_event = None if a.cmd in ("linkdiag", "diag", "ping", "cancfg") else print_event if watch else print_reply_event
+    link.on_event = None if a.cmd in ("linkdiag", "diag", "ping", "cancfg", "motion") else print_event if watch else print_reply_event
     time.sleep(0.1)
 
     if a.cmd == "ping":       print(link.ping())
     elif a.cmd == "linkdiag": print_link_diag(link, a.clear)
+    elif a.cmd == "motion":   print_motion(link)
     elif a.cmd == "cancfg":
         st, d = link.can_cfg(a.auto)
         if d is None:

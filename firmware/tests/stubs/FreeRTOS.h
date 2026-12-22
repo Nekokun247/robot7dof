@@ -36,6 +36,10 @@ BaseType_t  xQueueReceive(QueueHandle_t q, void *it, TickType_t w);
 BaseType_t  xQueuePeek(QueueHandle_t q, void *it, TickType_t w);
 UBaseType_t uxQueueMessagesWaiting(QueueHandle_t q);
 SemaphoreHandle_t xSemaphoreCreateBinary(void);
+SemaphoreHandle_t xSemaphoreCreateMutex(void);
+BaseType_t  xSemaphoreGive(SemaphoreHandle_t s);
+void        vTaskDelayUntil(TickType_t *last, TickType_t period);
+#define configTICK_RATE_HZ 1000
 BaseType_t  xSemaphoreTake(SemaphoreHandle_t s, TickType_t w);
 BaseType_t  xSemaphoreGiveFromISR(SemaphoreHandle_t s, BaseType_t *w);
 #endif

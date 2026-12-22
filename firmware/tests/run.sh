@@ -22,6 +22,7 @@ run test_autorep       tests/test_autorep.c
 run test_motion_watch  tests/test_motion_watch.c
 run test_can_sched     tests/test_can_sched.c
 run test_done_detect   tests/test_done_detect.c
+run test_motion_gate   tests/test_motion_gate.c
 # Chạy nguyên zdt_can.c với FreeRTOS / HAL giả và bus CAN mô phỏng. Không dùng -Wconversion/-Wpedantic (mã HAL);
 # -ftrivial-auto-var-init=pattern (gcc >= 12): biến chưa gán mang rác cố định -> lỗi quên gán trường lộ ra.
 FLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror -Wno-int-to-pointer-cast -Wno-unused-function \
@@ -30,4 +31,8 @@ FLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror -Wno-int-to-pointer-cast -Wno-unuse
 run test_servo_bus_sim tests/test_servo_bus_sim.c
 run test_can_bus_sim   tests/test_can_bus_sim.c
 run test_home_seq_sim  -Wno-unused-variable tests/test_home_seq_sim.c App/Src/home_seq.c -pthread
+# v0.29: nguyên lớp robot + quỹ đạo + homing + CAN cùng chạy. Tham số: hạt ngẫu nhiên, số lệnh (vd. 7 300)
+run test_motion_sim    -Wno-unused-variable -Wno-misleading-indentation -DSTART_BTN_Pin=8 -DSTART_BTN_GPIO_Port=GPIOA \
+                       tests/test_motion_sim.c App/Src/motion.c App/Src/robot.c App/Src/traj.c App/Src/home_seq.c -pthread -lm
+python3 tests/check_config_sync.py
 echo "TẤT CẢ TEST ĐẠT"

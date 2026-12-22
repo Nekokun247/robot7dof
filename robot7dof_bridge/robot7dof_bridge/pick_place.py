@@ -1466,6 +1466,9 @@ def main():
                 print(f"đã nạp scene ({len(objs)} đối tượng, giữ nguyên cam_obs_*)" + (f", xoá {', '.join(gone)}" if gone else ""))
 
         mp.current_state()
+        bad = mp.robot_problem()                             # v0.29: hỏi trước khi lập kế hoạch, thay vì CONTROL_FAILED sau đó
+        if bad:
+            raise Fail(bad)
         mode = a.grasp or (cfg.get("pick") or {}).get("grasp", "top")
         rpy = None
         if a.rpy is not None:
