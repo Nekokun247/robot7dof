@@ -27,7 +27,7 @@ uint32_t ulTaskNotifyTake(BaseType_t c, TickType_t ticks)
 {
     (void)c; uint32_t t = (g_us / 1000u + ticks) * 1000u;
     if (g_us >= g_end_us) longjmp(g_done, 1);
-    while (!g_notify && g_us < t) sim_step();
+    while (!g_notify && g_us < t) { if (g_us >= g_end_us) longjmp(g_done, 1); sim_step(); }   /* run() dừng đúng giờ cả khi task đang ngủ dài */
     int n = g_notify; g_notify = 0; return (uint32_t)n;
 }
 BaseType_t xTaskCreate(void (*f)(void *), const char *n, unsigned s, void *a, unsigned p, TaskHandle_t *h)
@@ -183,6 +183,23 @@ int main(int argc, char **argv)
     Servo_Move(1, 2300, 400); run(2500); CHECK_EQ(Servo_GripState(1), GRIP_ST_HOLDING);      /* siết thêm khi đang kẹp */
     Servo_GetHealth(&h); CHECK_EQ(h.s[1].resend, 0); g_block = 9999; Servo_Move(1, 1500, 400); run(2000);
 
+    /* --- v0.28.2: gripper chạy: bus chỉ có đúng 1 khung lệnh, không servo nào bị coi là mất, xong thì đọc lại ngay --- */
+    for (int c = 0; c < 20; c++) {
+        Servo_Move(0, c & 1 ? 1700 : 1600, 300); run(rnd_n(700));      /* J7 có thể đang chờ bù khi gripper bắt đầu */
+        run(400); Servo_ClearHealth(); int r0 = S[0].n_read + S[1].n_read;
+        Servo_Move(1, c & 1 ? 1500 : 2100, 800); run(30); clr();
+        for (int k = 0; k < 40; k++) { run(20); CHECK(Servo_IsOnline(0)); CHECK(Servo_IsOnline(1)); }
+        CHECK_EQ(g_frames, 0); CHECK(S[0].n_read + S[1].n_read - r0 <= 2);
+        for (int k = 0; k < 18; k++) { run(70);   /* run() khởi động lại task: cần đủ lâu để đọc cả hai servo */ CHECK(Servo_IsOnline(0)); CHECK(Servo_IsOnline(1)); }
+        CHECK(Servo_GripState(1) != GRIP_ST_MOVING && Servo_GripState(1) != GRIP_ST_UNKNOWN);
+        Servo_GetHealth(&h); CHECK_EQ(h.s[0].reads_miss + h.s[1].reads_miss, 0); CHECK_EQ(g_coll, 0);
+    }
+    /* chết ĐÚNG lúc gripper chạy: phải báo chết ngay sau cửa sổ im lặng */
+    Servo_Move(1, 2100, 800); run(200); S[0].alive = S[1].alive = 0; run(1400);
+    CHECK(!Servo_IsOnline(0)); CHECK(!Servo_IsOnline(1)); CHECK(Servo_IsLost(0)); CHECK(Servo_IsLost(1));
+    for (int i = 0; i < 2; i++) { S[i].alive = 1; S[i].to = (int)sv_pos(&S[i]); S[i].T = 0; }
+    run(3000); Servo_Move(1, 1500, 400); Servo_Move(0, 1600, 300); run(2500); CHECK(Servo_IsOnline(0)); CHECK(Servo_IsOnline(1));
+
     /* --- cả hai servo chết giữa quỹ đạo (giữ nguyên vị trí lúc chết) --- */
     Servo_ClearHealth(); traj_start(3000); run(1000);
     int p7 = (int)sv_pos(&S[0]);
@@ -190,7 +207,7 @@ int main(int argc, char **argv)
     run(2300);                                                         /* quỹ đạo vừa xong ~0.3 s */
     uint32_t td = g_us; while (!Servo_IsLost(0) && g_us - td < 3000000u) run(20);
     printf("  J7 chết giữa quỹ đạo: kết luận %u ms sau khi quỹ đạo xong\n", (g_us - td) / 1000u + 300u);
-    CHECK(Servo_IsLost(0)); CHECK(g_us - td <= 700000u);
+    CHECK(Servo_IsLost(0)); CHECK(g_us - td <= 700000u + (400u + SERVO_GRIP_QUIET_MS) * 1000u);   /* gồm cửa sổ im lặng của gripper */
     run(3000);
     printf("  J7 thật %d us, firmware báo %u us; online J7 %d gripper %d\n", p7, Servo_GetPwm(0), Servo_IsOnline(0), Servo_IsOnline(1));
     int e = p7 - Servo_GetPwm(0); CHECK(e < 90 && e > -90);           /* số đọc thật cuối cùng, không phải đích */

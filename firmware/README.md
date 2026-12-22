@@ -34,6 +34,8 @@ USART1 (PA9/PA10), **460800 baud** từ v0.24 (`PC_UART_BAUD`). Công cụ phía
 
 ## Bus servo J7 + gripper (từ v0.28.1)
 
+v0.28.2: bus im lặng khi gripper chạy (`CHANGES_v0.28.2.md`).
+
 Bus 1 dây, **mạch hiện tại không có echo**. MCU chờ bus yên ≥ 3 ms trước mọi khung, đọc vị trí ≥ 20 ms sau lệnh di chuyển, và gửi lại
 lệnh nếu servo không nhúc nhích. J7 đã chết thì quỹ đạo mới bị từ chối. Servo treo: **đừng tắt nguồn vội**, chạy `linkdiag` (mục "Bus
 servo"), `servo-log` và đo điện áp tại chân servo. Tìm điều kiện gây treo: `robot7dof_bridge/test/servo_stress.py`.

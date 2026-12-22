@@ -1,0 +1,22 @@
+# Firmware v0.28.2 — bus servo im lặng khi gripper chạy
+
+## Dữ kiện (v0.28.1 + gripper 800 ms, 22/12/2026)
+
+- Chạy hơn 20 lượt gắp thả, treo ở 2281 s (lần trước, 400 ms: 604 s). Mỗi cấu hình mới có 1 lần treo: chưa đủ để nói 800 ms tốt hơn.
+- Lại đúng lúc NHẢ vật (lệnh 1952). Lần này đọc được gripper ở 2100 (từ ~2146) trước khi chết: nó đã chạy khoảng 0.2-0.3 s.
+  → "treo ngay lúc khởi động" ghi ở CHANGES_v0.28.1.md mục 5 là chưa đúng; đúng hơn là "trong lúc gripper đang chạy".
+- J7 đứng yên chết trước. UART servo của MCU có ne = 6 (lỗi nhiễu).
+- Trong lúc gripper chạy, MCU v0.28.1 vẫn đọc hai servo, mỗi servo khoảng 50 ms một lần.
+
+## Giả thuyết đang thử (chưa chứng minh)
+
+Nhiễu lúc motor gripper chạy làm hỏng byte trên dây DAT; bộ thu UART trong hai servo kẹt ở trạng thái lỗi. Cả hai nghe chung dây nên cùng điếc.
+
+## Thay đổi
+
+- `SERVO_GRIP_QUIET_MS 100`: từ lúc gửi lệnh gripper tới T + 100 ms, MCU không đọc vị trí và không bù J7. Chỉ còn điểm quỹ đạo J7 và lệnh PC.
+- Trong cửa sổ đó trạng thái online giữ như lúc bắt đầu; servo chết giữa chừng được báo ngay sau cửa sổ.
+- Trạng thái gripper vẫn được kết luận bằng vị trí đọc về sau khi chạy xong.
+
+Kiểm trên máy tính: 0 khung phát trong 20 lần gripper chạy, 60 hạt ngẫu nhiên đạt, build 0 cảnh báo. **Chưa chạy trên robot.**
+Nếu vẫn treo: giả thuyết này sai hoặc chưa đủ, còn lại là nguồn / GND; khi đó cần tụ và dây EN để tự tắt / bật nguồn servo.

@@ -402,9 +402,27 @@ static int trim_next(TickType_t now, TickType_t *due)
     return best;
 }
 
+/* v0.28.2: cửa sổ im lặng khi gripper chạy. Trả về số tick còn lại, 0 = không im lặng. *t0: lúc bắt đầu cửa sổ gần nhất */
+static TickType_t grip_quiet_left(TickType_t now, TickType_t *t0, TickType_t *len)
+{
+    TickType_t a, w;
+    taskENTER_CRITICAL();
+    a = s_mv_t0[SERVO_ID_GRIPPER]; w = pdMS_TO_TICKS((uint32_t)s_mv_T[SERVO_ID_GRIPPER] + SERVO_GRIP_QUIET_MS);
+    taskEXIT_CRITICAL();
+    if (t0) *t0 = a;
+    if (len) *len = w;
+    if (!SERVO_GRIP_QUIET_MS || a == 0 || (now - a) >= w) return 0;
+    return w - (now - a);
+}
+
 static bool online_raw(uint8_t id)
 {
     if (id >= NUM_SERVOS || s_last_rx[id] == 0) return false;
+    /* trong (và ngay sau) cửa sổ im lặng không có lần đọc nào: xét theo lúc cửa sổ bắt đầu, không coi là mất liên lạc */
+    TickType_t now = xTaskGetTickCount(), t0, len;
+    (void)grip_quiet_left(now, &t0, &len);
+    if (SERVO_GRIP_QUIET_MS && t0 && s_miss[id] == 0 && (now - t0) < len + pdMS_TO_TICKS(SERVO_ONLINE_TIMEOUT_MS) &&
+        ((int32_t)(s_last_rx[id] - t0) >= 0 || (t0 - s_last_rx[id]) < pdMS_TO_TICKS(SERVO_ONLINE_TIMEOUT_MS))) return true;
     return (xTaskGetTickCount() - s_last_rx[id]) < pdMS_TO_TICKS(SERVO_ONLINE_TIMEOUT_MS);
 }
 
@@ -709,7 +727,7 @@ static bool slot_free(TickType_t now)
 {
     TickType_t st = s_slot_t;
     if (st == 0 || (now - st) > pdMS_TO_TICKS(SERVO_READ_AFTER_MOVE_MS + 15)) return false;
-    if (!read_allowed(now)) return false;
+    if (!read_allowed(now) || grip_quiet_left(now, NULL, NULL)) return false;
     if ((uint32_t)s_slot_quiet_ms < (uint32_t)(now - st) * portTICK_PERIOD_MS + SERVO_REPLY_TIMEOUT_MS + 20u) return false;
     return !(box_pending() || uxQueueMessagesWaiting(s_reqq) > 0);
 }
@@ -747,7 +765,7 @@ static bool grip_slot_ok(TickType_t now)
     TickType_t st = s_slot_t;
     /* v0.19: lệnh J7 có chờ echo (~2-5 ms) nên cho phép khe "cũ" tới 15 ms, miễn còn đủ thời gian yên */
     if (st == 0 || (now - st) > pdMS_TO_TICKS(SERVO_READ_AFTER_MOVE_MS + 15)) return false;
-    if (!read_allowed(now)) return false;
+    if (!read_allowed(now) || grip_quiet_left(now, NULL, NULL)) return false;
     if ((uint32_t)s_slot_quiet_ms < (uint32_t)(now - st) * portTICK_PERIOD_MS + SERVO_REPLY_TIMEOUT_MS + 20u) return false;
     if (box_pending() || uxQueueMessagesWaiting(s_reqq) > 0) return false;
     bool fast = s_mv_t0[SERVO_ID_GRIPPER] &&
@@ -825,6 +843,14 @@ static void ServoTask(void *arg)
                 trim_arm(id, s_cmd[id], rem_ms, false, s_stream_dir[id]);
                 s_stream_dir[id] = 0;
             }
+        }
+
+        /* v0.28.2: gripper đang chạy: bus im lặng, chỉ còn điểm quỹ đạo J7 và lệnh của PC (đã xử lý ở trên) */
+        TickType_t quiet = box_streaming() ? 0 : grip_quiet_left(now, NULL, NULL);
+        if (quiet) {
+            next_poll = now + quiet;
+            ulTaskNotifyTake(pdTRUE, quiet > pdMS_TO_TICKS(100) ? pdMS_TO_TICKS(100) : quiet);
+            continue;
         }
 
         /* 3) hiệu chỉnh tới hạn */
@@ -988,8 +1014,8 @@ bool Servo_IsOnline(uint8_t id)
     if (box_streaming()) {
         /* gripper vẫn được đọc ở khe trống: online theo lần đọc gần nhất (nới thời gian) */
         if (id == SERVO_ID_GRIPPER && s_grip_stream_read)
-            return s_last_rx[id] && (xTaskGetTickCount() - s_last_rx[id]) <
-                   pdMS_TO_TICKS(GRIPPER_POLL_STREAM_MS * 3 + 200);
+            return online_raw(id) || (s_last_rx[id] && (xTaskGetTickCount() - s_last_rx[id]) <
+                                                       pdMS_TO_TICKS(GRIPPER_POLL_STREAM_MS * 3 + 200));
         /* v0.28.1: J7 giữ trạng thái lúc bắt đầu (im lặng khi đang chạy không phải là chết) */
         return s_online_snap[id];
     }

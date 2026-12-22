@@ -10,7 +10,7 @@
 
 #define FW_VERSION_MAJOR        0
 #define FW_VERSION_MINOR        28
-#define FW_VERSION_PATCH        1       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
+#define FW_VERSION_PATCH        2       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */
@@ -160,6 +160,9 @@
 /* v0.28.1: PRAD gửi ngay sau lệnh di chuyển thì servo vừa nhận lệnh không trả lời (robot 22/12: J7 chạy đúng từ 1486 tới
  * 1658 nhưng không trả lời câu nào suốt 3.9 s quỹ đạo; PRAD khi đó cách lệnh < 1 ms). Chờ chừng này rồi mới đọc. */
 #define SERVO_READ_AFTER_MOVE_MS 20
+/* v0.28.2: gripper đang chạy thì KHÔNG phát gì khác lên bus servo (không đọc vị trí, không bù J7), tới T + chừng này ms.
+ * Cả 3 lần treo có log (22/12) đều xảy ra khi gripper chạy trong lúc MCU vẫn đọc hai servo mỗi ~40 ms. 0 = tắt. */
+#define SERVO_GRIP_QUIET_MS     100
 #define SERVO_MOVE_RESEND       2       /* servo không nhúc nhích sau lệnh: gửi lại tối đa chừng này lần */
 #define SERVO_NOMOVE_US         15      /* dịch chưa tới mức này = không nhúc nhích (nhiễu PRAD ±7 us) */
 #define SERVO_LOST_POLL_MS      500     /* servo đã chết: chỉ thăm dò thưa, để bus yên cho servo có dịp tự hồi phục */
