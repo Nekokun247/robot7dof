@@ -156,7 +156,8 @@ def response_verdict(drives):
 
 
 _LD6_BUS = ("frames", "echo_bad", "reinit", "late")
-_LD6_SERVO = ("reads_ok", "reads_miss", "lost_ms_max", "reply_max_us", "reply_mean_us", "miss_run", "lost_n")
+_LD6_SERVO = ("reads_ok", "reads_miss", "lost_ms_max", "reply_max_us", "reply_mean_us", "miss_run", "lost_n",
+              "resend", "moving_miss")
 SERVO_NAMES = ("J7", "gripper")
 SERVO_LOST_MISSES = 5                       # khớp app_config.h
 
@@ -166,8 +167,11 @@ def servo_verdict(d6):
     dead = [n for n, s in zip(SERVO_NAMES, d6["servos"]) if s["miss_run"] >= SERVO_LOST_MISSES]
     if dead:
         who = " và ".join(dead)
-        if not d6["echo_on"]:
-            return "bad", f"{who} KHÔNG TRẢ LỜI; mạch không có echo nên không biết khung của MCU có ra tới bus không"
+        if not d6["echo_on"]:                      # mạch 1 dây của robot: khi MCU không phát, chân RX = dây DAT
+            if not d6["rx_level"]:
+                return "bad", f"{who} KHÔNG TRẢ LỜI và dây DAT đang bị giữ ở mức THẤP: chập dây, hoặc một servo / mạch 1 dây giữ dây"
+            return "bad", (f"{who} KHÔNG TRẢ LỜI, dây DAT vẫn ở mức cao lúc rảnh. Đo điện áp ngay tại chân servo; rút từng servo để "
+                           "xem servo còn lại có sống lại không; tắt / bật nguồn servo")
         if d6["reinit"] or d6["echo_bad"] > d6["frames"] // 2:
             lvl = "đang ở mức THẤP (chập, hoặc servo / mạch 1 dây giữ dây)" if not d6["rx_level"] else \
                   "ở mức cao (đứt dây TX/RX, hoặc servo giữ dây ở mức cao)"
@@ -186,7 +190,7 @@ def parse_link_diag(p: bytes) -> dict:
     v0.25.1 trang 3: nhật ký lỗi giao thức CAN ghi trong ngắt (56 byte).
     v0.26 trang 4: lập lịch bus CAN, MCU là bên khởi xướng duy nhất (52 byte).
     v0.27 trang 5: Response của 6 driver + đối chiếu bộ nhận biết hoàn thành (30 byte).
-    v0.28 trang 6: sức khoẻ bus servo J7 + gripper (72 byte).
+    v0.28 trang 6: sức khoẻ bus servo J7 + gripper (80 byte; v0.28.0: 72).
     Bố cục khớp build_link_diag() trong firmware/App/Src/pc_link.c."""
     if len(p) < 6:
         raise ProtocolMismatchError(f"LINK_DIAG quá ngắn: {len(p)}")
@@ -216,11 +220,12 @@ def parse_link_diag(p: bytes) -> dict:
                  pos_age_ms=[None if a == 0xFFFF else a for a in age], pos_gap_max_ms=list(gap),
                  can_ctl=dict(lat_max_us=lat, late=late, sent=sent, txq_peak=peak))
     elif page == 6:
-        if len(p) != 72:
-            raise ProtocolMismatchError(f"LINK_DIAG trang 6: {len(p)} byte, cần 72")
+        if len(p) not in (72, 80):
+            raise ProtocolMismatchError(f"LINK_DIAG trang 6: {len(p)} byte, cần 80")
+        fmt, step = ("<5I4H", 28) if len(p) == 80 else ("<5I2H", 24)
         d.update(zip(_LD6_BUS, struct.unpack_from("<4I", p, 6)))
         d["rx_level"], d["echo_on"] = p[22], p[23]
-        d["servos"] = [dict(zip(_LD6_SERVO, struct.unpack_from("<5I2H", p, 24 + 24 * k))) for k in range(2)]
+        d["servos"] = [dict(zip(_LD6_SERVO, struct.unpack_from(fmt, p, 24 + step * k) + (0, 0))) for k in range(2)]
     elif page == 5:
         if len(p) != 30:
             raise ProtocolMismatchError(f"LINK_DIAG trang 5: {len(p)} byte, cần 30")
@@ -479,7 +484,8 @@ class RobotLink:
     # ---- v0.20: nhật ký sự kiện servo (mất liên lạc, trả lời lại, tự gửi lại lệnh, không bám lệnh...) ----
     SERVO_EVT = {1: "MẤT LIÊN LẠC", 2: "TRẢ LỜI LẠI", 3: "TỰ GỬI LẠI LỆNH CUỐI", 4: "KHÔNG BÁM LỆNH",
                  5: "BỊ CHẶN SAU KHI CHẠY", 6: "LỆNH HỎNG (đã gửi lại vẫn hỏng)", 7: "MẠCH KHÔNG CÓ ECHO",
-                 8: "KHỞI TẠO LẠI USART2", 9: "SERVO CHẾT", 10: "SỐNG LẠI, KHÔNG TỰ CHẠY VỀ LỆNH CŨ"}
+                 8: "KHỞI TẠO LẠI USART2", 9: "SERVO CHẾT", 10: "SỐNG LẠI, KHÔNG TỰ CHẠY VỀ LỆNH CŨ",
+                 11: "KHÔNG NHÚC NHÍCH, GỬI LẠI"}
 
     def servo_log(self, clear=False):
         """Trả (now_ms, tổng số sự kiện đã ghi, [(t_ms, id, loại, a, b), ...] từ cũ tới mới) hoặc None."""
@@ -610,6 +616,12 @@ class RobotLink:
                         stacks=dict(zip(names, stacks)) if names else stacks, fault=fault, **dict(zip(keys, vals)))
 
 
+def print_reply_event(cmd, p):
+    """Như print_event nhưng bỏ telemetry: lệnh in kết quả một lần không bị telemetry của node ROS / GUI đè lên."""
+    if cmd != EVT_TELEMETRY:
+        print_event(cmd, p)
+
+
 def print_event(cmd, p):
     if cmd == EVT_TELEMETRY:
         t = parse_telemetry(p)
@@ -689,7 +701,8 @@ def print_link_diag(link, clear=False):
         for n, s in zip(SERVO_NAMES, d6["servos"]):
             print(f"  {n:<8}: đọc được {s['reads_ok']}, không trả lời {s['reads_miss']} (liên tiếp {s['miss_run']}), "
                   f"mất liên lạc {s['lost_n']} lần (dài nhất {s['lost_ms_max'] / 1000:.1f} s), "
-                  f"trả lời max {s['reply_max_us']} µs, trung bình {s['reply_mean_us']} µs")
+                  f"trả lời max {s['reply_max_us']} µs, trung bình {s['reply_mean_us']} µs; "
+                  f"im lặng khi đang chạy {s['moving_miss']}, gửi lại vì không nhúc nhích {s['resend']}")
         print("  ->", servo_verdict(d6)[1])
     st5, d5 = link.link_diag(5, clear)            # v0.27; firmware cũ trả ERR_PARAM
     if d5 is not None:
@@ -760,7 +773,8 @@ def main():
 
     link = RobotLink(a.port, a.baud)
     # linkdiag/diag/ping chỉ in kết quả; telemetry (nếu MCU vẫn đang gửi) không in đè lên
-    link.on_event = None if a.cmd in ("linkdiag", "diag", "ping", "cancfg") else print_event
+    watch = a.cmd in ("monitor", "move", "movesync", "home", "homeseq")
+    link.on_event = None if a.cmd in ("linkdiag", "diag", "ping", "cancfg") else print_event if watch else print_reply_event
     time.sleep(0.1)
 
     if a.cmd == "ping":       print(link.ping())
@@ -832,6 +846,7 @@ def main():
                 elif typ == 8: det = f"MCU không thấy khung của chính mình, chân RX mức {'cao' if va else 'THẤP'}, lần thứ {vb}"
                 elif typ == 9: det = ("MCU vẫn thấy khung của mình" if va else "MCU KHÔNG thấy khung của mình") + (", CẢ HAI servo cùng chết" if vb else "")
                 elif typ == 10: det = f"lệnh cũ {va}, servo đang ở {vb}"
+                elif typ == 11: det = f"đích {va}, servo vẫn ở {vb}"
                 else:          det = ""
                 print(f"  {t / 1000:9.3f} s ({(now - t) / 1000:7.1f} s trước)  {name.get(sid, sid):8s} {what}: {det}")
     elif a.cmd == "servo-cfg":
@@ -881,6 +896,8 @@ def main():
                 time.sleep(1)
         except KeyboardInterrupt:
             print()
+    link.on_event = None                 # luồng đọc còn in lúc Python tắt -> "Fatal Python error: _enter_buffered_busy"
+    link.close()
     return 0
 
 

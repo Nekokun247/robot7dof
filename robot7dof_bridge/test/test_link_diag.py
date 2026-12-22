@@ -52,8 +52,8 @@ def page3(irq, lec, first, last, patch=1, up_ms=3000):
     return b
 
 
-def page6(bus=(1000, 0, 0, 0), rx=1, echo=1, j7=(500, 0, 0, 3000, 2400, 0, 0), gr=(500, 0, 0, 3000, 2400, 0, 0), up_ms=6000):
-    return struct.pack("<BBI4IBB", 6, 1, up_ms, *bus, rx, echo) + b"".join(struct.pack("<5I2H", *s) for s in (j7, gr))
+def page6(bus=(1000, 0, 0, 0), rx=1, echo=1, j7=(500, 0, 0, 3000, 2400, 0, 0, 0, 0), gr=(500, 0, 0, 3000, 2400, 0, 0, 0, 0), up_ms=6000):
+    return struct.pack("<BBI4IBB", 6, 1, up_ms, *bus, rx, echo) + b"".join(struct.pack("<5I4H", *s) for s in (j7, gr))
 
 
 def page5(rows, up_ms=5000):
@@ -67,24 +67,28 @@ def page4(v8=(3, 2100, 0, 12, 9000, 900, 420, 1), ua=4, uc=0xFD, pb=(12000, 3600
 
 class ParseTests(unittest.TestCase):
     def test_page6_layout_and_verdict(self):
-        p = page6(bus=(10, 2, 1, 3), j7=(4, 5, 6, 7, 8, 9, 10))
-        self.assertEqual(len(p), 72)
+        p = page6(bus=(10, 2, 1, 3), j7=(4, 5, 6, 7, 8, 9, 10, 11, 12))
+        self.assertEqual(len(p), 80)
         d = pc.parse_link_diag(p)
         self.assertEqual((d["frames"], d["echo_bad"], d["reinit"], d["late"], d["rx_level"], d["echo_on"]), (10, 2, 1, 3, 1, 1))
         self.assertEqual(d["servos"][0], dict(reads_ok=4, reads_miss=5, lost_ms_max=6, reply_max_us=7, reply_mean_us=8,
-                                              miss_run=9, lost_n=10))
+                                              miss_run=9, lost_n=10, resend=11, moving_miss=12))
         with self.assertRaises(pc.ProtocolMismatchError):
             pc.parse_link_diag(p[:-1])
-        dead = (500, 90, 60000, 3000, 2400, 90, 1)
+        dead = (500, 90, 60000, 3000, 2400, 90, 1, 0, 0)
 
         def v(**k):
             return pc.servo_verdict(pc.parse_link_diag(page6(**k)))
         self.assertEqual(v()[0], "ok")
-        self.assertEqual(v(j7=(500, 3, 700, 3000, 2400, 0, 1))[0], "warn")
+        self.assertEqual(v(j7=(500, 3, 700, 3000, 2400, 0, 1, 0, 0))[0], "warn")
         lvl, t = v(j7=dead, gr=dead)
         self.assertEqual(lvl, "bad")
         self.assertIn("SAU MCU", t)
         self.assertIn("DÂY BUS", v(j7=dead, gr=dead, bus=(1000, 900, 5, 0), rx=0)[1])
+        self.assertIn("mức THẤP", v(j7=dead, gr=dead, echo=0, rx=0)[1])      # mạch của robot: không có echo
+        self.assertIn("mức cao", v(j7=dead, gr=dead, echo=0, rx=1)[1])
+        old = p[:24] + p[24:48] + p[52:76]                                    # v0.28.0: 72 byte
+        self.assertEqual(pc.parse_link_diag(old)["servos"][0]["lost_n"], 10)
 
     def test_bridge_never_reports_dead_servo_as_ok(self):
         from types import SimpleNamespace
@@ -96,6 +100,8 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(br.gripper_result(0)[0])                   # đang kẹp vật
         st.raw = dict(grip_state=1)
         self.assertFalse(br.gripper_result(0)[0])                  # hết giờ mà vẫn "đang chạy"
+        st.raw = dict(grip_state=7)
+        self.assertFalse(br.gripper_result(0)[0])                  # bị chặn / không nhúc nhích
         st.online = 0x3F
         self.assertIn("J7", br.servo_problem("j7", 0))
         self.assertIn("gripper", br.servo_problem("gripper", 0))

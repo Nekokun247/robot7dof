@@ -32,11 +32,12 @@ bash tests/run.sh             # gcc + AddressSanitizer + UndefinedBehaviorSaniti
 USART1 (PA9/PA10), **460800 baud** từ v0.24 (`PC_UART_BAUD`). Công cụ phía PC nằm ở
 `robot7dof_bridge/robot7dof_bridge/pc_tool.py` (mặc định `DEFAULT_BAUD = 460800`).
 
-## Bus servo J7 + gripper (từ v0.28)
+## Bus servo J7 + gripper (từ v0.28.1)
 
-Bus 1 dây: chỉ một bên được nói. MCU chờ bus yên ≥ `SERVO_BUS_GAP_MS` (3 ms) trước mọi khung và không phát khi servo còn nợ
-trả lời. J7 không trả lời thì quỹ đạo bị từ chối / dừng. Servo treo: **đừng tắt nguồn vội**, chạy `linkdiag` (mục "Bus servo")
-và `servo-log` để biết lỗi ở dây / MCU hay ở servo. Chi tiết: `CHANGES_v0.28.md`.
+Bus 1 dây, **mạch hiện tại không có echo**. MCU chờ bus yên ≥ 3 ms trước mọi khung, đọc vị trí ≥ 20 ms sau lệnh di chuyển, và gửi lại
+lệnh nếu servo không nhúc nhích. J7 đã chết thì quỹ đạo mới bị từ chối. Servo treo: **đừng tắt nguồn vội**, chạy `linkdiag` (mục "Bus
+servo"), `servo-log` và đo điện áp tại chân servo. Tìm điều kiện gây treo: `robot7dof_bridge/test/servo_stress.py`.
+Chi tiết: `CHANGES_v0.28.1.md`, `CHANGES_v0.28.md`.
 
 ## Bus CAN (từ v0.26)
 

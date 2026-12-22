@@ -3,6 +3,8 @@
  *  - va chạm: MCU bắt đầu phát khi servo đang / sắp trả lời;
  *  - khoảng nghỉ giữa hai khung liền nhau trên bus;
  *  - servo chết thì firmware có báo thật không, sống lại thì có hồi phục không, UART MCU hỏng thì có tự khởi tạo lại không.
+ * Mạch thật (sơ đồ 22/12/2026): cổng nhận bị khoá khi MCU phát mức 0 -> MCU KHÔNG thấy echo (g_echo = 0).
+ * J7 thật không trả lời PRAD gửi ngay sau lệnh của nó / khi đang chạy quỹ đạo (servo-log 22/12) -> g_deaf_us, g_mute_moving.
  * GIẢ ĐỊNH: thời gian servo trả lời không có trong manual và chưa đo trên robot -> quét 0.3 .. 15 ms. */
 #include <setjmp.h>
 #include <string.h>
@@ -46,7 +48,8 @@ static char  g_rx[256]; static int g_rx_n; static uint32_t g_rx_ready;  /* RX c�
 typedef struct { int alive, pend; uint32_t t_reply; double pos; int from, to; uint32_t t0, T; int n_move, n_read; int glitch; } Sv;
 static Sv S[2];
 static uint32_t g_lat_lo = 300, g_lat_hi = 1500, g_last_end; static int g_last_src = -1;
-static uint32_t g_coll, g_minus_gap, g_gap_min = 1000000, g_gap_pwm, g_frames; static int g_tx_dead, g_line_stuck, g_reinit;
+static uint32_t g_coll, g_minus_gap, g_gap_min = 1000000, g_gap_pwm, g_frames; static int g_tx_dead, g_line_stuck, g_reinit, g_echo;
+static uint32_t g_deaf_us = 2000, g_moved_us[2]; static int g_mute_moving, g_drop[2], g_block = 9999;
 static double sv_pos(Sv *s) { uint32_t e = g_us - s->t0; return s->T == 0 || e >= s->T * 1000u ? s->to : s->from + (double)(s->to - s->from) * e / (s->T * 1000.0); }
 static void bus_begin(const char *d, int n, int src)
 {
@@ -60,9 +63,14 @@ static void sv_hear(int i, const char *f, int n)
 {
     Sv *s = &S[i];
     if (!s->alive || n < 6 || f[0] != '#' || f[n - 1] != '!' || f[3] - '0' != i) return;
-    if (!memcmp(f + 4, "PRAD", 4)) { s->pend = 1; s->n_read++; s->t_reply = g_us + g_lat_lo + rnd_n(g_lat_hi - g_lat_lo); return; }
+    if (!memcmp(f + 4, "PRAD", 4)) {
+        if (g_us - g_moved_us[i] < g_deaf_us || (g_mute_moving && g_us - s->t0 < s->T * 1000u)) return;
+        s->pend = 1; s->n_read++; s->t_reply = g_us + g_lat_lo + rnd_n(g_lat_hi - g_lat_lo); return; }
     if (f[4] == 'P' && f[5] >= '0' && f[5] <= '9') {
         int p = atoi(f + 5) , T = atoi(f + 10);
+        if (g_drop[i]) { g_drop[i]--; return; }
+        if (i == 1 && p > g_block) p = g_block;              /* gripper gặp vật */
+        g_moved_us[i] = g_us;
         s->from = (int)sv_pos(s); s->to = p; s->t0 = g_us; s->T = (uint32_t)T; s->n_move++;
     } else if (!memcmp(f + 4, "PUL", 3) || !memcmp(f + 4, "PDST", 4)) s->pend = 2, s->t_reply = g_us + g_lat_lo + rnd_n(g_lat_hi - g_lat_lo);
 }
@@ -72,12 +80,12 @@ static void sim_step(void)
     g_us++; g_stub_dwt.CYCCNT = g_us;
     if (g_busy && g_us >= g_cur_end) {
         g_busy = 0; g_last_end = g_us; g_last_src = g_cur.src;
-        if (!g_line_stuck) {
+        if (!g_line_stuck && !(g_cur.src == -1 && !g_echo)) {
             if (g_bad) for (int i = g_cur.n / 2; i < g_cur.n; i++) g_cur.d[i] ^= 0x15;
             if (g_rx_n + g_cur.n < 256) { memcpy(g_rx + g_rx_n, g_cur.d, (size_t)g_cur.n); g_rx_n += g_cur.n; }
             g_rx_ready = g_us + BYTE_US;
-            if (g_cur.src == -1 && !g_bad) for (int i = 0; i < 2; i++) sv_hear(i, g_cur.d, g_cur.n);
         }
+        if (!g_line_stuck && g_cur.src == -1 && !g_bad) for (int i = 0; i < 2; i++) sv_hear(i, g_cur.d, g_cur.n);
     }
     for (int i = 0; i < 2; i++) {
         Sv *s = &S[i];
@@ -153,20 +161,43 @@ int main(int argc, char **argv)
         CHECK_EQ(g_coll, 0); CHECK_EQ(g_minus_gap, 0); CHECK(g_gap_min >= SERVO_BUS_GAP_MS * 1000u); CHECK_EQ(g_gap_pwm, 0);
     }
 
+    /* --- như robot thật: J7 chạy đúng nhưng KHÔNG trả lời khi đang chạy quỹ đạo --- */
+    g_lat_lo = 500; g_lat_hi = 2000; run(1000); Servo_ClearHealth(); ServoBusHealth h;
+    g_mute_moving = 1; for (int c = 0; c < 5; c++) { traj_start(3900); run(3000); CHECK(!Servo_IsLost(0)); CHECK(Servo_IsOnline(0)); run(1500);
+                                                     CHECK(Servo_IsOnline(0)); CHECK(Servo_Usable(0)); }
+    Servo_GetHealth(&h); CHECK(h.s[0].stream_miss >= 15); CHECK_EQ(h.s[0].lost_n, 0); CHECK_EQ(h.s[1].lost_n, 0);
+    g_mute_moving = 0;
+    /* J7 chỉ "điếc" 2..15 ms sau lệnh: đọc trễ 20 ms nên phải đọc được trong quỹ đạo */
+    static const uint32_t deaf[] = { 2000, 8000, 15000 };
+    for (int k = 0; k < 3; k++) { g_deaf_us = deaf[k]; Servo_ClearHealth(); traj_start(3000); run(4500); Servo_GetHealth(&h);
+        printf("  J7 điếc %2u ms sau lệnh: không trả lời trong quỹ đạo %u lần\n", deaf[k] / 1000u, h.s[0].stream_miss); CHECK_EQ(h.s[0].stream_miss, 0); CHECK_EQ(h.s[0].reads_miss, 0); }
+    g_deaf_us = 2000;
+    /* --- lệnh gripper bị mất trên bus --- */
+    Servo_Move(1, 1800, 400); run(2000); Servo_ClearHealth(); g_drop[1] = 1; Servo_Move(1, 2148, 400); run(700);
+    CHECK_EQ(Servo_GripState(1), GRIP_ST_MOVING); run(1500);
+    Servo_GetHealth(&h); CHECK_EQ(h.s[1].resend, 1); CHECK_EQ((int)sv_pos(&S[1]), 2148); CHECK_EQ(Servo_GripState(1), GRIP_ST_OTHER);
+    Servo_Move(1, 1800, 400); run(2000); g_drop[1] = 9; Servo_Move(1, 2148, 400); run(3500);
+    CHECK_EQ(Servo_GripState(1), GRIP_ST_BLOCKED);                     /* v0.27 báo "ĐANG KẸP VẬT" ở đây */
+    g_drop[1] = 0; Servo_Move(1, 1800, 400); run(2000);
+    g_block = 2000; Servo_ClearHealth(); Servo_Move(1, 2148, 400); run(2000); CHECK_EQ(Servo_GripState(1), GRIP_ST_HOLDING);
+    Servo_Move(1, 2300, 400); run(2500); CHECK_EQ(Servo_GripState(1), GRIP_ST_HOLDING);      /* siết thêm khi đang kẹp */
+    Servo_GetHealth(&h); CHECK_EQ(h.s[1].resend, 0); g_block = 9999; Servo_Move(1, 1500, 400); run(2000);
+
     /* --- cả hai servo chết giữa quỹ đạo (giữ nguyên vị trí lúc chết) --- */
-    g_lat_lo = 500; g_lat_hi = 2000; run(1000); Servo_ClearHealth();
-    traj_start(3000); run(1000);
+    Servo_ClearHealth(); traj_start(3000); run(1000);
     int p7 = (int)sv_pos(&S[0]);
     for (int i = 0; i < 2; i++) { S[i].alive = 0; S[i].to = (int)sv_pos(&S[i]); S[i].T = 0; S[i].pend = 0; }
+    run(2300);                                                         /* quỹ đạo vừa xong ~0.3 s */
     uint32_t td = g_us; while (!Servo_IsLost(0) && g_us - td < 3000000u) run(20);
-    printf("  J7 chết giữa quỹ đạo: firmware kết luận sau %u ms\n", (g_us - td) / 1000u);
-    CHECK(Servo_IsLost(0)); CHECK((g_us - td) <= 1200000u);
-    run(4000);
-    printf("  quỹ đạo xong: J7 thật %d us, firmware báo %u us; online J7 %d gripper %d\n", p7, Servo_GetPwm(0), Servo_IsOnline(0), Servo_IsOnline(1));
+    printf("  J7 chết giữa quỹ đạo: kết luận %u ms sau khi quỹ đạo xong\n", (g_us - td) / 1000u + 300u);
+    CHECK(Servo_IsLost(0)); CHECK(g_us - td <= 700000u);
+    run(3000);
+    printf("  J7 thật %d us, firmware báo %u us; online J7 %d gripper %d\n", p7, Servo_GetPwm(0), Servo_IsOnline(0), Servo_IsOnline(1));
     int e = p7 - Servo_GetPwm(0); CHECK(e < 90 && e > -90);           /* số đọc thật cuối cùng, không phải đích */
-    CHECK(!Servo_IsOnline(0)); CHECK(!Servo_IsOnline(1)); CHECK(Servo_IsLost(1)); CHECK_EQ(Servo_GripState(1), GRIP_ST_UNKNOWN);
+    CHECK(!Servo_IsOnline(0)); CHECK(!Servo_IsOnline(1)); CHECK(!Servo_Usable(0)); CHECK(Servo_IsLost(1));
+    CHECK_EQ(Servo_GripState(1), GRIP_ST_UNKNOWN);
     clr(); run(5000); CHECK(g_frames <= 24u);                          /* thăm dò thưa: ~2 x 2 khung/s */
-    ServoBusHealth h; Servo_GetHealth(&h); CHECK_EQ(h.echo_bad, 0); CHECK_EQ(h.reinit, 0); CHECK(h.s[0].lost_ms_max > 4000u);
+    Servo_GetHealth(&h); CHECK_EQ(h.reinit, 0); CHECK(h.s[0].lost_ms_max > 4000u);
     /* sống lại sau khi mất lâu: không tự chạy */
     for (int i = 0; i < 2; i++) { S[i].alive = 1; S[i].n_move = 0; }
     run(3000); CHECK(Servo_IsOnline(0)); CHECK(Servo_IsOnline(1)); CHECK_EQ(S[0].n_move, 0); CHECK_EQ(S[1].n_move, 0);
@@ -174,6 +205,8 @@ int main(int argc, char **argv)
     /* mất ngắn (servo tự khởi động lại, về 1485): tự gửi lại lệnh cuối như v0.20 */
     S[0].alive = 0; run(500); S[0].alive = 1; S[0].to = 1485; S[0].T = 0; run(2500);
     CHECK(sv_pos(&S[0]) >= 1697 && sv_pos(&S[0]) <= 1703);
+    /* --- chỉ với mạch CÓ echo: bật kiểm tra echo --- */
+    { ServoCfg c = *Servo_GetCfg(); c.flags |= SERVO_CFG_ECHO; g_echo = 1; CHECK(Servo_SetCfg(&c)); Servo_Move(0, 1600, 200); run(1500); }
     /* --- UART của MCU kẹt: không phát được khung nào -> tự khởi tạo lại --- */
     Servo_ClearHealth(); g_reinit = 0; g_tx_dead = 1; run(1000);
     CHECK_EQ(g_reinit, 1); CHECK_EQ(g_tx_dead, 0); run(500); CHECK(Servo_IsOnline(0)); CHECK(Servo_IsOnline(1));

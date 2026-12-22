@@ -10,7 +10,7 @@
 
 #define FW_VERSION_MAJOR        0
 #define FW_VERSION_MINOR        28
-#define FW_VERSION_PATCH        0       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
+#define FW_VERSION_PATCH        1       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */
@@ -157,11 +157,16 @@
  * (2.5 ms): servo ZP nhận cả PWM lẫn UART trên cùng dây (manual, chương 6), nên tránh tạo khoảng mức cao 0.5-2.5 ms. */
 #define SERVO_BUS_GAP_MS        3
 #define SERVO_LOST_MISSES       5       /* chừng này lần đọc liền không trả lời: coi như servo đã CHẾT */
+/* v0.28.1: PRAD gửi ngay sau lệnh di chuyển thì servo vừa nhận lệnh không trả lời (robot 22/12: J7 chạy đúng từ 1486 tới
+ * 1658 nhưng không trả lời câu nào suốt 3.9 s quỹ đạo; PRAD khi đó cách lệnh < 1 ms). Chờ chừng này rồi mới đọc. */
+#define SERVO_READ_AFTER_MOVE_MS 20
+#define SERVO_MOVE_RESEND       2       /* servo không nhúc nhích sau lệnh: gửi lại tối đa chừng này lần */
+#define SERVO_NOMOVE_US         15      /* dịch chưa tới mức này = không nhúc nhích (nhiễu PRAD ±7 us) */
 #define SERVO_LOST_POLL_MS      500     /* servo đã chết: chỉ thăm dò thưa, để bus yên cho servo có dịp tự hồi phục */
 #define SERVO_BUS_FAIL_N        3       /* chừng này khung liền không thấy echo của chính MCU: khởi tạo lại USART2 */
 #define SERVO_REINIT_MIN_MS     500     /* giãn cách tối thiểu giữa 2 lần khởi tạo lại (gấp đôi sau mỗi lần, tối đa 8 s) */
 #define SERVO_RESTORE_MAX_MS    3000    /* servo sống lại sau khi mất lâu hơn mức này: KHÔNG tự chạy về lệnh cũ */
-#define TRAJ_REQUIRE_J7         1       /* 1: J7 không trả lời thì từ chối quỹ đạo mới, đang chạy thì dừng có điều khiển */
+#define TRAJ_REQUIRE_J7         1       /* 1: J7 đã chết (không trả lời khi RẢNH) thì từ chối quỹ đạo mới */
 #define SERVO_ONLINE_TIMEOUT_MS 300
 
 /* Gripper (servo ID 1): 3 trạng thái. Đóng = TĂNG xung (1500 -> 2300). */
@@ -221,7 +226,10 @@
  * được gửi lại ngay, tối đa SERVO_TX_RETRY lần. Servo không có checksum, nên đây là cách duy nhất
  * để phát hiện lệnh hỏng (vd. "P1500" thành "P1900") trước khi servo chạy sai xa.
  * Mạch không có echo: sau SERVO_ECHO_AUTO_OFF lần không thấy echo nào, tự tắt kiểm tra.       */
-#define SERVO_ECHO_VERIFY       1
+/* v0.28.1: TẮT. Sơ đồ mạch 1 dây đang dùng: cổng nhận (S2) bị khoá khi TX = 0, nên MCU KHÔNG BAO GIỜ thấy echo (robot
+ * 22/12: echo đúng 0 / 8). Khi còn bật, mỗi lệnh sau khởi động bị hiểu là hỏng và gửi lại 3 lần liền. Thay bằng kiểm tra
+ * vị trí đọc về: lệnh mà servo không nhúc nhích thì gửi lại (SERVO_MOVE_RESEND). */
+#define SERVO_ECHO_VERIFY       0
 #define SERVO_ECHO_WAIT_MS      3       /* chờ thêm sau thời gian phát khung */
 #define SERVO_TX_RETRY          2
 #define SERVO_ECHO_AUTO_OFF     8

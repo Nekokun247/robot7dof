@@ -1,3 +1,5 @@
+> **Đã thay bằng v0.28.1** (`CHANGES_v0.28.1.md`): bản này dừng nhầm quỹ đạo khi J7 im lặng lúc đang chạy.
+
 # Firmware v0.28 — bus servo J7 + gripper: không gây treo, không che lỗi treo, tự khôi phục phần MCU làm được
 
 > Các lệnh chạy từ thư mục gốc của repo (`robot7dof/`), trên Windows dùng `py`.

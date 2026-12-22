@@ -65,7 +65,6 @@ void     Traj_GetStatus(TrajStatus *s);
 /* v0.21: an toàn cho điều khiển trực tuyến (xem TRAJ_WD_* trong app_config.h) */
 #define TRAJ_SAFE_ONLINE     0x01         /* cờ: phiên trực tuyến */
 #define TRAJ_HALT_LINK_LOST  1            /* lý do dừng: quá wd_ms không có khung từ PC */
-#define TRAJ_HALT_J7_LOST    2            /* v0.28: servo J7 không trả lời nữa (Servo_IsLost) */
 typedef struct {
     uint16_t wd_ms;                       /* 0 = tắt */
     uint8_t  vlim_pct;                    /* 100 = không giới hạn thêm */

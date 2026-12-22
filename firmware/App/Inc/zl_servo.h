@@ -56,7 +56,9 @@ uint8_t  Servo_GripState(uint8_t id);
 uint32_t Servo_TimeoutCount(void);                     /* số lần đọc vị trí không có trả lời */
 uint32_t Servo_TrimCount(void);
 bool     Servo_IsOnline(uint8_t id);
-bool     Servo_IsLost(uint8_t id);                     /* v0.28: >= SERVO_LOST_MISSES lần đọc liền không trả lời */
+bool     Servo_IsLost(uint8_t id);                     /* v0.28: >= SERVO_LOST_MISSES lần đọc liền không trả lời. Chỉ tính lúc servo
+                                                        * đáng lẽ đứng yên (đang chạy, servo có thể im lặng mà vẫn chạy đúng) */
+bool     Servo_Usable(uint8_t id);                     /* v0.28.1: đã từng trả lời và không ở trạng thái chết */
 
 /* v0.28: sức khoẻ bus servo (LINK_DIAG trang 6) */
 typedef struct {
@@ -65,6 +67,8 @@ typedef struct {
     uint32_t reply_max_us, reply_mean_us; /* từ lúc phát PRAD tới lúc nhận đủ trả lời (gồm thời gian truyền ~1.7 ms) */
     uint16_t miss_run;                 /* số lần liên tiếp không trả lời hiện tại */
     uint16_t lost_n;                   /* số lần mất liên lạc (>= SERVO_OFFLINE_MISSES) */
+    uint16_t resend;                   /* v0.28.1: số lần gửi lại vì servo không nhúc nhích */
+    uint16_t stream_miss;              /* v0.28.1: số lần không trả lời trong lúc servo đang chạy (không tính là mất) */
 } ServoHealth;
 typedef struct {
     uint32_t frames, echo_bad;         /* khung MCU đã phát; khung không thấy / sai echo */
@@ -107,6 +111,7 @@ enum {
     SVEV_ECHOOFF = 7,   /* không thấy echo -> tắt kiểm tra echo                       */
     SVEV_REINIT  = 8,   /* v0.28: mất echo liên tiếp -> khởi tạo lại USART2: a = mức chân RX lúc đó, b = lần thứ mấy */
     SVEV_LOST    = 9,   /* v0.28: SERVO_LOST_MISSES lần đọc liền không trả lời: a = khung MCU vẫn có echo (1/0), b = 1 nếu CẢ HAI servo cùng chết */
+    SVEV_RESEND  = 11,  /* v0.28.1: servo không nhúc nhích sau lệnh -> gửi lại: a = đích, b = vị trí */
     SVEV_NORESTORE = 10,/* v0.28: sống lại sau khi mất quá lâu, không tự chạy về lệnh cũ: a = lệnh cũ, b = vị trí đọc */
 };
 typedef struct { uint32_t t_ms; uint8_t id, type; int16_t a, b; } ServoEvt;

@@ -347,7 +347,7 @@ class RobotBridge:
             time.sleep(0.02)
         return None
 
-    def gripper_result(self, timeout_s: float = 1.0) -> tuple[bool, str]:
+    def gripper_result(self, timeout_s: float = 3.0) -> tuple[bool, str]:
         """Sau khi hết thời gian chạy: chờ firmware kết luận trạng thái gripper từ vị trí ĐỌC VỀ (không tin riêng thời gian)."""
         t_end = time.time() + timeout_s
         while True:
@@ -357,6 +357,8 @@ class RobotBridge:
             g = (self.state().raw or {}).get("grip_state")
             if g is None:
                 return True, "firmware không báo trạng thái gripper"
+            if g == 7:                                           # BỊ CHẶN / không nhúc nhích dù đã gửi lại lệnh
+                return False, "gripper không tới được vị trí lệnh (bị chặn, hoặc không nhận lệnh)"
             if g not in (0, 1):                                  # 0 chưa rõ, 1 đang chạy
                 return True, GRIP_STATE[g] if g < len(GRIP_STATE) else str(g)
             if time.time() >= t_end:
