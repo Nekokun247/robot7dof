@@ -35,7 +35,8 @@ def health(link):
 
 
 def read_volt(link, sid: int, rx: list) -> float | None:
-    """#iiiPRTE! -> '#iiiT1927-08.1!' (manual servo, chương 5 mục 22: nhiệt độ thô - điện áp V). None = servo không hỗ trợ."""
+    """#iiiPRTE! -> '#iiiT1927-08.1!' (nhiệt độ thô - điện áp V). Lệnh này KHÔNG có trong manual bản 250508 của robot;
+    hai servo trên robot không trả lời (22/12/2026). None = servo không hỗ trợ."""
     rx.clear()
     link.servo_raw(f"#{sid:03d}PRTE!")
     t_end = time.time() + 0.3
@@ -93,8 +94,16 @@ def run(link, a, rx) -> int:
     d7 = int(round(a.j7_deg * US_PER_DEG))
     print(f"J7 đang ở {c7} µs, sẽ quay ±{a.j7_deg:.0f}° (±{d7} µs). Gripper {GRIP_OPEN} <-> {GRIP_CLOSE} µs.")
 
+    volt_ok = [True]
+
     def volts(tag):
+        if not volt_ok[0]:
+            return
         v = [read_volt(link, i, rx) for i in (0, 1)]
+        if tag == "lúc đầu" and v == [None, None]:
+            volt_ok[0] = False
+            print("    (hai servo không hỗ trợ lệnh đọc điện áp PRTE: bỏ qua)")
+            return
         print(f"    điện áp servo tự đo ({tag}): " + ", ".join(f"{n} {'không hỗ trợ / không trả lời' if x is None else f'{x:.1f} V'}"
                                                               for n, x in zip(pc.SERVO_NAMES, v)))
 
@@ -103,6 +112,7 @@ def run(link, a, rx) -> int:
         return h if h and pc.servo_verdict(h)[0] == "bad" else None
 
     volts("lúc đầu")
+    prev = [dict(x) for x in health(link)["servos"]]
     for ph in a.phases.split(","):
         n = 40 if ph == "idle" else a.cycles
         print(f"Pha {ph}: {n} chu kỳ ...", flush=True)
@@ -125,9 +135,12 @@ def run(link, a, rx) -> int:
                 return 1
         volts(f"sau pha {ph}")
         h = health(link)
-        for nme, x in zip(pc.SERVO_NAMES, h["servos"]):
-            print(f"    {nme:<8}: không trả lời {x['reads_miss']}, mất liên lạc {x['lost_n']}, im lặng khi chạy {x['moving_miss']}, "
-                  f"gửi lại {x['resend']}, trả lời max {x['reply_max_us']} µs")
+        for nme, x, o in zip(pc.SERVO_NAMES, h["servos"], prev):      # số RIÊNG của pha này
+            dn = {k: x[k] - o[k] for k in ("reads_ok", "reads_miss", "moving_miss", "lost_n", "resend")}
+            miss = dn["reads_miss"] + dn["moving_miss"]
+            print(f"    {nme:<8}: hụt {miss}/{miss + dn['reads_ok']} lần đọc (đứng yên {dn['reads_miss']}, đang chạy "
+                  f"{dn['moving_miss']}), mất liên lạc {dn['lost_n']}, gửi lại {dn['resend']}")
+        prev = [dict(x) for x in h["servos"]]
     link.servo_move(0, c7, 800)
     link.servo_move(1, GRIP_OPEN, 500)
     lvl, txt = pc.servo_verdict(health(link))

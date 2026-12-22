@@ -43,4 +43,19 @@ Hai servo chết cùng lúc khi gripper bắt đầu chạy → nghi thứ chún
 3. Nếu treo: ghi lại pha, đo điện áp tại chân servo khi CHƯA tắt nguồn.
 4. Đổi MỘT thứ mỗi lần rồi chạy lại: (a) mạch hạ áp 7.4 V, (b) tụ ≥ 1000 µF / 16 V sát servo, (c) cấp mạch 1 dây bằng 3.3 V.
 
-Đã kiểm trên máy tính (80 kiểm tra, 60 hạt ngẫu nhiên), gồm J7 im lặng cả quỹ đạo, lệnh bị mất, kẹp vật thật, servo chết. **Chưa chạy trên robot.**
+Đã kiểm trên máy tính (80 kiểm tra, 60 hạt ngẫu nhiên), gồm J7 im lặng cả quỹ đạo, lệnh bị mất, kẹp vật thật, servo chết. 
+
+## 4. Kết quả trên robot (22/12/2026, `servo_stress.py`, không có vật trong gripper, J1-J6 đứng yên)
+
+| Pha | Kết quả |
+|---|---|
+| idle 40 × 0.5 s | 0 lần đọc hụt |
+| gripper 40 chu kỳ | gripper hụt 25 lần khi đang chạy; **J7 đứng yên cũng hụt 6 lần** |
+| J7 40 chu kỳ ±15° | J7 hụt 0 lần, gripper hụt 2 lần |
+| cả hai 40 chu kỳ | J7 hụt 2 + 6, gripper hụt 0 + 4 |
+| tổng | **không treo, không mất liên lạc, không phải gửi lại lệnh nào** |
+
+- J7 trả lời đủ khi đang chạy; ở v0.27 nó im lặng cả quỹ đạo. Phù hợp với giả thuyết khoảng nghỉ giữa hai khung của v0.27 quá ngắn.
+- Gripper chạy làm J7 đang đứng yên hụt trả lời: có nhiễu hoặc sụt áp trên đường dùng chung, nhưng ở mức này chưa gây treo.
+- Servo không trả lời `PRTE` (lệnh này không có trong manual bản 250508), nên không đọc được điện áp qua bus.
+- CHƯA thử: quỹ đạo thật (J1-J6 chạy, J7 nhận lệnh liên tục) và gripper kẹp vật. Lần treo đã ghi log xảy ra trong tình huống này.
