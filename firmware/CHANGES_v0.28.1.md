@@ -59,3 +59,17 @@ Hai servo chết cùng lúc khi gripper bắt đầu chạy → nghi thứ chún
 - Gripper chạy làm J7 đang đứng yên hụt trả lời: có nhiễu hoặc sụt áp trên đường dùng chung, nhưng ở mức này chưa gây treo.
 - Servo không trả lời `PRTE` (lệnh này không có trong manual bản 250508), nên không đọc được điện áp qua bus.
 - CHƯA thử: quỹ đạo thật (J1-J6 chạy, J7 nhận lệnh liên tục) và gripper kẹp vật. Lần treo đã ghi log xảy ra trong tình huống này.
+
+## 5. Chạy gắp thả thật với v0.28.1 (22/12/2026): VẪN TREO
+
+- Treo sau 604 s kể từ lúc MCU khởi động, trong đợt chạy 10 lượt.
+- 604.165 s: J7 mất liên lạc khi đang ĐỨNG YÊN đúng vị trí (lệnh 1692, đọc 1692).
+- 604.594 s: gripper mất liên lạc; lệnh NHẢ 1952, lần đọc cuối 2146 (vị trí đang kẹp): không đọc được lần nào nó đã nhúc nhích.
+  Firmware chỉ tính lần hụt sau T + 100 ms, nên lệnh nhả được gửi vào khoảng 604.0-604.1 s: cùng lúc J7 chết.
+- Lần treo trước (v0.27) giống vậy: J7 đứng yên và gripper cùng chết ngay khi gripper bắt đầu ĐÓNG.
+- Trong 72 s sau đó không servo nào trả lời, dù MCU chỉ thăm dò mỗi 0.5 s; chân RX mức cao; UART servo có fe 2, ne 1.
+
+Kết luận: khoảng nghỉ giữa hai khung KHÔNG phải nguyên nhân duy nhất. Nghi nhất là xung điện trên nguồn / GND chung lúc gripper khởi động
+(chưa đo). Firmware không cứu được servo đã treo nếu không cắt được nguồn của nó.
+
+Đã đổi trong cấu hình: `gripper_time_ms` 400 -> 800, `allowed_goal_duration_margin` 1.0 -> 3.0. Chưa kiểm trên robot.

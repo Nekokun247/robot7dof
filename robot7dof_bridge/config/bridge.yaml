@@ -33,7 +33,9 @@ robot_bridge:
     # Thêm điểm đo để chính xác hơn (ví dụ 2000 µs = ? mm), hai danh sách phải cùng số phần tử.
     gripper_map_us: [1500, 1800, 2300]
     gripper_map_mm: [30.0, 25.0, 5.0]
-    gripper_time_ms: 400
+    # 22/12/2026: 400 -> 800. Cả hai lần servo treo có log đều xảy ra ngay lúc gripper bắt đầu chạy; chạy chậm một nửa để
+    # giảm dòng khởi động. MoveIt cần allowed_goal_duration_margin >= 3.0 (moveit_controllers.yaml), nếu không sẽ báo hết giờ.
+    gripper_time_ms: 800
 
     # Đối chiếu vị trí thật sau khi chạy xong quỹ đạo
     goal_tol_deg: 1.0        # J1..J6
