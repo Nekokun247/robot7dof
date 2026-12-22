@@ -10,7 +10,7 @@
 
 #define FW_VERSION_MAJOR        0
 #define FW_VERSION_MINOR        26
-#define FW_VERSION_PATCH        0       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
+#define FW_VERSION_PATCH        1       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */
@@ -39,10 +39,8 @@
 
 #define ZDT_POLL_PERIOD_MS      50      /* chu kỳ đọc vị trí + cờ của cả 6 khớp (bình thường) */
 #define ZDT_POLL_PERIOD_STREAM_MS 200   /* chu kỳ khi đang stream quỹ đạo (giảm tải bus) */
-#define ZDT_POLL_PERIOD_TRAJ_MS 60      /* khi phát quỹ đạo có bộ đệm (TRAJ): đọc vị trí mỗi khớp 60 ms (~17 Hz) */
-#define ZDT_POLL_PERIOD_ONLINE_MS 30    /* v0.21: phiên TRỰC TUYẾN (SAFETY_CFG cờ ONLINE): đọc vị trí mỗi khớp 30 ms
-                                           thay cho 200 ms khi stream -> vị trí đọc về mới hơn cho tầng giám sát.
-                                           Tải CAN 500 kbps: điểm 10 ms ~35 %, đọc 30 ms ~10 % -> còn dư ~55 % */
+#define ZDT_POLL_PERIOD_ONLINE_MS 30    /* trong phiên quỹ đạo, khi KHÔNG có lô lệnh (đang nạp / hụt điểm; v0.26.1). Lúc có
+                                           lô thì vị trí do lịch sau lô đọc (ZDT_PB_*), PollTask nghỉ */
 #define ZDT_POLL_FLAGS_DIV_STREAM 4     /* khi stream: cờ 0x3C chỉ đọc 1 trong 4 vòng */
 #define ZDT_STREAM_HOLD_MS      300     /* sau điểm stream cuối cùng bao lâu thì coi là hết stream */
 #define ZDT_ONLINE_TIMEOUT_MS   1000    /* quá thời gian này không có phản hồi => offline
@@ -84,12 +82,12 @@
  *   số khớp đọc vị trí mỗi nhịp = ceil(6 / floor(ZDT_PB_POS_GAP_MS / dt)) (pb_reads_per_cycle): dt 10 ms -> 3
  *   khớp/nhịp (mỗi khớp 20 ms), dt 11..100 ms -> cả 6 (mỗi khớp mỗi nhịp). Thêm 1 khớp đọc cờ 0x3C sao cho mỗi khớp có cờ mới sau ~ZDT_PB_FLAGS_MS.
  *   Tải thêm ở dt 10 ms: 3 x (lệnh đọc ~0.19 ms + trả lời ~0.27 ms) ≈ 1.4 ms / 10 ms. Trong lúc quỹ đạo chạy
- *   (có lô trong ZDT_PB_ACTIVE_MS gần nhất) PollTask không đọc gì để khỏi chen vào giữa các lô. */
+ *   (có lô trong 2 nhịp + 5 ms gần nhất, pb_window_ms) PollTask không đọc gì để khỏi chen vào giữa các lô. Khi
+ *   phiên quỹ đạo kết thúc, MCU đọc ngay vị trí cả 6 khớp rồi trả việc đọc cho PollTask (Zdt_PostCycleEnd). */
 #define ZDT_REPLY_LOCK_MS       3u
 #define ZDT_PB_DELAY_MS         3u
 #define ZDT_PB_POS_GAP_MS       20u
 #define ZDT_PB_FLAGS_MS         120u
-#define ZDT_PB_ACTIVE_MS        150u
 /* Bảo vệ: driver trả lời bằng ĐÚNG ID mà MCU dùng để gửi lệnh tới nó, nên báo cáo tự gửi và lệnh của MCU có thể
  * va chạm cùng ID. v0.25.1: tự TẮT chế độ tự gửi khi có lỗi giao thức CAN trong ZDT_AUTO_TRIP_WINDOWS cửa sổ
  * ZDT_AUTO_TRIP_WINDOW_MS liên tiếp (xem autotrip_step trong autorep.h), giữ tắt tới khi PC bật lại bằng CAN_CFG. */

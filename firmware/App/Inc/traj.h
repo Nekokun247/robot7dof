@@ -49,7 +49,6 @@ void     Traj_Init(void);
  * vel_gain_x100: hệ số tốc độ FB của chế độ 0 (100..200, 0 = mặc định TRAJ_VEL_GAIN_X100);
  * mode: 0 FB v0.14, 1 FB nhìn trước, 2 FD nhìn trước; look: 1..TRAJ_LOOKAHEAD_MAX (0 = tự tính
  * theo TRAJ_LOOK_MS); fb_pct: 0..100. */
-bool     Traj_FastPoll(void);
 RbStatus Traj_Begin(uint16_t dt_ms, uint8_t prefill, uint16_t vel_gain_x100,
                     uint8_t mode, uint8_t look, uint8_t fb_pct);
 
@@ -64,7 +63,7 @@ bool     Traj_Active(void);       /* FILL / RUN / STARVED */
 void     Traj_GetStatus(TrajStatus *s);
 
 /* v0.21: an toàn cho điều khiển trực tuyến (xem TRAJ_WD_* trong app_config.h) */
-#define TRAJ_SAFE_ONLINE     0x01         /* cờ: phiên trực tuyến (đọc vị trí ZDT_POLL_PERIOD_ONLINE_MS) */
+#define TRAJ_SAFE_ONLINE     0x01         /* cờ: phiên trực tuyến */
 #define TRAJ_HALT_LINK_LOST  1            /* lý do dừng: quá wd_ms không có khung từ PC */
 typedef struct {
     uint16_t wd_ms;                       /* 0 = tắt */
@@ -77,7 +76,6 @@ typedef struct {
 
 RbStatus Traj_SetSafety(uint16_t wd_ms, uint8_t vlim_pct, uint8_t flags);
 void     Traj_GetSafety(TrajSafety *s);
-bool     Traj_OnlinePoll(void);
 
 /* v0.22: cắt bộ đệm (TRAJ_TRIM) - chuyển từ quỹ đạo nạp trước sang điều khiển trực tuyến mà không dừng robot */
 #define TRAJ_TRIM_END   0x01
@@ -88,7 +86,7 @@ typedef struct {
     int32_t  q_last[NUM_JOINTS];             /* điểm cuối còn trong bộ đệm (hoặc điểm vừa phát nếu giữ 0 điểm) */
     int32_t  q_prev[NUM_JOINTS];             /* điểm ngay trước nó (PC suy ra vận tốc = (last - prev) / dt) */
 } TrajTrim;
-RbStatus Traj_Trim(uint16_t keep, uint8_t flags, TrajTrim *o);           /* phiên trực tuyến đang chạy: PollTask đọc vị trí dày hơn */
+RbStatus Traj_Trim(uint16_t keep, uint8_t flags, TrajTrim *o);
 
 /* v0.23: hệ số thời gian phát lại (TRAJ_SCALE) - chậm lại / dừng NGAY trên quỹ đạo đang đệm, đường đi giữ nguyên.
  * permille 0..1000 (1000 = bình thường), ramp_ms: thời gian đổi cả quãng 0 <-> 1000 ‰ (0 = tức thì, tối đa

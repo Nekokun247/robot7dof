@@ -102,6 +102,15 @@ static inline uint16_t pb_flags_every(uint32_t dt_ms, uint8_t n, uint32_t flags_
     return (uint16_t)e;
 }
 
+/* v0.26.1: sau lô gần nhất bao lâu thì coi là quỹ đạo đã ngừng phát và PollTask đọc lại (hụt điểm, bị huỷ...).
+ * 2 nhịp + 5 ms: nhịp trễ một lần không làm PollTask chen vào. v0.26 dùng cố định 150 ms nên sau khi quỹ đạo dừng
+ * không ai đọc vị trí trong 150 ms (đo trên robot: khoảng đọc 192 ms). */
+static inline uint8_t pb_window_ms(uint32_t dt_ms)
+{
+    uint32_t w = 2u * dt_ms + 5u;
+    return (uint8_t)(w > 255u ? 255u : w);
+}
+
 #define PB_MAX_READS 12u
 
 typedef struct {

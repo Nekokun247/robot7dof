@@ -76,6 +76,7 @@ def main() -> int:
         link.close()
         return 2
 
+    gap_run = 0
     page2 = fw_tuple(info["fw"]) >= (0, 25)
     csv_path = Path(a.csv or time.strftime("soak_%Y%m%d_%H%M%S.csv"))
     link.telemetry(a.tlm_ms)
@@ -163,6 +164,7 @@ def main() -> int:
                 if now >= next_row:
                     next_row += 1.0
                     d0, d1, d2, _ = snapshot(link, page2)
+                    gap_run = max(d1["pos_gap_max_ms"])       # tới lúc này quỹ đạo vẫn đang chạy
                     fr, ua, cy, cc = d0["pc_frame"], d0["pc_uart"], d1["cycle"], d1["can_ctl"]
                     row = [round(now - t0, 1), link.tlm.received, link.tlm.lost, fr["crc_err"], ua["fe"], ua["ore"],
                            ua["ne"], fr["dup_dropped"], fr["stale"], timeouts, cy["n"], cy["min_us"], cy["mean_us"],
@@ -235,13 +237,14 @@ def main() -> int:
             ("Lỗi gửi CAN của quỹ đạo (tăng thêm)", dg1["traj_txfail"] - dg0["traj_txfail"], "== 0"),
             ("CAN lệnh điều khiển trễ max (µs)", cc["lat_max_us"], "info"),
             ("CAN lệnh điều khiển trễ > 2 ms", cc["late"], "info"),
-            ("Khoảng đọc vị trí max (ms) J1..J6", max(d1["pos_gap_max_ms"]), f"<= {a.max_gap_ms}"),
+            ("Khoảng đọc vị trí max khi đang chạy (ms)", gap_run, f"<= {a.max_gap_ms}"),
+            ("... tính cả lúc vừa dừng (ms)", max(d1["pos_gap_max_ms"]), f"<= {a.max_gap_ms}"),
         ]
         if d2 is not None:
             b = d2["batch"]
             crit += [
                 ("Lô lệnh: trễ max / trung bình (µs)", f"{b['max_us']} / {b['mean_us']}", "info"),
-                ("Lô lệnh trễ > 1.5 ms", b["late"], "info"),
+                ("Lô lệnh trễ > ngưỡng (2.5 ms)", b["late"], "info"),
             ]
 
     def passed(v, rule):
@@ -264,7 +267,7 @@ def main() -> int:
     if d4 is not None:
         print(f"Lập lịch CAN: chờ khoá {d4['defer_n']} (max {d4['defer_max_us']} µs), hết giờ đọc "
               f"{d4['timeout_read']} / điều khiển {d4['timeout_ctl']}, trả lời max {d4['reply_max_us']} µs, "
-              f"khung tự phát {d4['unsol_n']}, đọc sau lô {d4['pb_reads']} (bỏ dở {d4['pb_drop']})")
+              f"khung tự phát {d4['unsol_n']}, đọc sau lô {d4['pb_reads']} lệnh / {d4['pb_cycles']} lịch (bỏ dở {d4['pb_drop']})")
     if page2:                                     # v0.25.1: lỗi CAN đầu tiên / gần nhất kèm khung gây lỗi
         d3 = link.link_diag(3)[1]
         if d3 is not None and d3["first"] is not None:

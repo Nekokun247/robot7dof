@@ -97,10 +97,13 @@ bool Zdt_DirectPos(uint8_t addr, int32_t pos, uint16_t vmax_x10, uint8_t mode, b
 bool Zdt_SyncStart(void);                                                      /* 00 FF 66 */
 /* v0.25: FF cuối lô lệnh của một nhịp quỹ đạo; t0_cyc = lúc task traj thức dậy (DWT) -> đo độ trễ cả lô.
  * v0.26: pb_pos / pb_flags = lịch đọc sau lô (số khớp đọc vị trí, có đọc cờ 1 khớp không), xem can_sched.h. */
-bool Zdt_SyncStartBatch(uint32_t t0_cyc, uint8_t pb_pos, bool pb_flags);
+/* v0.26.1: pb_win_ms = PollTask nghỉ đọc bao lâu kể từ lô này (pb_window_ms) */
+bool Zdt_SyncStartBatch(uint32_t t0_cyc, uint8_t pb_pos, bool pb_flags, uint8_t pb_win_ms);
 /* v0.26: nhịp quỹ đạo không có lô lệnh (chế độ 1/2 khi không khớp nào đổi): vẫn lên lịch đọc như sau một lô */
-bool Zdt_PostCycleReads(uint8_t pb_pos, bool pb_flags);
-/* v0.26: đang có lịch đọc sau lô (có lô / nhịp trong ZDT_PB_ACTIVE_MS gần nhất): PollTask không đọc */
+bool Zdt_PostCycleReads(uint8_t pb_pos, bool pb_flags, uint8_t pb_win_ms);
+/* v0.26.1: phiên quỹ đạo kết thúc (xong / huỷ): đọc ngay vị trí cả 6 khớp và cho PollTask đọc lại */
+bool Zdt_PostCycleEnd(void);
+/* v0.26: đang có lịch đọc sau lô (có lô / nhịp trong pb_win_ms gần nhất): PollTask không đọc */
 bool Zdt_PostBatchActive(void);
 
 typedef struct {

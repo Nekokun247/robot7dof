@@ -47,4 +47,4 @@ py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 linkdiag   # trang 2: lô l
 ```
 
 `cancfg --auto N` vẫn bật lại được chế độ tự gửi để thử nghiệm, không dùng khi vận hành.
-Chi tiết: `CHANGES_v0.25.md`, `CHANGES_v0.25.1.md`, `CHANGES_v0.26.md`.
+Chi tiết: `CHANGES_v0.25.md`, `CHANGES_v0.25.1.md`, `CHANGES_v0.26.md`, `CHANGES_v0.26.1.md`.

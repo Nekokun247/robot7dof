@@ -32,7 +32,17 @@ typedef struct {
     uint8_t  batch;             /* v0.25: 1 = FF cuối lô lệnh của một nhịp quỹ đạo */
     uint8_t  pb_pos;            /* v0.26: sau lệnh này, lên lịch đọc vị trí pb_pos khớp (0 = không) */
     uint8_t  pb_flags;          /* v0.26: ... và đọc cờ 1 khớp */
+    uint8_t  pb_win_ms;         /* v0.26.1: PollTask nghỉ bao lâu kể từ lịch này; 0 = không nghỉ (cuối phiên) */
 } ZdtCmd;
+
+/* v0.26.1: MỌI lệnh phải được tạo qua hàm này. v0.26 khai báo ZdtCmd rồi gán từng trường, bỏ sót pb_pos/pb_flags ở
+ * Zdt_SendRaw nên mỗi lệnh mang giá trị rác -> lên lịch đọc thừa (robot 22/12: 84048 lịch cho 12012 lô). */
+static void cmd_init(ZdtCmd *c, uint8_t addr)
+{
+    memset(c, 0, sizeof *c);
+    c->addr = addr;
+    c->t_cyc = AppTime_Cyc();
+}
 
 #define ZDT_ADDR_MARKER     0xFFu   /* v0.26: mục hàng đợi không gửi khung nào, chỉ mang lịch đọc (pb_*) */
 
@@ -83,7 +93,8 @@ static volatile uint64_t s_reply_sum_us;
 static volatile uint32_t s_unsol_n;                    /* khung driver tự phát (không có lệnh nào đang chờ) */
 static volatile uint8_t  s_unsol_addr, s_unsol_code;
 static volatile uint32_t s_pb_cycles, s_pb_reads, s_pb_drop;
-static volatile TickType_t s_pb_last_tick;             /* lần lên lịch gần nhất (PollTask đọc) */
+static volatile TickType_t s_pb_last_tick;             /* lần lên lịch gần nhất (PollTask đọc); 0 = không có */
+static volatile uint8_t  s_pb_win_ms;                  /* v0.26.1: cửa sổ PollTask nghỉ sau lần đó */
 /* trạng thái lịch đọc: chỉ CanTxTask dùng */
 static PbRead            s_pb_list[PB_MAX_READS];
 static uint8_t           s_pb_n, s_pb_i, s_pb_rr_pos, s_pb_rr_flags;
@@ -369,7 +380,7 @@ static bool send_cmd(const ZdtCmd *c)
 #define kPbDelayTicks (ZDT_PB_DELAY_MS + 1u)        /* đủ ZDT_PB_DELAY_MS dù lên lịch giữa tick */
 
 /* v0.26: lên lịch đọc sau một lô (hoặc nhịp không có lô). Lịch cũ chưa xong thì bỏ phần còn lại. */
-static void pb_schedule(uint8_t n_pos, bool flags)
+static void pb_schedule(uint8_t n_pos, bool flags, uint8_t win_ms)
 {
     uint8_t addrs[NUM_STEPPERS];
     for (uint8_t j = 0; j < NUM_STEPPERS; j++) addrs[j] = g_joint_cfg[j].addr;
@@ -377,7 +388,8 @@ static void pb_schedule(uint8_t n_pos, bool flags)
     s_pb_n = pb_build(&s_pb_rr_pos, &s_pb_rr_flags, n_pos, flags, addrs, NUM_STEPPERS, s_pb_list);
     s_pb_i = 0;
     s_pb_t0 = xTaskGetTickCount();
-    s_pb_last_tick = s_pb_t0;
+    s_pb_win_ms = win_ms;
+    s_pb_last_tick = (win_ms == 0u) ? 0u : (s_pb_t0 ? s_pb_t0 : 1u);   /* 0 = trả việc đọc cho PollTask ngay */
     s_pb_cycles++;
 }
 
@@ -448,7 +460,7 @@ static void CanTxTask(void *arg)
                     taskEXIT_CRITICAL();
                 }
             }
-            if (c.pb_pos || c.pb_flags) pb_schedule(c.pb_pos, c.pb_flags != 0u);   /* v0.26: lịch đọc sau lô */
+            if (c.pb_pos || c.pb_flags) pb_schedule(c.pb_pos, c.pb_flags != 0u, c.pb_win_ms);   /* v0.26: lịch đọc sau lô */
             continue;
         }
         if (s_pb_i < s_pb_n) {                                 /* 2. v0.26: đọc theo lịch sau lô quỹ đạo */
@@ -460,10 +472,8 @@ static void CanTxTask(void *arg)
             if (r->code == 0x36 && Zdt_AutoPosAlive(r->addr)) { s_pb_i++; continue; }   /* thử nghiệm CAN_CFG > 0 */
             if (addr_locked_count(r->addr)) { ulTaskNotifyTake(pdTRUE, 1); continue; }
             ZdtCmd rc;
-            memset(&rc, 0, sizeof rc);
-            rc.addr = r->addr;
+            cmd_init(&rc, r->addr);
             rc.len = build_read(r->code, rc.data);
-            rc.t_cyc = AppTime_Cyc();
             s_pb_i++;
             lock_before_send(&rc);
             if (send_cmd(&rc)) s_pb_reads++; else lock_cancel(&rc);
@@ -631,12 +641,9 @@ bool Zdt_SendRaw(uint8_t addr, const uint8_t *bytes, uint8_t len, TickType_t wai
 {
     if (len == 0 || len > ZDT_CMD_MAX) return false;
     ZdtCmd c;
-    c.addr = addr;
+    cmd_init(&c, addr);
     c.len  = len;
     memcpy(c.data, bytes, len);
-    c.t_cyc = AppTime_Cyc();
-    c.t_batch = 0;
-    c.batch = 0;
     if (xQueueSend(s_txq, &c, wait) != pdTRUE) return false;
     xTaskNotifyGive(s_tx_task);
     return true;
@@ -745,32 +752,32 @@ bool Zdt_SyncStart(void)
     return send(ZDT_BROADCAST, b, sizeof b);
 }
 
-bool Zdt_SyncStartBatch(uint32_t t0_cyc, uint8_t pb_pos, bool pb_flags)
+bool Zdt_SyncStartBatch(uint32_t t0_cyc, uint8_t pb_pos, bool pb_flags, uint8_t pb_win_ms)
 {
     ZdtCmd c;
-    memset(&c, 0, sizeof c);
-    c.addr = ZDT_BROADCAST;
+    cmd_init(&c, ZDT_BROADCAST);
     c.len = 2;
     c.data[0] = 0xFF; c.data[1] = 0x66;
-    c.t_cyc = AppTime_Cyc();
     c.t_batch = t0_cyc;
     c.batch = 1;
     c.pb_pos = pb_pos;
     c.pb_flags = pb_flags ? 1u : 0u;
+    c.pb_win_ms = pb_win_ms;
     if (xQueueSend(s_txq, &c, pdMS_TO_TICKS(10)) != pdTRUE) return false;
     xTaskNotifyGive(s_tx_task);
     return true;
 }
 
-bool Zdt_PostCycleReads(uint8_t pb_pos, bool pb_flags)
+bool Zdt_PostCycleEnd(void) { return Zdt_PostCycleReads(NUM_STEPPERS, false, 0u); }
+
+bool Zdt_PostCycleReads(uint8_t pb_pos, bool pb_flags, uint8_t pb_win_ms)
 {
     if (pb_pos == 0u && !pb_flags) return true;
     ZdtCmd c;
-    memset(&c, 0, sizeof c);
-    c.addr = ZDT_ADDR_MARKER;                       /* không gửi khung nào */
-    c.t_cyc = AppTime_Cyc();
+    cmd_init(&c, ZDT_ADDR_MARKER);                  /* không gửi khung nào */
     c.pb_pos = pb_pos;
     c.pb_flags = pb_flags ? 1u : 0u;
+    c.pb_win_ms = pb_win_ms;
     if (xQueueSend(s_txq, &c, pdMS_TO_TICKS(10)) != pdTRUE) return false;
     xTaskNotifyGive(s_tx_task);
     return true;
@@ -779,7 +786,7 @@ bool Zdt_PostCycleReads(uint8_t pb_pos, bool pb_flags)
 bool Zdt_PostBatchActive(void)
 {
     TickType_t t = s_pb_last_tick;
-    return t != 0 && (TickType_t)(xTaskGetTickCount() - t) < pdMS_TO_TICKS(ZDT_PB_ACTIVE_MS);
+    return t != 0 && (TickType_t)(xTaskGetTickCount() - t) < pdMS_TO_TICKS(s_pb_win_ms);
 }
 
 void Zdt_GetSchedStats(ZdtSchedStats *o)
@@ -875,11 +882,8 @@ bool Zdt_ReadReq(uint8_t addr, uint8_t code)
 bool Zdt_PollReq(uint8_t addr, uint8_t code)
 {
     ZdtCmd c;
-    c.addr = addr;
+    cmd_init(&c, addr);
     c.len  = build_read(code, c.data);
-    c.t_cyc = AppTime_Cyc();
-    c.t_batch = 0;
-    c.batch = 0;
     if (xQueueSend(s_pollq, &c, 0) != pdTRUE) return false;   /* đầy -> bỏ lượt, không chặn */
     xTaskNotifyGive(s_tx_task);
     return true;

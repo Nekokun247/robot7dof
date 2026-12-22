@@ -100,8 +100,8 @@ static void PollTask(void *arg)
     for (;;) {
         bool     streaming = Robot_IsStreaming();
         uint32_t period    = streaming ? ZDT_POLL_PERIOD_STREAM_MS : ZDT_POLL_PERIOD_MS;
-        if (Traj_FastPoll()) period = ZDT_POLL_PERIOD_TRAJ_MS;   /* quỹ đạo có bộ đệm: cần vị trí dày cho bù vòng kín */
-        if (Traj_OnlinePoll()) period = ZDT_POLL_PERIOD_ONLINE_MS; /* v0.21: điều khiển trực tuyến 100 Hz */
+        /* v0.26.1: trong phiên quỹ đạo, PollTask chỉ đọc khi KHÔNG có lô lệnh (đang nạp, hụt điểm): bus rảnh, đọc dày */
+        if (Traj_Active()) period = ZDT_POLL_PERIOD_ONLINE_MS;
         bool     read_flags = !streaming || (round % ZDT_POLL_FLAGS_DIV_STREAM) == 0;
 
         Zdt_AutoService();                             /* v0.25: giữ cấu hình tự gửi (v0.26: mặc định tắt) */

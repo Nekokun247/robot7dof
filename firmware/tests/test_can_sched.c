@@ -65,6 +65,8 @@ static void test_plan(void)
     CHECK_EQ(pb_reads_per_cycle(4, 6, 20), 2);     /* k = 5 -> ceil(6/5) */
     CHECK_EQ(pb_reads_per_cycle(0, 6, 20), 6);
     CHECK_EQ(pb_reads_per_cycle(10, 0, 20), 0);
+    CHECK_EQ(pb_window_ms(10), 25); CHECK_EQ(pb_window_ms(20), 45); CHECK_EQ(pb_window_ms(100), 205);
+    CHECK_EQ(pb_window_ms(1000), 255);             /* không tràn u8 */
     CHECK_EQ(pb_flags_every(10, 6, 120), 2);
     CHECK_EQ(pb_flags_every(20, 6, 120), 1);
     CHECK_EQ(pb_flags_every(100, 6, 120), 1);

@@ -676,8 +676,9 @@ bool Robot_TrajSendPoint(const int32_t q[NUM_JOINTS], const int32_t wmin[NUM_STE
     uint8_t  pb_pos   = pb_reads_per_cycle(s_tp.dt_ms, NUM_STEPPERS, ZDT_PB_POS_GAP_MS);
     uint16_t pb_every = pb_flags_every(s_tp.dt_ms, NUM_STEPPERS, ZDT_PB_FLAGS_MS);
     bool     pb_flags = (++s_pb_cyc % pb_every) == 0u;
-    if (any) ok &= Zdt_SyncStartBatch(t0_cyc, pb_pos, pb_flags);   /* mọi khớp nhận lệnh mới cùng lúc (v0.25) */
-    else     ok &= Zdt_PostCycleReads(pb_pos, pb_flags);
+    uint8_t  pb_win   = pb_window_ms(s_tp.dt_ms);
+    if (any) ok &= Zdt_SyncStartBatch(t0_cyc, pb_pos, pb_flags, pb_win);   /* mọi khớp nhận lệnh mới cùng lúc (v0.25) */
+    else     ok &= Zdt_PostCycleReads(pb_pos, pb_flags, pb_win);
 
     if (s_j7_period == 0) {                         /* không có thông tin nhìn trước: mỗi điểm một lệnh */
         uint16_t pwm = Robot_J7CdegToPwm(q[J7_INDEX]);

@@ -295,8 +295,6 @@ void Traj_GetSafety(TrajSafety *o)
     o->sls_ticks = s_sls_ticks;
 }
 
-bool Traj_OnlinePoll(void) { return Traj_Active() && (s_safe_flags & TRAJ_SAFE_ONLINE); }
-
 /* Dừng có điều khiển từ chính task traj: bỏ mọi điểm đang chờ (s_tail do task này giữ) và coi như END. Đích của
  * driver vẫn là điểm vừa phát -> driver tự giảm tốc theo gia tốc F1 (chế độ 3) / FB về điểm cuối (chế độ 1, 2). */
 static void halt_from_task(uint32_t gen, uint8_t reason)
@@ -554,6 +552,7 @@ static void TrajTask(void *arg)
             s_have_sent = true;
             if (popped) s_played++;                       /* v0.23: đếm điểm LẤY khỏi bộ đệm (như v0.22 khi r = 1) */
         }
+        (void)Zdt_PostCycleEnd();                         /* v0.26.1: đọc ngay vị trí cuối, PollTask đọc lại */
     }
 }
 
@@ -565,6 +564,3 @@ void Traj_Init(void)
     s_task = h;
     App_TrackTask(h);
 }
-
-/* Bù vòng kín (chế độ 1, 2) cần đọc vị trí dày; chế độ 0, 3 thì không */
-bool Traj_FastPoll(void) { return Traj_Active() && (s_mode == 1 || s_mode == 2); }

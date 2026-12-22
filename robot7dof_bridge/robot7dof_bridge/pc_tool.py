@@ -583,7 +583,7 @@ def print_link_diag(link, clear=False):
         b = d2["batch"]
         if b["n"]:
             print(f"Lô lệnh quỹ đạo ({b['n']} lô): trễ max {b['max_us']} µs, trung bình {b['mean_us']} µs, "
-                  f"> 1.5 ms: {b['late']}")
+                  f"trễ > ngưỡng (2.5 ms): {b['late']}")
         else:
             print("Lô lệnh quỹ đạo: chưa có")
         au = d2["auto"]
