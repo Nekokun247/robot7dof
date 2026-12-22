@@ -51,29 +51,23 @@ def reason_of(text: str) -> str:
 def run_once(cmd: list, log: Path) -> tuple[int, str, bool]:
     """Chạy một lượt, vừa in ra màn hình vừa ghi log. Trả về (mã thoát, toàn bộ chữ in ra, bị Ctrl+C)."""
     buf = bytearray()
-    interrupted = False
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    fd = p.stdout.fileno()
-    with open(log, "wb") as f:
-        while True:
-            try:
-                b = os.read(fd, 4096)
-            except KeyboardInterrupt:          # tiến trình con cùng nhận Ctrl+C và tự dừng robot: đợi nó xong
-                interrupted = True
-                continue
-            if not b:
-                break
-            buf += b
-            f.write(b)
-            sys.stdout.buffer.write(b)
-            sys.stdout.flush()
-    while True:
-        try:
-            rc = p.wait()
-            break
-        except KeyboardInterrupt:
-            interrupted = True
-    return rc, buf.decode("utf-8", "replace"), interrupted or rc in (130, -signal.SIGINT)
+    hit = []
+    # Ctrl+C tới cả hai tiến trình: pick_place tự dừng robot; ở đây chỉ ghi nhớ và đợi nó xong. Dùng cờ thay cho ngoại lệ
+    # KeyboardInterrupt vì ngoại lệ có thể rơi vào giữa os.read và làm mất đoạn chữ vừa đọc.
+    old = signal.signal(signal.SIGINT, lambda *_: hit.append(1))
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        with open(log, "wb") as f:
+            while b := os.read(p.stdout.fileno(), 4096):
+                buf += b
+                f.write(b)
+                f.flush()
+                sys.stdout.buffer.write(b)
+                sys.stdout.flush()
+        rc = p.wait()
+    finally:
+        signal.signal(signal.SIGINT, old)
+    return rc, buf.decode("utf-8", "replace"), bool(hit) or rc in (130, -signal.SIGINT)
 
 
 def summary(rows: list, want: int, log_dir: Path) -> None:
