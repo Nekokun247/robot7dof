@@ -29,3 +29,8 @@ Nếu vẫn treo: giả thuyết này sai hoặc chưa đủ, còn lại là ngu
 - Bước 9 khác bài `servo_stress` (80 lần gripper chạy, không treo) ở: tư thế tay (chỗ thả), J7 ~1640-1694, gripper đã giữ lâu ở 2148.
 - Phép thử tiếp theo: chạy cùng chuyển động gripper 1952 <-> 2148 ở tư thế chỗ thả và ở tư thế home. Chỉ treo ở chỗ thả -> nghi dây / giắc
   servo bị kéo ở tư thế đó.
+
+## Nguyên nhân đã tìm ra (22/12/2026)
+
+Dây / giắc nối servo bị lỏng khi robot xoay, di chuyển nhiều; người dùng đã khắc phục. Không phải lỗi firmware. Các đề xuất về tụ, dây EN
+và hạ điện áp không còn cần. Lần sau thấy treo luôn ở cùng một tư thế: kiểm tra giắc trước.
