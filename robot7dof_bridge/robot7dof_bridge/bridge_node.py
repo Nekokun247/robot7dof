@@ -199,6 +199,10 @@ class RobotBridgeNode(Node):
             self, FollowJointTrajectory, "gripper_controller/follow_joint_trajectory",
             execute_callback=self._execute_gripper, goal_callback=self._goal_gripper,
             cancel_callback=lambda _g: CancelResponse.ACCEPT, callback_group=self.cb)
+        # bản sao số Unity: phân biệt robot thật / robot ảo. Phát lặp 1 Hz vì ROS-TCP-Endpoint không nhận tin latched.
+        self.pub_info = self.create_publisher(String, "robot/info", 1)
+        self._info_msg = String(data=json.dumps({"sim": sim}))
+        self.create_timer(1.0, lambda: self.pub_info.publish(self._info_msg), callback_group=self.cb)
         # ---- giai đoạn 3
         self.on_dt_ms, self.on_prefill = int(p("online_dt_ms")), int(p("online_prefill"))
         self.on_idle = float(p("online_idle_s"))

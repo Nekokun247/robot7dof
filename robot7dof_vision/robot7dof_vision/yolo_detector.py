@@ -9,9 +9,12 @@ Vào: /camera/color_enhanced/image_raw   ảnh màu đã chuẩn hóa (đúng �
 Ra:  /targets/json    std_msgs/String {"stamp", "frame_id", "world_frame", "infer_ms", "targets": [...]}
      /targets/markers visualization_msgs/MarkerArray (cập nhật tăng dần không nháy DELETEALL)
      /targets/debug   bgr8: ảnh màu vẽ viền + số đo (chỉ phát khi có node nhận)
+     /targets/debug/compressed  JPEG của ảnh trên, QoS reliable, tối đa debug_jpeg_hz (chỉ phát khi có node nhận):
+                      cho bản sao số Unity, vì ROS-TCP-Endpoint đăng ký reliable nên không nhận được /targets/debug
 
 obstacle_detector đọc /targets/json để loại trừ vật gắp; pick_place đọc tọa độ world và cờ `stable`.
 """
+import array
 from collections import deque
 import json
 import math
@@ -25,7 +28,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import CameraInfo, Image
+from sensor_msgs.msg import CameraInfo, CompressedImage, Image
 from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -106,6 +109,8 @@ class YoloDetector(Node):
         self.declare_parameter("retina_masks", False)   # False: nhanh hơn 10–25 ms & nhẹ VRAM ở 1280
         self.declare_parameter("poly_eps_px", 1.5)      # nén đa giác mặt nạ (giảm kích thước JSON 5–10x)
         self.declare_parameter("rate_hz", 15.0)         # trần tần số chạy (0 = nhanh nhất có thể)
+        self.declare_parameter("debug_jpeg_hz", 10.0)   # trần tần số /targets/debug/compressed (0 = tắt)
+        self.declare_parameter("debug_jpeg_quality", 80)
         self.declare_parameter("max_dt_s", 0.12)        # lệch thời gian tối đa giữa ảnh màu và độ sâu
         self.declare_parameter("world_frame", "world")
         self.declare_parameter("color_topic", "/camera/color_enhanced/image_raw")
@@ -159,6 +164,8 @@ class YoloDetector(Node):
         self.pub_json = self.create_publisher(String, "/targets/json", 10)
         self.pub_mk = self.create_publisher(MarkerArray, "/targets/markers", 10)
         self.pub_dbg = self.create_publisher(Image, "/targets/debug", qos_profile_sensor_data)
+        self.pub_jpg = self.create_publisher(CompressedImage, "/targets/debug/compressed", 2)
+        self._t_jpg = 0.0
 
         self.tf_buffer = None
         self._T_wo = None
@@ -415,8 +422,25 @@ class YoloDetector(Node):
             world_frame = self.world_frame
 
         self.publish(cmsg.header, targets, 1000.0 * (t1 - t0), world_frame)
-        if self.pub_dbg.get_subscription_count():
-            self.pub_dbg.publish(array_to_msg(draw_targets(bgr.copy(), targets), "bgr8", cmsg.header))
+        self._publish_debug(cmsg.header, bgr, targets)
+
+    def _publish_debug(self, header, bgr, targets):
+        """Ảnh vẽ kết quả, chỉ tính khi có node nhận. Gọi sau khi đã phát /targets/json nên không làm trễ kết quả."""
+        raw = self.pub_dbg.get_subscription_count() > 0
+        hz = float(self.get_parameter("debug_jpeg_hz").value)
+        now = time.monotonic()
+        jpg = hz > 0 and self.pub_jpg.get_subscription_count() > 0 and now - self._t_jpg >= 1.0 / hz
+        if not (raw or jpg):
+            return
+        img = draw_targets(bgr.copy(), targets)
+        if raw:
+            self.pub_dbg.publish(array_to_msg(img, "bgr8", header))
+        if jpg:
+            self._t_jpg = now
+            q = min(100, max(10, int(self.get_parameter("debug_jpeg_quality").value)))
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q])
+            if ok:
+                self.pub_jpg.publish(CompressedImage(header=header, format="jpeg", data=array.array("B", buf.tobytes())))
 
     # ------------------------------------------------------------------ phát kết quả
     def _publish_markers(self, header, targets):

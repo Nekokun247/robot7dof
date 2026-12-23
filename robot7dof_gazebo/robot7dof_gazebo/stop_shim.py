@@ -5,6 +5,7 @@ import rclpy
 from builtin_interfaces.msg import Duration
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
+from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
@@ -17,6 +18,8 @@ class StopShim(Node):
         self.q = None
         self.create_subscription(JointState, "/joint_states", self.on_js, 20)
         self.pub = self.create_publisher(JointTrajectory, "/arm_controller/joint_trajectory", 10)
+        self.pub_info = self.create_publisher(String, "/robot/info", 1)    # như bridge: báo cho bản sao số Unity
+        self.create_timer(1.0, lambda: self.pub_info.publish(String(data='{"sim": true}')))
         self.create_service(Trigger, "/robot/stop", self.on_stop)
         self.get_logger().info("sẵn sàng: /robot/stop -> giữ góc khớp hiện tại")
 
