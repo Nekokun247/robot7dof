@@ -71,6 +71,8 @@ PC cũ với firmware mới và ngược lại đều chạy được.
 
 ## 7. Kiểm tra trên robot
 
+Các bước chi tiết và dữ liệu cần gửi: [TEST_v0.30.md](TEST_v0.30.md). Bảng dưới là tiêu chí tóm tắt.
+
 | # | Làm | Đạt khi |
 |---|---|---|
 | 1 | Nạp firmware, `colcon build`, homing, `pc_tool motion` | `Firmware 0.30.0`, `sẵn sàng` |
