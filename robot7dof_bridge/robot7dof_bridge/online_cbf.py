@@ -199,7 +199,7 @@ def online_qp(q, qd_prev, v_ref, prox_static, prox_dyn, p: OnlineParams, planes=
 
 
 # In ra lúc khởi động và ở mỗi đoạn: biết chắc robot đang chạy mã nào. Đổi mỗi khi sửa cách sinh điểm.
-CONTROLLER_REV = "24/12-3"
+CONTROLLER_REV = "24/12-4"
 
 JOIN_TOL = np.radians([0.3] * 6 + [3.0])     # J7: servo đọc về nhiễu ±1°
 
@@ -207,11 +207,16 @@ JOIN_TOL = np.radians([0.3] * 6 + [3.0])     # J7: servo đọc về nhiễu ±1
 def join_start(qs, q_meas, q_cmd):
     """Điểm xuất phát của một đường mới và đường đã khớp vào nó. q_cmd = điểm lệnh cuối của đường trước (None: chưa có).
     Robot còn ở đó (trong JOIN_TOL) thì đi tiếp từ LỆNH, không từ góc đọc về: lấy góc đọc về làm lệnh nhảy một nấc ở mỗi chỗ
-    nối (J7 tới 1.9°). Độ lệch rải dần về 0 dọc đường nên đích giữ nguyên."""
+    nối (J7 tới 1.9°). Độ lệch rải dần về 0 dọc đường nên đích giữ nguyên.
+    Đường lập TRƯỚC (pick_place: [q_now] + path[1:]) có điểm đầu là góc đọc về, từ điểm thứ hai là góc dự tính: robot xoay J7
+    bù chênh lệch rồi mới đi, đổi hướng gấp trong một nhịp (24/12: nhấc vật giật, J7 lệch 0.6° -> J2 115 °/s²). Vì vậy đo độ
+    lệch so với điểm thứ hai khi nó cũng ở sát chỗ robot đứng, và bỏ điểm đầu."""
     qs = np.asarray(qs, float)
     q0 = np.asarray(q_meas, float)
     if q_cmd is not None and np.all(np.abs(np.asarray(q_cmd, float) - q0) <= JOIN_TOL):
         q0 = np.asarray(q_cmd, float)
+    if len(qs) > 2 and np.all(np.abs(qs[1] - q0) <= JOIN_TOL):
+        qs = qs[1:]
     d = q0 - qs[0]
     if len(qs) < 2 or np.any(np.abs(d) > JOIN_TOL):          # đường không bắt đầu ở chỗ robot đứng: để nguyên
         return q0, qs

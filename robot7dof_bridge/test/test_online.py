@@ -647,3 +647,18 @@ def test_join_start_continues_from_last_command():
     q0, q2 = join_start(qs, Q_A, Q_A + np.radians(5.0))                        # robot đã bị dời: đi từ góc đọc về
     assert np.allclose(q0, Q_A) and np.allclose(q2, qs)
     assert np.allclose(join_start(qs, Q_A, None)[0], Q_A)
+
+
+@pytest.mark.parametrize("j7", [-2.5, -0.6, 0.0, 1.5])
+def test_preplanned_path_with_other_j7_starts_smoothly(j7):
+    """24/12: đường nhấc lập trước với J7 lệch 0.6° -> robot xoay J7 trước rồi bật J2, J6 trong một nhịp (115 °/s²)."""
+    from online_cbf import join_start
+    t = np.linspace(0, 1, 80)[:, None]
+    s = t ** 3 * (10 - 15 * t + 6 * t ** 2)                                    # min-jerk: các điểm đầu sát nhau
+    plan = Q_A + np.radians([0.03, -0.02, 0.02, 0, 0.01, 0.02, j7]) + s * np.radians([0, -8, 0, -11, 0, 19, 0])
+    qs = np.vstack([[Q_A], plan[1:]])
+    q0, q2 = join_start(qs, Q_A, Q_A)
+    tr = OnlineTracker(q2, OnlineParams(v_path=0.2), q0=q0)
+    Qc, _, _ = simulate(tr)
+    a = np.degrees(np.diff(np.diff(np.vstack([[q0], Qc]), axis=0), axis=0)) / 1e-4
+    assert tr.state == "done" and np.abs(a).max() < 30 and np.allclose(Qc[-1], plan[-1], atol=1e-3)

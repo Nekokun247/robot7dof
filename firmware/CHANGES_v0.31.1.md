@@ -52,3 +52,9 @@ Robot thật: đi xa hết giật (0/3), nâng/hạ vẫn 3/3. Chuỗi điểm l
 | `online_cbf.py`, `online_exec.py` | Đoạn sau đi tiếp từ điểm lệnh cuối của đoạn trước, không từ góc đọc về (J7 đọc về nhiễu, từng nhảy 1.9°) |
 | `test/test_online.py` | 3 test mới |
 | `online_cbf.py`, `online_exec.py` | In phiên bản bộ điều khiển (`CONTROLLER_REV`) lúc khởi động; sau mỗi đoạn in gia tốc lớn nhất của lệnh và nấc nhảy ở chỗ nối, cảnh báo `LỆNH GIẬT` khi vượt mức |
+
+### Bản 24/12-4: giật lúc bắt đầu nhấc vật
+
+Bản 24/12-3 chạy trên robot: đi xa, hạ và rút tay không đã êm; riêng bước nhấc vật còn giật mức 2, nhật ký báo J2 115 °/s².
+Đường nhấc được lập trước lúc kẹp, với góc J7 lệch 0.6° so với góc thật. `pick_place` ghép góc thật vào đầu đường, nên robot xoay J7 bù chênh lệch trong 0.4 s rồi bật J2, J6 trong một nhịp 10 ms.
+`join_start` nay bỏ điểm ghép và rải độ lệch dọc đường. Mô phỏng: 115 → 17 °/s², đích giữ nguyên. Thêm test với J7 lệch −2.5° đến +1.5°.
