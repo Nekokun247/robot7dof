@@ -21,6 +21,7 @@
 #include "zl_servo.h"
 #include "pc_link.h"       /* v0.21: PcLink_LastRxTick cho watchdog liên lạc */
 #include "app_time.h"      /* v0.24: đo nhịp thật */
+#include "traj_shape.h"    /* v0.31: làm mượt + gửi đích trước */
 #include <string.h>
 
 #define TASK_PRIO_TRAJ  (tskIDLE_PRIORITY + 4)
@@ -59,6 +60,13 @@ static volatile uint32_t s_rate = RATE_ONE;                                     
 static uint32_t          s_frac;                                                /* Q16, chỉ task traj */
 static TrajPt            s_cur;
 static bool              s_have_cur;
+/* v0.31: làm mượt + gửi đích trước (chỉ chế độ 3; tắt sau mỗi BEGIN, PC bật bằng TRAJ_BEGIN 10 byte). Chỉ task traj dùng s_hist, s_tgt. */
+static volatile uint8_t  s_smooth, s_lead_pct;
+static int32_t           s_hist[SHAPE_H_MAX][NUM_STEPPERS];                     /* các điểm đã lấy ra TRƯỚC s_cur, mới nhất ở [0] */
+static uint8_t           s_hist_n;
+static int32_t           s_tgt[NUM_STEPPERS];                                   /* đích đã gửi gần nhất (0.001°) */
+static bool              s_have_tgt;
+static volatile bool     s_cut;                                                 /* phiên bị cắt giữa chừng: không kéo về điểm cuối */
 static inline bool r_is_zero(void) { return s_rate == 0u && s_rate_target == 0u; }
 
 /* v0.24: thống kê nhịp (chỉ task traj ghi; đọc/xoá trong vùng găng) */
@@ -136,10 +144,24 @@ RbStatus Traj_Begin(uint16_t dt_ms, uint8_t prefill, uint16_t vel_gain_x100,
     s_safe_flags = 0;
     s_rate_target = RATE_ONE;              /* v0.23: mỗi quỹ đạo mới bắt đầu ở tốc độ đầy đủ */
     s_rate_step = RATE_ONE;
+    s_smooth = 0;                          /* v0.31 */
+    s_lead_pct = 0;
+    s_cut = false;
     s_state = TRAJ_FILL;
     taskEXIT_CRITICAL();
     Robot_Unlock();
     wake_task();
+    return RB_OK;
+}
+
+/* v0.31: gọi ngay sau Traj_Begin, cùng task pcRx với Traj_Push nên chưa có điểm nào được phát. */
+RbStatus Traj_SetShape(uint8_t smooth, uint8_t lead_pct)
+{
+    if (smooth > SHAPE_H_MAX || lead_pct > TRAJ_LEAD_MAX_PCT || (lead_pct && !smooth)) return RB_ERR_PARAM;
+    if ((smooth || lead_pct) && s_mode != 3) return RB_ERR_PARAM;
+    if (s_state != TRAJ_FILL) return RB_ERR_PARAM;
+    s_lead_pct = lead_pct;
+    s_smooth = smooth;
     return RB_OK;
 }
 
@@ -247,6 +269,7 @@ RbStatus Traj_Trim(uint16_t keep, uint8_t flags, TrajTrim *o)
         else if (k == 1 && s_have_sent)   memcpy(o->q_prev, s_sent_q, sizeof o->q_prev);
         else                              memcpy(o->q_prev, s_last_q, sizeof o->q_prev);
         s_end = (flags & TRAJ_TRIM_END) != 0;
+        s_cut = s_end && (s_cut || drop > 0u);       /* v0.31: cắt giữa đường, robot dừng ở quãng hãm tự nhiên */
         o->kept = (uint16_t)k;
     }
     o->state = s_state;
@@ -303,6 +326,7 @@ static void halt_from_task(uint32_t gen, uint8_t reason)
     if (s_gen == gen) {
         s_tail = s_head;
         s_end = true;
+        s_cut = true;
         s_halts++;
         s_halt_reason = reason;
     }
@@ -423,6 +447,64 @@ static void j7_ahead(uint32_t gen, const TrajPt *pt)
     Robot_TrajSetJ7Ahead(v, (uint16_t)t, (uint8_t)period);
 }
 
+/* v0.31: khớp bình phương tối thiểu quanh điểm nguồn thứ `off` sau s_cur (0 hoặc 1). Thiếu điểm phía trước vì PC chưa gửi: thu hẹp
+ * cửa sổ đối xứng. Thiếu vì đã hết quỹ đạo (END): điểm cuối kéo dài mãi, robot sẽ đứng ở đó. */
+static void shape_at(uint32_t gen, uint32_t off, ShapePt o[NUM_STEPPERS])
+{
+    int32_t w[NUM_STEPPERS][2 * SHAPE_H_MAX + 1];
+    uint8_t h = s_smooth;
+    taskENTER_CRITICAL();
+    uint32_t avail = (s_gen == gen) ? s_head - s_tail : 0;
+    bool     end = s_end;
+    if (off > avail) off = avail;
+    if (!end && avail - off < h) h = (uint8_t)(avail - off);
+    for (int32_t m = -(int32_t)h; m <= (int32_t)h; m++) {
+        int32_t k = (int32_t)off + m;                     /* 0 = s_cur, > 0: trong bộ đệm, < 0: đã phát */
+        const int32_t *q = s_cur.q;
+        if (k > 0 && avail > 0)          q = s_buf[(s_tail + ((uint32_t)k < avail ? (uint32_t)k : avail) - 1u) % TRAJ_BUF_LEN].q;
+        else if (k < 0 && s_hist_n > 0)  q = s_hist[(-k <= s_hist_n) ? -k - 1 : s_hist_n - 1];
+        for (uint8_t j = 0; j < NUM_STEPPERS; j++) w[j][m + h] = q[j];
+    }
+    taskEXIT_CRITICAL();
+    for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
+        o[j] = shape_fit(w[j], h, s_dt_ms);
+        if (h == 0 && s_hist_n > 0)                       /* sát lúc hụt điểm: v theo các điểm đã phát, đừng coi như đã dừng */
+            o[j].v = shape_div((int64_t)(s_cur.q[j] - s_hist[s_hist_n - 1][j]) * 10000, (int64_t)s_hist_n * s_dt_ms);
+    }
+}
+
+/* Đích gửi driver cho điểm ra ở (s_cur, s_frac), 0.001° khớp */
+static void shape_targets(uint32_t gen, const TrajPt *pt)
+{
+    ShapePt a[NUM_STEPPERS], b[NUM_STEPPERS];
+    shape_at(gen, 0, a);
+    if (s_frac) shape_at(gen, 1, b);
+    for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
+        int32_t x = a[j].x, v = a[j].v;
+        if (s_frac) {
+            x += (int32_t)(((int64_t)(b[j].x - x) * (int64_t)s_frac) >> 16);
+            v += (int32_t)(((int64_t)(b[j].v - v) * (int64_t)s_frac) >> 16);
+        }
+        v = (int32_t)(((int64_t)v * (int64_t)s_rate) >> 16);
+        int32_t raw = pt->q[j] * 10;                      /* SLS vừa kéo điểm lại: đi theo điểm đã kéo */
+        if (x - raw > TRAJ_SHAPE_DEV_MAX) x = raw + TRAJ_SHAPE_DEV_MAX;
+        if (raw - x > TRAJ_SHAPE_DEV_MAX) x = raw - TRAJ_SHAPE_DEV_MAX;
+        int32_t t = x + shape_lead(v, Robot_StreamAccDps2(j), s_lead_pct);
+        if (s_have_tgt) t = shape_guard(t, s_tgt[j], v, s_dt_ms);
+        int32_t lo = g_joint_cfg[j].min_cdeg * 10, hi = g_joint_cfg[j].max_cdeg * 10;
+        s_tgt[j] = (t < lo) ? lo : (t > hi) ? hi : t;
+    }
+    s_have_tgt = true;
+    Robot_TrajSetTarget(s_tgt);
+}
+
+static void hist_push(void)
+{
+    memmove(&s_hist[1], &s_hist[0], sizeof s_hist - sizeof s_hist[0]);
+    memcpy(&s_hist[0], s_cur.q, sizeof s_hist[0]);
+    if (s_hist_n < SHAPE_H_MAX) s_hist_n++;
+}
+
 static void set_state_if(uint32_t gen, uint8_t st)
 {
     taskENTER_CRITICAL();
@@ -463,6 +545,8 @@ static void TrajTask(void *arg)
         TickType_t wake = xTaskGetTickCount();
         bool first = true;
         s_have_cur = false;
+        s_have_tgt = false;
+        s_hist_n = 0;
         s_frac = 0;
         s_rate = s_rate_target;
         while (s_gen == gen && (s_state == TRAJ_RUN || s_state == TRAJ_STARVED)) {
@@ -507,13 +591,14 @@ static void TrajTask(void *arg)
                 if (s_frac < RATE_ONE) s_frac += s_rate;
                 if (s_frac >= RATE_ONE) {                 /* r ≤ 1: tối đa 1 điểm mỗi nhịp */
                     TrajPt b;
-                    if (pop(gen, &b)) { s_cur = b; s_frac -= RATE_ONE; popped = true; }
+                    if (pop(gen, &b)) { hist_push(); s_cur = b; s_frac -= RATE_ONE; popped = true; }
                 }
             }
             if (!s_have_cur || s_frac >= RATE_ONE) {      /* không còn điểm để tiến tới */
                 if (s_have_cur) s_frac = RATE_ONE;
                 if (s_gen != gen) break;
                 if (s_end) {                              /* phát xong */
+                    if (s_smooth && !s_cut && s_have_tgt) Robot_TrajSettle(s_cur.q);   /* v0.31: chốt đúng điểm cuối */
                     set_state_if(gen, TRAJ_DONE);
                     Robot_TrajFinish();
                     break;
@@ -545,6 +630,7 @@ static void TrajTask(void *arg)
             }
             sls_clamp(&pt);
             j7_ahead(gen, &pt);
+            if (s_smooth) shape_targets(gen, &pt);        /* v0.31 */
             if (!Robot_TrajSendPoint(pt.q, wmin, wmax, pt.grip, c_wake)) break;   /* bị huỷ */
             {
                 uint32_t work = AppTime_Cyc() - c_wake;
@@ -564,7 +650,7 @@ void Traj_Init(void)
 {
     cs_reset(&s_cs);
     TaskHandle_t h;
-    configASSERT(xTaskCreate(TrajTask, "traj", 512, NULL, TASK_PRIO_TRAJ, &h) == pdPASS);
+    configASSERT(xTaskCreate(TrajTask, "traj", 640, NULL, TASK_PRIO_TRAJ, &h) == pdPASS);
     s_task = h;
     App_TrackTask(h);
 }

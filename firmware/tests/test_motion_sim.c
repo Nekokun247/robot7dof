@@ -462,6 +462,54 @@ static void s_underrun(uint16_t dt, uint8_t prefill, uint32_t gap_every, uint32_
     int32_t q[7]; uint32_t T; for (int j = 0; j < 7; j++) q[j] = g_base[j];
     Robot_MoveJointsSync(0x01, q, 100, 0, &T); sim_run(T + 400);
 }
+/* v0.31: gửi đích trước theo quãng hãm, driver mô phỏng chạy hình thang thật. So hai lần chạy cùng một đường, tắt / bật. */
+static void s_shape(uint16_t dt, int32_t amp, uint32_t n, uint32_t gap_every, uint16_t permille)
+{
+    double dev[2]; unsigned lag[2]; g_trap = 1;
+    for (int on = 0; on < 2; on++) {
+        TrajScaleInfo si; int32_t base[6]; double b[6];
+        CHECK_EQ(Robot_StreamSetup(kV, kA), RB_OK); sim_run(4); CHECK_EQ(Robot_StreamAccDps2(3), 120);
+        CHECK_EQ(Traj_Begin(dt, 5, 0, 3, 0, 0), RB_OK); if (on) CHECK_EQ(Traj_SetShape(4, 100), RB_OK); sim_run(6);
+        if (permille != 1000) CHECK_EQ(Traj_SetScale(permille, 200, &si), RB_OK);
+        for (int j = 0; j < 6; j++) { base[j] = Robot_JointCdeg((uint8_t)j); b[j] = q_true(j + 1); }
+        unsigned c0 = fc_total();
+        if (gap_every) {
+            for (int j = 0; j < 7; j++) g_base[j] = Robot_JointCdeg((uint8_t)j);
+            int32_t A = on ? -amp : amp;                    /* lần hai đi ngược về chỗ cũ */
+            for (uint32_t i = 0; i < n; i++) {
+                double u = (double)i / (n - 1); int32_t q = (int32_t)lround(A * u * u * u * (10 - 15 * u + 6 * u * u)); push1(i, q, q);
+                if (i >= 5) sim_run(dt); if (i % gap_every == gap_every - 1) sim_run(120);
+            }
+            CHECK_EQ(Traj_End(), RB_OK); sim_run(1500);
+            for (int j = 0; j < 6; j++) CHECK(fabs(q_true(j + 1) - base[j] - A) <= 1.0);
+        } else {
+            CHECK_EQ(traj_feed(amp, n, 0), n); sim_run(MON_TAIL_MS + 40);
+            for (int j = 0; j < 6; j++) CHECK(fabs(q_true(j + 1) - base[j]) <= 1.0);
+        }
+        (void)b; CHECK_EQ(traj_state(), TRAJ_DONE);
+        if (permille == 1000) CHECK_EQ(fc_total() - c0, 6 * n + (on ? 6 : 0));   /* bật: thêm một lô chốt điểm cuối */
+        Rep r = report(); lag[on] = r.lag; dev[on] = 0;
+        for (int j = 0; j < 6; j++) { CHECK(abs(r.j[j].fin) <= 1); if (r.j[j].comp > dev[on]) dev[on] = r.j[j].comp; }
+    }
+    if (permille == 1000 && !gap_every) { CHECK(dev[1] <= dev[0] * 0.5 + 1); CHECK(lag[1] + 10 < lag[0]); }
+    printf("  gửi đích trước dt %u ms, %u ‰%s: lệch đường %.2f° -> %.2f°, trễ %u -> %u ms\n", dt, permille, gap_every ? ", có hụt điểm" : "", dev[0] / 100, dev[1] / 100, lag[0], lag[1]);
+    g_trap = 0;
+}
+/* STOP và mất liên lạc khi đang gửi đích trước: STOP thì không lệnh chạy nào ra nữa; mất liên lạc thì robot hãm tại chỗ, không quay đầu */
+static void s_shape_stop(void)
+{
+    g_trap = 1; uint8_t bad = 0;
+    CHECK_EQ(Traj_SetShape(4, 100), RB_ERR_PARAM);                              /* chưa có phiên */
+    CHECK_EQ(traj_open(), RB_OK); CHECK_EQ(Traj_SetShape(5, 100), RB_ERR_PARAM); CHECK_EQ(Traj_SetShape(0, 100), RB_ERR_PARAM); CHECK_EQ(Traj_SetShape(4, 121), RB_ERR_PARAM);
+    CHECK_EQ(Traj_SetShape(4, 100), RB_OK); traj_feed(1500, 200, 1300); CHECK_EQ(Robot_Stop(0xFF), RB_OK); sim_run(5);
+    unsigned c0 = fc_total(); sim_run(500); CHECK_EQ(fc_total(), c0); for (int a = 1; a <= 6; a++) D[a].vel1 = 0;
+    CHECK_EQ(traj_open(), RB_OK); CHECK_EQ(Traj_SetShape(4, 100), RB_OK); traj_feed(1500, 200, 1300);
+    TrajTrim tt; CHECK_EQ(Traj_Trim(0, TRAJ_TRIM_END, &tt), RB_OK);             /* cắt sạch bộ đệm lúc đang chạy nhanh */
+    double p[7], v0 = 0; for (int a = 1; a <= 6; a++) p[a] = q_true(a);
+    for (int i = 0; i < 150; i++) { sim_run(10); for (int a = 1; a <= 6; a++) { double q = q_true(a), v = (q - p[a]) / 10; if (v > v0) v0 = v; if (v < -0.45) bad = 1; p[a] = q; } }
+    CHECK(!bad); CHECK(v0 > 0.5); CHECK_EQ(traj_state(), TRAJ_DONE);             /* 0.01°/ms = 10 °/s: có chạy nhanh thật, lùi không quá 4.5 °/s */
+    g_trap = 0;
+}
 static void s_recorder(void)
 {
     Mon_RecClear(); CHECK_EQ(rinfo().st, REC_ST_RUN); CHECK_EQ(Mon_RecRead(0, 2, (uint8_t *)g_rec, &(uint8_t){ 0 }), 0);       /* đang ghi: không cho đọc */
@@ -540,7 +588,7 @@ static void s_fuzz(int steps)
         sim_run(12);                                        /* PC cần > 10 ms để biết quỹ đạo đã xong (TRAJ_STATUS mỗi 20 ms) */
         for (int j = 0; j < 7; j++) q[j] = Robot_JointCdeg((uint8_t)j) + (int32_t)rnd_n(400) - 200;
         switch (Motion_HomedMask() != 0x3F && !rnd_n(3) ? 12u : rnd_n(13)) {
-        case 0: case 1: case 2: case 3: if (traj_open() == RB_OK) { traj_feed(600, 100, rnd_n(3) ? 0 : 200 + rnd_n(1500)); if (traj_state() == TRAJ_DONE) done++; } break;
+        case 0: case 1: case 2: case 3: if (traj_open() == RB_OK) { if (rnd_n(2)) CHECK_EQ(Traj_SetShape(4, 100), RB_OK); traj_feed(600, 100, rnd_n(3) ? 0 : 200 + rnd_n(1500)); if (traj_state() == TRAJ_DONE) done++; } break;
         case 4: case 5: HomeSeq_Request(); break;
         case 6: HomeSeq_RequestPark(); break;
         case 7: g_ev_state = 0; Robot_Stop(rnd_n(2) ? 0xFF : 0x3F); sim_run(60);
@@ -578,6 +626,7 @@ int main(int argc, char **argv)
         s_power_loss(3, 300); s_power_loss(1, 60); s_power_loss(6, 1800); s_cable(); s_no_mark(1); s_no_mark(2); s_coord_commands();
 #ifndef OLD_FW
         s_track(20, 1500, 150); s_track(10, 2000, 200); s_track(40, 1500, 90); s_underrun(10, 2, 0, 0, 1000); s_underrun(10, 2, 40, 60, 1000); s_underrun(20, 5, 100, 400, 1000); s_underrun(20, 5, 60, 200, 500);
+        s_shape(20, 1500, 200, 0, 1000); s_shape(10, 1500, 400, 0, 1000); s_shape(20, 1500, 200, 0, 500); s_shape(20, 1500, 200, 45, 1000); s_shape_stop();
         s_recorder(); s_telemetry(); s_setup_vs_poll();
 #endif
     } else { sim_run(3000); scatter(); CHECK(home_ok()); }

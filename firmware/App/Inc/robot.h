@@ -100,6 +100,10 @@ void     Robot_TrajStart(const TrajParams *p);   /* lấy vị trí thực hiệ
 bool     Robot_TrajSendPoint(const int32_t q_cdeg[NUM_JOINTS], const int32_t wmin[NUM_STEPPERS],
                              const int32_t wmax[NUM_STEPPERS], uint16_t grip_us, uint32_t t0_cyc);
 void     Robot_TrajFinish(void);
+/* v0.31: đích 6 khớp bước cho điểm kế tiếp (0.001°), gọi ngay trước Robot_TrajSendPoint; chỉ chế độ 3 */
+void     Robot_TrajSetTarget(const int32_t tgt_mdeg[NUM_STEPPERS]);
+void     Robot_TrajSettle(const int32_t q_cdeg[NUM_JOINTS]);   /* chốt 6 khớp bước ở đúng điểm cuối, gọi khi phiên còn mở */
+uint16_t Robot_StreamAccDps2(uint8_t j);   /* gia tốc F1 đang đặt trong driver, °/s² khớp */
 /* J7: điểm quỹ đạo ở trước `steps` nhịp (traj.c gọi ngay trước Robot_TrajSendPoint); period = số nhịp giữa 2 lệnh J7 */
 /* J7 trong quỹ đạo (v0.19): đích cdeg (điểm ở trước LEAD), thời gian chạy t_ms, gửi mỗi period điểm */
 void     Robot_TrajSetJ7Ahead(int32_t cdeg, uint16_t t_ms, uint8_t period);

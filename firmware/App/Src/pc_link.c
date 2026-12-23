@@ -418,11 +418,15 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         reply(cmd, seq, RB_OK, d, App_BuildTaskNames(d, sizeof d));
         return;
     }
-    case PC_CMD_TRAJ_BEGIN: {           /* u16 dt_ms | u8 prefill | u16 gain_x100 [| u8 mode | u8 look | u8 fb_pct] */
-        if (len != 5 && len != 8) { st = RB_ERR_LEN; break; }
-        if (len == 8) st = Traj_Begin(rd16(p), p[2], rd16(&p[3]), p[5], p[6], p[7]);
+    case PC_CMD_TRAJ_BEGIN: {           /* u16 dt_ms | u8 prefill | u16 gain_x100 [| u8 mode | u8 look | u8 fb_pct [| u8 smooth | u8 lead_pct]] */
+        if (len != 5 && len != 8 && len != 10) { st = RB_ERR_LEN; break; }
+        if (len >= 8) st = Traj_Begin(rd16(p), p[2], rd16(&p[3]), p[5], p[6], p[7]);
         else          st = Traj_Begin(rd16(p), p[2], rd16(&p[3]), TRAJ_MODE_DEFAULT,
                                       TRAJ_LOOKAHEAD_DEFAULT, TRAJ_FB_PCT_DEFAULT);
+        if (st == RB_OK && len == 10) {                  /* v0.31 */
+            st = Traj_SetShape(p[8], p[9]);
+            if (st != RB_OK) Traj_Abort();
+        }
         uint8_t o[2] = { TRAJ_BUF_LEN, (PC_MAX_PAYLOAD - 4) / TRAJ_PT_WIRE_BYTES };
         reply(cmd, seq, (uint8_t)st, o, sizeof o);
         return;

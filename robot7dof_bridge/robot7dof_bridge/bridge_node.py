@@ -88,6 +88,9 @@ class RobotBridgeNode(Node):
         dp("dt_ms", 20)
         dp("driver_vel_factor", 1.3)       # F1: vmax driver = hệ số x đỉnh vận tốc quỹ đạo (traj_runner)
         dp("driver_acc_factor", 3.0)       # F1: gia tốc driver = hệ số x gia tốc bảng khớp (traj_runner)
+        dp("driver_smooth", 0)             # v0.31: MCU làm mượt điểm (0 = tắt, 1..4)
+        dp("driver_lead_pct", 0)           # v0.31: MCU gửi đích trước theo quãng hãm (0 = tắt, 100 = đúng quãng)
+        dp("driver_acc_min_factor", 1.0)   # v0.31: sàn gia tốc F1 khi gửi đích trước, x bảng khớp
         dp("timing", "moveit")             # moveit | quintic | scurve | fir | auto
         dp("quintic_max_ratio", 1.5)
         dp("fir_width_ms", 200)
@@ -114,6 +117,7 @@ class RobotBridgeNode(Node):
         dp("handoff_seamless_mode3", False)   # chế độ 3: F1 của phiên = 1.3 x đỉnh quỹ đạo -> mặc định dừng êm thay vì nối
         dp("online_mode", 3)              # chế độ phát của firmware cho phiên trực tuyến: 3 = F1/FC, 1 = FB nhìn trước
         dp("online_f1_acc_factor", 3.0)   # gia tốc F1 = hệ số × gia tốc bảng khớp (chỉ phiên trực tuyến)
+        dp("online_f1_acc_dps2", 0.0)     # v0.31: > 0: gia tốc F1 chung (°/s²) cho J1..J6 thay cho hệ số trên
         dp("online_f1_vel_pct", 100.0)    # % vmax: tốc độ trần F1 của driver trong phiên trực tuyến (xem bridge.yaml)
         dp("ssm_enable", True)
         dp("ssm_T_r", 0.15)                # s: thời gian phản ứng toàn hệ (camera -> MCU); đo lại trên robot thật
@@ -146,6 +150,9 @@ class RobotBridgeNode(Node):
         import traj_runner                                           # hai hệ số F1/FC của firmware chế độ 3
         traj_runner.DRIVER_VEL_FACTOR = float(p("driver_vel_factor"))
         traj_runner.DRIVER_ACC_FACTOR = float(p("driver_acc_factor"))
+        traj_runner.DRIVER_LEAD_PCT = int(min(120, max(0, p("driver_lead_pct"))))
+        traj_runner.DRIVER_SMOOTH = int(min(4, max(1 if traj_runner.DRIVER_LEAD_PCT else 0, p("driver_smooth"))))
+        traj_runner.DRIVER_ACC_MIN_FACTOR = float(p("driver_acc_min_factor"))
         sim = bool(p("sim"))
         self.sim = sim
         self.tol = [float(p("goal_tol_deg"))] * 6 + [float(p("goal_tol_j7_deg"))]
@@ -197,6 +204,7 @@ class RobotBridgeNode(Node):
         self.on_idle = float(p("online_idle_s"))
         self.on_f1 = float(p("online_f1_vel_pct"))
         self.on_f1_acc = float(p("online_f1_acc_factor"))
+        self.on_f1_acc_abs = float(p("online_f1_acc_dps2"))
         self.on_mode = int(p("online_mode"))
         cfg = SSMConfig(T_r=float(p("ssm_T_r")), a_stop=float(p("ssm_a_stop")), t_s0=float(p("ssm_t_s0")),
                         Z_d=float(p("ssm_Z_d")), Z_r=float(p("ssm_Z_r")), v_reduced=float(p("ssm_v_reduced")),
@@ -225,6 +233,10 @@ class RobotBridgeNode(Node):
         self._t0 = time.time()
         self.get_logger().info(f"F1: vel x{traj_runner.DRIVER_VEL_FACTOR}, acc x{traj_runner.DRIVER_ACC_FACTOR}, "
                                f"dt {int(p('dt_ms'))} ms, timing {p('timing')}")
+        on = traj_runner.DRIVER_SMOOTH or traj_runner.DRIVER_LEAD_PCT
+        self.get_logger().info(f"v0.31: làm mượt {traj_runner.DRIVER_SMOOTH}, gửi đích trước {traj_runner.DRIVER_LEAD_PCT} %, sàn gia tốc "
+                               f"x{traj_runner.DRIVER_ACC_MIN_FACTOR}, trực tuyến "
+                               + (f"{self.on_f1_acc_abs:.0f} °/s²" if self.on_f1_acc_abs > 0 else f"x{self.on_f1_acc}") + ("" if on else " (tắt)"))
         self.get_logger().info(f"robot_bridge sẵn sàng ({'ROBOT ẢO' if sim else p('port')})")
 
     # ------------------------------------------------------------ đổi đơn vị gripper
@@ -330,7 +342,7 @@ class RobotBridgeNode(Node):
                     self._servo_err_t = time.time()
                     self.get_logger().error(f"tầng giám sát lỗi ({e}): giữ yên robot")
             ok, why = self.br.servo_push(np.degrees(q_out), self.on_dt_ms, self.on_prefill, self.on_idle,
-                                           self.on_f1, self.on_f1_acc, self.on_mode)
+                                           self.on_f1, self.on_f1_acc, self.on_mode, self.on_f1_acc_abs)
             # SLS trên MCU (firmware ≥ v0.21) khi có NGƯỜI trong tầm (hồ sơ người, ISO 13855): lớp chặn tốc độ thứ ba,
             # độc lập với PC. Vật cản thường thì không: robot cần tốc độ để lùi tránh.
             va, mode = info.get("v_allow"), info.get("mode")

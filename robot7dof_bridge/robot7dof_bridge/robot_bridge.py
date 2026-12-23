@@ -513,7 +513,7 @@ class RobotBridge:
         return r is not None and r.is_alive()
 
     def servo_push(self, q_deg, dt_ms: int = 10, prefill: int = 2, idle_s: float = 0.25, f1_vel_pct: float = 100.0,
-                   f1_acc_factor: Optional[float] = None, mode: int = 3):
+                   f1_acc_factor: Optional[float] = None, mode: int = 3, f1_acc_dps2: float = 0.0):
         """Đẩy MỘT điểm đặt (7 góc °) của bộ điều khiển trực tuyến. Tự mở phiên TRAJ mới khi chưa có / phiên cũ đã
         kết thúc. Trả về (ok, lý do)."""
         if self._runner is not None and self._runner.is_alive():
@@ -540,7 +540,7 @@ class RobotBridge:
             # -> driver tới đích từng điểm sớm rồi hãm (tăng/hãm tốc mỗi nhịp = giật); xem online_f1_vel_pct
             vel = lim.vmax * max(5.0, min(100.0, f1_vel_pct)) / 100.0
             r = self._online = OnlineRunner(self.link, vel, lim.amax, dt_ms, prefill, idle_s, mode=mode,
-                                            acc_factor=f1_acc_factor)
+                                            acc_factor=f1_acc_factor, acc_dps2=f1_acc_dps2)
             r.start()
         if r.push(q_deg):
             return True, ""
@@ -551,7 +551,7 @@ class RobotBridge:
         lim = JointLimits.default()
         vel = lim.vmax * max(5.0, min(100.0, f1_vel_pct)) / 100.0
         r = self._online = OnlineRunner(self.link, vel, lim.amax, dt_ms, prefill, idle_s, mode=mode,
-                                        acc_factor=f1_acc_factor)
+                                        acc_factor=f1_acc_factor, acc_dps2=f1_acc_dps2)
         r.start()
         return r.push(q_deg), ""
 

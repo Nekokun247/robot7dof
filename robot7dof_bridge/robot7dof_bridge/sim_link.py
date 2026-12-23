@@ -306,7 +306,7 @@ class SimLink:
     def _tj_short(self):
         return dict(state=self.tj_state, fill=len(self.tj_buf), next_index=self.tj_next, played=self.tj_played)
 
-    def traj_begin(self, dt_ms=20, prefill=5, gain_x100=0, mode=None, look=0, fb_pct=None):
+    def traj_begin(self, dt_ms=20, prefill=5, gain_x100=0, mode=None, look=0, fb_pct=None, smooth=0, lead_pct=0):
         bad = self._reject(1)
         if bad:
             return bad, None
@@ -314,6 +314,8 @@ class SimLink:
             return "ERR_PARAM", None
         if mode is not None and (mode > 3 or look > 16 or (fb_pct or 0) > 100):
             return "ERR_PARAM", None
+        if (smooth or lead_pct) and (mode != 3 or smooth > 4 or lead_pct > 120 or not smooth):
+            return "ERR_PARAM", None                         # v0.31; robot ảo bám lý tưởng nên chỉ kiểm tham số
         self.tj_mode = 1 if mode is None else int(mode)
         self.tj_look = int(look) or (int((100 + dt_ms - 1) // dt_ms) + 1)
         self.tj_fb = 60 if fb_pct is None else int(fb_pct)

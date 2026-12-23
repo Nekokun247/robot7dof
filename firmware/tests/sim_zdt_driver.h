@@ -1,6 +1,7 @@
 /* Mô hình 6 driver ZDT X42S có motor, dùng chung cho test_home_seq_sim.c và test_motion_sim.c. Nhúng SAU test_can_bus_sim.c
  * (SIM_EMBED). GIẢ ĐỊNH của mô hình (theo manual 4.1.2, 5.4.4, 5.5.15, 5.6.3; CHƯA đo trên robot): Org_SF = 1 trong lúc home;
  * home xong thì đặt toạ độ = 0; Receive giữ 02 / 12 / E2 và bỏ 9F. */
+#include <math.h>
 /* ---------------- driver + motor ---------------- */
 typedef struct {
     double phys, vel, tgt, v;       /* góc trục THẬT (0.01°, chiều lệnh), tốc độ, đích, tốc độ đặt (0.01°/s) */
@@ -10,11 +11,13 @@ typedef struct {
     uint8_t rx[24]; int rn;
     /* v0.29 */
     int mark, no_mark;              /* cờ Oac_TF; no_mark: 1 = trả E2 cho lệnh 50, 2 = im lặng */
+    double f1a, vel1;               /* v0.31: gia tốc F1 (0.01°/s²), tốc độ hiện tại khi g_trap = 1 */
     int f1, fc_pend; double f1v, fc_tgt;    /* F1 đã đặt; điểm FC đang chờ FF */
     int cable;                      /* 1: đứt CAN nhưng vẫn có điện (dead_until tính cả motor), motor chạy tiếp */
     unsigned n9a, nfc, nfd, n50;    /* số lệnh đã nhận */
 } Drv;
 static Drv D[7];
+static int g_trap;                  /* 1: lệnh FC chạy hình thang thật với gia tốc F1 (đo trên robot 23/12/2026) */
 static double g_sw[7];              /* vị trí công tắc home (thật) */
 static int g_resp[7];               /* 1 Receive, 2 Reached, 3 Both */
 enum { F_NONE, F_FD_REJECT, F_HOME_FAIL, F_REBOOT, F_NO_SF, F_IGNORE_9A, F_FAIL_NO_CF };
@@ -65,7 +68,7 @@ static void cmd_done(int a)
         if (d->no_mark == 2) break;
         if (d->no_mark == 1) { rep3(a, 0x50, 0xE2); break; }
         d->mark = b[1]; rep3(a, 0x50, 2); break;
-    case 0xF1: d->f1 = 1; d->f1v = ((b[5] << 8) | b[6]) * 60.0; if (ack(a)) rep3(a, 0xF1, 2); break;
+    case 0xF1: d->f1 = 1; d->f1v = ((b[5] << 8) | b[6]) * 60.0; d->f1a = ((b[1] << 8) | b[2]) * 600.0; if (ack(a)) rep3(a, 0xF1, 2); break;
     case 0xFC:                                              /* GIẢ ĐỊNH: chưa F1 (vd vừa khởi động lại) thì bỏ qua */
         d->nfc++;
         if (d->f1) { d->fc_tgt = (double)(int32_t)(((uint32_t)b[1] << 24) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 8) | b[4]); d->fc_pend = 1; }
@@ -104,7 +107,7 @@ static void drv_rx(const Fr *f)
         for (int i = 1; i <= 6; i++) {
             Drv *d = &D[i];
             if (g_us < d->dead_until) continue;
-            if (f->d[0] == 0xFE) { d->moving = 0; d->fc_pend = 0; if (ack(i)) rep3(i, 0xFE, 2); }
+            if (f->d[0] == 0xFE) { d->moving = 0; d->vel1 = 0; d->fc_pend = 0; if (ack(i)) rep3(i, 0xFE, 2); }
             if (f->d[0] == 0xFF && d->fc_pend) {
                 d->fc_pend = 0; d->tgt = d->org + d->fc_tgt; d->v = d->f1v; d->moving = 1; d->homing = 0; d->mf &= (uint8_t)~2; d->t_start = g_us;
             }
@@ -124,6 +127,15 @@ static void drv_motor_step(void)
             Drv *d = &D[a];
             int bad = (g_fault_ax == a) ? g_fault : F_NONE;
             if (!d->moving || g_us < d->t_start || (g_us < d->dead_until && !d->cable)) continue;
+            if (g_trap && d->f1 && !d->homing) {
+                double e1 = d->tgt - d->phys, vd = sqrt(2 * d->f1a * fabs(e1)), m = d->f1a * 1e-4;
+                if (vd > d->v) vd = d->v;
+                if (e1 < 0) vd = -vd;
+                double dv = vd - d->vel1; d->vel1 += dv > m ? m : dv < -m ? -m : dv;
+                d->phys += d->vel1 * 1e-4;
+                if (fabs(e1) < 0.5 && fabs(d->vel1) < 2 * m) { d->phys = d->tgt; d->vel1 = 0; d->moving = 0; d->mf |= 2; }
+                continue;
+            }
             double e = d->tgt - d->phys, s = d->v * 1e-4, vmax = (e < 0 ? -e : e) * 0.004 + 0.05;   /* hãm dần về đích */
             if (s > vmax) s = vmax;
             if (d->homing && (bad == F_HOME_FAIL || bad == F_REBOOT || bad == F_FAIL_NO_CF) && g_us > d->t_start + 400000u) {

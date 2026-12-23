@@ -11,6 +11,13 @@ robot_bridge:
     driver_vel_factor: 1.3   # vmax = hệ số x đỉnh vận tốc của quỹ đạo   (1.1..1.5)
     driver_acc_factor: 1.0   # gia tốc = hệ số x gia tốc bảng khớp      (1.0..3.0; giảm khi rung ở đoạn chậm)
 
+    # v0.31 (firmware >= v0.31, chỉ chế độ 3): MCU làm mượt điểm rồi gửi đích TRƯỚC đúng quãng hãm v²/2a của driver. Driver hết tụt
+    # lại sau đường nên không cần gia tốc cao, mà rung và ồn tỉ lệ thuận với gia tốc này. Dùng cho cả quỹ đạo nạp trước và
+    # trực tuyến. 0 và 0 = tắt, chạy y như v0.30. MẶC ĐỊNH TẮT cho tới khi robot thật đạt TEST_v0.31.md.
+    driver_smooth: 0             # 0..4 (nửa cửa sổ, số điểm); bật thì để 4
+    driver_lead_pct: 0           # %; bật thì để 100
+    driver_acc_min_factor: 1.0   # khi gửi trước: gia tốc = 1.5 x đỉnh gia tốc của quỹ đạo, không dưới mức này x bảng khớp, không quá driver_acc_factor x bảng
+
     # Luật thời gian (đường đi luôn là đường MoveIt đã kiểm tra va chạm):
     #   scurve:  (12/12/2026, MẶC ĐỊNH) chọn luật NHANH NHẤT trong ba: chữ S (tăng/giảm tốc dạng sin², chạy đều ở
     #            giữa), bậc 5, và thời gian MoveIt + lọc FIR. Chữ S / bậc 5 giữ đỉnh vận tốc, gia tốc của quỹ đạo gửi
@@ -58,6 +65,9 @@ robot_bridge:
     # Gia tốc F1 (× gia tốc bảng khớp) trong phiên trực tuyến. Thấp hơn -> driver không kịp hãm hẳn giữa hai lệnh FC
     # 10 ms, chuyển động liền hơn; quá thấp -> robot tụt sau lệnh. Thử 1.5 nếu vẫn tăng/hãm từng nhịp.
     online_f1_acc_factor: 3.0
+    # v0.31: > 0 thì dùng MỘT gia tốc F1 (°/s²) cho J1..J6 thay cho hệ số trên (đi cùng driver_lead_pct 100). 120 = vừa trên giới
+    # hạn gia tốc của bộ điều khiển trực tuyến (2 rad/s² = 115 °/s²). Hệ số 3.0 cho J5, J6 tới 540 °/s²: nguồn rung chính ở cổ tay.
+    online_f1_acc_dps2: 0.0
     # Chế độ phát của firmware cho phiên trực tuyến. 3 = F1/FC (trần tốc độ F1 cố định cả phiên: driver tới điểm sớm
     # rồi hãm khi tốc độ thật thấp hơn trần nhiều, nhất là lúc tăng/giảm tốc ở hai đầu đoạn). 1 = FB nhìn trước: tốc độ
     # driver tính lại cho TỪNG điểm (= quãng tới điểm kế / dt) + bù theo vị trí đọc về, không cần trần F1.

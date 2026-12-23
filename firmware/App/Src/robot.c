@@ -51,6 +51,9 @@ const ServoJointCfg g_j7_cfg = { SERVO_ID_J7, +1, J7_CENTER_US, -12500, 12500, 9
 
 static SemaphoreHandle_t s_mtx;
 static volatile bool    s_stream_ready;
+static uint16_t         s_stream_acc[NUM_STEPPERS];      /* v0.31: gia tốc F1 đang đặt, °/s² khớp */
+static int32_t          s_tgt_mdeg[NUM_STEPPERS];        /* v0.31: đích đã làm mượt + gửi trước */
+static bool             s_tgt_valid;
 static volatile TickType_t s_last_stream_tick;
 static int32_t          s_j7_last_cdeg;
 static bool             s_j7_last_valid;
@@ -77,6 +80,14 @@ int32_t Robot_JointToMotorCmd(uint8_t j, int32_t joint_cdeg)
     const JointCfg *c = &g_joint_cfg[j];
     int64_t v = (int64_t)(joint_cdeg - c->zero_offset_cdeg) * c->gear * c->dir * ZDT_POS_CMD_SCALE;
     return (int32_t)(v / 100);
+}
+
+/* v0.31: như trên, góc khớp 0.001° (làm tròn): motor có độ phân giải 0.01° trục motor = 0.0002..0.0007° khớp */
+static int32_t mdeg_to_motor(uint8_t j, int32_t mdeg)
+{
+    const JointCfg *c = &g_joint_cfg[j];
+    int64_t v = (int64_t)(mdeg - c->zero_offset_cdeg * 10) * c->gear * c->dir * ZDT_POS_CMD_SCALE;
+    return (int32_t)((v >= 0 ? v + 500 : v - 500) / 1000);
 }
 
 /* Góc khớp TƯƠNG ĐỐI -> đơn vị lệnh motor (không trừ zero_offset) */
@@ -218,6 +229,7 @@ static RbStatus Robot_StreamSetup_impl(const uint16_t vel[NUM_STEPPERS], const u
         uint16_t v  = (vel[j] == 0 || vel[j] > c->vmax_x10dps) ? c->vmax_x10dps : vel[j];
         uint16_t a  = (acc[j] == 0) ? c->acc_default_dps2 : acc[j];
         uint16_t am = Robot_JointAccToMotor(j, a);
+        s_stream_acc[j] = a;
         /* sync = 1: các lệnh FC sau đó được driver giữ lại, chờ lệnh FF */
         ok &= Zdt_FastSetup(c->addr, am, am, Robot_JointVelToMotor(j, v),
                             ZDT_MODE_ABS, true, c->imax_ma);
@@ -523,6 +535,7 @@ void Robot_TrajStart(const TrajParams *p)
     s_traj_j7_pwm = 0;
     s_j7_cnt = 0; s_j7_sent = false; s_j7_period = 0;
     s_traj_grip   = 0;
+    s_tgt_valid   = false;                           /* v0.31 */
     Mon_TrajBegin(s_tp.dt_ms);                       /* v0.30: đo sai số bám của phiên này */
     xSemaphoreGive(s_mtx);
 }
@@ -592,7 +605,7 @@ static bool traj_send_axis(uint8_t j, const int32_t q[NUM_JOINTS], const int32_t
 
     if (s_tp.mode == 3) {                                     /* ---- FC như v0.13, MCU canh nhịp ---- */
         if (!s_stream_ready) return false;
-        bool ok = Zdt_FastPos(c->addr, Robot_JointToMotorCmd(j, q[j]));
+        bool ok = Zdt_FastPos(c->addr, s_tgt_valid ? mdeg_to_motor(j, s_tgt_mdeg[j]) : Robot_JointToMotorCmd(j, q[j]));
         if (!ok) s_traj_tx_fail++;
         return true;                                          /* v0.13 gửi đủ 6 khớp mỗi điểm */
     }
@@ -666,6 +679,27 @@ static bool traj_send_axis(uint8_t j, const int32_t q[NUM_JOINTS], const int32_t
     a->sent = true; a->last_tgt = tgt; a->last_v = (uint16_t)v;
     return true;
 }
+
+void Robot_TrajSetTarget(const int32_t tgt_mdeg[NUM_STEPPERS])      /* chỉ task traj */
+{
+    memcpy(s_tgt_mdeg, tgt_mdeg, sizeof s_tgt_mdeg);
+    s_tgt_valid = true;
+}
+
+/* Gọi TRƯỚC khi phiên chuyển sang DONE: Traj_Active() trong mutex bảo đảm không có lệnh chạy nào lọt ra sau STOP */
+void Robot_TrajSettle(const int32_t q[NUM_JOINTS])
+{
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (Traj_Active() && s_stream_ready) {
+        bool ok = true;
+        for (uint8_t j = 0; j < NUM_STEPPERS; j++) ok &= Zdt_FastPos(g_joint_cfg[j].addr, Robot_JointToMotorCmd(j, q[j]));
+        ok &= Zdt_SyncStart();
+        if (!ok) s_traj_tx_fail++;
+    }
+    xSemaphoreGive(s_mtx);
+}
+
+uint16_t Robot_StreamAccDps2(uint8_t j) { return s_stream_acc[j]; }
 
 static uint32_t s_pb_cyc;                           /* v0.26: đếm nhịp để rải lệnh đọc cờ */
 

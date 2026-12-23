@@ -20,6 +20,7 @@ import numpy as np  # noqa: E402
 
 import kin  # noqa: E402
 import pc_tool  # noqa: E402
+import traj_runner  # noqa: E402
 from robot_bridge import RobotBridge  # noqa: E402
 
 DT_MS, PREFILL, LEAD = 10, 2, 8          # như bridge.yaml (online_dt_ms, online_prefill) và online_exec.LEAD_TARGET
@@ -36,12 +37,17 @@ def main() -> int:
     ap.add_argument("--deg", type=float, default=5.0, help="biên độ mỗi khớp (°), tối đa 10")
     ap.add_argument("--time", type=float, default=4.0, help="thời gian đi và về (s), tối thiểu 3")
     ap.add_argument("--acc", type=float, default=3.0, help="hệ số gia tốc F1 (online_f1_acc_factor)")
+    ap.add_argument("--lead", type=int, default=0, help="v0.31: gửi đích trước, %% quãng hãm (100 = bật)")
+    ap.add_argument("--acc-dps2", type=float, default=0.0, help="v0.31: gia tốc F1 chung °/s², thay cho --acc")
     ap.add_argument("--sim", action="store_true")
     a = ap.parse_args()
     js = sorted({int(x) for x in a.joints.split(",")})
     if not js or min(js) < 1 or max(js) > 6 or not 0 < a.deg <= 10 or a.time < 3 or not 0.5 <= a.acc <= 3:
         ap.error("--joints trong 1..6, --deg 0..10, --time >= 3, --acc 0.5..3")
 
+    if not 0 <= a.lead <= 120 or (a.acc_dps2 and not 60 <= a.acc_dps2 <= 540):
+        ap.error("--lead 0..120, --acc-dps2 60..540")
+    traj_runner.DRIVER_LEAD_PCT, traj_runner.DRIVER_SMOOTH = a.lead, 4 if a.lead else 0
     br = RobotBridge(sim=True) if a.sim else RobotBridge(a.port)
     br.on_log = lambda m, bad=False: print(m)
     br.save_logs = not a.sim
@@ -74,7 +80,8 @@ def main() -> int:
             st = br.servo_status()
             for _ in range(min(6, max(0, LEAD - st.get("lead", 0) - st.get("queued", 0)))):
                 if k < n:
-                    ok, why = br.servo_push(path_point(q0, step, k * DT_MS / 1000.0, a.time), DT_MS, PREFILL, 0.25, 100.0, a.acc, 3)
+                    ok, why = br.servo_push(path_point(q0, step, k * DT_MS / 1000.0, a.time), DT_MS, PREFILL, 0.25, 100.0,
+                                            a.acc, 3, a.acc_dps2)
                     if not ok:
                         print(f"DỪNG: {why}")
                         return 1

@@ -9,8 +9,8 @@
 #include <stdint.h>
 
 #define FW_VERSION_MAJOR        0
-#define FW_VERSION_MINOR        30
-#define FW_VERSION_PATCH        1       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
+#define FW_VERSION_MINOR        31
+#define FW_VERSION_PATCH        0       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */
@@ -118,6 +118,8 @@
                                            nên driver luôn chạy đúng bằng tốc độ đặt (không "hãm gần đích").
                                            Đích luôn là một điểm CÓ THẬT trên quỹ đạo -> không bao giờ ra ngoài đường đã lập */
 #define TRAJ_LOOKAHEAD_MAX      16
+#define TRAJ_LEAD_MAX_PCT       120     /* v0.31: trần hệ số gửi đích trước (100 = đúng quãng hãm v²/2a) */
+#define TRAJ_SHAPE_DEV_MAX      100     /* v0.31: điểm đã làm mượt không lệch điểm gốc quá 0.1° (0.001°) */
 #define TRAJ_FB_PCT_DEFAULT     60      /* bù vòng kín theo vị trí đọc (0x36): % sai lệch được bù mỗi lần đọc (0 = tắt) */
 #ifndef TRAJ_FB_SPREAD
 #define TRAJ_FB_SPREAD          4       /* rải phần bù ra 4 nhịp (tránh giật) */

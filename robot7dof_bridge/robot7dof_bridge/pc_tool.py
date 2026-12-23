@@ -642,12 +642,15 @@ class RobotLink:
     def servo_raw(self, s: str):          return self.request("SERVO_RAW", s.encode("ascii"))
 
     # ---- quỹ đạo có bộ đệm trên MCU (firmware >= v0.14) ----
-    def traj_begin(self, dt_ms=20, prefill=5, gain_x100=0, mode=None, look=0, fb_pct=None):
+    def traj_begin(self, dt_ms=20, prefill=5, gain_x100=0, mode=None, look=0, fb_pct=None, smooth=0, lead_pct=0):
         """mode None: gói 5 byte như v0.14 (firmware tự chọn mặc định). mode 0/1/2 (cần firmware >= v0.15):
-        0 = FB v0.14, 1 = FB nhìn trước (mặc định), 2 = FD nhìn trước; look 0 = tự tính; fb_pct 0..100."""
+        0 = FB v0.14, 1 = FB nhìn trước (mặc định), 2 = FD nhìn trước; look 0 = tự tính; fb_pct 0..100.
+        smooth, lead_pct (firmware >= v0.31, chỉ chế độ 3): làm mượt 0..4 và gửi đích trước 0..120 %, xem traj_shape.h."""
         pay = struct.pack("<HBH", dt_ms, prefill, gain_x100)
         if mode is not None:
             pay += bytes([int(mode), int(look), 60 if fb_pct is None else int(fb_pct)])
+            if smooth or lead_pct:
+                pay += bytes([int(smooth), int(lead_pct)])
         st, p = self.request("TRAJ_BEGIN", pay)
         return st, (dict(capacity=p[0], per_frame=p[1]) if len(p) >= 2 else None)
 

@@ -29,6 +29,26 @@ from trajectory import Trajectory
 DRIVER_VEL_FACTOR = 1.3      # vmax driver = 1.3 x đỉnh vận tốc của quỹ đạo
 DRIVER_ACC_FACTOR = 3.0      # gia tốc driver = 3 x gia tốc trong bảng khớp
 GRIPPER_MOVE_MS = 400
+# v0.31 (firmware >= v0.31, chế độ 3): MCU làm mượt điểm và gửi đích trước theo quãng hãm v²/2a. 0 / 0 = tắt, chạy y như v0.30.
+DRIVER_SMOOTH = 0            # nửa cửa sổ làm mượt, 0..4 điểm
+DRIVER_LEAD_PCT = 0          # 0..120 %, 100 = đúng quãng hãm
+DRIVER_ACC_MIN_FACTOR = 1.0  # khi gửi đích trước: gia tốc F1 mỗi khớp = ACC_MARGIN x đỉnh gia tốc quỹ đạo, không dưới mức này x bảng
+ACC_MARGIN = 1.5
+NEED_V031 = "bridge.yaml bật driver_smooth / driver_lead_pct nhưng firmware trên STM32 cũ hơn v0.31: hãy nạp firmware v0.31."
+
+
+def driver_acc(traj) -> np.ndarray:
+    """Gia tốc F1 (°/s² khớp) của J1..J6 cho một quỹ đạo nạp trước."""
+    top = traj.limits.amax[:6] * DRIVER_ACC_FACTOR
+    if DRIVER_LEAD_PCT <= 0:                     # không gửi trước: gia tốc thấp làm robot tụt lại nhiều hơn, giữ như cũ
+        return top
+    low = np.minimum(traj.limits.amax[:6] * DRIVER_ACC_MIN_FACTOR, top)
+    return np.clip(traj.peaks()[1][:6] * ACC_MARGIN, low, top)
+
+
+def shape_args(mode) -> tuple:
+    """Hai tham số thêm của TRAJ_BEGIN; rỗng khi tắt, để vẫn chạy với firmware cũ."""
+    return (int(DRIVER_SMOOTH), int(DRIVER_LEAD_PCT)) if mode == 3 and (DRIVER_SMOOTH or DRIVER_LEAD_PCT) else ()
 
 
 def sleep_until(t_target: float):
@@ -203,16 +223,19 @@ class StreamRunner(threading.Thread):
                 vpk, _, _, _ = self.traj.peaks()
                 lim = self.traj.limits
                 vel = np.clip(vpk[:6] * DRIVER_VEL_FACTOR, 1.0, lim.vmax[:6])
-                acc = lim.amax[:6] * DRIVER_ACC_FACTOR
+                acc = driver_acc(self.traj)
                 st = L.stream_setup(list(vel), list(acc))[0]
                 if st != "OK":
                     return self._finish(False, f"STREAM_SETUP bị từ chối: {st}{why_rejected(L)}")
-            st, info = L.traj_begin(self.dt_ms, self.prefill, self.gain, self.mode, self.look, self.fb_pct)
+            st, info = L.traj_begin(self.dt_ms, self.prefill, self.gain, self.mode, self.look, self.fb_pct,
+                                    *shape_args(self.mode))
         except Exception as e:                       # noqa: BLE001
             return self._finish(False, f"TRAJ_BEGIN lỗi: {e}")
         if st == "ERR_PARAM" and self.mode == 3:
             return self._finish(False, "TRAJ_BEGIN: firmware chưa có chế độ 3 (F1/FC do MCU canh nhịp). "
                                        "Hãy nạp firmware v0.16.")
+        if st == "ERR_LEN" and shape_args(self.mode):
+            return self._finish(False, f"TRAJ_BEGIN: {NEED_V031}")
         if st == "ERR_LEN" and self.mode is not None:
             return self._finish(False, "TRAJ_BEGIN: firmware trên STM32 cũ hơn v0.15, chưa có chọn chế độ phát. "
                                        "Hãy nạp firmware v0.15.")
@@ -353,7 +376,7 @@ class OnlineRunner(threading.Thread):
     def __init__(self, link, vmax_dps, amax_dps2, dt_ms: int = SERVO_DT_MS, prefill: int = SERVO_PREFILL,
                  idle_s: float = SERVO_IDLE_S, mode: Optional[int] = MODE_DEFAULT,
                  on_done: Optional[Callable[[bool, str], None]] = None, acc_factor: Optional[float] = None,
-                 adopt: Optional[dict] = None):
+                 adopt: Optional[dict] = None, acc_dps2: float = 0.0):
         super().__init__(daemon=True)
         self.link = link
         self.adopt = adopt                   # v0.22: tiếp quản phiên TRAJ của quỹ đạo nạp trước (sau TRAJ_TRIM)
@@ -365,6 +388,7 @@ class OnlineRunner(threading.Thread):
         self.vmax, self.amax = np.asarray(vmax_dps, float), np.asarray(amax_dps2, float)
         self.on_done = on_done
         self.acc_factor = DRIVER_ACC_FACTOR if acc_factor is None else float(acc_factor)
+        self.acc_dps2 = float(acc_dps2 or 0.0)   # > 0: gia tốc F1 chung (°/s²) thay cho hệ số x bảng khớp
         self._q = []                         # điểm chờ gửi: (q°, gripper_us)
         self._cv = threading.Condition()
         self._stop_evt = threading.Event()
@@ -437,10 +461,15 @@ class OnlineRunner(threading.Thread):
         else:
             try:
                 if self.mode == 3:                              # F1: tốc độ / gia tốc tối đa của driver cho mọi điểm
-                    st = L.stream_setup(list(self.vmax[:6]), list(self.amax[:6] * self.acc_factor))[0]
+                    acc = self.amax[:6] * (3.0 if self.acc_dps2 > 0 else self.acc_factor)
+                    if self.acc_dps2 > 0:
+                        acc = np.minimum(acc, self.acc_dps2)
+                    st = L.stream_setup(list(self.vmax[:6]), list(acc))[0]
                     if st != "OK":
                         return self._finish(False, f"STREAM_SETUP bị từ chối: {st}{why_rejected(L)}")
-                st, info = L.traj_begin(self.dt_ms, self.prefill, 0, self.mode, 0, FB_PCT_DEFAULT)
+                st, info = L.traj_begin(self.dt_ms, self.prefill, 0, self.mode, 0, FB_PCT_DEFAULT, *shape_args(self.mode))
+                if st == "ERR_LEN" and shape_args(self.mode):
+                    return self._finish(False, f"TRAJ_BEGIN: {NEED_V031}")
                 if st != "OK":
                     return self._finish(False, f"TRAJ_BEGIN bị từ chối: {st}{why_rejected(L)}")
                 self._under0 = (L.traj_status(timeout=COMM_TIMEOUT_S)[1] or {}).get("underruns", 0)

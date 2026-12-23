@@ -49,6 +49,9 @@ void     Traj_Init(void);
  * vel_gain_x100: hệ số tốc độ FB của chế độ 0 (100..200, 0 = mặc định TRAJ_VEL_GAIN_X100);
  * mode: 0 FB v0.14, 1 FB nhìn trước, 2 FD nhìn trước; look: 1..TRAJ_LOOKAHEAD_MAX (0 = tự tính
  * theo TRAJ_LOOK_MS); fb_pct: 0..100. */
+/* v0.31: làm mượt (nửa cửa sổ 0..4 điểm, 0 = tắt) và gửi đích trước theo quãng hãm (0..120 %, cần smooth > 0). Chỉ chế độ 3.
+ * Gọi ngay sau Traj_Begin, trước điểm đầu tiên; mỗi Traj_Begin đặt lại về tắt. Xem traj_shape.h. */
+RbStatus Traj_SetShape(uint8_t smooth, uint8_t lead_pct);
 RbStatus Traj_Begin(uint16_t dt_ms, uint8_t prefill, uint16_t vel_gain_x100,
                     uint8_t mode, uint8_t look, uint8_t fb_pct);
 
