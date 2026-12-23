@@ -281,6 +281,10 @@ class OnlineExec:
         # chờ MCU phát hết các điểm đã gửi và robot đứng yên
         if code == MoveItErrorCodes.SUCCESS:
             node.wait_reached(q_last, timeout=3.0)
+            bad = not_following(q_last, node.arm_q())
+            if bad:                                          # 23/12: firmware cũ đứng yên mà vẫn báo xong, tay kẹp đóng vào khoảng không
+                code, reason = MoveItErrorCodes.CONTROL_FAILED, bad
+                rec["code"], rec["reason"] = int(code), reason
         else:
             node.wait_reached(None, timeout=3.0)
         self.runs.append(rec)
@@ -291,6 +295,16 @@ class OnlineExec:
                  f"bộ đệm MCU thấp nhất {rec['lead_min']} điểm" + rec.get("where", "")
                  + (f" -> {reason}" if reason else ""))
         return code
+
+
+NOT_FOLLOWING_DEG = 3.0    # J1..J6 còn cách đích hơn mức này sau 3 s chờ: robot không đi theo lệnh (không phải nhiễu hay trễ bám)
+
+
+def not_following(q_goal, q_real):
+    """None, hoặc câu mô tả khi robot không đi theo các điểm trực tuyến. Không xét J7 (số đọc servo nhiễu)."""
+    e = np.degrees(np.abs(np.asarray(q_goal, float)[:6] - np.asarray(q_real, float)[:6]))
+    j = int(np.argmax(e))
+    return None if e[j] <= NOT_FOLLOWING_DEG else f"robot không đi theo lệnh: J{j + 1} còn cách đích {e[j]:.1f}°"
 
 
 def empty_rec(what, code, reason, qt=0.0):

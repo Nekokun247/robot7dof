@@ -501,7 +501,10 @@ static void TrajTask(void *arg)
             if (!s_have_cur) {
                 if (pop(gen, &s_cur)) { s_have_cur = true; s_frac = 0; popped = true; }
             } else {
-                s_frac += s_rate;
+                /* v0.30.1: s_frac = RATE_ONE nghĩa là đã tới hạn điểm kế tiếp mà bộ đệm đang trống. Không cộng thêm lúc chờ:
+                 * v0.23..v0.30.0 cộng tiếp thành 2 x RATE_ONE, lấy điểm ra xong vẫn còn RATE_ONE nên bị coi là "hết điểm", và mọi
+                 * điểm sau đó bị lấy ra mà không gửi (hụt MỘT lần là robot đứng yên tới hết phiên, vẫn báo DONE). */
+                if (s_frac < RATE_ONE) s_frac += s_rate;
                 if (s_frac >= RATE_ONE) {                 /* r ≤ 1: tối đa 1 điểm mỗi nhịp */
                     TrajPt b;
                     if (pop(gen, &b)) { s_cur = b; s_frac -= RATE_ONE; popped = true; }

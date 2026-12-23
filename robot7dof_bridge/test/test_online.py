@@ -1,6 +1,7 @@
 """Kiểm thử giai đoạn 3: công thức SSM (ISO 10218-2:2025), tầng giám sát, CBF-QP trực tuyến với vật cản động.
 Chạy không cần ROS / coal (vật cản động đo bằng mô hình cầu của safety.robot_spheres)."""
 import math
+import os
 
 import numpy as np
 import pytest
@@ -537,3 +538,33 @@ def test_online_session_boundary_gap_does_not_drop_points():
         assert got[0] == n_push, (got[0], n_push)
     finally:
         L.close()
+
+
+def test_sim_mcu_continues_after_underrun():
+    """v0.30.1: bộ đệm hụt điểm rồi có điểm lại thì mọi điểm sau đó vẫn phải được phát (v0.23..v0.30.0: robot đứng yên tới
+    hết phiên mà vẫn báo DONE). Robot ảo trước đây chép đúng lỗi này của firmware."""
+    import time
+    L = _sim()
+    try:
+        q0 = np.r_[L.q[:6], 0.0]
+        assert L.traj_begin(10, 2, 0, 3)[0] == "OK"
+        for b in range(4):                                # 4 đợt 10 điểm, nghỉ dài hơn thời gian phát -> hụt sau mỗi đợt
+            for i in range(10 * b, 10 * b + 10, 2):
+                assert L.traj_points(i, [(q0 + [0.2 * (k + 1), 0, 0, 0, 0, 0, 0], 0) for k in (i, i + 1)])[0] == "OK"
+            time.sleep(0.25)
+        L.traj_end()
+        time.sleep(0.3)
+        s = L.traj_status()[1]
+        assert s["underruns"] >= 3 and s["state"] == 4 and s["played"] == 40
+        assert abs(L.target[0] - (q0[0] + 8.0)) < 0.01
+    finally:
+        L.close()
+
+
+def test_not_following_reports_robot_that_did_not_move():
+    ast_src = open(os.path.join(os.path.dirname(__file__), "..", "robot7dof_bridge", "online_exec.py"), encoding="utf-8").read()
+    ns = {"np": np}
+    exec(ast_src[ast_src.index("NOT_FOLLOWING_DEG"):ast_src.index("def empty_rec")], ns)      # không cần ROS
+    f, q = ns["not_following"], np.radians([10, 20, 30, 40, 50, 60, 70.0])
+    assert f(q, q) is None and f(q, q + np.radians([2.5, 0, 0, 0, 0, 0, 9])) is None
+    assert "J3" in f(q, q - np.radians([0, 0, 25, 0, 0, 0, 0]))

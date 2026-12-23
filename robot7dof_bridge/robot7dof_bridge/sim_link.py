@@ -479,7 +479,8 @@ class SimLink:
                     if self.tj_buf:
                         cur, frac, popped = self.tj_buf.pop(0), 0.0, True
                 else:
-                    frac += r
+                    if frac < 1.0 - 1e-12:                   # v0.30.1: đang chờ điểm (frac = 1) thì không cộng thêm
+                        frac += r
                     if frac >= 1.0 - 1e-12 and self.tj_buf:
                         cur, frac, popped = self.tj_buf.pop(0), max(0.0, frac - 1.0), True
                 progress = cur is not None and frac < 1.0 - 1e-12

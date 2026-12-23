@@ -338,3 +338,18 @@ def test_close_stops_reader_before_port():
         assert not Port.bad and not L._rx.is_alive()
     finally:
         pc.serial.Serial = old
+
+
+def test_bridge_ignores_played_of_previous_trajectory(bridge):
+    """23/12: 42/175 quỹ đạo báo sai số đầu công cụ 80-300 mm vì telemetry đầu tiên còn mang "played" của quỹ đạo trước."""
+    b, (ts, qs) = bridge, make_traj(T=1.0)
+    b.link.st, b.link.rep, b._trk_n = 0, rep_bytes(n=3), 2
+    b._trk_traj, b._trk_samples, b._trk_ok = types.SimpleNamespace(_t=ts, _q=qs), [], True
+    b._on_event(pc.EVT_TELEMETRY, tlm(4960, qs[0], [6] * 6, 4, len(ts) // 2, 100))       # DONE của quỹ đạo trước
+    b._on_event(pc.EVT_TELEMETRY, tlm(4980, qs[0], [6] * 6, 1, 0, 120))                  # FILL
+    for k in range(len(ts)):
+        q = [np.interp((20 * k + 4 - 32) / 1000.0, ts, qs[:, j]) for j in range(6)]
+        b._on_event(pc.EVT_TELEMETRY, tlm(5010 + 20 * k, q, [6] * 6, 2, k + 1, 10))
+    b._on_event(pc.EVT_TELEMETRY, tlm(5000 + 20 * len(ts), qs[-1], [6] * 6, 4, len(ts), 30))
+    assert wait_for(lambda: b.logs)
+    assert b.last_track["tool"]["max_mm"] < 0.4

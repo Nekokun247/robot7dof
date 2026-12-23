@@ -54,7 +54,7 @@ ros2 run robot7dof_bridge track_report          # sai số bám nhiều lượt,
 python3 robot7dof_bridge/robot7dof_bridge/pc_tool.py /dev/ttyACM0 rec       # tải hộp đen sau sự cố
 ```
 
-Chi tiết: `CHANGES_v0.30.md`.
+Chi tiết: `CHANGES_v0.30.md`; bản vá hụt điểm: `CHANGES_v0.30.1.md`.
 
 ## Bus servo J7 + gripper (từ v0.28.1)
 

@@ -345,7 +345,9 @@ class RobotBridge:
             if t["cmd_age_ms"] < 255:
                 js.cmd_stamp = self._clock.to_pc(ms - t["cmd_age_ms"])
                 k = t["traj"]["played"] - 1
-                if self._trk_traj is not None and snap is not None and k >= 0 and len(self._trk_samples) < 20000:
+                # chỉ lấy mẫu khi MCU ĐANG phát (RUN / STARVED): ngay sau khi gửi quỹ đạo mới, telemetry còn "played" của quỹ
+                # đạo TRƯỚC -> mẫu bị ghép với điểm cuối đường mới, sai số đầu công cụ báo tới 300 mm (23/12, 42/175 quỹ đạo)
+                if js.traj_state in (2, 3) and self._trk_traj is not None and snap is not None and k >= 0 and len(self._trk_samples) < 20000:
                     self._trk_samples.append((snap[0], snap[1], ms - t["cmd_age_ms"], k))
         with self._lock:
             if self._prev is not None and t["tick"] != self._prev.mcu_ms:
