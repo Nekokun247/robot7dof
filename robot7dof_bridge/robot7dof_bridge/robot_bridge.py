@@ -11,7 +11,7 @@ robot thật (RobotLink, cổng COM / /dev/ttyACM*) lẫn robot ảo (SimLink).
     br.execute(times, positions)             # quỹ đạo bất kỳ (thời gian không đều) -> lấy mẫu lại -> MCU
     br.cancel()
 
-Đơn vị: ĐỘ cho 7 khớp J1..J7 (node ROS2 tự đổi sang radian). Gripper: xung µs (1400..2300).
+Đơn vị: ĐỘ cho 7 khớp J1..J7 (node ROS2 tự đổi sang radian). Gripper: xung µs (1500..2300).
 
 Cách thực thi một quỹ đạo (vd FollowJointTrajectory của MoveIt):
   - Các điểm (t_k, q_k, [v_k]) thời gian không đều -> nội suy Hermite bậc 3 (dùng vận tốc của MoveIt
@@ -296,7 +296,6 @@ class RobotBridge:
         self._online: Optional[OnlineRunner] = None     # giai đoạn 3: phiên điểm đặt trực tuyến (servo_push)
         self.hold = ""                                  # khác rỗng: đã STOP, từ chối mọi lệnh chuyển động (lý do)
         self._adopt: Optional[dict] = None              # v0.22: phiên TRAJ được chuyển giao, chờ điểm trực tuyến đầu
-        self.traj_mode = 3                              # chế độ phát của quỹ đạo nạp trước (bridge.yaml traj_mode)
         self._done = threading.Event()
         self._result = (False, "")
         self.last_traj: Optional[TimedTrajectory] = None
@@ -541,7 +540,7 @@ class RobotBridge:
         return r is not None and r.is_alive()
 
     def servo_push(self, q_deg, dt_ms: int = 10, prefill: int = 2, idle_s: float = 0.25, f1_vel_pct: float = 100.0,
-                   f1_acc_factor: Optional[float] = None, mode: int = 3, f1_acc_dps2: float = 0.0):
+                   f1_acc_factor: Optional[float] = None, f1_acc_dps2: float = 0.0):
         """Đẩy MỘT điểm đặt (7 góc °) của bộ điều khiển trực tuyến. Tự mở phiên TRAJ mới khi chưa có / phiên cũ đã
         kết thúc. Trả về (ok, lý do)."""
         if self._runner is not None and self._runner.is_alive():
@@ -560,14 +559,14 @@ class RobotBridge:
         if adopt is not None and time.time() - adopt["t"] < 1.0 and (r is None or not r.is_alive()):
             lim = JointLimits.default()                      # tiếp quản phiên của quỹ đạo nạp trước (không dừng)
             r = self._online = OnlineRunner(self.link, lim.vmax, lim.amax, adopt["dt_ms"], prefill, idle_s,
-                                            mode=adopt.get("mode"), acc_factor=f1_acc_factor, adopt=adopt)
+                                            acc_factor=f1_acc_factor, adopt=adopt)
             r.start()
         if r is None or not r.is_alive():
             lim = JointLimits.default()
-            # F1 (chế độ 3): tốc độ trần của driver cho mọi lệnh FC trong phiên. Trần quá cao so với tốc độ thật
+            # F1: tốc độ trần của driver cho mọi lệnh FC trong phiên. Trần quá cao so với tốc độ thật
             # -> driver tới đích từng điểm sớm rồi hãm (tăng/hãm tốc mỗi nhịp = giật); xem online_f1_vel_pct
             vel = lim.vmax * max(5.0, min(100.0, f1_vel_pct)) / 100.0
-            r = self._online = OnlineRunner(self.link, vel, lim.amax, dt_ms, prefill, idle_s, mode=mode,
+            r = self._online = OnlineRunner(self.link, vel, lim.amax, dt_ms, prefill, idle_s,
                                             acc_factor=f1_acc_factor, acc_dps2=f1_acc_dps2)
             r.start()
         if r.push(q_deg):
@@ -578,7 +577,7 @@ class RobotBridge:
             return False, "phiên trực tuyến cũ chưa đóng"
         lim = JointLimits.default()
         vel = lim.vmax * max(5.0, min(100.0, f1_vel_pct)) / 100.0
-        r = self._online = OnlineRunner(self.link, vel, lim.amax, dt_ms, prefill, idle_s, mode=mode,
+        r = self._online = OnlineRunner(self.link, vel, lim.amax, dt_ms, prefill, idle_s,
                                         acc_factor=f1_acc_factor, acc_dps2=f1_acc_dps2)
         r.start()
         return r.push(q_deg), ""
@@ -746,8 +745,7 @@ class RobotBridge:
 
         self._adopt = None
         self._trk_samples, self._trk_traj, self._trk_ok = [], tt, True
-        self._runner = StreamRunner(self.link, tt, self.dt, on_progress=on_progress, on_done=done,
-                                    mode=self.traj_mode)
+        self._runner = StreamRunner(self.link, tt, self.dt, on_progress=on_progress, on_done=done)
         self._runner.start()
         if not wait:
             return None

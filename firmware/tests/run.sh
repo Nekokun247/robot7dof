@@ -18,7 +18,7 @@ run() {               # run <tên> <file...>
 run test_uart_rx_span  tests/test_uart_rx_span.c
 run test_pc_frame      tests/test_pc_frame.c App/Src/pc_frame.c
 run test_cycle_stats   tests/test_cycle_stats.c
-run test_autorep       tests/test_autorep.c
+run test_auto_off      tests/test_auto_off.c
 run test_motion_watch  tests/test_motion_watch.c
 run test_can_sched     tests/test_can_sched.c
 run test_done_detect   tests/test_done_detect.c
@@ -30,6 +30,7 @@ run test_traj_shape    tests/test_traj_shape.c -lm
 FLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror -Wno-int-to-pointer-cast -Wno-unused-function \
        -ftrivial-auto-var-init=pattern -fsanitize=address,undefined -fno-sanitize-recover=all \
        -I tests/stubs -I App/Inc -I tests"
+run test_cpu_load      tests/test_cpu_load.c
 run test_servo_bus_sim tests/test_servo_bus_sim.c
 run test_can_bus_sim   tests/test_can_bus_sim.c
 run test_home_seq_sim  -Wno-unused-variable tests/test_home_seq_sim.c App/Src/home_seq.c -pthread -lm
@@ -39,5 +40,7 @@ run test_motion_sim    -Wno-unused-variable -Wno-misleading-indentation -DSTART_
 # v0.32: STM32 ảo cho robot7dof_bridge/test/test_lossy_link.py: ở đây chỉ kiểm là còn biên dịch được
 $CC $FLAGS -std=gnu11 -Wno-unused-variable -Wno-misleading-indentation -DSTART_BTN_Pin=8 -DSTART_BTN_GPIO_Port=GPIOA tests/sim_mcu.c \
     App/Src/pc_frame.c App/Src/motion.c App/Src/monitor.c App/Src/robot.c App/Src/traj.c App/Src/home_seq.c -pthread -lm -o "$OUT/sim_mcu"
+# v0.33: chuỗi lệnh gửi xuống robot phải trùng từng byte với bản đã chạy tốt trên robot (cần lịch sử git)
+if git cat-file -e d3894c3 2>/dev/null; then bash tests/compare_can.sh d3894c3; fi
 python3 tests/check_config_sync.py
 echo "TẤT CẢ TEST ĐẠT"

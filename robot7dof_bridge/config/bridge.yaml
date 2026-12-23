@@ -58,7 +58,7 @@ robot_bridge:
     online_dt_ms: 10
     online_prefill: 2
     online_idle_s: 0.25
-    # Tốc độ trần F1 của driver ZDT (chế độ 3, % vmax từng khớp) cho mọi lệnh FC trong phiên trực tuyến. Chế độ cũ đặt
+    # Tốc độ trần F1 của driver ZDT (% vmax từng khớp) cho mọi lệnh FC trong phiên trực tuyến. Chế độ cũ đặt
     # 1.3 × đỉnh vận tốc của quỹ đạo; trực tuyến không biết trước đỉnh. Trần cao hơn nhiều so với tốc độ thật -> driver
     # tới đích từng điểm sớm rồi hãm, robot tăng/hãm tốc mỗi nhịp (giật). Bộ điều khiển tự giới hạn vận tốc khớp
     # ≤ online_f1_vel_pct / 1.3 để robot không tụt sau lệnh. Thử 40–60 nếu giật; online_dt_ms: 20 nếu vẫn giật.
@@ -69,20 +69,14 @@ robot_bridge:
     # v0.31: > 0 thì dùng MỘT gia tốc F1 (°/s²) cho J1..J6 thay cho hệ số trên (đi cùng driver_lead_pct 100). 120 = vừa trên giới
     # hạn gia tốc của bộ điều khiển trực tuyến (2 rad/s² = 115 °/s²). Hệ số 3.0 cho J5, J6 tới 540 °/s²: nguồn rung chính ở cổ tay.
     online_f1_acc_dps2: 120.0
-    # Chế độ phát của firmware cho phiên trực tuyến. 3 = F1/FC (trần tốc độ F1 cố định cả phiên: driver tới điểm sớm
-    # rồi hãm khi tốc độ thật thấp hơn trần nhiều, nhất là lúc tăng/giảm tốc ở hai đầu đoạn). 1 = FB nhìn trước: tốc độ
-    # driver tính lại cho TỪNG điểm (= quãng tới điểm kế / dt) + bù theo vị trí đọc về, không cần trần F1.
-    online_mode: 3
     # ---- Chế độ lai (pick_place --online, firmware ≥ v0.22): quỹ đạo nạp trước chạy bình thường, vật cản động tới gần
     # -> TRAJ_TRIM cắt bộ đệm MCU còn handoff_keep_s rồi CBF-QP trực tuyến chạy nốt.
-    # traj_mode: chế độ phát của QUỸ ĐẠO NẠP TRƯỚC. 3 = F1/FC (như cũ). Với 3, F1 cả phiên = 1.3 × đỉnh vận tốc quỹ đạo
-    # (khớp ít chạy có trần ~1 °/s) nên CBF-QP không nối tiếp được trong cùng phiên -> robot DỪNG ÊM dọc đường sau
-    # handoff_keep_s rồi mở phiên trực tuyến mới. traj_mode: 1 (FB nhìn trước) -> NỐI TIẾP, robot không dừng.
-    traj_mode: 3
+    # F1 cả phiên = 1.3 × đỉnh vận tốc quỹ đạo (khớp ít chạy có trần ~1 °/s) nên CBF-QP không nối tiếp được trong cùng phiên -> robot
+    # DỪNG ÊM dọc đường sau handoff_keep_s rồi mở phiên trực tuyến mới. (v0.33: bỏ traj_mode, online_mode; chỉ còn một cách phát F1/FC)
     handoff_keep_s: 0.1      # s quỹ đạo MCU còn giữ lúc chuyển giao: ngắn = phản ứng sớm; quá ngắn -> MCU hết điểm trước điểm trực tuyến đầu (đứng yên chốc lát)
     scale_ramp_ms: 250       # v0.23 TRAJ_SCALE: dốc 1000 <-> 0 ‰ của vùng chậm (vật cản động tới gần); 0 = tắt hệ số thời gian
     scale_stop_ms: 100       # dốc khi chuyển giao kiểu dừng êm: dừng TRÊN đường ngay (gia tốc thật còn bị trần F1 của driver)
-    handoff_seamless_mode3: false   # true: nối tiếp cả ở chế độ 3 (CBF-QP bị trần F1 của quỹ đạo cũ giới hạn)
+    handoff_seamless_mode3: false   # true: nối tiếp, không dừng (CBF-QP bị trần F1 của quỹ đạo cũ giới hạn)
     # SSM theo ISO 10218-2:2025 (đã gộp ISO/TS 15066): S_p = v_h(T_r + T_s) + v_r T_r + S_s + C + Z_d + Z_r.
     # Camera / PC / firmware KHÔNG phải thiết bị an toàn được chứng nhận: đây là kiểm chứng thuật toán, không thay
     # nút dừng khẩn cứng và đánh giá rủi ro theo ISO 12100 khi có người làm việc cạnh robot.

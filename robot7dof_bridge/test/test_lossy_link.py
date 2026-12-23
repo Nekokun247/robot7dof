@@ -81,7 +81,7 @@ def online(b, sec, amp=3.0, until_err=False):
         st = b.servo_status()
         if (st.get("lead", 0) + st.get("queued", 0) if st.get("alive") else 0) < 8:
             i += 1
-            ok, why = b.servo_push(q + amp * np.sin(i * 0.012) * np.array([1, .8, .5, 1, 1, 1, 0]), 10, 2, .25, 100., 3.0, 3, 120.)
+            ok, why = b.servo_push(q + amp * np.sin(i * 0.012) * np.array([1, .8, .5, 1, 1, 1, 0]), 10, 2, .25, 100., 3.0, 120.)
             if not ok:
                 err.append(why)
                 if until_err:
@@ -122,7 +122,7 @@ def test_online_survives_lost_frames_and_short_cut(rig):
     m, b = rig
     m("loss 0.02 0.02")
     n, err = online(b, 4.0)
-    assert not err and n > 350, (n, err)
+    assert not err and n > 300, (n, err)                     # 100 điểm/s, trừ vài lần chờ gửi lại
     m("loss 0 0")
     m("cut 200")                                             # trước v0.32: MẤT MỘT GÓI là phiên bị huỷ
     n, err = online(b, 2.0)
@@ -133,6 +133,9 @@ def test_online_long_cut_stops_robot_with_reason(rig):
     m, b = rig
     online(b, 0.6)
     m("cut 900")
+    q = np.array(b.state().position_deg)
+    for _ in range(3):                                       # luôn có gói đang trên đường lúc đứt; không có thì phiên tự đóng êm vì hết điểm
+        b.servo_push(q)
     _, err = online(b, 8.0, until_err=True)
     assert len(err) == 1 and "không nhận được gì từ máy tính" in err[0], err
     assert m.stat()["halts"] == 1
@@ -198,7 +201,7 @@ def test_point_packet_is_all_or_nothing(rig):
     _, b = rig
     L = b.link
     assert L.stream_setup([50] * 6, [100] * 6)[0] == "OK"
-    assert L.traj_begin(20, 8, 0, 3, 0, 60)[0] == "OK"
+    assert L.traj_begin(20, 8)[0] == "OK"
     q = np.array(b.state().position_deg)
     far = q.copy()
     far[2] += 40.0

@@ -88,7 +88,6 @@ def main() -> int:
         link.link_diag(4, clear=True)        # v0.26
         if fw_tuple(info["fw"]) >= (0, 28):
             link.link_diag(6, clear=True)    # bus servo
-    trips0 = (link.link_diag(2)[1] or {}).get("auto", {}).get("trips", 0) if page2 else 0
     time.sleep(0.2)
     link.tlm.reset()
     _, dg0 = link.diag()
@@ -110,7 +109,7 @@ def main() -> int:
         if st != "OK":
             print(f"STREAM_SETUP bị từ chối: {st}{pc.why_rejected(link)}")
             return 2
-        st, _ = link.traj_begin(HOLD_DT_MS, 4, 0, 3, 0, 0)
+        st, _ = link.traj_begin(HOLD_DT_MS, 4)
         if st != "OK":
             print(f"TRAJ_BEGIN bị từ chối: {st} {pc.why_rejected(link)}")
             return 2
@@ -221,8 +220,8 @@ def main() -> int:
     if d2 is not None:
         au, cb = d2["auto"], d2["can_bus"]
         crit += [
-            ("Driver tự gửi vị trí (cấu hình ms / mask)", f"{au['cfg_ms']} / {au['alive_mask']:06b}", "info"),
-            ("Tự gửi bị tắt vì lỗi CAN (tăng thêm)", au["trips"] - trips0, "== 0"),
+            ("Driver đang tự gửi vị trí (mask)", au["alive_mask"],
+             "== 0" if fw_tuple(info["fw"]) >= (0, 26) else "info"),
             ("Lỗi giao thức CAN (trong lần chạy)", cb["err_total"],
              "== 0" if fw_tuple(info["fw"]) >= (0, 26) else "info"),
             ("CAN TEC / REC max", f"{cb['tec_max']} / {cb['rec_max']}", "info"),

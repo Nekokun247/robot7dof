@@ -45,6 +45,7 @@ bool   Servo_SendRaw(const char *s, uint8_t n) { (void)s; (void)n; return true; 
 void   Servo_SetReplyHook(ServoReplyHook h) { (void)h; }
 uint8_t App_BuildDiag(uint8_t *o) { o[0] = 0; return 1; }
 uint8_t App_BuildTaskNames(uint8_t *o, uint8_t m) { (void)m; o[0] = 'x'; return 1; }
+uint8_t Cpu_BuildReport(uint8_t *o, uint8_t sc, bool c) { (void)c; (void)sc; memset(o, 0, 21); o[9] = 4; o[18] = 0; return 21; }
 void   App_RequestBootloader(void) { }
 
 static double frand(void) { return rnd_n(1000000u) / 1e6; }

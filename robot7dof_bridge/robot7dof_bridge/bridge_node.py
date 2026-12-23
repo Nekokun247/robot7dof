@@ -9,7 +9,7 @@ nên moveit_controllers.yaml giữ nguyên.
   /robot_bridge/desired_joint_states           (sensor_msgs/JointState, rad)      điểm quỹ đạo MCU đang phát
   /arm_controller/follow_joint_trajectory      (control_msgs/FollowJointTrajectory) joint1..7
   /gripper_controller/follow_joint_trajectory  (control_msgs/FollowJointTrajectory) right_joint (m) -> xung servo
-  /gripper_us                                  (std_msgs/UInt16, µs 1400..2300)    lệnh gripper trực tiếp
+  /gripper_us                                  (std_msgs/UInt16, µs 1500..2300)    lệnh gripper trực tiếp
   /robot/home, /robot/park, /robot/stop        (std_srvs/Trigger)
   /robot/stop         v0.32.1: dừng và GIỮ: từ chối mọi lệnh chuyển động tới khi /robot/resume, /robot/home, /robot/park, hoặc
                       người dùng chạy một chương trình mới (pick_place, move_pose tự gọi resume lúc bắt đầu)
@@ -63,7 +63,7 @@ from std_msgs.msg import String, UInt16                              # noqa: E40
 from std_srvs.srv import Trigger                                     # noqa: E402
 
 from robot_bridge import PATIENCE_S, RobotBridge                     # noqa: E402
-from pc_tool import DEFAULT_BAUD, MR_J7, MR_NOT_HOMED, reason_text       # noqa: E402
+from pc_tool import DEFAULT_BAUD, MR_J7, MR_NOT_HOMED, rc, reason_text   # noqa: E402
 
 import json                                                          # noqa: E402
 import threading                                                     # noqa: E402
@@ -73,9 +73,9 @@ from robot7dof_bridge.safety import SSMConfig                                   
 from robot7dof_bridge.servo_guard import ServoGuard                             # noqa: E402
 
 DEG = math.pi / 180.0
-BRIDGE_REV = "v0.32.2"
+BRIDGE_REV = "v0.33.0"
 NEED_FW = (0, 32, 0)
-US_MIN, US_MAX = 1400, 2300                                          # giới hạn gripper trong firmware
+US_MIN, US_MAX = rc.GRIP_MIN_US, rc.GRIP_MAX_US                      # giới hạn gripper của firmware
 
 
 INFO_STATE = ["UNKNOWN", "NO_DRIVER", "NOT_HOMED", "HOMING", "PARKING", "READY", "RUN"]     # cùng số với MgState (motion_gate.h)
@@ -174,12 +174,10 @@ class RobotBridgeNode(Node):
         dp("online_dt_ms", 10)
         dp("online_prefill", 2)
         dp("online_idle_s", 0.25)
-        dp("traj_mode", 3)                # chế độ phát của quỹ đạo nạp trước: 3 = F1/FC (mặc định), 1 = FB nhìn trước
         dp("handoff_keep_s", 0.1)         # chế độ lai (v0.22): giữ lại bao nhiêu giây quỹ đạo khi chuyển sang trực tuyến
         dp("scale_ramp_ms", 250)          # v0.23 TRAJ_SCALE: dốc 1000 <-> 0 ‰ của vùng chậm (0 = tắt hệ số thời gian)
         dp("scale_stop_ms", 100)          # v0.23: dốc khi chuyển giao kiểu dừng êm (gia tốc thật còn bị trần F1 của driver)
-        dp("handoff_seamless_mode3", False)   # chế độ 3: F1 của phiên = 1.3 x đỉnh quỹ đạo -> mặc định dừng êm thay vì nối
-        dp("online_mode", 3)              # chế độ phát của firmware cho phiên trực tuyến: 3 = F1/FC, 1 = FB nhìn trước
+        dp("handoff_seamless_mode3", False)   # F1 của phiên = 1.3 x đỉnh quỹ đạo -> mặc định dừng êm thay vì nối
         dp("online_f1_acc_factor", 3.0)   # gia tốc F1 = hệ số × gia tốc bảng khớp (chỉ phiên trực tuyến)
         dp("online_f1_acc_dps2", 0.0)     # v0.31: > 0: gia tốc F1 chung (°/s²) cho J1..J6 thay cho hệ số trên
         dp("online_f1_vel_pct", 100.0)    # % vmax: tốc độ trần F1 của driver trong phiên trực tuyến (xem bridge.yaml)
@@ -235,7 +233,6 @@ class RobotBridgeNode(Node):
         self.br.on_log = lambda m, bad: (self.get_logger().error if bad else self.get_logger().info)(m)
         self._last_stamp = 0.0
         self.br.quintic_max_ratio = float(p("quintic_max_ratio"))
-        self.br.traj_mode = int(p("traj_mode"))
         self.ho_keep = float(p("handoff_keep_s"))
         self.ho_seam3 = bool(p("handoff_seamless_mode3"))
         self.scale_ramp_ms = int(p("scale_ramp_ms"))
@@ -275,7 +272,6 @@ class RobotBridgeNode(Node):
         self.on_f1 = float(p("online_f1_vel_pct"))
         self.on_f1_acc = float(p("online_f1_acc_factor"))
         self.on_f1_acc_abs = float(p("online_f1_acc_dps2"))
-        self.on_mode = int(p("online_mode"))
         cfg = SSMConfig(T_r=float(p("ssm_T_r")), a_stop=float(p("ssm_a_stop")), t_s0=float(p("ssm_t_s0")),
                         Z_d=float(p("ssm_Z_d")), Z_r=float(p("ssm_Z_r")), v_reduced=float(p("ssm_v_reduced")),
                         resume_s=float(p("ssm_resume_s")), entering_is_human=bool(p("ssm_entering_is_human")))
@@ -320,7 +316,9 @@ class RobotBridgeNode(Node):
             fw = m["fw"] if st == "OK" and m else "cũ hơn 0.29"
             ok = st == "OK" and m and tuple(int(x) for x in fw.split(".")) >= NEED_FW
             txt = f"firmware MCU {fw}, bridge {BRIDGE_REV}"
-            if ok:
+            if ok and fw != rc.FW_VERSION:                           # v0.33: git pull rồi mà quên nạp (hoặc ngược lại)
+                self.get_logger().warn(f"{txt}; mã nguồn trên máy này là firmware {rc.FW_VERSION}: hãy nạp lại nếu muốn chạy bản mới")
+            elif ok:
                 self.get_logger().info(txt)
             else:
                 self.get_logger().warn(txt + ": hãy nạp firmware mới, nếu không gói bị mất chỉ được cứu một phần")
@@ -452,7 +450,7 @@ class RobotBridgeNode(Node):
                     self._servo_err_t = time.time()
                     self.get_logger().error(f"tầng giám sát lỗi ({e}): giữ yên robot")
             ok, why = self.br.servo_push(np.degrees(q_out), self.on_dt_ms, self.on_prefill, self.on_idle,
-                                           self.on_f1, self.on_f1_acc, self.on_mode, self.on_f1_acc_abs)
+                                           self.on_f1, self.on_f1_acc, self.on_f1_acc_abs)
             if self.br.hold:                                       # STOP xen vào giữa: phiên vừa mở phải đóng ngay
                 self.br.cancel()
                 ok, why = False, self.br.hold
@@ -507,7 +505,7 @@ class RobotBridgeNode(Node):
     def _srv_handoff(self, _req, res):
         """Chế độ lai: chuyển quỹ đạo nạp trước đang chạy sang điều khiển trực tuyến (TRAJ_TRIM, firmware ≥ v0.22).
         message = JSON {seamless, dt_ms, kept, next_index, q_last°, q_prev°}."""
-        seamless = self.br.traj_mode != 3 or self.ho_seam3
+        seamless = self.ho_seam3
         ramp = (int(self.get_parameter("scale_stop_ms").value)     # đọc lại mỗi lần (đổi được lúc chạy; 0 = tắt)
                 if int(self.get_parameter("scale_ramp_ms").value) > 0 else 0)
         ok, why, info = self.br.handoff(self.ho_keep, seamless, ramp)

@@ -28,7 +28,7 @@
 #define PC_CMD_SET_ZERO         0x14
 #define PC_CMD_CLEAR_PROTECT    0x15
 #define PC_CMD_STREAM_SETUP     0x16
-#define PC_CMD_STREAM_POINT     0x17
+/* 0x17 (STREAM_POINT) và 0x2C (CAN_CFG): bỏ ở v0.33, trả ERR_UNKNOWN. Không dùng lại hai mã này cho lệnh khác. */
 #define PC_CMD_SERVO_MOVE       0x18
 #define PC_CMD_SERVO_TORQUE     0x19
 #define PC_CMD_ZDT_RAW          0x20
@@ -58,13 +58,9 @@
                                            tuổi số đọc vị trí (page 1) / v0.25: bus CAN, lô lệnh, driver tự gửi (page 2) /
                                            v0.25.1: nhật ký lỗi giao thức CAN (page 3).
                                            v0.26: lập lịch bus CAN (page 4). v0.27: Response của driver, kiểm chứng nhận biết hoàn thành (page 5). v0.28: bus servo (page 6).
-                                           v0.32: câu trả lời gửi lại, độ trễ STOP (page 7).
+                                           v0.32: câu trả lời gửi lại, độ trễ STOP (page 7). v0.33: tải CPU (page 8..10).
                                            clear = 1: xoá bộ đếm của trang SAU khi đọc.
                                            Bố cục: xem build_link_diag trong pc_link.c và pc_tool.parse_link_diag */
-#define PC_CMD_CAN_CFG          0x2C    /* v0.25: [] đọc / [u8 auto_ms] đặt chu kỳ driver tự gửi vị trí (v0.26: mặc định 0, chỉ để thử nghiệm): 0 = tắt (MCU hỏi
-                                           0x36 như v0.24), 5..100 ms. Không lưu khi tắt nguồn; từ chối khi quỹ đạo
-                                           đang chạy. -> [u8 auto_ms, u8 alive_mask (bit j = khớp J(j+1) đang tự gửi)].
-                                           Firmware tự đặt 0 nếu có lỗi CAN kéo dài (ZDT_AUTO_TRIP_*). */
 #define PC_CMD_MOTION_STATUS    0x2D    /* v0.29: [] -> trạng thái chuyển động, vì sao quỹ đạo chưa chạy được, lần từ chối và
                                            lần firmware tự dừng gần nhất. Bố cục: Motion_BuildStatus (motion.c) */
 #define PC_CMD_TRAJ_REPORT      0x2E    /* v0.30: [] -> báo cáo sai số bám của quỹ đạo gần nhất đã kết thúc (Mon_BuildReport, monitor.c).
@@ -88,7 +84,7 @@
  * (v0.14 đầu tiên dùng 0x40..0x43 -> trả lời 0xC0..0xC3 trùng mã sự kiện, PC không nhận được.) */
 _Static_assert(PC_CMD_TRAJ_STATUS < 0x40 && PC_CMD_GET_TASKS < 0x40 && PC_CMD_GRIPPER < 0x40 &&
                PC_CMD_SERVO_CFG < 0x40 && PC_CMD_SERVO_LOG < 0x40 && PC_CMD_SAFETY_CFG < 0x40 && PC_CMD_TRAJ_TRIM < 0x40 && PC_CMD_TRAJ_SCALE < 0x40 &&
-               PC_CMD_LINK_DIAG < 0x40 && PC_CMD_CAN_CFG < 0x40 && PC_CMD_MOTION_STATUS < 0x40 && PC_CMD_TRAJ_REPORT < 0x40 && PC_CMD_REC < 0x40,
+               PC_CMD_LINK_DIAG < 0x40 && PC_CMD_MOTION_STATUS < 0x40 && PC_CMD_TRAJ_REPORT < 0x40 && PC_CMD_REC < 0x40,
                "ma lenh PC phai < 0x40");
 
 #define PC_EVT_TELEMETRY        0xC0

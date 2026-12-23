@@ -7,7 +7,7 @@
  *  (vị trí trong mảng = đếm % TRAJ_BUF_LEN). Huỷ (Traj_Abort) có thể đến từ task khác:
  *  chỉ đổi trạng thái + tăng s_gen trong vùng găng, task traj tự dừng ở nhịp kế tiếp.
  *  Việc gửi lệnh CAN của một điểm nằm trong mutex của lớp robot (Robot_TrajSendPoint),
- *  còn Robot_Stop gọi Traj_Abort khi đang giữ chính mutex đó -> không thể có lệnh FB
+ *  còn Robot_Stop gọi Traj_Abort khi đang giữ chính mutex đó -> không thể có lệnh FC
  *  nào lọt ra sau lệnh dừng.
  */
 #include "traj.h"
@@ -36,8 +36,7 @@ static volatile uint32_t s_head, s_tail;          /* bộ đếm tăng dần */
 static volatile uint8_t  s_state = TRAJ_IDLE;
 static volatile bool     s_end;
 static volatile uint32_t s_gen;                    /* đổi mỗi lần BEGIN / ABORT */
-static uint16_t          s_dt_ms = 20, s_gain = TRAJ_VEL_GAIN_X100;
-static uint8_t           s_mode = TRAJ_MODE_DEFAULT, s_look = TRAJ_LOOKAHEAD_DEFAULT, s_fb = TRAJ_FB_PCT_DEFAULT;
+static uint16_t          s_dt_ms = 20;
 static uint8_t           s_prefill = 4;
 static volatile uint32_t s_next_index, s_played, s_underruns, s_late;
 static int32_t           s_last_q[NUM_JOINTS];     /* điểm nhận gần nhất (để kiểm tra tốc độ) */
@@ -60,7 +59,7 @@ static volatile uint32_t s_rate = RATE_ONE;                                     
 static uint32_t          s_frac;                                                /* Q16, chỉ task traj */
 static TrajPt            s_cur;
 static bool              s_have_cur;
-/* v0.31: làm mượt + gửi đích trước (chỉ chế độ 3; tắt sau mỗi BEGIN, PC bật bằng TRAJ_BEGIN 10 byte). Chỉ task traj dùng s_hist, s_tgt. */
+/* v0.31: làm mượt + gửi đích trước (tắt sau mỗi BEGIN, PC bật bằng TRAJ_BEGIN 10 byte). Chỉ task traj dùng s_hist, s_tgt. */
 static volatile uint8_t  s_smooth, s_lead_pct;
 static int32_t           s_hist[SHAPE_H_MAX][NUM_STEPPERS];                     /* các điểm đã lấy ra TRƯỚC s_cur, mới nhất ở [0] */
 static uint8_t           s_hist_n;
@@ -107,23 +106,15 @@ static int32_t max_step_cdeg(uint8_t j)
 static void wake_task(void) { if (s_task) xTaskNotifyGive(s_task); }
 
 /* ------------------------------ API ------------------------------------- */
-RbStatus Traj_Begin(uint16_t dt_ms, uint8_t prefill, uint16_t vel_gain_x100,
-                    uint8_t mode, uint8_t look, uint8_t fb_pct)
+RbStatus Traj_Begin(uint16_t dt_ms, uint8_t prefill)
 {
-    if (mode > 3 || look > TRAJ_LOOKAHEAD_MAX || fb_pct > 100) return RB_ERR_PARAM;
-    if (look == 0 && dt_ms > 0) {                             /* tự tính: nhìn trước ~TRAJ_LOOK_MS */
-        uint32_t n = (TRAJ_LOOK_MS + dt_ms - 1) / dt_ms + 1;
-        look = (uint8_t)((n > TRAJ_LOOKAHEAD_MAX) ? TRAJ_LOOKAHEAD_MAX : n);
-    }
     if (dt_ms < TRAJ_DT_MIN_MS || dt_ms > TRAJ_DT_MAX_MS) return RB_ERR_PARAM;
     if (prefill == 0 || prefill > TRAJ_BUF_LEN / 2) return RB_ERR_PARAM;
-    if (vel_gain_x100 == 0) vel_gain_x100 = TRAJ_VEL_GAIN_X100;
-    if (vel_gain_x100 < 100 || vel_gain_x100 > 200) return RB_ERR_PARAM;
 
     /* v0.29: mọi điều kiện của robot (homing, driver, chiều, J7) nằm ở motion_gate.h. Giữ khoá tới khi phiên đã mở. */
     Robot_Lock();
     RbStatus st = Motion_Check(MG_A_TRAJ, 0x7F, NULL);
-    if (st == RB_OK && !Robot_PrepareTraj(mode)) st = RB_ERR_PARAM;   /* chế độ 3 mà chưa STREAM_SETUP */
+    if (st == RB_OK && !Robot_StreamReady()) st = RB_ERR_PARAM;   /* chưa STREAM_SETUP */
     if (st != RB_OK) { Robot_Unlock(); return st; }
 
     taskENTER_CRITICAL();
@@ -132,10 +123,6 @@ RbStatus Traj_Begin(uint16_t dt_ms, uint8_t prefill, uint16_t vel_gain_x100,
     s_end = false;
     s_dt_ms = dt_ms;
     s_prefill = prefill;
-    s_gain = vel_gain_x100;
-    s_mode = mode;
-    s_look = look;
-    s_fb   = fb_pct;
     s_next_index = 0;
     s_played = 0;
     s_have_last = false;
@@ -159,7 +146,6 @@ RbStatus Traj_Begin(uint16_t dt_ms, uint8_t prefill, uint16_t vel_gain_x100,
 RbStatus Traj_SetShape(uint8_t smooth, uint8_t lead_pct)
 {
     if (smooth > SHAPE_H_MAX || lead_pct > TRAJ_LEAD_MAX_PCT || (lead_pct && !smooth)) return RB_ERR_PARAM;
-    if ((smooth || lead_pct) && s_mode != 3) return RB_ERR_PARAM;
     if (s_state != TRAJ_FILL) return RB_ERR_PARAM;
     s_lead_pct = lead_pct;
     s_smooth = smooth;
@@ -255,9 +241,8 @@ RbStatus Traj_SetSafety(uint16_t wd_ms, uint8_t vlim_pct, uint8_t flags)
 }
 
 /* v0.22 TRAJ_TRIM: gọi từ task pcRx (cùng task với Traj_Push - người duy nhất ghi s_head), nên lùi s_head ở đây không
- * tranh chấp với nhà sản xuất. Task traj chỉ lấy điểm trong vùng găng (pop) nên không lấy được điểm đã bỏ. window() /
- * j7_ahead() đọc trước không khoá: trong tối đa 1 nhịp có thể còn nhìn thấy điểm vừa bỏ - dữ liệu vẫn hợp lệ (chưa bị
- * ghi đè vì chỉ pcRx ghi, và nó đang ở đây), chỉ làm cửa sổ tốc độ của nhịp đó rộng hơn một chút. */
+ * tranh chấp với nhà sản xuất. Task traj chỉ lấy điểm trong vùng găng (pop) nên không lấy được điểm đã bỏ. j7_ahead() /
+ * shape_at() cũng đọc trước trong vùng găng, nên chỉ thấy bộ đệm trước hoặc sau khi cắt. */
 RbStatus Traj_Trim(uint16_t keep, uint8_t flags, TrajTrim *o)
 {
     RbStatus st = RB_OK;
@@ -334,7 +319,7 @@ void Traj_GetSafety(TrajSafety *o)
 }
 
 /* Dừng có điều khiển từ chính task traj: bỏ mọi điểm đang chờ (s_tail do task này giữ) và coi như END. Đích của
- * driver vẫn là điểm vừa phát -> driver tự giảm tốc theo gia tốc F1 (chế độ 3) / FB về điểm cuối (chế độ 1, 2). */
+ * driver vẫn là điểm vừa phát -> driver tự giảm tốc theo gia tốc F1. */
 static void halt_from_task(uint32_t gen, uint8_t reason)
 {
     taskENTER_CRITICAL();
@@ -381,9 +366,6 @@ void Traj_GetStatus(TrajStatus *s)
     s->played     = s_played;
     s->underruns  = s_underruns;
     s->late_ticks = s_late;
-    s->mode       = s_mode;
-    s->look       = s_look;
-    s->fb_pct     = s_fb;
 }
 
 /* ------------------------------ task phát lại ---------------------------- */
@@ -411,27 +393,6 @@ static bool peek(uint32_t gen, TrajPt *out)
     }
     taskEXIT_CRITICAL();
     return got;
-}
-
-/* Cửa sổ nhìn trước: min/max từng khớp bước của pt và (look - 1) điểm kế tiếp đang chờ trong bộ đệm.
- * Chỉ đọc (không lấy ra); s_head chỉ tăng nên các ô đọc được không bị ghi đè trong lúc đọc. */
-static void window(uint32_t gen, const TrajPt *pt, int32_t wmin[NUM_STEPPERS], int32_t wmax[NUM_STEPPERS])
-{
-    for (uint8_t j = 0; j < NUM_STEPPERS; j++) wmin[j] = wmax[j] = pt->q[j];
-    taskENTER_CRITICAL();
-    if (s_gen == gen) {
-        uint32_t avail = s_head - s_tail;
-        uint32_t n = (s_look > 1) ? (uint32_t)(s_look - 1) : 0;
-        if (n > avail) n = avail;
-        for (uint32_t k = 0; k < n; k++) {
-            const TrajPt *p = &s_buf[(s_tail + k) % TRAJ_BUF_LEN];
-            for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
-                if (p->q[j] < wmin[j]) wmin[j] = p->q[j];
-                if (p->q[j] > wmax[j]) wmax[j] = p->q[j];
-            }
-        }
-    }
-    taskEXIT_CRITICAL();
 }
 
 /* J7 (v0.19, "bám đuổi"): đích = điểm ở trước LEAD (hoặc điểm cuối đang có trong bộ đệm),
@@ -555,8 +516,7 @@ static void TrajTask(void *arg)
             App_Heartbeat(APP_HB_TRAJ);
             uint32_t fill = s_head - s_tail;
             if (fill >= s_prefill || (s_end && fill > 0)) {
-                TrajParams tp = { s_dt_ms, s_gain, s_mode, s_look, s_fb };
-                Robot_TrajStart(&tp);                     /* lấy vị trí hiện tại làm điểm xuất phát */
+                Robot_TrajStart(s_dt_ms);
                 set_state_if(gen, TRAJ_RUN);
                 break;
             }
@@ -649,16 +609,10 @@ static void TrajTask(void *arg)
             }
             if (!popped) pt.grip = 0;                     /* lệnh gripper chỉ phát 1 lần, lúc lấy điểm ra */
             if (s_state == TRAJ_STARVED) set_state_if(gen, TRAJ_RUN);
-            int32_t wmin[NUM_STEPPERS], wmax[NUM_STEPPERS];
-            if (s_rate < RATE_ONE || s_rate_target < RATE_ONE) {   /* đang chậm / dừng: đích FB = chính điểm ra */
-                for (uint8_t j = 0; j < NUM_STEPPERS; j++) wmin[j] = wmax[j] = pt.q[j];
-            } else {
-                window(gen, &pt, wmin, wmax);
-            }
             sls_clamp(&pt);
             j7_ahead(gen, &pt);
             if (s_smooth) shape_targets(gen, &pt);        /* v0.31 */
-            if (!Robot_TrajSendPoint(pt.q, wmin, wmax, pt.grip, c_wake)) break;   /* bị huỷ */
+            if (!Robot_TrajSendPoint(pt.q, pt.grip, c_wake)) break;   /* bị huỷ */
             {
                 uint32_t work = AppTime_Cyc() - c_wake;
                 taskENTER_CRITICAL();

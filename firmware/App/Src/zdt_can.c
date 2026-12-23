@@ -8,7 +8,7 @@
 #include "semphr.h"
 #include "app_main.h"
 #include "app_time.h"
-#include "autorep.h"
+#include "auto_off.h"
 #include "can_sched.h"
 #include "done_detect.h"
 #include "motion_gate.h"
@@ -93,14 +93,10 @@ static volatile uint8_t  s_txq_peak;
 /* v0.25 */
 static volatile uint32_t s_batch_n, s_batch_max_us, s_batch_late;
 static volatile uint64_t s_batch_sum_us;
-static volatile uint32_t s_err_total, s_auto_sends;   /* s_err_total chỉ tăng (cửa sổ bảo vệ dùng); xoá = dời mốc */
+static volatile uint32_t s_err_total, s_auto_sends;   /* s_err_total chỉ tăng; xoá = dời mốc */
 static volatile uint32_t s_err_base;
 static volatile uint8_t  s_tec, s_rec, s_tec_max, s_rec_max, s_psr_seen;
-static volatile uint8_t  s_auto_ms = ZDT_AUTO_POS_MS;
-static volatile bool     s_auto_force = true;          /* gửi cấu hình cho mọi driver ở lần service đầu */
-static AutoRepJoint      s_ar[ZDT_MAX_ADDR + 1];       /* chỉ PollTask (Zdt_AutoService) dùng */
-static volatile uint8_t  s_auto_trips;                 /* số lần tự tắt vì lỗi CAN */
-static AutoTrip          s_trip;                       /* cửa sổ đếm lỗi của bảo vệ (chỉ PollTask dùng) */
+static AutoOff           s_auto_off[ZDT_MAX_ADDR + 1];  /* chỉ PollTask (Zdt_AutoOffService) dùng */
 
 /* v0.26: MCU là bên khởi xướng duy nhất (App/Inc/can_sched.h) */
 static TxLock            s_lock[ZDT_MAX_ADDR + 1];     /* đặt: CanTxTask; mở: CanRxTask; mọi truy cập trong critical */
@@ -679,7 +675,7 @@ static void CanTxTask(void *arg)
                 continue;
             }
             const PbRead *r = &s_pb_list[s_pb_i];
-            if (r->code == 0x36 && Zdt_AutoPosAlive(r->addr)) { s_pb_i++; continue; }   /* thử nghiệm CAN_CFG > 0 */
+            if (r->code == 0x36 && Zdt_AutoPosAlive(r->addr)) { s_pb_i++; continue; }   /* driver đang tự gửi: chờ lệnh tắt có tác dụng */
             if (addr_locked_count(r->addr)) { ulTaskNotifyTake(pdTRUE, 1); continue; }
             ZdtCmd rc;
             cmd_init(&rc, r->addr);
@@ -799,7 +795,7 @@ static void handle_response(uint8_t addr, const uint8_t *b, uint8_t len)
         if (len >= 3) { s->drv_flags = b[len - 2]; s->drv_flags_valid = 1; }
         break;
     case 0x11:   /* v0.25: xác nhận cấu hình tự gửi. Không ghi đè last_code/last_status: lệnh 0x11 có thể được gửi
-                  * lại bất cứ lúc nào (Zdt_AutoService) và không được che phản hồi 0A / FD / 9A mà homing đang chờ. */
+                  * lại bất cứ lúc nào (Zdt_AutoOffService) và không được che phản hồi 0A / FD / 9A mà homing đang chờ. */
         if (len == 3 && (b[1] == ZDT_ST_PARAM_ERR || b[1] == ZDT_ST_FORMAT_ERR)) s->err_count++;
         break;
     case 0x50:   /* v0.29: xác nhận đặt cờ mất nguồn. Như 0x11: không ghi đè last_code / last_status */
@@ -955,37 +951,6 @@ bool Zdt_MoveTrap(uint8_t addr, int32_t pos, uint16_t acc, uint16_t dec,
     return send(addr, b, sizeof b);
 }
 
-bool Zdt_MoveTrapLimI(uint8_t addr, int32_t pos, uint16_t acc, uint16_t dec,
-                      uint16_t vmax_x10, uint8_t mode, bool sync, uint16_t imax_ma)
-{
-    uint8_t b[16];
-    if (vmax_x10 > ZDT_VEL_MAX_X10) vmax_x10 = ZDT_VEL_MAX_X10;
-    if (imax_ma > 5000) imax_ma = 5000;
-    b[0] = 0xCD;
-    b[1] = (pos < 0) ? 1 : 0;
-    put_be16(&b[2], acc);
-    put_be16(&b[4], dec);
-    put_be16(&b[6], vmax_x10);
-    put_be32(&b[8], abs32(pos));
-    b[12] = mode;
-    b[13] = sync ? 1 : 0;
-    put_be16(&b[14], imax_ma);
-    return send(addr, b, sizeof b);
-}
-
-bool Zdt_Velocity(uint8_t addr, int16_t vel_x10, uint16_t acc, bool sync)
-{
-    uint8_t b[7];
-    uint16_t v = (uint16_t)((vel_x10 < 0) ? -vel_x10 : vel_x10);
-    if (v > ZDT_VEL_MAX_X10) v = ZDT_VEL_MAX_X10;
-    b[0] = 0xF6;
-    b[1] = (vel_x10 < 0) ? 1 : 0;
-    put_be16(&b[2], acc);
-    put_be16(&b[4], v);
-    b[6] = sync ? 1 : 0;
-    return send(addr, b, sizeof b);
-}
-
 bool Zdt_FastSetup(uint8_t addr, uint16_t acc, uint16_t dec, uint16_t vmax_x10,
                    uint8_t mode, bool sync, uint16_t imax_ma)
 {
@@ -1007,21 +972,6 @@ bool Zdt_FastPos(uint8_t addr, int32_t pos)
     uint8_t b[5];
     b[0] = 0xFC;
     put_be32(&b[1], (uint32_t)pos);      /* int32 có dấu, bù 2 */
-    return send(addr, b, sizeof b);
-}
-
-/* FB - vị trí trực tiếp, giới hạn tốc độ (X): không có dốc tăng/giảm tốc của driver.
- * Dùng khi phát quỹ đạo đã lấy mẫu dày: tốc độ mỗi điểm do quỹ đạo quyết định. */
-bool Zdt_DirectPos(uint8_t addr, int32_t pos, uint16_t vmax_x10, uint8_t mode, bool sync)
-{
-    uint8_t b[10];                       /* FB dir vel(2) pos(4) mode sync; 6B do module thêm */
-    if (vmax_x10 > ZDT_VEL_MAX_X10) vmax_x10 = ZDT_VEL_MAX_X10;
-    b[0] = 0xFB;
-    b[1] = (pos < 0) ? 1 : 0;            /* 00 = CW (+), 01 = CCW (-) */
-    put_be16(&b[2], vmax_x10);
-    put_be32(&b[4], abs32(pos));
-    b[8] = mode;
-    b[9] = sync ? 1 : 0;
     return send(addr, b, sizeof b);
 }
 
@@ -1095,12 +1045,6 @@ void Zdt_ClearSchedStats(void)
     s_unsol_n = 0; s_unsol_addr = 0; s_unsol_code = 0;
     s_pb_cycles = 0; s_pb_reads = 0; s_pb_drop = 0;
     taskEXIT_CRITICAL();
-}
-
-bool Zdt_SetPosReport(uint8_t addr, uint16_t ms)
-{
-    uint8_t b[] = { 0x11, 0x18, 0x36, (uint8_t)(ms >> 8), (uint8_t)ms };   /* manual 5.5.1: Addr 11 18 36 ms_H ms_L 6B */
-    return send(addr, b, sizeof b);
 }
 
 bool Zdt_Stop(uint8_t addr, bool sync)
@@ -1217,14 +1161,6 @@ bool Zdt_ClearProtect(uint8_t addr)
     return send(addr, b, sizeof b);
 }
 
-bool Zdt_SetHeartbeat(uint8_t addr, uint32_t ms, bool store)
-{
-    uint8_t b[7];
-    b[0] = 0x68; b[1] = 0x38; b[2] = store ? 1 : 0;
-    put_be32(&b[3], ms);
-    return send(addr, b, sizeof b);
-}
-
 static uint8_t build_read(uint8_t code, uint8_t *b)
 {
     b[0] = code;
@@ -1274,23 +1210,13 @@ void Zdt_ClearStatus(uint8_t addr)
 uint32_t Zdt_BusOffCount(void) { return s_busoff_count; }
 uint32_t Zdt_TxDropCount(void) { return s_tx_drop; }
 
-/* ---- v0.25: driver tự gửi vị trí ---- */
+/* ---- driver tự gửi vị trí: chỉ phát hiện và tắt (v0.33, xem auto_off.h) ---- */
 bool Zdt_AutoPosAlive(uint8_t addr)
 {
     if (addr > ZDT_MAX_ADDR) return false;
     TickType_t t = s_state[addr].auto_tick;
     return t != 0 && (TickType_t)(xTaskGetTickCount() - t) <= pdMS_TO_TICKS(ZDT_AUTO_STALE_MS);
 }
-
-void Zdt_AutoConfigure(uint8_t ms)
-{
-    taskENTER_CRITICAL();
-    s_auto_ms = ms;
-    s_auto_force = true;
-    taskEXIT_CRITICAL();
-}
-
-uint8_t Zdt_AutoTrips(void) { return s_auto_trips; }
 
 void Zdt_GetCanErrLog(ZdtCanErrLog *o)
 {
@@ -1314,37 +1240,19 @@ void Zdt_ClearCanErrLog(void)
     taskEXIT_CRITICAL();
 }
 
-uint8_t Zdt_AutoMs(void) { return s_auto_ms; }
-
-void Zdt_AutoService(void)
+void Zdt_AutoOffService(void)
 {
+    static bool booted;
     uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-    /* Bảo vệ: lỗi CAN kéo dài khi đang bật tự gửi -> tắt (ZDT_AUTO_TRIP_* trong app_config.h, autotrip_step) */
-    if (autotrip_step(&s_trip, now, s_err_total, s_auto_ms != 0, ZDT_AUTO_TRIP_WINDOW_MS, ZDT_AUTO_TRIP_WINDOWS)) {
-        Zdt_AutoConfigure(0);
-        if (s_auto_trips < 255u) s_auto_trips++;
-    }
-    taskENTER_CRITICAL();                            /* đọc + xoá cùng lúc: không mất yêu cầu của CAN_CFG (task PC) */
-    uint8_t  ms  = s_auto_ms;
-    bool force = s_auto_force;
-    s_auto_force = false;
-    taskEXIT_CRITICAL();
     for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
         uint8_t addr = g_joint_cfg[j].addr;
         if (addr > ZDT_MAX_ADDR) continue;
-        AutoRepJoint *a = &s_ar[addr];
-        bool online = Zdt_IsOnline(addr);
-        bool send_now;
-        if (force) {                                 /* đổi cấu hình / khởi động: gửi cho mọi driver đang online */
-            autorep_reset(a, now);
-            send_now = online;
-            if (online) a->next_try_ms = now + ZDT_AUTO_RETRY_MS;
-        } else {
-            send_now = autorep_should_send(a, now, ms != 0, online, Zdt_AutoPosAlive(addr),
-                                           ZDT_AUTO_RETRY_MS, ZDT_AUTO_RETRY_SLOW_MS, ZDT_AUTO_RETRY_MAX);
+        if (auto_off_should_send(&s_auto_off[addr], now, !booted, Zdt_IsOnline(addr), Zdt_AutoPosAlive(addr), ZDT_AUTO_RETRY_MS)) {
+            static const uint8_t b[] = { 0x11, 0x18, 0x36, 0, 0 };      /* manual 5.5.1: Addr 11 18 36 ms_H ms_L 6B, 0 = tắt */
+            if (send(addr, b, sizeof b)) s_auto_sends++;
         }
-        if (send_now && Zdt_SetPosReport(addr, ms)) s_auto_sends++;
     }
+    booted = true;
 }
 
 /* ---- v0.24: chẩn đoán ---- */

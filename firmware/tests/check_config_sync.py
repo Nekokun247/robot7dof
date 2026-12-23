@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""v0.29: các bảng số được chép tay ở nhiều nơi phải trùng với firmware. Chỉ đọc mã nguồn, không cần thư viện ngoài.
+"""Các số dùng chung phải trùng với firmware. Chỉ đọc mã nguồn, không cần thư viện ngoài. Chạy: python3 firmware/tests/check_config_sync.py
 
-Lý do có file này: homing_tool.py ghi "bù lệch hiện tại trong robot.c" nhưng đã lệch ở 4 khớp mà không ai biết. Tới v0.32 các bảng
-sẽ được sinh từ một nguồn; từ giờ tới lúc đó, lệch là test rớt.  Chạy: python3 firmware/tests/check_config_sync.py"""
+Lý do có file này: homing_tool.py từng ghi "bù lệch hiện tại trong robot.c" nhưng đã lệch ở 4 khớp mà không ai biết.
+v0.33: phần Python lấy số từ robot_const.py (sinh từ mã firmware bởi tools/gen_config.py). Ở đây kiểm: file đó còn mới, không ai chép tay lại,
+và các file không sinh được (xacro, MoveIt, URDF của Unity, bridge.yaml) vẫn khớp."""
 import ast
 import math
 import re
@@ -42,38 +43,55 @@ def enum(text, first):
     return re.findall(r"^\s*(MG_\w+)", re.sub(r"/\*.*?\*/", "", body, flags=re.S), re.M)
 
 
-robot_c, cfg, gate = rd(FW / "App/Src/robot.c"), rd(FW / "App/Inc/app_config.h"), rd(FW / "App/Inc/motion_gate.h")
-rows = [[int(x) for x in re.findall(r"[-+]?\d+", r)] for r in
-        re.findall(r"^\s*\{([^}]*)\},\s*/\* J\d", robot_c, re.M)]
-assert len(rows) == 6 and all(len(r) == 12 for r in rows), "không đọc được g_joint_cfg trong robot.c"
-_, gear, jdir, lo, hi, vmax, acc, _, _, _, off, _ = zip(*rows)
-j7 = [int(x) for x in re.search(r"g_j7_cfg = \{ SERVO_ID_J7, ([+-]\d+), J7_CENTER_US, (-?\d+), (\d+), (\d+)", robot_c).groups()]
+sys.path.insert(0, str(FW / "tools"))
+import gen_config                                # noqa: E402
 
-ht = FW / "tools/homing_tool.py"
-same("homing_tool GEAR", pyconst(ht, "GEAR"), gear)
-same("homing_tool DIR", pyconst(ht, "DIR"), jdir)
-same("homing_tool ACC_DPS2", pyconst(ht, "ACC_DPS2"), acc)
-same("homing_tool VMAX_DPS", pyconst(ht, "VMAX_DPS"), [v / 10 for v in vmax])
-same("homing_tool OFFSET_TABLE", pyconst(ht, "OFFSET_TABLE"), off)
+# 1. File sinh tự động phải mới; phần Python không được chép tay lại các số đó
+C = {k: v for k, v, _ in gen_config.load()}
+n += 1
+if gen_config.rd(gen_config.OUT) != gen_config.render():
+    errs.append("robot_const.py đã cũ. Chạy: python3 firmware/tools/gen_config.py")
+RAW = {"GEAR", "DIR", "ACC_DPS2", "VMAX_DPS", "OFFSET_TABLE", "HOME_ORDER", "DEFAULT_VMAX", "DEFAULT_QMIN", "DEFAULT_QMAX", "Q_MIN", "Q_MAX",
+       "CMD", "DEFAULT_BAUD", "J7_CENTER_US", "GRIP_OPEN_US", "GRIP_CLOSE_US", "GRIP_NORMAL_US", "GRIP_MIN_US", "GRIP_MAX_US", "US_MIN", "US_MAX"}
+for f in sorted([*BR.glob("*.py"), *(FW / "tools").glob("*.py")]):
+    if f.name in ("robot_const.py", "gen_config.py"):
+        continue
+    for node in ast.parse(rd(f)).body:
+        if isinstance(node, ast.Assign):
+            names = {e.id for t in node.targets for e in ast.walk(t) if isinstance(e, ast.Name)} & RAW
+            if names:
+                n += 1
+                if "rc." not in ast.unparse(node.value):
+                    errs.append(f"{f.name}: {sorted(names)} chép tay, phải lấy từ robot_const.py")
 
-tr = BR / "trajectory.py"
-same("trajectory DEFAULT_VMAX", pyconst(tr, "DEFAULT_VMAX"), [v / 10 for v in vmax] + [j7[3] / 10])
-same("trajectory DEFAULT_AMAX (J1..J6)", pyconst(tr, "DEFAULT_AMAX")[:6], acc)
-same("trajectory DEFAULT_QMIN", pyconst(tr, "DEFAULT_QMIN"), [v / 100 for v in lo] + [j7[1] / 100])
-same("trajectory DEFAULT_QMAX", pyconst(tr, "DEFAULT_QMAX"), [v / 100 for v in hi] + [j7[2] / 100])
-kin = rd(BR / "kin.py")
-for nm, want in (("Q_MIN", [v / 100 for v in lo] + [j7[1] / 100]), ("Q_MAX", [v / 100 for v in hi] + [j7[2] / 100])):
-    same(f"kin {nm}", ast.literal_eval(re.search(rf"^{nm} = np\.radians\((\[.*?\])\)", kin, re.M).group(1)), want)
-yl = ROOT / "robot7dof_moveit_config/config/joint_limits.yaml"
-v = {int(a): float(b) for a, b in re.findall(r"joint(\d):.*?max_velocity:\s*([\d.]+)", rd(yl), re.S)}
-same("joint_limits.yaml max_velocity", [round(math.degrees(v[j]), 3) for j in range(1, 8)], [x / 10 for x in vmax] + [j7[3] / 10])
+# 2. File không sinh được: đối chiếu với firmware
+want = dict(MIN=C["QMIN_DEG"], MAX=C["QMAX_DEG"], VEL=C["VMAX_DPS"])
+xa = rd(ROOT / "robot7dof_description/urdf/properties.xacro")
+for k, w in want.items():
+    got = dict(re.findall(rf'name="J(\d)_{k}"\s+value="([-\d.]+)"', xa))
+    same(f"properties.xacro J*_{k}", [float(got[str(j)]) for j in range(1, 8)], w)
+yl = rd(ROOT / "robot7dof_moveit_config/config/joint_limits.yaml")
+v = {int(a): float(b) for a, b in re.findall(r"joint(\d):.*?max_velocity:\s*([\d.]+)", yl, re.S)}
+same("joint_limits.yaml max_velocity", [round(math.degrees(v[j]), 3) for j in range(1, 8)], C["VMAX_DPS"])
+uu = ROOT / "Unity_DigitalTwin/Assets/RobotWorkcell/robot7dof_workcell.urdf"
+if uu.exists():
+    lim = {}
+    for name, body in re.findall(r'<joint name="joint([1-7])"[^>]*>(.*?)</joint>', rd(uu), re.S):
+        m = re.search(r"<limit ([^>]*)/>", body)
+        lim[int(name)] = {k: float(x) for k, x in re.findall(r'(\w+)="([-\d.e]+)"', m.group(1))}
+    for key, k in (("lower", "MIN"), ("upper", "MAX"), ("velocity", "VEL")):
+        same(f"URDF của Unity, {key}", [round(math.degrees(lim[j][key]), 3) for j in range(1, 8)], want[k])
 
-pt = BR / "pc_tool.py"
-for py, c in (("GRIP_OPEN_US", "GRIPPER_OPEN_US"), ("GRIP_CLOSE_US", "GRIPPER_CLOSE_US"), ("GRIP_NORMAL_US", "GRIPPER_NORMAL_US")):
-    val = dict(zip(("GRIP_OPEN_US", "GRIP_CLOSE_US", "GRIP_NORMAL_US"),
-                   ast.literal_eval(re.search(r"^GRIP_OPEN_US, GRIP_CLOSE_US, GRIP_NORMAL_US = (.*)$", rd(pt), re.M).group(1))))
-    same(f"pc_tool {py}", [val[py]], [cdef(cfg, c)])
-same("pc_tool DEFAULT_BAUD", [pyconst(pt, "DEFAULT_BAUD")], [cdef(cfg.replace("u\n", "\n"), "PC_UART_BAUD")])
+# 3. bridge.yaml: khoá nào cũng phải là tham số có thật của node (gõ sai tên thì ROS bỏ qua trong im lặng)
+node = rd(BR / "bridge_node.py")
+params = set(re.findall(r'\bdp\("(\w+)"', node))
+keys = re.findall(r"^    (\w+):", rd(ROOT / "robot7dof_bridge/config/bridge.yaml"), re.M)
+n += 1
+if set(keys) - params or len(keys) != len(set(keys)):
+    errs.append(f"bridge.yaml: khoá lạ hoặc trùng: {sorted(set(keys) - params) or [k for k in keys if keys.count(k) > 1]}")
+
+# 4. Bảng chữ và bố cục gói
+gate, pt = rd(FW / "App/Inc/motion_gate.h"), BR / "pc_tool.py"
 for name, first in (("MOTION_STATE", "MG_S_UNKNOWN"), ("MOTION_REASON", "MG_R_NONE"), ("MOTION_ACT", "MG_A_NONE")):
     same(f"pc_tool {name} (số phần tử)", [len(pyconst(pt, name))], [len(enum(gate, first))])
 

@@ -5,7 +5,7 @@ Firmware CANopen (nhánh `gpt/main`, thư mục `firmware/CANopen`) là một fi
 
 | Thư mục / file | Nội dung |
 |---|---|
-| `App/` | Mã ứng dụng (sửa ở đây). `App/Inc/app_config.h` là nơi duy nhất chứa thông số. |
+| `App/` | Mã ứng dụng (sửa ở đây). Thông số ở `App/Inc/app_config.h`, bảng khớp ở `App/Src/robot.c`. **Sửa xong phải chạy `tools/gen_config.py`** |
 | `Core/`, `Control_My_Robot.ioc`, `cmake/`, `CMakeLists.txt` | Do CubeMX sinh. Mã người dùng chỉ nằm trong các vùng `USER CODE`. |
 | `Drivers/`, `Middlewares/` | HAL, CMSIS, FreeRTOS. Chỉ gồm các file CubeMX đã chép (liệt kê trong `.mxproject`); bỏ CMSIS DSP/NN/docs. |
 | `tests/` | Test chạy trên máy tính cho các phần mã thuần (không cần board). |
@@ -25,6 +25,23 @@ Kết quả: `build/Debug/Control_My_Robot.elf`. Nạp bằng STM32CubeProgramme
 
 ```
 bash tests/run.sh             # gcc + AddressSanitizer + UndefinedBehaviorSanitizer, cảnh báo là lỗi
+bash tests/compare_can.sh     # chuỗi lệnh gửi driver có trùng v0.32 không (hoặc: compare_can.sh <commit>)
+```
+
+## Một nguồn cấu hình (từ v0.33)
+
+Bảng khớp, giới hạn, baud, mã lệnh... chỉ sửa trong mã firmware, rồi sinh lại phần Python:
+
+```
+python3 firmware/tools/gen_config.py
+```
+
+Quên chạy thì `tests/run.sh` báo lỗi. `properties.xacro`, `joint_limits.yaml` và URDF của Unity vẫn sửa tay, nhưng được đối chiếu.
+
+## Tải CPU (từ v0.33)
+
+```
+python3 robot7dof_bridge/robot7dof_bridge/pc_tool.py /dev/ttyACM0 cpu       # tắt launch trước; MCU tự cộng dồn lúc robot làm việc
 ```
 
 ## Cổng PC
@@ -79,18 +96,17 @@ Chi tiết: `CHANGES_v0.28.1.md`, `CHANGES_v0.28.md`.
 Giao thức CAN của ZDT dùng **một ID cho cả hai chiều** (`(địa chỉ << 8) | gói`), nên MCU không được bắt đầu một
 khung tới driver k khi driver k có thể đang phát. Từ v0.26, MCU là bên khởi xướng duy nhất:
 
-- driver **không** tự gửi vị trí (`ZDT_AUTO_POS_MS = 0`; lúc khởi động firmware gửi lệnh tắt cho chắc);
+- driver **không** tự gửi vị trí: lúc khởi động firmware gửi lệnh tắt, và gửi lại nếu thấy driver vẫn tự gửi (`App/Inc/auto_off.h`);
 - sau mỗi lệnh tới driver k, MCU chờ k trả lời (tối đa `ZDT_REPLY_LOCK_MS`) rồi mới gửi tiếp tới k; sau lệnh
   broadcast thì chờ cả 6;
 - khi chạy quỹ đạo, vị trí được đọc theo lịch ngay sau mỗi lô lệnh (`ZDT_PB_*`), mỗi khớp ≤ 20 ms ở dt 10 ms.
 
 ```
-py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 linkdiag   # trang 2: lô lệnh, lỗi CAN; 3: nhật ký lỗi; 4: lập lịch; 5: driver; 6: bus servo; 7: gửi lại, STOP
+py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 linkdiag   # trang 2: lô lệnh, lỗi CAN; 3: nhật ký lỗi; 4: lập lịch; 5: driver; 6: bus servo; 7: gửi lại, STOP; 8-10: tải CPU
 ```
 
 **Từ v0.27: đặt `Response = Receive` trên cả 6 driver.** `Both` / `Reached` làm driver tự gửi khung `9F` khi tới đích,
 va chạm với lệnh quỹ đạo. Homing và về 0 không cần 9F nữa. Làm theo quy trình ở `CHANGES_v0.27.md` mục 3; `linkdiag`
 in Response của từng driver và cho biết đã đổi được chưa.
 
-`cancfg --auto N` vẫn bật lại được chế độ tự gửi để thử nghiệm, không dùng khi vận hành.
 Chi tiết: `CHANGES_v0.25.md`, `CHANGES_v0.25.1.md`, `CHANGES_v0.26.md`, `CHANGES_v0.26.1.md`, `CHANGES_v0.27.md`.

@@ -1,6 +1,6 @@
 /**
  * @file    traj_shape.h
- * @brief   v0.31: làm mượt điểm quỹ đạo và tính đích gửi trước cho driver (chế độ 3, F1/FC). Không phụ thuộc phần cứng.
+ * @brief   v0.31: làm mượt điểm quỹ đạo và tính đích gửi trước cho driver (F1/FC). Không phụ thuộc phần cứng.
  *
  *  Driver chạy hình thang tới từng điểm FC nên chỉ giữ được tốc độ v khi đích còn cách nó đúng quãng hãm v²/(2a), a = gia tốc F1.
  *  Gửi thẳng điểm quỹ đạo thì driver phải tụt lại đúng quãng đó (đo trên robot 23/12/2026: sai số thô = v²/(2a) + 0.019·v, khớp

@@ -33,16 +33,17 @@ def test_begin_payload_length():
     sent = []
     link = pc_tool.RobotLink.__new__(pc_tool.RobotLink)
     link.request = lambda cmd, pay=b"", **k: (sent.append(pay), ("OK", b"\x40\x03"))[1]
-    link.traj_begin(20, 8, 0, 3, 0, 60)
-    link.traj_begin(20, 8, 0, 3, 0, 60, 4, 100)
-    assert len(sent[0]) == 8 and sent[1] == sent[0] + bytes([4, 100])
+    link.traj_begin(20, 8)
+    link.traj_begin(20, 8, 4, 100)
+    assert sent[0] == bytes([20, 0, 8, 0, 0, 3, 0, 0])              # byte 5 = 3: cả firmware v0.16..v0.32 cũng hiểu là F1/FC
+    assert sent[1] == sent[0] + bytes([4, 100])
 
 
-def test_shape_args_only_mode3_and_only_when_on():
+def test_shape_args_only_when_on():
     tr.DRIVER_SMOOTH, tr.DRIVER_LEAD_PCT = 0, 0
-    assert tr.shape_args(3) == ()
+    assert tr.shape_args() == ()
     tr.DRIVER_SMOOTH, tr.DRIVER_LEAD_PCT = 4, 100
-    assert tr.shape_args(3) == (4, 100) and tr.shape_args(1) == ()
+    assert tr.shape_args() == (4, 100)
 
 
 def test_driver_acc_follows_trajectory_between_floor_and_table():
@@ -68,7 +69,7 @@ class _OldFw:
         return "OK", b""
 
     def traj_begin(self, *a):
-        return ("ERR_LEN" if len(a) > 6 else "ERR_BUSY"), None
+        return ("ERR_LEN" if len(a) > 2 else "ERR_BUSY"), None
 
 
 @pytest.mark.parametrize("abs_acc, want", [(0.0, [180, 180, 270, 360, 540, 540]), (120.0, [120] * 6), (200.0, [180, 180, 200, 200, 200, 200])])
@@ -85,8 +86,9 @@ def test_sim_link_accepts_and_validates():
     from sim_link import SimLink
     L = SimLink()
     L.homed = 0x7F
+    assert L.traj_begin(20, 2)[0] == "ERR_PARAM"                    # chưa STREAM_SETUP: như firmware
     L.stream_setup([10] * 6, [60] * 6)
-    assert L.traj_begin(20, 2, 0, 3, 0, 60, 4, 100)[0] == "OK"
+    assert L.traj_begin(20, 2, 4, 100)[0] == "OK"
     L.stop(); time.sleep(0.05)
     L.stream_setup([10] * 6, [60] * 6)
-    assert L.traj_begin(20, 2, 0, 3, 0, 60, 0, 100)[0] == "ERR_PARAM"
+    assert L.traj_begin(20, 2, 0, 100)[0] == "ERR_PARAM"

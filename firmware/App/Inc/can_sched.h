@@ -9,7 +9,7 @@
  *  Error Passive (16 lần, bus bị chặn vài ms). Đã ghi được: 16 lỗi bit1, khung MCU 0x400 (đọc cờ 0x3C, driver 4).
  *
  *  Phương án B:
- *   1. Tắt driver tự gửi (ZDT_AUTO_POS_MS = 0): driver chỉ phát khi được hỏi (trừ thông báo "tới đích" muộn).
+ *   1. Tắt driver tự gửi (auto_off.h): driver chỉ phát khi được hỏi (trừ thông báo "tới đích" muộn).
  *   2. Khoá theo từng driver (TxLock): sau khi gửi một lệnh tới driver k, không gửi gì thêm tới k cho tới khi
  *      nhận được khung từ k hoặc hết thời gian chờ. Lệnh broadcast khoá mọi driver.
  *   3. Đọc vị trí theo lịch, ngay sau mỗi lô lệnh quỹ đạo (sau một khoảng trễ cố định để mọi phản hồi của lô đã

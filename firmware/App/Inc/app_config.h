@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define FW_VERSION_MAJOR        0
-#define FW_VERSION_MINOR        32
+#define FW_VERSION_MINOR        33
 #define FW_VERSION_PATCH        0       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
 
 /* ============================== Số lượng ================================= */
@@ -38,36 +38,20 @@
 #define ZDT_ACC_MAX             65535   /* RPM/s */
 
 #define ZDT_POLL_PERIOD_MS      50      /* chu kỳ đọc vị trí + cờ của cả 6 khớp (bình thường) */
-#define ZDT_POLL_PERIOD_STREAM_MS 200   /* chu kỳ khi đang stream quỹ đạo (giảm tải bus) */
 #define ZDT_POLL_PERIOD_ONLINE_MS 30    /* trong phiên quỹ đạo, khi KHÔNG có lô lệnh (đang nạp / hụt điểm; v0.26.1). Lúc có
                                            lô thì vị trí do lịch sau lô đọc (ZDT_PB_*), PollTask nghỉ */
-#define ZDT_POLL_FLAGS_DIV_STREAM 4     /* khi stream: cờ 0x3C chỉ đọc 1 trong 4 vòng */
+#define ZDT_POLL_FLAGS_DIV_TRAJ 4       /* trong phiên quỹ đạo, lúc không có lô: cờ 0x3C chỉ đọc 1 trong 4 vòng */
 #define ZDT_CFG_READ_DIV        5       /* v0.27: đọc cấu hình driver (0x42): xét 1 driver mỗi 5 vòng poll, khi rảnh */
-#define ZDT_STREAM_HOLD_MS      300     /* sau điểm stream cuối cùng bao lâu thì coi là hết stream */
 #define ZDT_ONLINE_TIMEOUT_MS   1000    /* quá thời gian này không có phản hồi => offline
                                            (phải lớn hơn chu kỳ poll khi stream) */
 #define ZDT_BOOT_DELAY_MS       1500    /* chờ driver khởi động sau khi cấp nguồn */
 
-/* v0.25: driver TỰ GỬI vị trí (lệnh 0x11 "periodic report", mã 0x36) mỗi ZDT_AUTO_POS_MS thay cho việc MCU hỏi
- * lần lượt từng khớp. Đã thử trên robot (21/12/2026): driver J4 gửi đúng 10 ms qua CAN, kể cả khi Response = Reached.
- *  - Khi khởi động (sau ZDT_BOOT_DELAY_MS) firmware gửi 0x11 cho cả 6 driver: bật (giá trị này) hoặc tắt (0).
- *  - Khớp nào không thấy báo cáo tự gửi trong ZDT_AUTO_STALE_MS (driver vừa khởi động lại, driver cũ không hỗ trợ...)
- *    thì MCU quay lại hỏi 0x36 như v0.24 và gửi lại 0x11 (tối đa mỗi ZDT_AUTO_RETRY_MS; sau ZDT_AUTO_RETRY_MAX lần
- *    liền không được thì giãn ra ZDT_AUTO_RETRY_SLOW_MS).
- *  - Đổi được khi đang chạy bằng lệnh CAN_CFG (0x2C) để so sánh A/B trên robot.
- *  0 = tắt (giống v0.24). Tải CAN: 6 khớp x 100 khung/s ~ 16 % bus 500 kbps.
- *  v0.26: MẶC ĐỊNH TẮT. Driver trả lời bằng đúng ID mà MCU dùng để ra lệnh cho nó, nên báo cáo tự gửi (theo đồng hồ
- *  riêng của driver) va chạm với lệnh của MCU (đo 22/12/2026: 16 lỗi bit1, khung MCU 0x400, MCU vào Error Passive;
- *  va chạm kéo dài khi robot rảnh). Vị trí khi chạy quỹ đạo nay do MCU đọc theo lịch (ZDT_PB_*). Lúc khởi động
- *  firmware vẫn gửi 0x11 với chu kỳ 0 để tắt chắc chắn (chưa rõ driver có lưu cấu hình qua tắt nguồn không).
- *  CAN_CFG vẫn bật lại được để thử nghiệm, KHÔNG dùng khi vận hành.                                               */
-#define ZDT_AUTO_POS_MS         0
-#define ZDT_AUTO_POS_MIN_MS     5
-#define ZDT_AUTO_POS_MAX_MS     100
-#define ZDT_AUTO_STALE_MS       60      /* > 5 chu kỳ báo cáo: coi như driver đã ngừng tự gửi */
+/* Driver có chế độ TỰ GỬI vị trí định kỳ (lệnh 0x11 "periodic report"). KHÔNG dùng: driver trả lời bằng đúng ID mà MCU dùng để ra
+ * lệnh cho nó, nên báo cáo tự gửi va chạm với lệnh của MCU (đo 22/12/2026: 16 lỗi bit1, khung 0x400, MCU vào Error Passive).
+ * v0.33: bỏ phần bật / tự tắt của v0.25; chỉ còn phần TẮT: một lần cho mỗi driver lúc khởi động (chưa rõ driver có nhớ cấu hình
+ * qua tắt nguồn không), và gửi lại nếu thấy driver nào vẫn đang tự gửi (Zdt_AutoOffService). */
+#define ZDT_AUTO_STALE_MS       60      /* có khung vị trí không ai hỏi trong chừng này gần nhất = driver đang tự gửi */
 #define ZDT_AUTO_RETRY_MS       1000
-#define ZDT_AUTO_RETRY_MAX      5
-#define ZDT_AUTO_RETRY_SLOW_MS  10000
 
 /* v0.25: đo độ trễ của cả LÔ lệnh mỗi nhịp quỹ đạo: từ lúc task traj thức dậy tới khi khung FF (đồng bộ) cuối lô
  * đã vào FIFO phát. Lô trễ hơn mức này được đếm (LINK_DIAG trang 2). */
@@ -89,52 +73,16 @@
 #define ZDT_PB_DELAY_MS         3u
 #define ZDT_PB_POS_GAP_MS       20u
 #define ZDT_PB_FLAGS_MS         120u
-/* Bảo vệ: driver trả lời bằng ĐÚNG ID mà MCU dùng để gửi lệnh tới nó, nên báo cáo tự gửi và lệnh của MCU có thể
- * va chạm cùng ID. v0.25.1: tự TẮT chế độ tự gửi khi có lỗi giao thức CAN trong ZDT_AUTO_TRIP_WINDOWS cửa sổ
- * ZDT_AUTO_TRIP_WINDOW_MS liên tiếp (xem autotrip_step trong autorep.h), giữ tắt tới khi PC bật lại bằng CAN_CFG. */
-#define ZDT_AUTO_TRIP_WINDOW_MS 1000u
-#define ZDT_AUTO_TRIP_WINDOWS   3u
-
 /* ---------------- Quỹ đạo có bộ đệm trên MCU (traj.c, lệnh TRAJ_*) ---------------- */
 #define TRAJ_BUF_LEN            64      /* số điểm đệm (64 x 20 ms = 1.28 s) */
 #define TRAJ_DT_MIN_MS          10
 #define TRAJ_DT_MAX_MS          100
-#define TRAJ_VEL_GAIN_X100      110     /* CHỈ chế độ 0 (v0.14): tốc độ FB = quãng đường / dt x 1.10 */
-#define TRAJ_VMIN_X10           5       /* CHỈ chế độ 0: tốc độ FB tối thiểu 0.5 RPM trục motor */
-
-/* Chế độ phát (v0.15). 1 là mặc định, 0 và 2 để so sánh trên robot thật.
- *  0 = FB v0.14: đích = điểm kế tiếp, tốc độ = quãng đường/dt x gain -> motor tới đích sớm,
- *      vòng vị trí của driver hãm lại rồi phanh ở MỖI điểm (rung 50 Hz) và chỉ dư 10% tốc độ
- *      để đuổi theo khi bị chậm (trễ tích luỹ).
- *  1 = FB nhìn trước: đích = điểm xa nhất theo chiều chuyển động trong cửa sổ LOOKAHEAD điểm,
- *      tốc độ = tích phân chính xác (có mang phần dư) để motor tới đúng điểm kế tiếp đúng lúc dt.
- *      Motor không bao giờ "tới đích" giữa chừng -> chạy liền mạch, chỉ đổi tốc độ từng chút.
- *  2 = FD hình thang nhìn trước: như 1 nhưng có dốc tăng/giảm tốc của driver (thử nghiệm).
- *  3 = F1 + FC y như v0.13 (PC gửi STREAM_SETUP trước), chỉ khác: MCU canh nhịp thay cho Windows.
- *      Trên robot thật, 0/1/2 (dùng FB) giật và trễ hơn hẳn -> 3 là mặc định từ v0.16. */
-#define TRAJ_MODE_DEFAULT       3       /* v0.16: mặc định = F1/FC như v0.13 (đã kiểm chứng mượt trên robot) */
-#define TRAJ_LOOKAHEAD_DEFAULT  0       /* số điểm nhìn trước (1 = không nhìn trước); 0 = tự tính theo TRAJ_LOOK_MS */
-#define TRAJ_LOOK_MS            100     /* nhìn trước 100 ms: dài hơn hằng số thời gian vòng vị trí của driver,
-                                           nên driver luôn chạy đúng bằng tốc độ đặt (không "hãm gần đích").
-                                           Đích luôn là một điểm CÓ THẬT trên quỹ đạo -> không bao giờ ra ngoài đường đã lập */
-#define TRAJ_LOOKAHEAD_MAX      16
 #define TRAJ_J7_SETTLE_MS       100     /* v0.31.1: J7 về đúng điểm cuối trong ngần này ms */
 #define TRAJ_LEAD_MAX_PCT       120     /* v0.31: trần hệ số gửi đích trước (100 = đúng quãng hãm v²/2a) */
 #define TRAJ_SHAPE_DEV_MAX      100     /* v0.31: điểm đã làm mượt không lệch điểm gốc quá 0.1° (0.001°) */
-#define TRAJ_FB_PCT_DEFAULT     60      /* bù vòng kín theo vị trí đọc (0x36): % sai lệch được bù mỗi lần đọc (0 = tắt) */
-#ifndef TRAJ_FB_SPREAD
-#define TRAJ_FB_SPREAD          4       /* rải phần bù ra 4 nhịp (tránh giật) */
-#endif
-#define TRAJ_FB_DEADBAND_CDEG   3       /* sai lệch khớp < 0.03° thì bỏ qua */
-#define TRAJ_FB_MAX_CDEG        500     /* sai lệch > 5° khớp: coi là đọc sai, không bù */
-#define TRAJ_FB_MAX_AGE_MS      150     /* chỉ dùng số đọc vị trí mới hơn 150 ms */
-#define TRAJ_HIST_LEN           12      /* lịch sử các đoạn đã phát (để nội suy vị trí kỳ vọng lúc đọc) */
-#define TRAJ_SETTLE_X10DPS      100     /* sau điểm cuối: FB về đúng đích với >= 10°/s khớp */
-#define TRAJ_FD_ACC_MULT        8       /* chế độ 2: gia tốc driver = 8 x gia tốc mặc định của khớp */
 #define TRAJ_VEL_CHECK_X100     150     /* từ chối điểm nhảy xa hơn 1.5 x vmax x dt so với điểm trước */
 #define TRAJ_START_TOL_CDEG     300     /* điểm đầu phải cách vị trí hiện tại <= 3° (bước) */
 #define TRAJ_START_TOL_J7_CDEG  500     /*                                     <= 5° (J7) */
-#define TRAJ_J7_TIME_PCT        150     /* lệnh servo J7 mỗi điểm: T = 1.5 x dt -> chuyển động liền mạch */
 #define TRAJ_GRIP_TIME_MS       400     /* thời gian đóng/mở gripper khi điểm có lệnh gripper */
 
 /* ---------------- v0.21 (giai đoạn 3): an toàn cho điều khiển trực tuyến (lệnh SAFETY_CFG 0x28) ----------------

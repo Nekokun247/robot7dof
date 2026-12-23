@@ -974,7 +974,7 @@ class MovePose(Node):
                     dts = info["dt_ms"] / 1000.0
                     ql, qp = np.radians(info["q_last"]), np.radians(info["q_prev"])
                     rate = float(info.get("rate", 1000)) / 1000.0           # v0.23: đang bị TRAJ_SCALE làm chậm
-                    start = dict(q=ql, qd=(ql - qp) / dts * rate, dt=dts, kept=info["kept"], mode=1)
+                    start = dict(q=ql, qd=(ql - qp) / dts * rate, dt=dts, kept=info["kept"])
                     how = f"nối tiếp (MCU giữ {info['kept']} điểm)"
                 else:
                     how = f"dừng êm dọc đường sau {info['kept']} điểm"

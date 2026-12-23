@@ -15,12 +15,17 @@ import time
 
 import numpy as np
 
+if __package__:                                      # luôn lấy file CÙNG THƯ MỤC, không lẫn với bản đã cài cũ hơn
+    from . import robot_const as rc
+else:
+    import robot_const as rc
+
 from trajectory import JointLimits, NUM_JOINTS
 
-EVT_TELEMETRY, EVT_ZDT_RESP, EVT_SERVO_RESP, EVT_ZDT_STATUS, EVT_HOME_SEQ = 0xC0, 0xC1, 0xC2, 0xC3, 0xC4
+EVT_TELEMETRY, EVT_ZDT_RESP, EVT_SERVO_RESP, EVT_ZDT_STATUS, EVT_HOME_SEQ = (
+    rc.EVT[k] for k in ("TELEMETRY", "ZDT_RESP", "SERVO_RESP", "ZDT_STATUS", "HOME_SEQ"))
 J7_MECH_ZERO_US = 1470       # robot ảo: vị trí 0 thật của J7 ứng với xung 1470 (chưa hiệu chỉnh PSCK)
-HOME_ORDER = [3, 5, 1, 0, 2, 4]
-GEAR = [50, 50, 50, 30, 15, 15]
+HOME_ORDER, GEAR = rc.HOME_ORDER, rc.GEAR
 
 
 class SimLink:
@@ -35,9 +40,9 @@ class SimLink:
         self.v = np.zeros(NUM_JOINTS)
         self.target = self.q.copy()
         self.vcap = self.vmax.copy()
-        self.grip = 1800.0                                   # firmware v0.18: khởi động ở "bình thường" (1800 µs)
-        self.grip_target = 1800.0
-        self.grip_cmd = 1800
+        self.grip = float(rc.GRIP_NORMAL_US)                                   # firmware v0.18: khởi động ở "bình thường" (1800 µs)
+        self.grip_target = float(rc.GRIP_NORMAL_US)
+        self.grip_cmd = rc.GRIP_NORMAL_US
         self.grip_obj = None                                 # robot ảo: vật đang kẹp chặn gripper ở xung này
         self.homed = False
         self.require_homed = False                           # True: từ chối quỹ đạo khi chưa homing như firmware >= v0.29
@@ -53,7 +58,6 @@ class SimLink:
         self.tj_cmd_t = 0.0                                  # v0.30: lúc phát điểm gần nhất
         self.tj_lock = threading.Lock()
         self.reached = 0
-        self.post_errors = []
         self.on_event = None
         self._abort = threading.Event()
         self._lock = threading.Lock()
@@ -169,7 +173,7 @@ class SimLink:
             return 1                                                        # đang chạy
         err = self.grip_cmd - pos
         if abs(err) <= 25:
-            return {1500: 2, 2300: 3, 1800: 4}.get(self.grip_cmd, 6)
+            return {rc.GRIP_OPEN_US: 2, rc.GRIP_CLOSE_US: 3, rc.GRIP_NORMAL_US: 4}.get(self.grip_cmd, 6)
         return 5 if err > 40 else 7
 
     # v0.19: cấu hình servo khi chạy (robot ảo chỉ lưu lại, không mô phỏng echo / bù)
@@ -191,7 +195,7 @@ class SimLink:
         k = {"open": 0, "close": 1, "normal": 2}[state] if isinstance(state, str) else int(state)
         if k > 2:
             return "ERR_PARAM", b""
-        return self.servo_move(1, (1500, 2300, 1800)[k], t_ms or 400)
+        return self.servo_move(1, (rc.GRIP_OPEN_US, rc.GRIP_CLOSE_US, rc.GRIP_NORMAL_US)[k], t_ms or rc.GRIP_MOVE_MS)
 
     def _emit(self, cmd, payload: bytes):
         if self.on_event:
@@ -306,19 +310,14 @@ class SimLink:
     def _tj_short(self):
         return dict(state=self.tj_state, fill=len(self.tj_buf), next_index=self.tj_next, played=self.tj_played)
 
-    def traj_begin(self, dt_ms=20, prefill=5, gain_x100=0, mode=None, look=0, fb_pct=None, smooth=0, lead_pct=0):
+    def traj_begin(self, dt_ms=20, prefill=5, smooth=0, lead_pct=0):
         bad = self._reject(1)
         if bad:
             return bad, None
-        if not 10 <= dt_ms <= 100 or not 1 <= prefill <= 32:
-            return "ERR_PARAM", None
-        if mode is not None and (mode > 3 or look > 16 or (fb_pct or 0) > 100):
-            return "ERR_PARAM", None
-        if (smooth or lead_pct) and (mode != 3 or smooth > 4 or lead_pct > 120 or not smooth):
+        if not 10 <= dt_ms <= 100 or not 1 <= prefill <= 32 or not self.stream_ready:
+            return "ERR_PARAM", None                         # như firmware: phải STREAM_SETUP trước
+        if (smooth or lead_pct) and (smooth > 4 or lead_pct > 120 or not smooth):
             return "ERR_PARAM", None                         # v0.31; robot ảo bám lý tưởng nên chỉ kiểm tham số
-        self.tj_mode = 1 if mode is None else int(mode)
-        self.tj_look = int(look) or (int((100 + dt_ms - 1) // dt_ms) + 1)
-        self.tj_fb = 60 if fb_pct is None else int(fb_pct)
         with self.tj_lock:
             self.tj_gen += 1
             self.tj_state, self.tj_buf, self.tj_next, self.tj_played = 1, [], 0, 0
@@ -434,10 +433,7 @@ class SimLink:
         self.t_rx = time.time()                              # v0.21: mốc khung cuối từ PC (watchdog)
         with self.tj_lock:
             d = self._tj_short()
-        d.update(capacity=64, dt_ms=int(self.tj_dt * 1000), underruns=self.tj_under, late_ticks=0,
-                 mode=getattr(self, "tj_mode", 1), look=getattr(self, "tj_look", 6), fb_pct=getattr(self, "tj_fb", 60),
-                 max_err_deg=0.0, max_err_joint=1, fb_count=0, vcap_count=0, last_err_deg=[0.0] * 6, tx_fail=0)
-        d.update(getattr(self, "tj_stats", {}))
+        d.update(capacity=64, dt_ms=int(self.tj_dt * 1000), underruns=self.tj_under, late_ticks=0, tx_fail=0)
         return "OK", d
 
     def _tj_play(self, gen):
@@ -453,16 +449,7 @@ class SimLink:
                     return
             time.sleep(0.005)
         t_next = time.perf_counter()
-        mode = getattr(self, "tj_mode", 1)
-        look = max(1, getattr(self, "tj_look", 6))
-        fb = getattr(self, "tj_fb", 60) / 100.0
-        with self._lock:
-            s_int = self.q[:6].copy()                        # vị trí ước lượng (như robot.c v0.15)
-        bucket = np.zeros(6)
-        last_fb = time.perf_counter()
-        last_q = None
         cur, frac = None, 0.0
-        emax, ej, nfb = 0.0, 0, 0
         while True:                                          # RUN: phát đúng nhịp dt
             with self.tj_lock:
                 if self.tj_gen != gen or self.tj_state not in (2, 3):
@@ -496,8 +483,6 @@ class SimLink:
                             q = q + (self.tj_buf[0][0] - cur[0]) * frac
                         elif not popped:
                             q = None                             # điểm kế tiếp chưa có / vừa bị cắt: giữ
-                    scaled = r < 1.0 or tgt < 1.0
-                    win = [] if scaled else [p for p, _ in self.tj_buf[:look - 1]]
                     if q is not None:
                         self.tj_state = 2
                     self.tj_played += int(popped)
@@ -506,10 +491,6 @@ class SimLink:
                 if progress:
                     pass
                 elif self.tj_end:
-                    if mode in (1, 2) and last_q is not None:     # chốt đúng điểm cuối (Robot_TrajFinish)
-                        with self._lock:
-                            self.target[:6] = last_q[:6]
-                            self.vcap[:6] = np.maximum(self.vcap[:6], 10.0)
                     self.tj_state = 4
                     return
                 else:
@@ -526,38 +507,8 @@ class SimLink:
                     q = qc
                 self.tj_sent = np.asarray(q, float).copy()
                 self.tj_cmd_t = time.time()
-                last_q = q
                 with self._lock:
-                    if mode == 3:                            # F1/FC như v0.13: đích = điểm này, tốc độ F1
-                        self.target[:6] = q[:6]
-                    elif mode == 0:                          # v0.14: đích = điểm này, tốc độ x1.1
-                        step = np.abs(q[:6] - self.target[:6])
-                        self.vcap[:6] = np.maximum(step / self.tj_dt * 1.1, 0.5)
-                        self.target[:6] = q[:6]
-                    else:                                    # v0.15: nhìn trước + tích phân + bù
-                        now = time.perf_counter()
-                        if fb > 0 and now - last_fb > 0.06:
-                            last_fb = now
-                            err = s_int - self.q[:6]
-                            e = np.abs(err)
-                            if e.max() > emax:
-                                emax, ej = float(e.max()), int(e.argmax())
-                            ok = (e > 0.03) & (e < 5.0)
-                            bucket = np.where(ok, err * fb, 0.0)
-                            nfb += int(ok.any())
-                        take = bucket / 4.0
-                        bucket -= take
-                        s_int -= take
-                        D = q[:6] - s_int
-                        v = np.abs(D) / self.tj_dt
-                        pts = np.array([q[:6]] + [p[:6] for p in win])
-                        tgt = np.where(D > 0, pts.max(axis=0), pts.min(axis=0))
-                        tgt = np.where(v < 1e-4, q[:6], tgt)
-                        adv = np.minimum(v * self.tj_dt, np.abs(tgt - s_int))
-                        s_int += np.sign(tgt - s_int) * adv
-                        self.vcap[:6] = np.maximum(v, 0.01)
-                        self.target[:6] = tgt
-                        self.tj_stats = dict(max_err_deg=round(emax, 2), max_err_joint=ej + 1, fb_count=nfb)
+                    self.target[:6] = q[:6]                  # F1/FC: đích = điểm này, tốc độ trần = F1
                     self.target[6] = ((1500 + q[6] / 0.135) + self.j7_cal - J7_MECH_ZERO_US) * 0.135
                 if g:
                     self.servo_move(1, g, 400)
@@ -612,16 +563,6 @@ class SimLink:
             self.stream_ready = True
         return "OK", b""
 
-    def post_stream_point(self, deg, j7_time_ms=0):
-        if not self.stream_ready:
-            self.post_errors.append(("STREAM_POINT", "ERR_PARAM"))
-            return
-        if not self._check(deg):
-            self.post_errors.append(("STREAM_POINT", "ERR_LIMIT"))
-            return
-        with self._lock:
-            self.target = np.asarray(deg, float).copy()
-
     def _j7_prad(self) -> int:
         raw = J7_MECH_ZERO_US + self.q[6] / 0.135 - self.j7_cal
         return int(round(raw + self.rng.uniform(-5, 5)))
@@ -630,7 +571,7 @@ class SimLink:
         return int(round(self.grip - self.grip_cal + self.rng.uniform(-4, 4)))
 
     def servo_move(self, sid, pwm, t_ms):
-        if sid == 1 and not 1500 <= pwm <= 2300:
+        if sid == 1 and not rc.GRIP_MIN_US <= pwm <= rc.GRIP_MAX_US:
             return "ERR_LIMIT", b""
         if sid == 1:
             self.grip_target = float(pwm) + self.grip_cal
@@ -729,8 +670,3 @@ class SimLink:
             _ae, _store, mode, d, spd, tmo, rpm, ma, ms, pot = struct.unpack(">BBBBHIHHHB", data[1:18])
             self.hp[j] = dict(mode=mode, dir=d, speed=spd, timeout=tmo, sl_rpm=rpm, sl_ma=ma, sl_ms=ms, pot=pot)
         return "OK", b""
-
-    def post_servo_move(self, sid, pwm, t_ms):
-        st, _ = self.servo_move(sid, pwm, t_ms)
-        if st != "OK":
-            self.post_errors.append(("SERVO_MOVE", st))

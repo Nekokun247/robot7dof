@@ -69,4 +69,9 @@ extern uint32_t SystemCoreClock;
 #define DWT (&g_stub_dwt)
 #define CoreDebug_DEMCR_TRCENA_Msk 1u
 #define DWT_CTRL_CYCCNTENA_Msk 1u
+/* v0.33: PRIMASK giả; test_cpu_load.c kiểm rằng lần nào che ngắt cũng được trả lại đúng */
+extern uint32_t g_stub_primask;
+static inline uint32_t __get_PRIMASK(void) { return g_stub_primask; }
+static inline void __set_PRIMASK(uint32_t m) { g_stub_primask = m; }
+static inline void __disable_irq(void) { g_stub_primask = 1u; }
 #endif

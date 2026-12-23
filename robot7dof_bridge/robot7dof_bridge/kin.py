@@ -29,13 +29,18 @@ from typing import Callable, Optional
 
 import numpy as np
 
+if __package__:                                      # luôn lấy file CÙNG THƯ MỤC, không lẫn với bản đã cài cũ hơn
+    from . import robot_const as rc
+else:
+    import robot_const as rc
+
 # ---------------------------------------------------------------- tham số robot
 # alpha(i-1) [deg], a(i-1) [mm], d(i) [mm], offset θ [deg]
 DH = np.array([[0, 0, 135, 0], [-90, 46, -98.5, 0], [90, 0, 200, 0], [-90, 0, 98.5, 90],
                [90, 0, 176, 0], [-90, 0, 0, -90], [-90, 50, 0, 0]], float)
 D_TOOL = 0.1382                       # m: hệ {7} -> đầu ngón (tool_link)
-Q_MIN = np.radians([-90, -20, -40, -120, -120, -180, -125])
-Q_MAX = np.radians([90, 115, 120, 65, 120, 65, 125])
+Q_MIN = np.radians(rc.QMIN_DEG)        # = bảng khớp của firmware
+Q_MAX = np.radians(rc.QMAX_DEG)
 N = 7
 _CA, _SA = np.cos(np.radians(DH[:, 0])), np.sin(np.radians(DH[:, 0]))
 _A, _D, _OFF = DH[:, 1] / 1000.0, DH[:, 2] / 1000.0, np.radians(DH[:, 3])

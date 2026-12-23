@@ -63,7 +63,6 @@ class OnlineExec:
         self._st_lock = threading.Lock()
         self._state = None
         self.runs = []                    # thống kê mỗi lần chạy (cho thực nghiệm)
-        self.qd_scale_fb = self.p.cbf.qd_scale
         self.use_scale = False            # v0.23: vùng chậm / dừng trên đường khi chuyển giao kiểu dừng êm
         self.scale_ramp_s = 0.25
         self.scale_stop_ms = 100
@@ -102,34 +101,29 @@ class OnlineExec:
             if not cli.wait_for_service(timeout_sec=2.0):
                 raise RuntimeError("không thấy /robot_bridge")
             rq = GetParameters.Request()
-            rq.names = ["online_dt_ms", "online_f1_vel_pct", "online_mode", "traj_mode", "handoff_seamless_mode3",
-                        "scale_ramp_ms", "scale_stop_ms"]
+            rq.names = ["online_dt_ms", "online_f1_vel_pct", "handoff_seamless_mode3", "scale_ramp_ms", "scale_stop_ms"]
             r = self.node.wait(cli.call_async(rq), timeout=3.0)
             def num(v, default):                                  # tham số có thể là số nguyên hoặc số thực
                 x = v.double_value if v.type == 3 else (v.integer_value if v.type == 2 else 0)
                 return x or default
             dt_ms = int(round(num(r.values[0], 10)))
             f1 = float(num(r.values[1], 100.0))
-            mode = int(round(num(r.values[2], 3))) if len(r.values) > 2 else 3
-            if len(r.values) > 5 and r.values[3].type == 2:
-                # chuyển giao kiểu dừng êm (chế độ 3, mặc định) mới dùng vùng chậm + lệnh dừng trên đường (TRAJ_SCALE);
-                # nối tiếp (FB): CBF-QP giả định mỗi điểm phát đúng dt nên không được phát chậm hơn
-                seam = r.values[3].integer_value != 3 or bool(r.values[4].bool_value)
-                ramp = r.values[5].integer_value if r.values[5].type == 2 else 250     # 0 = tắt (bridge.yaml)
+            if len(r.values) > 3 and r.values[2].type == 1:
+                # chuyển giao kiểu dừng êm (mặc định) mới dùng vùng chậm + lệnh dừng trên đường (TRAJ_SCALE); nối tiếp: CBF-QP giả
+                # định mỗi điểm phát đúng dt nên không được phát chậm hơn
+                seam = bool(r.values[2].bool_value)
+                ramp = r.values[3].integer_value if r.values[3].type == 2 else 250     # 0 = tắt (bridge.yaml)
                 self.use_scale = not seam and ramp > 0 and os.environ.get("ROBOT7DOF_TRAJ_SCALE", "1") != "0"
                 self.scale_ramp_s = max(ramp, 1) / 1000.0
-                if len(r.values) > 6 and r.values[6].type == 2:
-                    self.scale_stop_ms = int(r.values[6].integer_value)
-            if mode != 3:
-                f1 = 130.0                                      # FB: tốc độ tính theo từng điểm, không có trần F1
+                if len(r.values) > 4 and r.values[4].type == 2:
+                    self.scale_stop_ms = int(r.values[4].integer_value)
             self.node.destroy_client(cli)
         except Exception as e:                                   # noqa: BLE001
             self.log(f"  (không đọc được tham số bridge: {e}; dùng 10 ms, F1 100 %)")
-            dt_ms, f1, mode = 10, 100.0, 3
+            dt_ms, f1 = 10, 100.0
         self.p.dt = dt_ms / 1000.0
-        self.qd_scale_fb = self.p.cbf.qd_scale             # phiên tiếp quản ở chế độ FB: không có trần F1
         self.p.cbf.qd_scale = min(self.p.cbf.qd_scale, f1 / 100.0 / 1.3)
-        self.log(f"  (trực tuyến: chu kỳ {dt_ms} ms, chế độ phát {mode}, F1 {f1:.0f} % vmax -> vận tốc khớp ≤ "
+        self.log(f"  (trực tuyến: chu kỳ {dt_ms} ms, F1 {f1:.0f} % vmax -> vận tốc khớp ≤ "
                  f"{100 * self.p.cbf.qd_scale:.0f} % vmax)")
 
     def has_moving(self):
@@ -262,8 +256,6 @@ class OnlineExec:
         p = copy.deepcopy(self.p)
         if start is not None:
             p.dt = float(start["dt"])
-            if start.get("mode", 3) != 3:
-                p.cbf.qd_scale = self.qd_scale_fb
         # vật cản tĩnh: như tầng giám sát bán tĩnh, đường được phép sát hơn d_s nếu lúc lập đã sát như vậy
         if d_plan is not None and d_plan < p.cbf.d_safe:
             p.cbf.d0 = max(0.0, d_plan - 0.001 - p.cbf.e_track)

@@ -162,7 +162,7 @@ static const uint16_t kV[6] = { 0 }, kA[6] = { 0 };
 static RbStatus traj_open(void)
 {
     RbStatus s = Robot_StreamSetup(kV, kA); if (s) return s;
-    sim_run(4); s = Traj_Begin(20, 5, 0, 3, 0, 0); if (!s) sim_run(6);
+    sim_run(4); s = Traj_Begin(20, 5); if (!s) sim_run(6);
     return s;
 }
 /* Phát một quỹ đạo: mọi khớp đi amp * sin² trong n điểm; dừng sau stop_ms (0 = tới hết). Trả về số điểm đã gửi */
@@ -420,7 +420,7 @@ static uint16_t rec_dump(void)                              /* như PC: 2 bản 
 /* Quỹ đạo sin², dt ms, so báo cáo với sự thật tính độc lập: lệch lớn nhất giữa vị trí motor thật và đường ra lệnh lùi tau */
 static void s_track(uint16_t dt, int32_t amp, uint32_t n)
 {
-    int32_t base[6]; CHECK_EQ(Robot_StreamSetup(kV, kA), RB_OK); sim_run(4); CHECK_EQ(Traj_Begin(dt, 5, 0, 3, 0, 0), RB_OK); sim_run(6);
+    int32_t base[6]; CHECK_EQ(Robot_StreamSetup(kV, kA), RB_OK); sim_run(4); CHECK_EQ(Traj_Begin(dt, 5), RB_OK); sim_run(6);
     for (int j = 0; j < 6; j++) base[j] = Robot_JointCdeg((uint8_t)j);
     uint32_t c0 = fc_total(); g_truth_on = true; g_truth_n = 0; g_truth_t0 = 0;
     (void)c0; CHECK_EQ(traj_feed(amp, n, 0), n); CHECK_EQ(traj_state(), TRAJ_DONE); uint16_t n0 = report().n; sim_run(MON_TAIL_MS + 40); g_truth_on = false;
@@ -461,7 +461,7 @@ static void s_underrun(uint16_t dt, uint8_t prefill, uint32_t gap_every, uint32_
     enum { N = 240 }; TrajStatus st; TrajScaleInfo si;
     double b1 = q_true(1), b2 = q_true(2);
     for (int j = 0; j < 7; j++) g_base[j] = Robot_JointCdeg((uint8_t)j);
-    CHECK_EQ(Robot_StreamSetup(kV, kA), RB_OK); sim_run(4); CHECK_EQ(Traj_Begin(dt, prefill, 0, 3, 0, 0), RB_OK);
+    CHECK_EQ(Robot_StreamSetup(kV, kA), RB_OK); sim_run(4); CHECK_EQ(Traj_Begin(dt, prefill), RB_OK);
     if (dt == 10) CHECK_EQ(Traj_SetSafety(150, 100, TRAJ_SAFE_ONLINE), RB_OK);
     if (permille != 1000) CHECK_EQ(Traj_SetScale(permille, 0, &si), RB_OK);
     unsigned c0 = fc_total();
@@ -486,7 +486,7 @@ static void s_shape(uint16_t dt, int32_t amp, uint32_t n, uint32_t gap_every, ui
     for (int on = 0; on < 2; on++) {
         TrajScaleInfo si; int32_t base[6]; double b[6];
         CHECK_EQ(Robot_StreamSetup(kV, kA), RB_OK); sim_run(4); CHECK_EQ(Robot_StreamAccDps2(3), 120);
-        CHECK_EQ(Traj_Begin(dt, 5, 0, 3, 0, 0), RB_OK); if (on) CHECK_EQ(Traj_SetShape(4, 100), RB_OK); sim_run(6);
+        CHECK_EQ(Traj_Begin(dt, 5), RB_OK); if (on) CHECK_EQ(Traj_SetShape(4, 100), RB_OK); sim_run(6);
         if (permille != 1000) CHECK_EQ(Traj_SetScale(permille, 200, &si), RB_OK);
         for (int j = 0; j < 6; j++) { base[j] = Robot_JointCdeg((uint8_t)j); b[j] = q_true(j + 1); }
         unsigned c0 = fc_total();
@@ -517,7 +517,7 @@ static void s_j7_online(uint32_t depth)
 {
     enum { N = 400 }; uint32_t i = 0, t0 = g_us / 1000u;
     for (int j = 0; j < 7; j++) g_base[j] = Robot_JointCdeg((uint8_t)j);
-    CHECK_EQ(Robot_StreamSetup(kV, kA), RB_OK); sim_run(4); CHECK_EQ(Traj_Begin(10, 2, 0, 3, 0, 0), RB_OK);
+    CHECK_EQ(Robot_StreamSetup(kV, kA), RB_OK); sim_run(4); CHECK_EQ(Traj_Begin(10, 2), RB_OK);
     CHECK_EQ(Traj_SetSafety(150, 100, TRAJ_SAFE_ONLINE), RB_OK);
     int32_t q7 = 0; memset(&g_j7v, 0, sizeof g_j7v); g_j7v.lo = 1e9;
     for (uint32_t t; (t = g_us / 1000u - t0) < N * 10u + 100u; ) {

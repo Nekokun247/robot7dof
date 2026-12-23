@@ -269,12 +269,16 @@ def _sim():
     return SimLink()
 
 
+def _begin(L, dt_ms, prefill=2):
+    return L.stream_setup([90.0] * 6, [500.0] * 6)[0] == "OK" and L.traj_begin(dt_ms, prefill)[0] == "OK"
+
+
 def test_sim_mcu_link_watchdog_halts_trajectory():
     import time
     L = _sim()
     try:
         q0 = np.r_[L.q[:6], 0.0]
-        assert L.traj_begin(10, 2, 0, 3)[0] == "OK"
+        assert _begin(L, 10)
         assert L.safety_cfg(100, 100, 1)[0] == "OK"
         pts = [(q0 + [0.3 * k, 0, 0, 0, 0, 0, 0], 0) for k in range(1, 40)]
         for i in range(0, 39, 3):
@@ -293,7 +297,7 @@ def test_sim_mcu_safety_limited_speed():
     L = _sim()
     try:
         q0 = np.r_[L.q[:6], 0.0]
-        assert L.traj_begin(10, 2, 0, 3)[0] == "OK"
+        assert _begin(L, 10)
         assert L.safety_cfg(0, 10, 1)[0] == "OK"      # 10 % vmax
         step = 0.9 * L.vmax[0] * 0.01                 # lệnh J1 chạy 90 % vmax
         pts = [(q0 + [step * k, 0, 0, 0, 0, 0, 0], 0) for k in range(1, 31)]
@@ -378,7 +382,7 @@ def test_sim_mcu_trim_keeps_session_open_and_continues():
     try:
         q0 = np.r_[L.q[:6], 0.0]
         step = np.r_[0.5, 0, 0, 0, 0, 0, 0]
-        assert L.traj_begin(20, 2, 0, 1)[0] == "OK"
+        assert _begin(L, 20)
         pts = [(q0 + step * k, 0) for k in range(1, 46)]
         for i in range(0, 45, 3):
             assert L.traj_points(i, pts[i:i + 3])[0] == "OK"
@@ -416,7 +420,7 @@ def test_online_runner_adopts_trimmed_session_without_new_begin():
     try:
         q0 = np.r_[L.q[:6], 0.0]
         step = np.r_[0.4, 0, 0, 0, 0, 0, 0]
-        assert L.traj_begin(20, 2, 0, 1)[0] == "OK"
+        assert _begin(L, 20)
         pts = [(q0 + step * k, 0) for k in range(1, 31)]
         for i in range(0, 30, 3):
             L.traj_points(i, pts[i:i + 3])
@@ -426,8 +430,7 @@ def test_online_runner_adopts_trimmed_session_without_new_begin():
         begins = []
         orig = L.traj_begin
         L.traj_begin = lambda *a, **k: (begins.append(a), orig(*a, **k))[1]
-        r = OnlineRunner(L, L.vmax[:7], np.full(7, 500.0), 10, 2, 0.15, mode=3,
-                         adopt=dict(d, dt_ms=20, mode=1))
+        r = OnlineRunner(L, L.vmax[:7], np.full(7, 500.0), 10, 2, 0.15, adopt=dict(d, dt_ms=20))
         r.start()
         q = np.asarray(d["q_last"], float)
         for _ in range(10):
@@ -437,7 +440,7 @@ def test_online_runner_adopts_trimmed_session_without_new_begin():
         r.join(3.0)
         assert not begins
         assert r.status()["err"] == ""
-        assert r.dt_ms == 20 and r.mode == 1
+        assert r.dt_ms == 20
         assert abs(L.target[0] - q[0]) < 0.05
         assert L.tj_under == 0 or L.tj_under <= 2
     finally:
@@ -452,7 +455,7 @@ def test_sim_mcu_scale_stops_on_path_and_resumes():
     try:
         q0 = np.r_[L.q[:6], 0.0]
         step = np.r_[0.3, 0.15, 0, 0, 0, 0, 0]
-        assert L.traj_begin(10, 2, 0, 3)[0] == "OK"
+        assert _begin(L, 10)
         pts = [(q0 + step * k, 0) for k in range(1, 61)]
         for i in range(0, 60, 3):
             assert L.traj_points(i, pts[i:i + 3])[0] == "OK"
@@ -485,7 +488,7 @@ def test_sim_mcu_scale_zero_with_end_finishes_session():
     L = _sim()
     try:
         q0 = np.r_[L.q[:6], 0.0]
-        assert L.traj_begin(10, 2, 0, 3)[0] == "OK"
+        assert _begin(L, 10)
         pts = [(q0 + np.r_[0.2, 0, 0, 0, 0, 0, 0] * k, 0) for k in range(1, 61)]
         for i in range(0, 60, 3):
             L.traj_points(i, pts[i:i + 3])
@@ -547,7 +550,7 @@ def test_sim_mcu_continues_after_underrun():
     L = _sim()
     try:
         q0 = np.r_[L.q[:6], 0.0]
-        assert L.traj_begin(10, 2, 0, 3)[0] == "OK"
+        assert _begin(L, 10)
         for b in range(4):                                # 4 đợt 10 điểm, nghỉ dài hơn thời gian phát -> hụt sau mỗi đợt
             for i in range(10 * b, 10 * b + 10, 2):
                 assert L.traj_points(i, [(q0 + [0.2 * (k + 1), 0, 0, 0, 0, 0, 0], 0) for k in (i, i + 1)])[0] == "OK"
@@ -676,3 +679,42 @@ def test_stop_ramp_is_independent_of_start_ramp():
         assert tr.state == "done"
         T.append(len(Qc) * 0.01)
     assert 0.3 < T[1] - T[0] < 0.5
+
+
+@pytest.mark.parametrize("seam, ramp, want", [(False, 250, True), (False, 0, False), (True, 250, False)])
+def test_online_exec_reads_bridge_params_by_position(seam, ramp, want):
+    """Dịch vụ get_parameters trả giá trị theo THỨ TỰ tên đã hỏi: đổi danh sách tên mà quên đổi chỉ số thì sai trong im lặng."""
+    import ast
+    import os
+    import sys
+    import types
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "robot7dof_bridge")
+    tree = ast.parse(open(os.path.join(here, "online_exec.py"), encoding="utf-8").read())
+    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_apply_bridge_params")
+    ns = {"os": os}
+    exec(compile(ast.Module([fn], []), "online_exec.py", "exec"), ns)       # chạy nguyên hàm thật, không cần ROS
+    val = dict(online_dt_ms=20, online_f1_vel_pct=65.0, handoff_seamless_mode3=seam, scale_ramp_ms=ramp, scale_stop_ms=123)
+    node_src = open(os.path.join(here, "bridge_node.py"), encoding="utf-8").read()
+
+    def pv(name):
+        assert f'dp("{name}"' in node_src, f"bridge không có tham số {name}"
+        v = val[name]
+        t = 1 if isinstance(v, bool) else 2 if isinstance(v, int) else 3
+        return types.SimpleNamespace(type=t, bool_value=v if t == 1 else False, integer_value=v if t == 2 else 0, double_value=v if t == 3 else 0.0)
+    srv = types.ModuleType("rcl_interfaces.srv")
+    srv.GetParameters = types.SimpleNamespace(Request=types.SimpleNamespace)
+    old = {k: sys.modules.get(k) for k in ("rcl_interfaces", "rcl_interfaces.srv")}
+    sys.modules["rcl_interfaces"], sys.modules["rcl_interfaces.srv"] = types.ModuleType("rcl_interfaces"), srv
+    try:
+        cli = types.SimpleNamespace(wait_for_service=lambda **k: True, call_async=lambda rq: rq)
+        node = types.SimpleNamespace(create_client=lambda *a: cli, destroy_client=lambda c: None,
+                                     wait=lambda rq, timeout: types.SimpleNamespace(values=[pv(n) for n in rq.names]))
+        logs = []
+        me = types.SimpleNamespace(node=node, log=logs.append, use_scale=False, scale_ramp_s=0.25, scale_stop_ms=100,
+                                   p=types.SimpleNamespace(dt=0.01, cbf=types.SimpleNamespace(qd_scale=0.9)))
+        ns["_apply_bridge_params"](me)
+    finally:
+        for k, v in old.items():
+            sys.modules.pop(k) if v is None else sys.modules.__setitem__(k, v)
+    assert (me.use_scale, me.scale_stop_ms, me.p.dt) == (want, 123, 0.02), logs
+    assert abs(me.p.cbf.qd_scale - 0.5) < 1e-9 and "không đọc được" not in logs[0]

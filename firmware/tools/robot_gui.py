@@ -27,22 +27,15 @@ import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
+import robot_const as rc
 import trajectory as trj
 from pc_tool import DEFAULT_BAUD, EVT_HOME_SEQ, EVT_TELEMETRY, HOME_ERR, HOME_STATE, MR_NOT_HOMED, parse_telemetry, reason_text, GRIP_STATE
-from traj_runner import LegacyStreamRunner, StreamRunner
-
-PLAY_MODES = [
-    "MCU canh nhịp + F1/FC như v0.13 (mặc định)",
-    "MCU: FB nhìn trước + bù (v0.15)",
-    "MCU: FD hình thang nhìn trước (thử)",
-    "MCU: FB như v0.14 (để so sánh)",
-    "PC canh giờ + FC (firmware cũ)",
-]
+from traj_runner import StreamRunner
 
 NJ = trj.NUM_JOINTS
-GRIP_MIN, GRIP_MAX = 1500, 2300                  # firmware v0.18: 1500 mở hoàn toàn .. 2300 đóng hoàn toàn
-GRIP_WORDS = {"mở": 1500, "mo": 1500, "open": 1500, "đóng": 2300, "dong": 2300, "close": 2300,
-              "bình thường": 1800, "binh thuong": 1800, "bt": 1800, "normal": 1800}
+GRIP_MIN, GRIP_MAX = rc.GRIP_MIN_US, rc.GRIP_MAX_US      # mở hoàn toàn .. đóng hoàn toàn
+GRIP_WORDS = {**dict.fromkeys(("mở", "mo", "open"), rc.GRIP_OPEN_US), **dict.fromkeys(("đóng", "dong", "close"), rc.GRIP_CLOSE_US),
+              **dict.fromkeys(("bình thường", "binh thuong", "bt", "normal"), rc.GRIP_NORMAL_US)}
 
 
 def parse_grip(text: str):
@@ -300,19 +293,9 @@ class RobotGUI(tk.Tk):
         self.btn_run = ttk.Button(f, text="▶ Chạy", style="Run.TButton", command=self.run_traj)
         self.btn_run.pack(side="left", padx=2)
         ttk.Button(f, text="■ Dừng", command=self.stop_traj).pack(side="left", padx=2)
-        # hàng chọn cách phát quỹ đạo (để so sánh trên robot thật)
-        mf = ttk.Frame(f.master)
-        mf.pack(fill="x", after=f, pady=(0, 2))
-        ttk.Label(mf, text="Cách phát").pack(side="left")
-        self.play_mode = tk.StringVar(value=PLAY_MODES[0])
-        ttk.Combobox(mf, textvariable=self.play_mode, values=PLAY_MODES, width=34,
-                     state="readonly").pack(side="left", padx=4)
-        ttk.Label(mf, text="Bù vòng kín %").pack(side="left", padx=(8, 0))
-        self.fb_pct = tk.IntVar(value=60)
-        ttk.Spinbox(mf, textvariable=self.fb_pct, from_=0, to=100, increment=10, width=5).pack(side="left", padx=4)
         # thanh tiến độ ở hàng riêng bên dưới để luôn đủ rộng
         pf = ttk.Frame(f.master)
-        pf.pack(fill="x", after=mf, pady=(0, 4))
+        pf.pack(fill="x", after=f, pady=(0, 4))
         self.prog_lbl = ttk.Label(pf, text="", width=14, anchor="e")
         self.prog_lbl.pack(side="right")
         self.prog = ttk.Progressbar(pf, maximum=1000, style="Run.Horizontal.TProgressbar")
@@ -703,19 +686,11 @@ class RobotGUI(tk.Tk):
         self.run_t0 = time.perf_counter() + 0.05
         self.run_dt = dt
         self._t0_lo, self._t0_hi = -1e18, 1e18
-        mode = PLAY_MODES.index(self.play_mode.get()) if self.play_mode.get() in PLAY_MODES else 0
         cb = dict(on_progress=lambda t, T: self.events.put(("progress", t, T)),
                   on_done=lambda ok, msg: self.events.put(("done", ok, msg)))
-        if mode == 4:                                       # PC canh giờ + FC (cách của firmware cũ)
-            self.run_dt = None
-            self.runner = LegacyStreamRunner(self.link, self.traj, dt, **cb)
-        else:
-            fw_mode = {0: 3, 1: 1, 2: 2, 3: 0}[mode]
-            self.runner = StreamRunner(self.link, self.traj, dt, mode=fw_mode,
-                                       fb_pct=max(0, min(100, int(self.fb_pct.get()))), **cb)
+        self.runner = StreamRunner(self.link, self.traj, dt, **cb)
         self.btn_run.state(["disabled"])
-        self.log(f"▶ Chạy quỹ đạo {self.traj.duration:.2f} s, gửi mỗi {dt * 1000:.0f} ms, "
-                 f"cách phát: {self.play_mode.get()}")
+        self.log(f"▶ Chạy quỹ đạo {self.traj.duration:.2f} s, mỗi điểm {dt * 1000:.0f} ms")
         self.runner.start()
 
     def stop_traj(self):

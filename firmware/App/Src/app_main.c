@@ -9,7 +9,7 @@
  *    pcRx   (+3) : nhận khung từ máy tính, gọi lớp robot
  *    servo  (+3) : gửi lệnh / đọc vị trí servo bus
  *    pcTx   (+2) : gửi mọi gói về máy tính
- *    poll   (+1) : đọc vị trí + cờ, rải đều từng khớp; tự giảm khi đang stream
+ *    poll   (+1) : đọc vị trí + cờ, rải đều từng khớp; nhường lịch sau lô khi quỹ đạo chạy
  *    tlm    (+1) : gửi telemetry, watchdog liên lạc PC
  *    home   (+2) : quét nút Start, chạy chuỗi homing J1..J6 + bù lệch
  *    traj   (+4) : phát quỹ đạo có bộ đệm đúng nhịp dt (TRAJ_*)
@@ -28,6 +28,7 @@
 #include "traj.h"
 #include "main.h"
 #include "app_time.h"
+#include "cpu_load.h"
 
 #define TASK_PRIO_POLL  (tskIDLE_PRIORITY + 1)
 #define TASK_PRIO_TLM   (tskIDLE_PRIORITY + 1)
@@ -68,14 +69,16 @@ void App_TrackTask(TaskHandle_t h)
     }
 }
 
+static uint8_t *dw32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); return p + 4; }
+
 bool App_PcWatchdogTripped(void) { return s_pc_wd_tripped; }
 
 /* ------------------------------ task poll ------------------------------- */
 /* Đọc trạng thái RẢI ĐỀU: mỗi nhịp chỉ đọc 1 khớp (period / 6), thay vì dồn
  * 12 lệnh đọc vào cùng một lúc. Lệnh đọc đi vào hàng đợi ưu tiên THẤP nên
  * không bao giờ chặn lệnh điều khiển.
- * Khi đang stream (Robot_IsStreaming): chu kỳ giãn từ 50 ms -> 200 ms và cờ
- * 0x3C chỉ đọc 1/4 số vòng => tải polling giảm khoảng 6 lần.            */
+ * Trong phiên quỹ đạo: lúc có lô lệnh thì việc đọc do lịch sau lô đảm nhận (Zdt_PostBatchActive), PollTask chỉ đọc khi đang nạp
+ * hoặc hụt điểm. */
 static void PollTask(void *arg)
 {
     (void)arg;
@@ -97,15 +100,14 @@ static void PollTask(void *arg)
     uint32_t   round = 0;
 
     for (;;) {
-        bool     streaming = Robot_IsStreaming();
-        uint32_t period    = streaming ? ZDT_POLL_PERIOD_STREAM_MS : ZDT_POLL_PERIOD_MS;
         /* v0.26.1: trong phiên quỹ đạo, PollTask chỉ đọc khi KHÔNG có lô lệnh (đang nạp, hụt điểm): bus rảnh, đọc dày */
-        if (Traj_Active()) period = ZDT_POLL_PERIOD_ONLINE_MS;
-        bool     read_flags = !streaming || (round % ZDT_POLL_FLAGS_DIV_STREAM) == 0;
+        bool     in_traj = Traj_Active();
+        uint32_t period  = in_traj ? ZDT_POLL_PERIOD_ONLINE_MS : ZDT_POLL_PERIOD_MS;
+        bool     read_flags = !in_traj || (round % ZDT_POLL_FLAGS_DIV_TRAJ) == 0;
 
         Motion_Service();                              /* v0.29: driver mất nguồn -> bỏ homing, dừng robot */
         Mon_Service();                                 /* v0.30: sai số bám + hộp đen (chỉ đo và ghi) */
-        Zdt_AutoService();                             /* v0.25: giữ cấu hình tự gửi (v0.26: mặc định tắt) */
+        Zdt_AutoOffService();                          /* không cho driver tự gửi vị trí (va chạm CAN) */
         uint8_t addr = g_joint_cfg[joint].addr;
         /* v0.26: khi quỹ đạo chạy, việc đọc do lịch sau lô đảm nhận (đúng pha, không chen giữa các lô) */
         if (!Zdt_PostBatchActive()) {
@@ -117,7 +119,7 @@ static void PollTask(void *arg)
                 if (Zdt_HomeWaitBusy(g_joint_cfg[j].addr)) Zdt_PollReq(g_joint_cfg[j].addr, 0x3C);
             /* v0.27: đọc cấu hình driver (Response, cửa sổ tới đích) để chẩn đoán. Chỉ khi robot rảnh, mỗi lần 1 driver:
              * chưa có thì hỏi lại sau ~1.5 s, có rồi thì làm mới sau ~12 s (người dùng có thể vừa đổi trên menu). */
-            if (joint == 0 && !streaming && !HomeSeq_IsRunning() && round % ZDT_CFG_READ_DIV == 0) {
+            if (joint == 0 && !in_traj && !HomeSeq_IsRunning() && round % ZDT_CFG_READ_DIV == 0) {
                 uint32_t k = round / ZDT_CFG_READ_DIV;            /* +1 mỗi 250 ms */
                 uint8_t  a = g_joint_cfg[k % NUM_STEPPERS].addr;
                 if (!Zdt_State(a)->cfg_valid || (k / NUM_STEPPERS) % 8u == 0) Zdt_PollReq(a, 0x42);
@@ -199,6 +201,7 @@ void App_Init(void)
     }
 
     AppTime_Init();         /* v0.24: DWT->CYCCNT để đo nhịp / độ trễ */
+    Cpu_Init();
     Robot_Init();           /* tạo mutex trước khi task nào chạy */
     Zdt_Init();
     Servo_Init();
@@ -326,12 +329,12 @@ void App_DefaultTaskLoop(void)
         for (uint32_t i = 0; i < g_app_task_count; i++)
             g_app_tasks[i].stack_free_words = uxTaskGetStackHighWaterMark(s_task_handles[i]);
         g_app_heap_min_free = xPortGetMinimumEverFreeHeapSize();
+        Cpu_Service(s_task_handles, g_app_task_count);
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));   /* 10 lần/s; thức dậy ngay khi có yêu cầu */
     }
 }
 
 /* =================== Chẩn đoán (GET_DIAG / GET_TASKS) ================= */
-static uint8_t *dw32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); return p + 4; }
 
 uint8_t App_BuildDiag(uint8_t *out)
 {

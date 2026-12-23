@@ -170,7 +170,7 @@ class ParseTests(unittest.TestCase):
         d = pc.parse_link_diag(p)
         self.assertEqual(d["page"], 2)
         self.assertEqual(d["batch"], dict(n=5000, max_us=1400, mean_us=600, late=2))
-        self.assertEqual(d["auto"], dict(cfg_ms=10, alive_mask=0b111101, sends=7, trips=2))
+        self.assertEqual(d["auto"], dict(alive_mask=0b111101, sends=7))
         cb = d["can_bus"]
         self.assertEqual((cb["err_total"], cb["tec"], cb["rec"], cb["tec_max"], cb["rec_max"]), (123, 3, 4, 9, 10))
         self.assertEqual((cb["warning"], cb["passive"], cb["busoff_seen"], cb["busoff_total"]), (True, True, False, 1))
@@ -299,27 +299,28 @@ class RobotLinkTests(unittest.TestCase):
         finally:
             link.close()
 
-    def test_can_cfg(self):
-        seen = []
+    def test_page8_cpu(self):
+        # đúng thứ tự App_BuildCpu: cửa sổ, tải, đỉnh, debug, 4 nhóm ngắt, 3 task, phần còn lại
+        p = struct.pack("<BBI", 8, 1, 60000) + struct.pack("<IHHBB4HB3HH", 5000, 1234, 4550, 1, 4, 110, 220, 330, 40, 3, 500, 25, 7, 2)
+        d = pc.parse_link_diag(p)
+        self.assertEqual((d["window_s"], d["busy"], d["peak"], d["debug"], d["other"]), (5.0, 12.34, 45.5, True, 0.02))
+        self.assertEqual(list(d["isr"].values()), [1.1, 2.2, 3.3, 0.4])
+        self.assertEqual(d["tasks"], [5.0, 0.25, 0.07])
+        on = pc.parse_link_diag(struct.pack("<BBI", 10, 1, 60000) + struct.pack("<IHHBB4HB3HH", 9000, 3000, 6000, 1, 4, 1, 1, 1, 1, 3, 100, 900, 7, 2))
+        none = dict(d, page=9, window_s=0.0)
+        text = pc.cpu_text({8: d, 9: none, 10: on}, ["traj", "canTx"])    # thiếu tên task thứ ba: vẫn in được
+        self.assertIn("Debug", text[0]); self.assertIn("trực tuyến", text[1]); self.assertNotIn("nạp trước", text[1])
+        self.assertEqual(text[3].split()[-2:], ["12.34", "30.00"])
+        self.assertTrue(text[5].strip().startswith("canTx") and text[5].split()[-2:] == ["0.25", "9.00"], text)
+        self.assertTrue(any("task 2" in r for r in text))
+        self.assertIn("chưa có", pc.cpu_text({9: none}, [])[0])
+        for bad in (p[:-1], p + b"\0", p[:12]):
+            with self.assertRaises(pc.ProtocolMismatchError):
+                pc.parse_link_diag(bad)
 
-        def cc(frame):
-            n = frame[2]                                         # AA 55 LEN CMD SEQ payload CRC
-            seen.append(bytes(frame[5:5 + n]))
-            ms = frame[5] if n else 10
-            return b"\x00" + bytes([ms, 0x3F if ms else 0])
-        fake = FakeSerial(replies={0x2C: cc})
-        with patch.object(pc.serial, "Serial", return_value=fake):
-            link = pc.RobotLink("FAKE")
-        try:
-            self.assertEqual(pc.CMD["CAN_CFG"], 0x2C)
-            self.assertEqual(link.can_cfg(), ("OK", dict(auto_ms=10, alive_mask=0x3F)))
-            self.assertEqual(link.can_cfg(0), ("OK", dict(auto_ms=0, alive_mask=0)))
-            self.assertEqual(seen, [b"", b"\x00"])
-            for bad in (1, 4, 101, 255):
-                with self.assertRaises(ValueError):
-                    link.can_cfg(bad)
-        finally:
-            link.close()
+    def test_removed_commands_are_gone(self):
+        for name in ("STREAM_POINT", "CAN_CFG"):
+            self.assertNotIn(name, pc.CMD)
 
     def test_old_firmware_link_diag_unknown(self):
         fake = FakeSerial(replies={0x2B: lambda f: b"\x05"})        # ERR_UNKNOWN
@@ -360,7 +361,7 @@ class FakeLink:
                                                   (110, 0x200, 3, 3, 127, 0, 0xF1, 1)))
         if page == 2:
             assert self.fw >= "0.25"
-            return "OK", pc.parse_link_diag(page2((100, 900, 500, 0), 10, 0x3F, 6, 0, 0, 0, 0, 0, 0, 0))
+            return "OK", pc.parse_link_diag(page2((100, 900, 500, 0), 10, 0x3F if self.fw < "0.26" else 0, 6, 0, 0, 0, 0, 0, 0, 0))
         if page == 0:
             return "OK", pc.parse_link_diag(page0([0] * 10, [0] * 7, [0] * 4, [0] * 2))
         return "OK", pc.parse_link_diag(page1(2, 10, (100, 9990, 10010, 10000, 0, 500), (5,) * 6, (35,) * 6,
@@ -413,7 +414,7 @@ class SoakScriptTests(unittest.TestCase):
         self.assertGreaterEqual(len(rows), 2)                     # tiêu đề + >= 1 dòng mỗi giây
         names = [c[0] for c in fake.calls]
         self.assertEqual(names[:4], ["tlm", "setup", "begin", "safety"])
-        self.assertEqual(fake.calls[2][1:], (10, 4, 0, 3, 0, 0))   # dt 10 ms, chế độ 3
+        self.assertEqual(fake.calls[2][1:], (10, 4))                   # dt 10 ms, đệm 4 điểm
         self.assertEqual(fake.calls[3][1:], (300, 100, 1))         # watchdog 300 ms, cờ ONLINE
         self.assertIn("end", names)
         self.assertGreater(fake.nxt, 150)                          # ~2.4 s x 100 điểm/s đã được gửi
@@ -457,7 +458,7 @@ class SoakScriptTests(unittest.TestCase):
         self.assertEqual(rc, 0, text)
         self.assertIn("Lập lịch CAN", text)
         self.assertIn("Lỗi giao thức CAN (trong lần chạy)", text)
-        self.assertIn("Tự gửi bị tắt vì lỗi CAN (tăng thêm)", text)
+        self.assertIn("Driver đang tự gửi vị trí", text)
 
 
 if __name__ == "__main__":

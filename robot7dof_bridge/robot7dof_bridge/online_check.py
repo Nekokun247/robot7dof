@@ -83,7 +83,7 @@ def main() -> int:
             for _ in range(min(6, max(0, LEAD - st.get("lead", 0) - st.get("queued", 0)))):
                 if k < n:
                     ok, why = br.servo_push(path_point(q0, step, k * DT_MS / 1000.0, a.time), DT_MS, PREFILL, 0.25, 100.0,
-                                            a.acc, 3, a.acc_dps2)
+                                            f1_acc_factor=a.acc, f1_acc_dps2=a.acc_dps2)
                     if not ok:
                         print(f"DỪNG: {why}")
                         return 1

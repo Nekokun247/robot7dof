@@ -100,19 +100,15 @@ bool Zdt_SendRaw(uint8_t addr, const uint8_t *bytes, uint8_t len, TickType_t wai
 bool Zdt_Enable(uint8_t addr, bool enable, bool sync);                         /* F3 */
 bool Zdt_MoveTrap(uint8_t addr, int32_t pos, uint16_t acc, uint16_t dec,
                   uint16_t vmax_x10, uint8_t mode, bool sync);                 /* FD */
-bool Zdt_MoveTrapLimI(uint8_t addr, int32_t pos, uint16_t acc, uint16_t dec,
-                      uint16_t vmax_x10, uint8_t mode, bool sync, uint16_t imax_ma); /* CD */
-bool Zdt_Velocity(uint8_t addr, int16_t vel_x10, uint16_t acc, bool sync);     /* F6 */
 bool Zdt_FastSetup(uint8_t addr, uint16_t acc, uint16_t dec, uint16_t vmax_x10,
                    uint8_t mode, bool sync, uint16_t imax_ma);                 /* F1 */
 bool Zdt_FastPos(uint8_t addr, int32_t pos);                                   /* FC */
-bool Zdt_DirectPos(uint8_t addr, int32_t pos, uint16_t vmax_x10, uint8_t mode, bool sync); /* FB */
 bool Zdt_SyncStart(void);                                                      /* 00 FF 66 */
 /* v0.25: FF cuối lô lệnh của một nhịp quỹ đạo; t0_cyc = lúc task traj thức dậy (DWT) -> đo độ trễ cả lô.
  * v0.26: pb_pos / pb_flags = lịch đọc sau lô (số khớp đọc vị trí, có đọc cờ 1 khớp không), xem can_sched.h. */
 /* v0.26.1: pb_win_ms = PollTask nghỉ đọc bao lâu kể từ lô này (pb_window_ms) */
 bool Zdt_SyncStartBatch(uint32_t t0_cyc, uint8_t pb_pos, bool pb_flags, uint8_t pb_win_ms);
-/* v0.26: nhịp quỹ đạo không có lô lệnh (chế độ 1/2 khi không khớp nào đổi): vẫn lên lịch đọc như sau một lô */
+/* v0.26: nhịp quỹ đạo không có lô lệnh: vẫn lên lịch đọc như sau một lô */
 bool Zdt_PostCycleReads(uint8_t pb_pos, bool pb_flags, uint8_t pb_win_ms);
 /* v0.26.1: phiên quỹ đạo kết thúc (xong / huỷ): đọc ngay vị trí cả 6 khớp và cho PollTask đọc lại */
 bool Zdt_PostCycleEnd(void);
@@ -151,8 +147,6 @@ uint8_t Zdt_PowerState(uint8_t addr);                                          /
 bool    Zdt_PowerService(uint8_t addr);
 bool Zdt_ZeroPosition(uint8_t addr);                                           /* 0A */
 bool Zdt_ClearProtect(uint8_t addr);                                           /* 0E */
-bool Zdt_SetHeartbeat(uint8_t addr, uint32_t ms, bool store);                  /* 68 */
-bool Zdt_SetPosReport(uint8_t addr, uint16_t ms);                              /* 11 18 36: tự gửi vị trí, 0 = tắt */
 bool Zdt_ReadReq(uint8_t addr, uint8_t code);   /* đọc, ưu tiên CAO: 0x1F,0x35,0x36,0x3A,0x3C,0x42,0x43... */
 bool Zdt_PollReq(uint8_t addr, uint8_t code);   /* đọc định kỳ, ưu tiên THẤP: chỉ gửi khi TX FIFO trống */
 
@@ -173,11 +167,9 @@ uint32_t Zdt_TxDropCount(void);
 uint32_t Zdt_PosAgeMs(uint8_t addr);       /* tuổi số đọc vị trí hiện tại (ms); 0xFFFFFFFF = chưa có */
 bool     Zdt_PosSnapshot(uint8_t addr, int32_t *raw, TickType_t *tick);   /* v0.30: vị trí và ĐÚNG mốc của nó; false = chưa có */
 void     Zdt_ClearPosGapMax(void);
-/* ---- v0.25: driver tự gửi vị trí (xem ZDT_AUTO_* trong app_config.h) ---- */
-bool     Zdt_AutoPosAlive(uint8_t addr);   /* đang nhận báo cáo tự gửi trong ZDT_AUTO_STALE_MS gần nhất */
-void     Zdt_AutoConfigure(uint8_t ms);    /* đổi chu kỳ (0 = tắt); áp dụng cho cả 6 driver ở lần Zdt_AutoService kế */
-uint8_t  Zdt_AutoMs(void);
-uint8_t  Zdt_AutoTrips(void);              /* số lần firmware tự tắt chế độ tự gửi vì lỗi CAN (ZDT_AUTO_TRIP_*) */
+/* Driver tự gửi vị trí: không dùng, chỉ phát hiện và tắt (auto_off.h) */
+bool     Zdt_AutoPosAlive(uint8_t addr);   /* có khung vị trí không ai hỏi trong ZDT_AUTO_STALE_MS gần nhất */
+void     Zdt_AutoOffService(void);         /* gọi định kỳ từ PollTask */
 
 /* ---- v0.25.1: nhật ký lỗi giao thức CAN (ghi trong ngắt PEA) ---- */
 typedef struct {
@@ -199,9 +191,6 @@ typedef struct {
 
 void Zdt_GetCanErrLog(ZdtCanErrLog *o);
 void Zdt_ClearCanErrLog(void);
-/* Gọi định kỳ (PollTask): gửi 0x11 cho driver nào chưa đúng trạng thái mong muốn (có giới hạn tần suất) */
-void     Zdt_AutoService(void);
-
 typedef struct {
     uint32_t rx_q_drop;         /* khung nhận bị bỏ vì hàng đợi canRx đầy */
     uint32_t rx_fifo_lost;      /* khung bị mất trong FIFO phần cứng (FDCAN báo RF0L) */
@@ -218,7 +207,7 @@ typedef struct {
     uint8_t  tec, rec;          /* bộ đếm lỗi phát / nhận hiện tại */
     uint8_t  tec_max, rec_max;
     uint8_t  psr_seen;          /* bit0 đã vào Warning, bit1 đã vào Error Passive, bit2 đã Bus-off */
-    uint32_t auto_sends;        /* số lệnh 0x11 đã gửi */
+    uint32_t auto_sends;        /* số lệnh tắt tự gửi (0x11) đã gửi */
 } ZdtCanStats;
 #define ZDT_CTL_LATE_US     2000u
 void     Zdt_GetCanStats(ZdtCanStats *s);

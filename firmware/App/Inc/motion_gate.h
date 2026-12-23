@@ -21,7 +21,7 @@
 
 typedef enum {
     MG_A_NONE = 0,
-    MG_A_TRAJ,           /* STREAM_SETUP, STREAM_POINT, TRAJ_BEGIN */
+    MG_A_TRAJ,           /* STREAM_SETUP, TRAJ_BEGIN */
     MG_A_MOVE,           /* MOVE_JOINTS, MOVE_SYNC */
     MG_A_SEQ_HOME,       /* chuỗi homing */
     MG_A_SEQ_PARK,       /* chuỗi về 0 */

@@ -50,29 +50,28 @@ from tkinter import messagebox, ttk
 import re
 import statistics
 
+import robot_const as rc                 # số của firmware (tools/gen_config.py)
 from pc_tool import DEFAULT_BAUD, EVT_HOME_SEQ, EVT_SERVO_RESP, EVT_TELEMETRY, EVT_ZDT_RESP, EVT_ZDT_STATUS, parse_telemetry
 
-# ----------------------------------------------------------------- thông số khớp (khớp với robot.c)
+# ----------------------------------------------------------------- thông số khớp: lấy từ firmware, không chép tay (v0.33)
 NJ = 6
-GEAR = [50, 50, 50, 30, 15, 15]
-DIR = [+1, +1, +1, +1, +1, +1]
-ACC_DPS2 = [60, 60, 90, 120, 180, 180]            # gia tốc mặc định khớp (°/s²), như firmware
-HOME_MODE = [3, 3, 3, 3, 3, 3]                     # chế độ 9A trong robot.c
-OFFSET_TABLE = [-15000, 33000, 28000, -23850, 8925, -8775]   # = home_offset_motor_cdeg trong robot.c (tests/check_config_sync.py đối chiếu)
+GEAR, DIR, ACC_DPS2 = rc.GEAR, rc.DIR, rc.ACC_DPS2
+HOME_MODE = rc.HOME_MODE                           # chế độ 9A trong robot.c
+OFFSET_TABLE = rc.HOME_OFFSET_MOTOR_CDEG           # home_offset_motor_cdeg trong robot.c. Sửa robot.c xong: chạy tools/gen_config.py
 HOME_MODES = ["0 Đơn vòng gần nhất", "1 Đơn vòng theo chiều", "2 Va chạm", "3 Công tắc", "4 Về gốc toạ độ"]
 STEP_CHOICES = ["0.5", "1", "5", "10", "25", "45", "90", "180", "360"]
 JSTEP_CHOICES = ["0.5", "1", "2", "5", "10", "15", "30", "45", "90"]     # bước theo độ khớp
-VMAX_DPS = [40, 40, 50, 60, 90, 90]                      # vận tốc tối đa khớp (°/s)
+VMAX_DPS = rc.VMAX_DPS[:6]
 POSE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "homing_pose.json")
 DEFAULT_ORDER = "4 6 2 1 3 5"
 J7_ID = 0
-J7_CENTER_US = 1485          # = J7_CENTER_US trong app_config.h (v0.20: 1485 = vị trí khởi động = góc 0 thật)
+J7_CENTER_US = rc.J7_CENTER_US
 J7_US_PER_DEG = 1 / 0.135    # servo 270°: 1 us = 0.135°
 J7_STEPS = ["1", "2", "5", "10", "20", "50", "100"]
 GRIP_ID = 1
-GRIP_CENTER_US = 1500        # gốc 0 gripper = GRIPPER_OPEN_US: MỞ HOÀN TOÀN (firmware v0.18)
-GRIP_NORMAL_US = 1800        # = GRIPPER_NORMAL_US: bình thường, firmware đưa gripper tới đây khi khởi động
-GRIP_MIN_US, GRIP_MAX_US = 1500, 2300   # mở hoàn toàn .. đóng hoàn toàn - lệnh ngoài khoảng bị firmware từ chối
+GRIP_CENTER_US = rc.GRIP_OPEN_US    # gốc 0 gripper: MỞ HOÀN TOÀN
+GRIP_NORMAL_US = rc.GRIP_NORMAL_US  # bình thường
+GRIP_MIN_US, GRIP_MAX_US = rc.GRIP_MIN_US, rc.GRIP_MAX_US   # lệnh ngoài khoảng bị firmware từ chối
 # servo trên bus: tên, xung gốc 0, giới hạn lệnh, có quy ra độ không
 SERVOS = {
     J7_ID: dict(name="J7", center=J7_CENTER_US, lo=J7_CENTER_US - round(125 * J7_US_PER_DEG),
@@ -428,7 +427,7 @@ class HomingTool(tk.Tk):
                 "Hiệu chỉnh gốc 0 J7 (làm 1 lần, lưu trong servo):  1) Đưa J7 đúng vị trí 0 thật: dùng ◀/▶ với bước "
                 "nhỏ, hoặc Nhả lực rồi xoay tay.  2) Bấm 'Đặt vị trí hiện tại làm gốc 0 (PSCK)': servo lấy vị trí này "
                 "làm 1500 µs (giống nút 矫正偏差 trong phần mềm của hãng).  3) Giữ lực, bấm 'Về 0°' kiểm tra: vị trí "
-                "đọc về ≈ 1500 µs; khi đó đặt J7_CENTER_US = 1500 (app_config.h và đầu file này).  "
+                "đọc về ≈ 1500 µs; khi đó đặt J7_CENTER_US = 1500 (app_config.h, rồi chạy tools/gen_config.py).  "
                 "Không muốn dùng PSCK: đưa J7 về 0 thật, bấm 'Đọc vị trí 2 s' rồi điền trung vị vào J7_CENTER_US "
                 "(app_config.h) và hằng số J7_CENTER_US ở đầu file tool này.  ")
         else:

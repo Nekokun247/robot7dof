@@ -32,7 +32,7 @@
 #define DD_WIDE_UNITS   500u    /* 5.0°, chỉ dùng khi driver cũng báo Prf_TF */
 #define DD_TOL_MIN      20u
 #define DD_CLEAR_N      2u
-#define DD_LOST_MS      400u    /* chu kỳ đọc dài nhất khi không phát quỹ đạo: 200 ms (ZDT_POLL_PERIOD_STREAM_MS) */
+#define DD_LOST_MS      400u    /* phải dài hơn nhiều so với chu kỳ đọc lúc không phát quỹ đạo (ZDT_POLL_PERIOD_MS 50 ms) */
 
 /* Bit cờ (trùng ZDT_MF_* / ZDT_OF_* trong zdt_can.h, có kiểm tra lúc biên dịch ở zdt_can.c) */
 #define DD_MF_ENABLED   0x01u

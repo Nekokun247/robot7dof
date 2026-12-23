@@ -12,6 +12,7 @@
 #include "task.h"
 #include "queue.h"
 #include "app_main.h"
+#include "cpu_load.h"
 #include "traj.h"
 #include "pc_frame.h"      /* v0.24: bộ tách khung có tìm lại header + lọc khung lặp */
 #include <string.h>
@@ -110,7 +111,7 @@ bool PcLink_PostTelemetry(const uint8_t *payload, uint8_t len)
  * Trang 2 (v0.25: bus CAN), 42 byte:
  *   u8 page=2 | u8 layout=1 | u32 uptime_ms
  *   lô lệnh quỹ đạo (task traj thức dậy -> FF vào FIFO phát): u32 n, max_us, mean_us, late(> ZDT_BATCH_LATE_US)
- *   driver tự gửi vị trí: u8 cfg_ms, u8 alive_mask, u32 số lệnh 0x11 đã gửi, u8 số lần tự tắt vì lỗi CAN
+ *   driver tự gửi vị trí: u8 0, u8 khớp đang tự gửi (bit), u32 số lệnh tắt (0x11) đã gửi, u8 0   (v0.33: hai byte 0 giữ chỗ)
  *   lỗi CAN: u32 err_total (cộng dồn CEL), u8 tec, rec, tec_max, rec_max, u8 psr_seen (bit0 warning, bit1 passive,
  *   bit2 bus-off), u32 busoff (tích luỹ từ khởi động, không xoá)
  * Trang 3 (v0.25.1: nhật ký lỗi giao thức CAN, ghi trong ngắt), 56 byte:
@@ -139,6 +140,11 @@ bool PcLink_PostTelemetry(const uint8_t *payload, uint8_t len)
  *   u8 page=7 | u8 layout=1 | u32 uptime_ms | u8 fw_minor | u8 fw_patch
  *   u32 câu trả lời đã gửi lại cho khung PC gửi lại
  *   STOP: u32 số FE đã gửi, us lần cuối, us lớn nhất (từ lúc yêu cầu tới FIFO phát), lệnh cũ bị bỏ, số lần phải thử lại
+ * Trang 8 / 9 / 10 (v0.33: tải CPU toàn bộ / lúc chạy quỹ đạo nạp trước / lúc chạy trực tuyến, xem cpu_load.h), 6 + 13 + 2 x số nhóm ngắt + 2 x số task byte. Mọi tải tính bằng 0.01 %:
+ *   u8 page | u8 layout=1 | u32 uptime_ms | u32 thời gian đo (ms, từ lần clear trước; đúng khi < 49 ngày)
+ *   u16 tải trung bình | u16 tải lớn nhất trong một đoạn ~100 ms | u8 1 = build Debug
+ *   u8 số nhóm ngắt, mỗi nhóm u16 (CAN, UART PC, UART servo, nhịp HAL) | u8 số task, mỗi task u16 (thứ tự như GET_TASKS)
+ *   u16 phần còn lại (task khác)
  * clear = 1: xoá bộ đếm của trang đó SAU khi đóng gói (GET_DIAG không bị ảnh hưởng). */
 #define LINK_DIAG_LAYOUT  1u
 static uint8_t *w16s(uint8_t *p, uint32_t v) { if (v > 0xFFFFu) v = 0xFFFFu; p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); return p + 2; }
@@ -205,6 +211,8 @@ static uint8_t build_link_diag(uint8_t page, bool clear, uint8_t *o)
         q = wr32(q, s_replayed - s_replayed0);
         q = wr32(q, ss.n); q = wr32(q, ss.last_us); q = wr32(q, ss.max_us); q = wr32(q, ss.dropped); q = wr32(q, ss.retry);
         if (clear) { Zdt_ClearStopStats(); s_replayed0 = s_replayed; }
+    } else if (page >= 8) {
+        q += Cpu_BuildReport(q, (uint8_t)(page - 8u), clear);
     } else if (page == 5) {
         for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
             const ZdtMotorState *s = Zdt_State(g_joint_cfg[j].addr);
@@ -252,10 +260,10 @@ static uint8_t build_link_diag(uint8_t page, bool clear, uint8_t *o)
         q = wr32(q, cs.batch_max_us);
         q = wr32(q, cs.batch_mean_us);
         q = wr32(q, cs.batch_late);
-        *q++ = Zdt_AutoMs();
+        *q++ = 0;
         *q++ = auto_alive_mask();
         q = wr32(q, cs.auto_sends);
-        *q++ = Zdt_AutoTrips();
+        *q++ = 0;
         q = wr32(q, cs.err_total);
         *q++ = cs.tec; *q++ = cs.rec; *q++ = cs.tec_max; *q++ = cs.rec_max;
         *q++ = cs.psr_seen;
@@ -365,7 +373,7 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     }
     case PC_CMD_LINK_DIAG: {            /* v0.24: [u8 page [, u8 clear]] */
         if (len < 1 || len > 2) { st = RB_ERR_LEN; break; }
-        if (p[0] > 7) { st = RB_ERR_PARAM; break; }
+        if (p[0] > 10) { st = RB_ERR_PARAM; break; }
         uint8_t d[PC_MAX_PAYLOAD - 1];
         reply(cmd, seq, RB_OK, d, build_link_diag(p[0], len == 2 && p[1] != 0, d));
         return;
@@ -401,18 +409,6 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         reply(cmd, seq, RB_OK, d, sizeof d);
         return;
     }
-    case PC_CMD_CAN_CFG: {              /* v0.25: [] đọc / [u8 auto_ms] đặt */
-        if (len > 1) { st = RB_ERR_LEN; break; }
-        if (len == 1) {
-            uint8_t ms = p[0];
-            if (ms != 0 && (ms < ZDT_AUTO_POS_MIN_MS || ms > ZDT_AUTO_POS_MAX_MS)) { st = RB_ERR_PARAM; break; }
-            if (Traj_Active()) { st = RB_ERR_BUSY; break; }   /* không đổi nguồn số đọc vị trí giữa quỹ đạo */
-            Zdt_AutoConfigure(ms);
-        }
-        uint8_t d[2] = { Zdt_AutoMs(), auto_alive_mask() };
-        reply(cmd, seq, RB_OK, d, sizeof d);
-        return;
-    }
     case PC_CMD_SERVO_CFG: {            /* 0 B = đọc; 10 B = đặt rồi đọc */
         if (len != 0 && len != 10) { st = RB_ERR_LEN; break; }
         if (len == 10) {
@@ -435,11 +431,11 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         reply(cmd, seq, RB_OK, d, App_BuildTaskNames(d, sizeof d));
         return;
     }
-    case PC_CMD_TRAJ_BEGIN: {           /* u16 dt_ms | u8 prefill | u16 gain_x100 [| u8 mode | u8 look | u8 fb_pct [| u8 smooth | u8 lead_pct]] */
+    /* u16 dt_ms | u8 prefill | 5 byte giữ chỗ [| u8 smooth | u8 lead_pct]. Tới v0.32 5 byte đó là: u16 hệ số tốc độ, u8 chế độ phát,
+     * u8 nhìn trước, u8 bù %. v0.33 chỉ còn một cách phát (F1/FC = chế độ 3) nên chế độ khác bị từ chối, ba số kia không xét. */
+    case PC_CMD_TRAJ_BEGIN: {
         if (len != 5 && len != 8 && len != 10) { st = RB_ERR_LEN; break; }
-        if (len >= 8) st = Traj_Begin(rd16(p), p[2], rd16(&p[3]), p[5], p[6], p[7]);
-        else          st = Traj_Begin(rd16(p), p[2], rd16(&p[3]), TRAJ_MODE_DEFAULT,
-                                      TRAJ_LOOKAHEAD_DEFAULT, TRAJ_FB_PCT_DEFAULT);
+        st = (len >= 8 && p[5] != TRAJ_WIRE_MODE) ? RB_ERR_PARAM : Traj_Begin(rd16(p), p[2]);
         if (st == RB_OK && len == 10) {                  /* v0.31 */
             st = Traj_SetShape(p[8], p[9]);
             if (st != RB_OK) Traj_Abort();
@@ -510,8 +506,6 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     case PC_CMD_TRAJ_STATUS: {
         TrajStatus ts;
         Traj_GetStatus(&ts);
-        TrajTrack tk;
-        Robot_TrajGetTrack(&tk);
         uint8_t o[21 + 3 + 7 + 2 * NUM_STEPPERS + 4], *q = o;
         *q++ = ts.state; *q++ = ts.fill; *q++ = ts.capacity;
         *q++ = (uint8_t)ts.dt_ms; *q++ = (uint8_t)(ts.dt_ms >> 8);
@@ -519,15 +513,9 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         q = wr32(q, ts.played);
         q = wr32(q, ts.underruns);
         q = wr32(q, ts.late_ticks);
-        /* v0.15: chế độ + thống kê bám quỹ đạo */
-        *q++ = ts.mode; *q++ = ts.look; *q++ = ts.fb_pct;
-        *q++ = (uint8_t)tk.max_err_cdeg; *q++ = (uint8_t)(tk.max_err_cdeg >> 8);
-        *q++ = tk.max_err_joint;
-        *q++ = (uint8_t)tk.fb_count;   *q++ = (uint8_t)(tk.fb_count >> 8);
-        *q++ = (uint8_t)tk.vcap_count; *q++ = (uint8_t)(tk.vcap_count >> 8);
-        for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
-            *q++ = (uint8_t)tk.last_err_cdeg[j]; *q++ = (uint8_t)((uint16_t)tk.last_err_cdeg[j] >> 8);
-        }
+        /* 22 byte giữ chỗ để PC cũ vẫn đọc được: chế độ phát, rồi các số của cách phát đã bỏ (sai số bám: xem TRAJ_REPORT) */
+        *q++ = TRAJ_WIRE_MODE;
+        memset(q, 0, 2 + 7 + 2 * NUM_STEPPERS); q += 2 + 7 + 2 * NUM_STEPPERS;
         q = wr32(q, Robot_TrajTxFailCount());
         reply(cmd, seq, RB_OK, o, (uint8_t)(q - o));
         return;
@@ -596,13 +584,6 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
         st = Robot_StreamSetup(vel, acc);
         break;
     }
-    case PC_CMD_STREAM_POINT: {         /* 7 x i32 pos | u16 j7_time_ms */
-        if (len != 30) { st = RB_ERR_LEN; break; }
-        int32_t pos[NUM_JOINTS];
-        for (int i = 0; i < NUM_JOINTS; i++) pos[i] = rd32(&p[4 * i]);
-        st = Robot_StreamPoint(pos, rd16(&p[28]));
-        break;
-    }
     case PC_CMD_SERVO_MOVE:             /* id | u16 pwm | u16 time */
         if (len != 5) { st = RB_ERR_LEN; break; }
         st = Robot_ServoMove(p[0], rd16(&p[1]), rd16(&p[3]));
@@ -669,7 +650,7 @@ static bool dup_exempt(uint8_t cmd, uint8_t len)
     case PC_CMD_STOP: case PC_CMD_SERVO_LOG: case PC_CMD_MOTION_STATUS:
     case PC_CMD_TRAJ_REPORT: case PC_CMD_REC:
         return true;
-    case PC_CMD_SERVO_CFG: case PC_CMD_SAFETY_CFG: case PC_CMD_TRAJ_SCALE: case PC_CMD_CAN_CFG:
+    case PC_CMD_SERVO_CFG: case PC_CMD_SAFETY_CFG: case PC_CMD_TRAJ_SCALE:
         return len == 0;                               /* dạng chỉ đọc */
     default:
         return false;

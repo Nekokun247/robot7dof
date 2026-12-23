@@ -7,7 +7,7 @@ Baud mặc định: DEFAULT_BAUD (460800 từ firmware v0.24; firmware cũ hơn 
 Ví dụ:
   python pc_tool.py COM5 ping
   python pc_tool.py COM5 linkdiag                    # v0.24: lỗi UART/khung/CAN, nhịp quỹ đạo, tuổi vị trí
-  python pc_tool.py COM5 cancfg [--auto MS]          # v0.25: driver tự gửi vị trí: đọc / đặt (0 = tắt; v0.26: chỉ thử nghiệm)
+  python pc_tool.py COM5 cpu [--clear]               # v0.33: tải CPU của MCU từng task (đọc sau khi tắt launch cũng được)
   python pc_tool.py COM5 monitor                     # in telemetry + sự kiện
   python pc_tool.py COM5 enable 0x3F 1               # bật giữ trục J1..J6
   python pc_tool.py COM5 move --j 0 10 -5 0 0 0 0    # góc khớp (độ), J1..J7
@@ -25,32 +25,29 @@ import time
 
 import serial
 
-# v0.24: baud USART1 phải khớp PC_UART_BAUD trong firmware/App/Inc/app_config.h
-DEFAULT_BAUD = 460800
+if __package__:                                      # luôn lấy file CÙNG THƯ MỤC, không lẫn với bản đã cài cũ hơn
+    from . import robot_const as rc
+else:
+    import robot_const as rc
+
+DEFAULT_BAUD = rc.PC_UART_BAUD
 LEGACY_BAUD = 921600         # firmware v0.23 trở về trước
 
-CMD = dict(PING=0x01, GET_STATE=0x02, SET_TELEMETRY=0x03, ENABLE=0x10, MOVE_JOINTS=0x11,
-           STOP=0x12, HOME=0x13, SET_ZERO=0x14, CLEAR_PROTECT=0x15, STREAM_SETUP=0x16,
-           STREAM_POINT=0x17, SERVO_MOVE=0x18, SERVO_TORQUE=0x19, ZDT_RAW=0x20,
-           SERVO_RAW=0x21, SET_FORWARD=0x22, HOME_SEQ=0x23, MOVE_SYNC=0x24, GRIPPER=0x25, SERVO_CFG=0x26, SERVO_LOG=0x27, BOOTLOADER=0x30,
-           GET_DIAG=0x31, GET_TASKS=0x32,
-           TRAJ_BEGIN=0x34, TRAJ_POINTS=0x35, TRAJ_END=0x36, TRAJ_STATUS=0x37,
-           SAFETY_CFG=0x28, TRAJ_TRIM=0x29, TRAJ_SCALE=0x2A, LINK_DIAG=0x2B, CAN_CFG=0x2C, MOTION_STATUS=0x2D,
-           TRAJ_REPORT=0x2E, REC=0x2F)
-# trả lời = CMD | 0x80 phải nằm trong 0x80..0xBF, nếu không sẽ bị hiểu nhầm là sự kiện (0xC0..)
-assert all(v < 0x40 for v in CMD.values()), "mã lệnh PC phải < 0x40"
+CMD = rc.CMD                 # trả lời = CMD | 0x80 (gen_config.py bảo đảm mã < 0x40, không lẫn với sự kiện 0xC0..)
 TRAJ_STATE = ["IDLE", "FILL", "RUN", "STARVED", "DONE", "ABORTED"]
 RESET_CAUSE = ["?", "nguồn/BOR", "chân NRST", "phần mềm", "IWDG (task treo)", "WWDG", "low-power"]
 HB_NAMES = ["servo", "poll", "tlm", "home", "traj"]       # bit trong "task treo" của GET_DIAG
 # Gripper (firmware v0.18): 3 trạng thái lệnh + trạng thái nhận biết từ vị trí đọc về
-GRIP_OPEN_US, GRIP_CLOSE_US, GRIP_NORMAL_US = 1500, 2300, 1800
+GRIP_OPEN_US, GRIP_CLOSE_US, GRIP_NORMAL_US = rc.GRIP_OPEN_US, rc.GRIP_CLOSE_US, rc.GRIP_NORMAL_US
 GRIP_CMDS = {"open": 0, "close": 1, "normal": 2}
 GRIP_STATE = ["chưa rõ", "đang chạy", "mở", "đóng (không có vật)", "bình thường", "ĐANG KẸP VẬT",
               "đứng ở vị trí khác", "bị chặn"]
 FAULT_TYPE = ["", "HardFault", "tràn stack", "hết heap", "configASSERT", "Error_Handler (HAL)"]
 TRAJ_PT_FMT = "<7iH"                                       # 1 điểm: 7 x i32 (0.01°) + u16 gripper (0 = giữ)
 TRAJ_PTS_PER_FRAME = 3
-EVT_TELEMETRY, EVT_ZDT_RESP, EVT_SERVO_RESP, EVT_ZDT_STATUS, EVT_HOME_SEQ = 0xC0, 0xC1, 0xC2, 0xC3, 0xC4
+TRAJ_WIRE_MODE = 3                                         # traj.h
+EVT_TELEMETRY, EVT_ZDT_RESP, EVT_SERVO_RESP, EVT_ZDT_STATUS, EVT_HOME_SEQ = (
+    rc.EVT[k] for k in ("TELEMETRY", "ZDT_RESP", "SERVO_RESP", "ZDT_STATUS", "HOME_SEQ"))
 HOME_STATE = ["IDLE", "DELAY", "HOMING", "OFFSET", "ZERO", "JOINT_DONE", "DONE", "FAILED", "ABORTED",
               "PARK_START", "PARK_MOVE", "PARK_DONE"]
 HOME_ERR = ["", "OFFLINE", "TIMEOUT", "HOME_FAIL(9E)", "REJECTED(E2/EE)", "ZERO_FAIL", "NOT_HOMED", "BUSY",
@@ -247,6 +244,7 @@ def write_rec_csv(path, info: dict, items) -> None:
 
 
 LINK_DIAG_LAYOUT = 1
+CPU_ISR = ("ngắt CAN", "ngắt UART máy tính", "ngắt UART servo", "nhịp HAL 1 ms")     # thứ tự CPU_ISR_* trong cpu_load.h
 _LD0_UART = ("ore", "fe", "ne", "pe", "dma", "rx_restarts", "rx_restart_fail", "rx_overflow", "rx_bad_event", "rx_bytes")
 _LD0_FRAME = ("frames_ok", "crc_err", "len_err", "skipped_bytes", "stale", "dup_dropped", "txq_drop")
 _LD0_SERVO = ("ore", "fe", "ne", "rx_restarts")
@@ -343,6 +341,7 @@ def parse_link_diag(p: bytes) -> dict:
     v0.26 trang 4: lập lịch bus CAN, MCU là bên khởi xướng duy nhất (52 byte).
     v0.27 trang 5: Response của 6 driver + đối chiếu bộ nhận biết hoàn thành (30 byte).
     v0.28 trang 6: sức khoẻ bus servo J7 + gripper (80 byte; v0.28.0: 72).
+    v0.32 trang 7: độ bền. v0.33 trang 8 / 9 / 10: tải CPU (%) toàn bộ / lúc chạy quỹ đạo nạp trước / lúc trực tuyến.
     Bố cục khớp build_link_diag() trong firmware/App/Src/pc_link.c."""
     if len(p) < 6:
         raise ProtocolMismatchError(f"LINK_DIAG quá ngắn: {len(p)}")
@@ -413,13 +412,25 @@ def parse_link_diag(p: bytes) -> dict:
         if len(p) != 42:
             raise ProtocolMismatchError(f"LINK_DIAG trang 2: {len(p)} byte, cần 42")
         b = struct.unpack_from("<4I", p, 6)
-        cfg_ms, mask, sends, trips = struct.unpack_from("<BBIB", p, 22)
+        mask, sends = struct.unpack_from("<BI", p, 23)          # byte 22, 28: chu kỳ đặt, số lần tự tắt (chỉ firmware < v0.33)
         err, tec, rec, tecm, recm, psr, boff = struct.unpack_from("<IBBBBBI", p, 29)
         d.update(batch=dict(zip(_LD2_BATCH, b)),
-                 auto=dict(cfg_ms=cfg_ms, alive_mask=mask, sends=sends, trips=trips),
+                 auto=dict(alive_mask=mask, sends=sends),
                  can_bus=dict(err_total=err, tec=tec, rec=rec, tec_max=tecm, rec_max=recm,
                               warning=bool(psr & 1), passive=bool(psr & 2), busoff_seen=bool(psr & 4),
                               busoff_total=boff))
+    elif page in (8, 9, 10):
+        try:
+            win, busy, peak, dbg, ni = struct.unpack_from("<IHHBB", p, 6)
+            isr = struct.unpack_from(f"<{ni}H", p, 16)
+            nt = p[16 + 2 * ni]
+            v = struct.unpack_from(f"<{nt + 1}H", p, 17 + 2 * ni)
+        except (struct.error, IndexError):
+            raise ProtocolMismatchError(f"LINK_DIAG trang {page}: {len(p)} byte") from None
+        if ni != len(CPU_ISR) or len(p) != 19 + 2 * (ni + nt):
+            raise ProtocolMismatchError(f"LINK_DIAG trang {page}: {len(p)} byte, {ni} nhóm ngắt, {nt} task")
+        d.update(window_s=win / 1000.0, busy=busy / 100.0, peak=peak / 100.0, debug=bool(dbg),
+                 isr=dict(zip(CPU_ISR, (x / 100.0 for x in isr))), tasks=[x / 100.0 for x in v[:nt]], other=v[nt] / 100.0)
     else:
         raise ProtocolMismatchError(f"LINK_DIAG: trang {page} không tồn tại")
     return d
@@ -466,8 +477,6 @@ class RobotLink:
         self.cv = threading.Condition()
         self._wlock = threading.Lock()          # khoá ghi cổng + cấp số SEQ
         self._waiting = {}                      # SEQ của các request đang chờ trả lời -> mã trả lời mong đợi
-        self.post_errors = []                   # (tên lệnh, trạng thái) của lệnh post() bị MCU từ chối
-        self._post_names = {}
         self.on_event = None
         self._run = True
         self._rx = threading.Thread(target=self._reader, daemon=True)
@@ -512,10 +521,7 @@ class RobotLink:
                         if self._waiting.get(seq) == cmd and payload:
                             self.replies[seq] = (cmd, payload)
                             self.cv.notify_all()
-                        else:                                  # lệnh post(), hoặc câu trả lời thứ hai của lệnh đã gửi lại
-                            name = self._post_names.pop(seq, None)
-                            if name and payload and payload[0] != 0:
-                                self.post_errors.append((name, STATUS.get(payload[0], payload[0])))
+                        # không ai chờ: câu trả lời thứ hai của một lệnh đã gửi lại, bỏ qua
                 else:
                     if cmd == EVT_TELEMETRY:
                         self.tlm.update(seq)
@@ -523,18 +529,13 @@ class RobotLink:
                         self.on_event(cmd, payload)
 
     # ------------------------------------------------------------ gửi
-    def _send(self, name: str, payload: bytes, wait: bool) -> tuple:
+    def _send(self, name: str, payload: bytes) -> tuple:
         with self._wlock:
             self.seq = (self.seq + 1) & 0xFF
             seq = self.seq
             with self.cv:
                 self.replies.pop(seq, None)
-                if wait:
-                    self._waiting[seq] = CMD[name] | 0x80
-                    self._post_names.pop(seq, None)
-                else:
-                    self._waiting.pop(seq, None)
-                    self._post_names[seq] = name
+                self._waiting[seq] = CMD[name] | 0x80
             frame = build_frame(CMD[name], seq, payload)
             self.ser.write(frame)
             self._n_tx += 1
@@ -553,7 +554,7 @@ class RobotLink:
     def request(self, name: str, payload: bytes = b"", timeout: float = 0.5):
         """Gửi lệnh và CHỜ trả lời, tự gửi lại khi mất gói (v0.32). Trả về (trạng thái, dữ liệu)."""
         t0 = time.perf_counter()
-        seq, frame, n0 = self._send(name, payload, wait=True)
+        seq, frame, n0 = self._send(name, payload)
         gap = min(RETRY_FIRST_S, max(RETRY_MIN_S, timeout / 5.0))
         t_next, again = t0 + gap, 0
         try:
@@ -583,10 +584,6 @@ class RobotLink:
                 self._waiting.pop(seq, None)
         status = STATUS.get(p[0], hex(p[0]))
         return status, p[1:]
-
-    def post(self, name: str, payload: bytes = b""):
-        """Gửi lệnh KHÔNG chờ trả lời (dùng khi stream 50 Hz). Lỗi (nếu có) vào post_errors."""
-        self._send(name, payload, wait=False)
 
     # ------------------------------------------------------------ lệnh
     def ping(self):
@@ -641,16 +638,6 @@ class RobotLink:
     def stream_setup(self, vel_dps, acc_dps2):
         p = struct.pack("<6H", *[round(v * 10) for v in vel_dps]) + struct.pack("<6H", *[round(a) for a in acc_dps2])
         return self.request("STREAM_SETUP", p)
-
-    def post_stream_point(self, deg, j7_time_ms=0):
-        """Như stream_point nhưng không chờ trả lời."""
-        self.post("STREAM_POINT", struct.pack("<7iH", *[round(d * 100) for d in deg], j7_time_ms))
-
-    def post_servo_move(self, sid, pwm, t_ms):
-        self.post("SERVO_MOVE", struct.pack("<BHH", sid, pwm, t_ms))
-
-    def stream_point(self, deg, j7_time_ms=0):
-        return self.request("STREAM_POINT", struct.pack("<7iH", *[round(d * 100) for d in deg], j7_time_ms))
 
     def servo_move(self, sid, pwm, t_ms): return self.request("SERVO_MOVE", struct.pack("<BHH", sid, pwm, t_ms))
     def servo_torque(self, sid, on):      return self.request("SERVO_TORQUE", bytes([sid, 1 if on else 0]))
@@ -715,15 +702,12 @@ class RobotLink:
     def servo_raw(self, s: str):          return self.request("SERVO_RAW", s.encode("ascii"))
 
     # ---- quỹ đạo có bộ đệm trên MCU (firmware >= v0.14) ----
-    def traj_begin(self, dt_ms=20, prefill=5, gain_x100=0, mode=None, look=0, fb_pct=None, smooth=0, lead_pct=0):
-        """mode None: gói 5 byte như v0.14 (firmware tự chọn mặc định). mode 0/1/2 (cần firmware >= v0.15):
-        0 = FB v0.14, 1 = FB nhìn trước (mặc định), 2 = FD nhìn trước; look 0 = tự tính; fb_pct 0..100.
-        smooth, lead_pct (firmware >= v0.31, chỉ chế độ 3): làm mượt 0..4 và gửi đích trước 0..120 %, xem traj_shape.h."""
-        pay = struct.pack("<HBH", dt_ms, prefill, gain_x100)
-        if mode is not None:
-            pay += bytes([int(mode), int(look), 60 if fb_pct is None else int(fb_pct)])
-            if smooth or lead_pct:
-                pay += bytes([int(smooth), int(lead_pct)])
+    def traj_begin(self, dt_ms=20, prefill=5, smooth=0, lead_pct=0):
+        """Mở phiên, ngay sau stream_setup. smooth, lead_pct (firmware >= v0.31): làm mượt 0..4 và gửi đích trước 0..120 %, xem
+        traj_shape.h. Bố cục gói giữ như từ v0.15 để chạy được với firmware cũ: byte 3 = chế độ phát F1/FC, cách duy nhất từ v0.33."""
+        pay = struct.pack("<HBHBBB", dt_ms, prefill, 0, TRAJ_WIRE_MODE, 0, 0)
+        if smooth or lead_pct:
+            pay += bytes([int(smooth), int(lead_pct)])
         st, p = self.request("TRAJ_BEGIN", pay)
         return st, (dict(capacity=p[0], per_frame=p[1]) if len(p) >= 2 else None)
 
@@ -778,12 +762,8 @@ class RobotLink:
         s_, fill, cap, dt, nxt, played, und, late = struct.unpack_from("<BBBHIIII", p, 0)
         d = dict(state=s_, fill=fill, capacity=cap, dt_ms=dt, next_index=nxt, played=played,
                  underruns=und, late_ticks=late)
-        if len(p) >= 47:                                    # v0.15: chế độ + thống kê bám quỹ đạo
-            mode, look, fb, emax, ej, fbn, vcap = struct.unpack_from("<BBBHBHH", p, 21)
-            last = struct.unpack_from("<6h", p, 31)
-            txf, = struct.unpack_from("<I", p, 43)
-            d.update(mode=mode, look=look, fb_pct=fb, max_err_deg=emax / 100.0, max_err_joint=ej + 1,
-                     fb_count=fbn, vcap_count=vcap, last_err_deg=[e / 100.0 for e in last], tx_fail=txf)
+        if len(p) >= 47:                                    # byte 21..42: số của các cách phát đã bỏ ở v0.33 (sai số bám: traj_report)
+            d["tx_fail"], = struct.unpack_from("<I", p, 43)
         return st, d
 
     # ---- chẩn đoán ----
@@ -792,16 +772,6 @@ class RobotLink:
         đếm của trang đó sau khi trả lời. Firmware cũ trả ERR_UNKNOWN -> (trạng thái, None)."""
         st, p = self.request("LINK_DIAG", bytes([page, 1 if clear else 0]), timeout=timeout)
         return st, (parse_link_diag(p) if st == "OK" else None)
-
-    def can_cfg(self, auto_ms=None, timeout: float = 0.5):
-        """v0.25 CAN_CFG (0x2C): auto_ms None = chỉ đọc; 0 = tắt driver tự gửi vị trí; 5..100 = chu kỳ (ms).
-        -> (trạng thái, dict(auto_ms, alive_mask) hoặc None). Firmware từ chối khi quỹ đạo đang chạy (BUSY)."""
-        if auto_ms is not None and not (auto_ms == 0 or 5 <= auto_ms <= 100):
-            raise ValueError("auto_ms phải là 0 hoặc 5..100")
-        st, p = self.request("CAN_CFG", b"" if auto_ms is None else bytes([auto_ms]), timeout=timeout)
-        if st != "OK" or len(p) != 2:
-            return st, None
-        return st, dict(auto_ms=p[0], alive_mask=p[1])
 
     def motion_status(self, timeout: float = 0.5):
         """v0.29 MOTION_STATUS (0x2D). Firmware cũ: ("ERR_UNKNOWN", None)."""
@@ -927,9 +897,8 @@ def print_link_diag(link, clear=False):
             print("Lô lệnh quỹ đạo: chưa có")
         au = d2["auto"]
         alive = [f"J{j + 1}" for j in range(6) if au["alive_mask"] >> j & 1]
-        print(f"Driver tự gửi vị trí: {'tắt' if au['cfg_ms'] == 0 else str(au['cfg_ms']) + ' ms'}, "
-              f"đang gửi: {' '.join(alive) or '-'}, lệnh 0x11 đã gửi {au['sends']}"
-              + (f", TỰ TẮT vì lỗi CAN {au['trips']} lần" if au["trips"] else ""))
+        if alive:
+            print(f"CẢNH BÁO: driver {' '.join(alive)} đang tự gửi vị trí (va chạm CAN); MCU đã gửi {au['sends']} lệnh tắt")
         cb = d2["can_bus"]
         print(f"Bus CAN: lỗi giao thức {cb['err_total']}, TEC {cb['tec']} (max {cb['tec_max']}), "
               f"REC {cb['rec']} (max {cb['rec_max']}), warning {int(cb['warning'])}, passive {int(cb['passive'])}, "
@@ -976,6 +945,42 @@ def print_link_diag(link, clear=False):
             print("  đầu tiên :", describe_can_err(d3["first"]))
             print("  gần nhất :", describe_can_err(d3["last"]))
     print(f"Telemetry trên PC: nhận {link.tlm.received}, mất {link.tlm.lost}")
+
+
+CPU_SCOPE = {8: "toàn bộ", 9: "nạp trước", 10: "trực tuyến"}
+
+
+def cpu_text(pages: dict, names) -> list:
+    """Bảng tải CPU, mỗi cột một loại phiên; pages = {trang: kết quả parse_link_diag}. Cột nào chưa có dữ liệu thì bỏ."""
+    cols = [(CPU_SCOPE[k], d) for k, d in sorted(pages.items()) if d["window_s"] > 0]
+    if not cols:
+        return ["Tải CPU: chưa có dữ liệu"]
+    val = {}
+    for c, (_, d) in enumerate(cols):
+        for i, v in enumerate(d["tasks"]):
+            val.setdefault(names[i] if i < len(names) else f"task {i}", [0.0] * len(cols))[c] = v
+        for n, v in [*d["isr"].items(), ("khác", d["other"])]:
+            val.setdefault(n, [0.0] * len(cols))[c] = v
+
+    def row(name, xs, f="{:.2f}"):
+        return f"  {name:<22}" + "".join(f"{f.format(x):>13}" for x in xs)
+    out = ["Tải CPU của MCU (%)" + ("  [build Debug: chậm hơn Release]" if cols[0][1]["debug"] else ""),
+           f"  {'':<22}" + "".join(f"{n:>13}" for n, _ in cols),
+           row("đo trong (s)", [d["window_s"] for _, d in cols], "{:.0f}"),
+           row("TRUNG BÌNH", [d["busy"] for _, d in cols]), row("đoạn 100 ms nặng nhất", [d["peak"] for _, d in cols])]
+    return out + [row(n, xs) for n, xs in sorted(val.items(), key=lambda r: -max(r[1]))]
+
+
+def print_cpu(link, clear=False):
+    pages = {}
+    for k in CPU_SCOPE:
+        st, d = link.link_diag(k, clear)
+        if d is None:
+            print(f"LINK_DIAG trang {k}: {st} (cần firmware >= v0.33)")
+            return
+        pages[k] = d
+    _, nm = link.request("GET_TASKS")
+    print("\n".join(cpu_text(pages, nm.decode(errors="replace").split(","))))
 
 
 def print_motion(link):
@@ -1083,8 +1088,8 @@ def main():
     s = sub.add_parser("rtt", help="đo thời gian hỏi - đáp với MCU khi telemetry đang chạy (robot đứng yên)")
     s.add_argument("--n", type=int, default=300)
     s = sub.add_parser("linkdiag"); s.add_argument("--clear", action="store_true", help="xoá bộ đếm sau khi đọc")
-    s = sub.add_parser("cancfg"); s.add_argument("--auto", type=int, help="chu kỳ driver tự gửi vị trí (ms): 0 = tắt, 5..100. "
-                                                         "Từ firmware v0.26 mặc định 0; chỉ bật để thử nghiệm")
+    s = sub.add_parser("cpu", help="v0.33: tải CPU của MCU: toàn bộ, lúc chạy quỹ đạo nạp trước, lúc chạy trực tuyến")
+    s.add_argument("--clear", action="store_true", help="đọc xong thì đo lại từ đầu")
     sub.add_parser("state")
     sub.add_parser("monitor")
     s = sub.add_parser("enable"); s.add_argument("mask", type=lambda x: int(x, 0)); s.add_argument("en", type=int)
@@ -1124,7 +1129,7 @@ def main():
     link = RobotLink(a.port, a.baud)
     # linkdiag/diag/ping chỉ in kết quả; telemetry (nếu MCU vẫn đang gửi) không in đè lên
     watch = a.cmd in ("monitor", "move", "movesync", "home", "homeseq")
-    link.on_event = None if a.cmd in ("linkdiag", "rtt", "diag", "ping", "cancfg", "motion", "track", "rec") else print_event if watch else print_reply_event
+    link.on_event = None if a.cmd in ("linkdiag", "rtt", "diag", "ping", "cpu", "motion", "track", "rec") else print_event if watch else print_reply_event
     time.sleep(0.1)
 
     if a.cmd == "ping":       print(link.ping())
@@ -1133,14 +1138,7 @@ def main():
     elif a.cmd == "motion":   print_motion(link)
     elif a.cmd == "track":    print_track(link)
     elif a.cmd == "rec":      rec_command(link, a.out, a.freeze, a.clear)
-    elif a.cmd == "cancfg":
-        st, d = link.can_cfg(a.auto)
-        if d is None:
-            print(st, "(cần firmware >= v0.25)" if st == "ERR_UNKNOWN" else "")
-        else:
-            alive = [f"J{j + 1}" for j in range(6) if d["alive_mask"] >> j & 1]
-            print(f"auto_ms={d['auto_ms']} đang tự gửi: {' '.join(alive) or '-'}"
-                  + ("  (driver cần tới ~1 s để bật; đọc lại để kiểm tra)" if a.auto else ""))
+    elif a.cmd == "cpu":      print_cpu(link, a.clear)
     elif a.cmd == "diag":
         st, d = link.diag()
         if d is None:

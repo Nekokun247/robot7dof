@@ -1,15 +1,12 @@
 /**
  * @file    traj.h
- * @brief   Quỹ đạo có bộ đệm, phát lại đúng nhịp trên MCU (thay cho STREAM_POINT do PC canh giờ).
+ * @brief   Quỹ đạo có bộ đệm, phát lại đúng nhịp trên MCU.
  *
  *  Máy tính / ROS2 gửi trước các điểm đã lấy mẫu đều (dt cố định) kèm số thứ tự.
  *  Task "traj" trên MCU phát từng điểm đúng chu kỳ dt bằng vTaskDelayUntil, nên giờ giấc
  *  không còn phụ thuộc Windows/WSL/USB.
  *
- *  v0.15: mỗi nhịp, mỗi khớp bước nhận FB với đích = điểm xa nhất trong cửa sổ nhìn trước
- *  và tốc độ = tích phân chính xác để tới đúng điểm kế tiếp sau dt (xem robot.c), cộng phần
- *  bù vòng kín theo vị trí đọc về. Motor không còn tới đích rồi phanh ở từng điểm.
- *  Lệnh y hệt lệnh trước thì không gửi lại (giảm tải CAN).
+ *  Mỗi nhịp: 6 lệnh FC + 1 lệnh FF (robot.c). Tốc độ / gia tốc của driver do STREAM_SETUP (F1) đặt trước TRAJ_BEGIN.
  */
 #ifndef TRAJ_H
 #define TRAJ_H
@@ -28,6 +25,7 @@ typedef enum {
     TRAJ_ABORTED        /* bị STOP / lệnh chuyển động khác / homing huỷ */
 } TrajState;
 
+#define TRAJ_WIRE_MODE      3       /* mã "chế độ phát" trên đường truyền; 0, 1, 2 (FB / FD) đã bỏ ở v0.33 */
 /* 1 điểm trên đường truyền: 7 x i32 góc khớp (0.01°) + u16 xung gripper (0 = giữ nguyên) */
 #define TRAJ_PT_WIRE_BYTES  (NUM_JOINTS * 4 + 2)
 
@@ -40,20 +38,15 @@ typedef struct {
     uint32_t played;        /* số điểm đã phát (điểm đang chạy = played - 1) */
     uint32_t underruns;     /* số lần hết điểm giữa chừng */
     uint32_t late_ticks;    /* số nhịp bị trễ > 2 ms (task không kịp chạy) */
-    uint8_t  mode, look, fb_pct;
 } TrajStatus;
 
 void     Traj_Init(void);
 
-/* Bắt đầu quỹ đạo mới. dt_ms: 10..100; prefill: số điểm đệm trước khi chạy (1..TRAJ_BUF_LEN/2);
- * vel_gain_x100: hệ số tốc độ FB của chế độ 0 (100..200, 0 = mặc định TRAJ_VEL_GAIN_X100);
- * mode: 0 FB v0.14, 1 FB nhìn trước, 2 FD nhìn trước; look: 1..TRAJ_LOOKAHEAD_MAX (0 = tự tính
- * theo TRAJ_LOOK_MS); fb_pct: 0..100. */
-/* v0.31: làm mượt (nửa cửa sổ 0..4 điểm, 0 = tắt) và gửi đích trước theo quãng hãm (0..120 %, cần smooth > 0). Chỉ chế độ 3.
+/* v0.31: làm mượt (nửa cửa sổ 0..4 điểm, 0 = tắt) và gửi đích trước theo quãng hãm (0..120 %, cần smooth > 0).
  * Gọi ngay sau Traj_Begin, trước điểm đầu tiên; mỗi Traj_Begin đặt lại về tắt. Xem traj_shape.h. */
 RbStatus Traj_SetShape(uint8_t smooth, uint8_t lead_pct);
-RbStatus Traj_Begin(uint16_t dt_ms, uint8_t prefill, uint16_t vel_gain_x100,
-                    uint8_t mode, uint8_t look, uint8_t fb_pct);
+/* Bắt đầu quỹ đạo mới, sau STREAM_SETUP. dt_ms: 10..100; prefill: số điểm đệm trước khi chạy (1..TRAJ_BUF_LEN/2) */
+RbStatus Traj_Begin(uint16_t dt_ms, uint8_t prefill);
 
 /* Nạp n điểm (định dạng đường truyền, little-endian) bắt đầu từ số thứ tự first_index.
  * Điểm trùng (index < next) bị bỏ qua; thiếu điểm (index > next) -> RB_ERR_PARAM.
