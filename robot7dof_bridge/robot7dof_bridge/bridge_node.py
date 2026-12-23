@@ -73,7 +73,7 @@ from robot7dof_bridge.safety import SSMConfig                                   
 from robot7dof_bridge.servo_guard import ServoGuard                             # noqa: E402
 
 DEG = math.pi / 180.0
-BRIDGE_REV = "v0.32.1"
+BRIDGE_REV = "v0.32.2"
 NEED_FW = (0, 32, 0)
 US_MIN, US_MAX = 1400, 2300                                          # giới hạn gripper trong firmware
 

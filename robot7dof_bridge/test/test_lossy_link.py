@@ -226,3 +226,19 @@ def test_computer_pause_is_reported_and_harmless(rig):
     assert "MÁY TÍNH KHỰNG 1 lần" in msg and 300 < int(msg.split("còn ")[1].split(" ms")[0]) < 700, msg
     ok, msg = go(b, -STEP)
     assert ok and "KHỰNG" not in msg, msg
+
+
+def test_underruns_are_counted_per_trajectory(rig):
+    """24/12, robot: sau vài phiên trực tuyến, MỌI quỹ đạo nạp trước đều ghi "hụt điểm 7 lần" (số cộng dồn từ lúc MCU khởi động)."""
+    m, b = rig
+    for _ in range(2):
+        online(b, 0.5)                                       # mỗi phiên trực tuyến kết thúc bằng một lần hết điểm
+        time.sleep(0.8)
+    assert m.stat()["underruns"] >= 2
+    ok, msg = go(b, STEP)
+    assert ok and "hụt" not in msg, msg
+    b.execute([0, 2, 4], [STEP, STEP / 2, STEP * 0], [[0] * 7, list(-STEP / 4 * 1.5), [0] * 7], wait=False)
+    time.sleep(1.0)
+    m("cut 1900")                                            # dài hơn bộ đệm ~1.1 s: hụt thật thì phải báo, và đúng 1 lần
+    ok, msg = b.wait(12.0)
+    assert ok and "hụt điểm 1 lần" in msg, msg

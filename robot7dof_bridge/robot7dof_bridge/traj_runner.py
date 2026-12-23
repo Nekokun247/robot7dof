@@ -317,6 +317,9 @@ class StreamRunner(threading.Thread):
                     raise TimeoutError(f"mất liên lạc với MCU quá {COMM_GIVEUP_S:.0f} s") from None
                 return None
         try:
+            r = call(L.traj_status)                  # v0.32.2: MCU đếm hụt điểm từ lúc khởi động, chỉ báo phần của quỹ đạo này
+            under0 = (r[1] or {}).get("underruns", 0) if r else None
+            t_loop = time.perf_counter()
             while True:
                 now = time.perf_counter()
                 if now - t_loop > PAUSE_LOG_S:
@@ -380,7 +383,8 @@ class StreamRunner(threading.Thread):
                         continue
                     played, state = ss["played"], ss["state"]
                     seen(ss)
-                    self.underruns = ss["underruns"]
+                    under0 = ss["underruns"] if under0 is None else under0
+                    self.underruns = ss["underruns"] - under0
                     if state == 4:                                  # DONE
                         self.final_status = ss
                         break
