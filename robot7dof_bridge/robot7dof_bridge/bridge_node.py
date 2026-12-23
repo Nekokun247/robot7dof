@@ -109,6 +109,31 @@ def robot_info(s, sim: bool, busy: bool, stale_s: float, require_homed: bool, no
     return out
 
 
+INFO_HOLD_S = 1.0
+
+
+class InfoHold:
+    """Chỉ đổi sang trạng thái LỖI khi lỗi kéo dài INFO_HOLD_S: một nhịp đọc hụt (J7, driver, gói telemetry) tự hết, v0.32 cũng
+    chờ như vậy trước khi báo. Trạng thái không phải lỗi (homing, đang chạy, chưa homing...) hiện ngay. Chỉ dùng cho hiển thị."""
+
+    def __init__(self, hold_s: float = INFO_HOLD_S):
+        self.hold_s, self.shown, self.t_bad = hold_s, None, None
+
+    @staticmethod
+    def is_fault(d):
+        return d["state"] in ("NO_TELEMETRY", "NO_DRIVER") or (d["state"] == "READY" and not d["ready"])
+
+    def update(self, d, now):
+        if not self.is_fault(d):
+            self.t_bad = None
+        else:
+            self.t_bad = now if self.t_bad is None else self.t_bad
+            if self.shown is not None and not self.is_fault(self.shown) and now - self.t_bad < self.hold_s:
+                return self.shown
+        self.shown = d
+        return d
+
+
 class RobotBridgeNode(Node):
     def __init__(self):
         super().__init__("robot_bridge")
@@ -236,7 +261,7 @@ class RobotBridgeNode(Node):
             execute_callback=self._execute_gripper, goal_callback=self._goal_gripper,
             cancel_callback=lambda _g: CancelResponse.ACCEPT, callback_group=self.cb)
         # bản sao số Unity: robot thật / ảo + trạng thái robot. Phát lặp 5 Hz vì ROS-TCP-Endpoint không nhận tin latched.
-        self.sim = sim
+        self.info_hold = InfoHold()
         self.pub_info = self.create_publisher(String, "robot/info", 1)
         self.create_timer(0.2, self._publish_info, callback_group=self.cb)
         # ---- giai đoạn 3
@@ -349,8 +374,8 @@ class RobotBridgeNode(Node):
         self.pub.publish(m)
 
     def _publish_info(self):
-        self.pub_info.publish(String(data=json.dumps(robot_info(self.br.state(), self.sim, self.br.busy(), self.stale_s,
-                                                                self.require_homed), ensure_ascii=False)))
+        d = robot_info(self.br.state(), self.sim, self.br.busy(), self.stale_s, self.require_homed)
+        self.pub_info.publish(String(data=json.dumps(self.info_hold.update(d, time.monotonic()), ensure_ascii=False)))
 
     def _ros_time(self, t_pc: float):
         """time.time() -> dấu thời gian ROS (đúng cả khi đồng hồ ROS khác đồng hồ máy)"""

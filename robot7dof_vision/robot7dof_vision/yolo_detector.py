@@ -436,7 +436,7 @@ class YoloDetector(Node):
         if raw:
             self.pub_dbg.publish(array_to_msg(img, "bgr8", header))
         if jpg:
-            self._t_jpg = now
+            self._t_jpg = max(self._t_jpg + 1.0 / hz, now - 1.0 / hz)     # giữ nhịp trung bình: nguồn 15 Hz, trần 10 Hz -> 10 Hz, không tụt còn 7.5
             q = min(100, max(10, int(self.get_parameter("debug_jpeg_quality").value)))
             ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q])
             if ok:

@@ -48,7 +48,7 @@ def reason_of(text: str) -> str:
     return lines[-1] if lines else "không có thông báo"
 
 
-def run_once(cmd: list, log: Path) -> tuple[int, str, bool]:
+def run_once(cmd: list, log: Path, env: dict | None = None) -> tuple[int, str, bool]:
     """Chạy một lượt, vừa in ra màn hình vừa ghi log. Trả về (mã thoát, toàn bộ chữ in ra, bị Ctrl+C)."""
     buf = bytearray()
     hit = []
@@ -56,7 +56,7 @@ def run_once(cmd: list, log: Path) -> tuple[int, str, bool]:
     # KeyboardInterrupt vì ngoại lệ có thể rơi vào giữa os.read và làm mất đoạn chữ vừa đọc.
     old = signal.signal(signal.SIGINT, lambda *_: hit.append(1))
     try:
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
         with open(log, "wb") as f:
             while b := os.read(p.stdout.fileno(), 4096):
                 buf += b
@@ -112,7 +112,8 @@ def main(argv=None, base_cmd=None) -> int:
                 break
             print(f"\n########## LƯỢT {k}/{a.runs}  (đạt {k - 1 - nfail}, lỗi {nfail}) ##########", flush=True)
             start, t0 = datetime.now().strftime("%H:%M:%S"), time.monotonic()
-            rc, text, stopped = run_once(cmd, log_dir / f"run_{k:03d}.txt")
+            rc, text, stopped = run_once(cmd, log_dir / f"run_{k:03d}.txt",
+                                         {**os.environ, "ROBOT7DOF_LOOP": f"{k}/{a.runs}"})
             if stopped:
                 print(f"\nđã ngắt ở lượt {k} (không tính vào thống kê)")
                 break

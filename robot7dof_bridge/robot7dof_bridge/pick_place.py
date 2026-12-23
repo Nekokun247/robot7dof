@@ -27,10 +27,13 @@ import numpy as np
 import rclpy
 from geometry_msgs.msg import Pose
 from moveit_msgs.msg import MoveItErrorCodes
+from rclpy.duration import Duration as RclDuration
 from rclpy.time import Time
 from shape_msgs.msg import SolidPrimitive
+from std_msgs.msg import String
 
 from robot7dof_bridge import kin
+from robot7dof_bridge.cycle_timer import CycleTimer
 from robot7dof_bridge.move_pose import ARM_JOINTS, ERR, MovePose, fmt, make_executor, mat_to_quat, rpy_to_mat
 from robot7dof_bridge.pick_safety import Fail, VisionGate, ghost_overlap_frac
 from robot7dof_bridge.scene import SceneClient, default_scene_file, load_yaml, obj_pose_mm, objects_from_yaml
@@ -177,8 +180,13 @@ class PickPlace:
         self.round = False
         self.attached_now = False
         self.vision = VisionGate()
+        self.timer = CycleTimer()
+        self.run_i, self.run_n = 1, 1
+        self.env = "?"                     # real | sim | gz (từ /robot/info)
 
-    def say(self, msg):
+    def say(self, msg, stage=None):
+        if stage:
+            self.timer.stage(stage)
         self.vision.require(msg)
         self.n += 1
         now = time.time()
@@ -616,6 +624,7 @@ class PickPlace:
             self.approach_path, self.approach_info, self.approach_goal, self.after_ok_mm = path, r_up, goal, a_ok
             self.lift_path, self.lift_info = lift
             print(f"  chọn tư thế thứ {n} ({label}): đi thẳng tới {what} hợp lệ 100 %")
+            self._note_plans(what)
             code = self.go_retry(q_up, speed)
             if code == MoveItErrorCodes.SUCCESS:
                 return Rc, np.asarray(p_up_mm, float), np.asarray(p_dn_mm, float), data
@@ -635,6 +644,40 @@ class PickPlace:
         if tried == 0:
             raise Fail(f"có nghiệm IK tại {what} nhưng không suy ra được tư thế điểm chờ cùng nhánh")
         raise Fail(f"không có tư thế nào đi thẳng tới {what} mà không va chạm (đã thử {tried})")
+
+    def _note_plans(self, what):
+        """Đã có đường của các đoạn thẳng sắp tới -> dự tính thời gian chính xác hơn. Chỉ để hiển thị."""
+        try:
+            v = self.p["speed_slow"]
+            self.timer.plan_ahead("descend" if what == "vật" else "lower", self.mp.path_s(self.approach_path, v))
+            if what == "vật":
+                self.timer.plan_ahead("lift", self.mp.path_s(self.lift_path, v))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def mode_key(self):
+        on = "-" if self.mp.online is None else ("lai" if self.mp.online.auto else f"tt{self.mp.online.p.v_path:g}")
+        return f"{self.env}|{self.line}|{self.glob}|{on}|{self.p['speed']:g}|{self.p['speed_slow']:g}"
+
+    def run(self, obj_id, *a, **k):
+        """Một chu trình gắp thả, có đo thời gian dự tính / thực tế."""
+        self.timer.begin(obj_id, self.mode_key(), self.p["speed"], self.p["speed_slow"], self.run_i, self.run_n,
+                         learn=not self.step)
+        try:
+            out = self._run(obj_id, *a, **k)
+        except KeyboardInterrupt:
+            self.timer.end(False, "người dùng huỷ")
+            raise
+        except BaseException as e:
+            self.timer.end(False, str(e) or type(e).__name__)
+            raise
+        self.timer.end(True)
+        d = self.timer.snapshot() or {}
+        if d.get("est0", -1) > 0:
+            src = f"{d['hist_n']} lần chạy trước" if d["basis"] == "history" else "bảng mặc định, lần chạy đầu"
+            print(f"thời gian chu trình: dự tính {d['est0']:.1f} s (theo {src}), thực tế {d['elapsed']:.1f} s "
+                  f"({100 * (d['elapsed'] / d['est0'] - 1):+.0f} %)")
+        return out
 
     def straight(self, v_mm, speed, min_mm=None, on_path=None):
         self.vision.require("đi thẳng")
@@ -972,7 +1015,7 @@ class PickPlace:
         return out, f"tool roll {place_rpy[0]:.0f}° / pitch {place_rpy[1]:.0f}°"
 
     # ------------------------------------------------ chu trình gắp – thả
-    def run(self, obj_id, place_xy_yaw, mode="top", rpy=None, place_rpy=None, go_home=True, settle_home=True):
+    def _run(self, obj_id, place_xy_yaw, mode="top", rpy=None, place_rpy=None, go_home=True, settle_home=True):
         P = self.p
         self.attached_now = False
         self.approach_path = self.approach_info = self.approach_goal = None
@@ -1030,9 +1073,9 @@ class PickPlace:
                 cands, "vật", [0, 0, P["lift"]], self.mp.arm_q(), P["open"],
                 excl=self.excl, grasp_axes=pick_axes, ghost_ids=ghosts,
             )
-            self.say(f"mở gripper ({P['open']} mm)")
+            self.say(f"mở gripper ({P['open']} mm)", "open")
             self.gripper(P["open"])
-            self.say(f"tới điểm chờ cách vật {P['approach']} mm ({self.glob_name()}, tránh vật cản)")
+            self.say(f"tới điểm chờ cách vật {P['approach']} mm ({self.glob_name()}, tránh vật cản)", "approach")
             R_used, p_up, p_dn, width = self.access(
                 cands, P["speed"], "vật", after_mm=[0, 0, P["lift"]], pre=pre, grasp_axes=pick_axes
             )
@@ -1040,7 +1083,7 @@ class PickPlace:
 
             self._ghost_anchor = (c, size, yaw)
             self._refresh_excl_with_ghosts()
-            self.say("tiến thẳng vào vật")
+            self.say("tiến thẳng vào vật", "descend")
             for att in range(3):
                 try:
                     self.straight(p_dn - p_up, P["speed_slow"])
@@ -1054,7 +1097,7 @@ class PickPlace:
                         cands, P["speed"], "vật", after_mm=[0, 0, P["lift"]], grasp_axes=pick_axes
                     )
 
-            self.say(f"gắn '{obj_id}' vào tay")
+            self.say(f"gắn '{obj_id}' vào tay", "close")
             self.attach_held(obj_id, co, c, yaw)
             place_excl = (f"{obj_id}:base_link",)
             world_now = self.sc.world_objects()
@@ -1080,7 +1123,8 @@ class PickPlace:
             self.gripper(close_mm)
             self.say(
                 f"nhấc thẳng {lift:.0f} mm"
-                + ("" if lift >= P["lift"] - 1 else " (tư thế này chỉ đi thẳng được tới đó, phần còn lại do OMPL)")
+                + ("" if lift >= P["lift"] - 1 else " (tư thế này chỉ đi thẳng được tới đó, phần còn lại do OMPL)"),
+                "lift",
             )
             if self.lift_path is not None and lift >= P["lift"] - 1:
                 self.approach_path, self.approach_info, self.approach_goal = self.lift_path, self.lift_info, None
@@ -1093,7 +1137,8 @@ class PickPlace:
             self.excl = place_excl
             self.say(
                 f"mang vật tới phía trên chỗ thả ({px:.0f}, {py:.0f}) mm, {pdesc} "
-                f"({self.glob_name()}, tránh vật cản cùng vật)"
+                f"({self.glob_name()}, tránh vật cản cùng vật)",
+                "carry",
             )
             try:
                 with self.mp.no_settle():                # ngay sau là đoạn hạ thẳng
@@ -1106,7 +1151,7 @@ class PickPlace:
                 except Fail as e2:
                     print(f"  không nhấc thêm được ({e2})")
                 R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", grasp_axes=None)
-            self.say("hạ thẳng xuống chỗ thả")
+            self.say("hạ thẳng xuống chỗ thả", "lower")
             for att in range(3):
                 try:
                     self.straight(pl_dn - pl_up, P["speed_slow"])
@@ -1117,7 +1162,7 @@ class PickPlace:
                     print(f"  {e}\n    -> chọn lại tư thế thả với cảnh hiện tại (lần {att + 1})")
                     R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", grasp_axes=None)
             rel = min(P["open"], width / 2.0 + RELEASE_MM)
-            self.say(f"nhả vật ({rel:.1f} mm, mỗi ngón cách mặt vật {rel - width / 2.0:.0f} mm)")
+            self.say(f"nhả vật ({rel:.1f} mm, mỗi ngón cách mặt vật {rel - width / 2.0:.0f} mm)", "release")
             self.gripper(rel)
             self.say(f"tháo '{obj_id}' khỏi tay (vật ở lại chỗ thả)")
             self.sc.detach(obj_id)
@@ -1129,7 +1174,7 @@ class PickPlace:
             retreat_ghosts = self.target_ghost_obstacles(place_center, size, yaw_deg=pyaw)
             self._ghost_ids = retreat_ghosts
             self.excl = (obj_id,) + retreat_ghosts
-            self.say(f"rút thẳng lên {P['approach']} mm")
+            self.say(f"rút thẳng lên {P['approach']} mm", "retreat")
             try:
                 with self.mp.no_settle():                # ngay sau là đoạn về home
                     self.straight(
@@ -1148,7 +1193,7 @@ class PickPlace:
             self._ghost_ids = ()
             self.excl = ()
             if go_home:
-                self.say("về home")
+                self.say("về home", "home")
                 self.check(self.go_retry([0.0] * len(ARM_JOINTS), P["speed"]), "về home")
                 if settle_home:
                     ran, e0, e1 = self.mp.settle_to([0.0] * len(ARM_JOINTS))
@@ -1317,6 +1362,8 @@ def run_yolo_cycles(mp, sc, pp, yolo_cli, a, place, mode, rpy, place_rpy_list):
             lock_frames=a.target_lock_frames,
             nominal_size_mm=tuple(a.target_size) if a.target_size else None,
         )
+        pp.run_i, pp.run_n = len(picked_ids) + 1, n_cycles
+        pp.timer.detecting(pp.run_i, pp.run_n)
         print(f"\n--- Chu trình YOLO #{len(picked_ids) + 1}: đang khóa vật ổn định trên {a.targets_topic} ---")
         tgt = yolo_cli.wait_for_target(fcfg, timeout_s=a.target_timeout, ignore_xy=ignore_zones)
         if tgt is None:
@@ -1381,6 +1428,49 @@ def run_yolo_cycles(mp, sc, pp, yolo_cli, a, place, mode, rpy, place_rpy_list):
         if ran:
             print(f"  chỉnh cuối về home: J1–J6 lệch {e0:.3f}° → {e1:.3f}°")
     return picked_ids
+
+
+class TaskPublisher:
+    """/task/state (std_msgs/String JSON, 5 Hz và ngay khi đổi bước): tiến trình + thời gian chu trình cho bản sao số Unity,
+    kèm "excl" = các vật mà bước hiện tại được phép chạm (hmi_monitor bỏ chúng khi tính khoảng cách an toàn)."""
+
+    def __init__(self, mp, pp):
+        self.pp, self.t_err = pp, 0.0
+        m = os.environ.get("ROBOT7DOF_LOOP", "").split("/")          # pick_loop: "3/50"
+        if len(m) == 2 and all(x.isdigit() for x in m):
+            pp.run_i, pp.run_n = int(m[0]), int(m[1])
+        self.pub = mp.create_publisher(String, "/task/state", 10)
+        self.sub = mp.create_subscription(String, "/robot/info", self._info, 1)
+        mp.motion_cb = pp.timer
+        pp.timer.on_change = self.publish
+        self.timer = mp.create_timer(0.2, self.publish)
+        t_end = time.time() + 0.6                                   # biết robot thật hay ảo trước khi tra lịch sử
+        while pp.env == "?" and time.time() < t_end:
+            time.sleep(0.02)
+
+    def _info(self, m):
+        try:
+            d = json.loads(m.data)
+            self.pp.env = "gz" if d.get("state") == "SIM" else ("sim" if d.get("sim") else "real")
+        except (ValueError, AttributeError):
+            pass
+
+    def publish(self):
+        try:
+            d = self.pp.timer.snapshot()
+            if d is not None:
+                d["excl"] = list(self.pp.excl)
+                self.pub.publish(String(data=json.dumps(d, ensure_ascii=False)))
+        except Exception:  # noqa: BLE001 - chỉ để theo dõi
+            pass
+
+    def close(self):
+        """Tin cuối (đạt / lỗi) phải tới nơi trước khi tiến trình thoát."""
+        self.publish()
+        try:
+            self.pub.wait_for_all_acked(RclDuration(seconds=0.5))
+        except Exception:  # noqa: BLE001
+            time.sleep(0.2)
 
 
 def print_statistics(mp, pp, a, exclude_ids, elapsed_s, picked_count):
@@ -1448,7 +1538,15 @@ def main():
     ex = make_executor()
     ex.add_node(mp)
     ex.add_node(sc)
-    th = threading.Thread(target=ex.spin, daemon=True)
+    task_pub = None
+
+    def spin():
+        try:
+            ex.spin()
+        except rclpy.executors.ExternalShutdownException:   # Ctrl+C: rclpy tự đóng trước, không phải lỗi
+            pass
+
+    th = threading.Thread(target=spin, daemon=True)
     th.start()
     try:
         if not a.no_load:
@@ -1490,6 +1588,7 @@ def main():
         pp = PickPlace(mp, sc, cfg, a.step)
         configure_planner(mp, pp, a)
         pp.vision.setup(mp, a.vision_gate, a.vision_wait)
+        task_pub = TaskPublisher(mp, pp)
 
         t0 = time.time()
         mp.rec = []
@@ -1518,6 +1617,8 @@ def main():
         print("\nđã huỷ (robot dừng ở bước hiện tại)")
         return 1
     finally:
+        if task_pub is not None:
+            task_pub.close()
         ex.shutdown()
         th.join(timeout=2.0)
         mp.destroy_node()

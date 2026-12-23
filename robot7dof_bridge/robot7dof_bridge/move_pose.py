@@ -266,6 +266,7 @@ class MovePose(Node):
         # luật lập đoạn đi thẳng: own = IK vi phân + null-space (giai đoạn 4); cbf = CBF-QP (giai đoạn 5, đề xuất);
         # paper = tầng cao bài báo ICMT2025 mở rộng 7 bậc (đối chứng)
         self.line_method = "own"
+        self.motion_cb = None                  # cycle_timer.CycleTimer: đo thời gian chuyển động (chỉ theo dõi)
         self.online = None                     # giai đoạn 3: online_exec.OnlineExec khi chạy pick_place --online
         self._quiet_override = None            # no_settle(): không chờ đứng yên giữa hai đoạn chuyển động liền nhau
         self.cbf_params = cbf_qp.CBFParams()
@@ -727,6 +728,39 @@ class MovePose(Node):
         return d_min, coll, pair
 
     def execute(self, goal, duration, monitor=None):
+        """_execute + báo bắt đầu / kết thúc chuyển động cho đồng hồ chu trình (motion_cb), nếu có."""
+        cb = self.motion_cb
+        if cb is None:
+            return self._execute(goal, duration, monitor)
+        cb.motion_begin(self.planned_s(goal.trajectory.joint_trajectory, duration))
+        try:
+            return self._execute(goal, duration, monitor)
+        finally:
+            cb.motion_end()
+
+    def planned_s(self, jt, duration):
+        """Thời lượng dự tính (s) của một quỹ đạo. Trực tuyến mọi đoạn: robot không chạy theo mốc thời gian của quỹ đạo mà theo
+        tốc độ dọc đường v_path."""
+        if self.online is None or self.online.auto:
+            return float(duration)
+        try:
+            idx = [list(jt.joint_names).index(j) for j in ARM_JOINTS]
+            return self.online_s([[pt.positions[i] for i in idx] for pt in jt.points])
+        except (ValueError, IndexError):
+            return float(duration)
+
+    def online_s(self, qs):
+        qs = np.asarray(qs, float)
+        L = float(np.sum(np.linalg.norm(np.diff(qs, axis=0), axis=1))) if len(qs) > 1 else 0.0
+        return L / max(self.online.p.v_path, 1e-3) + 0.5 * self.online.p.ramp_stop_s
+
+    def path_s(self, qs, speed):
+        """Thời lượng dự tính của một đường khớp đã lập nhưng chưa chạy (exec_joint_path sẽ dùng đúng luật này)."""
+        if qs is None or len(qs) < 2:
+            return None
+        return self.online_s(qs) if self.online is not None and not self.online.auto else float(time_law(qs, speed)[0][-1])
+
+    def _execute(self, goal, duration, monitor=None):
         """Gửi ExecuteTrajectory, chờ kết quả (thời hạn = thời gian quỹ đạo + 60 s), rồi chờ góc đọc về tới đích.
         monitor = {"qs", "ts", "exclude", "what"}: giám sát vật cản bán tĩnh. Khi Planning Scene đổi (vật cản mới xuất
         hiện / bị dời) trong lúc chạy, kiểm phần đường CÒN LẠI; nếu có va chạm, hoặc khoảng cách nhỏ nhất giảm xuống

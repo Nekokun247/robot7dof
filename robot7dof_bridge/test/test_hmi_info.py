@@ -92,3 +92,75 @@ def test_clearance_nothing_near_and_penetration():
     m = hm.message(hm.closest(rs(("link5", "link1", 1, .01)), PRE, EX), .3, "world")
     assert m["near"] is False and m["d_mm"] == -1.0 and m["range_mm"] == 300
     assert hm.message((-.004, "link5", "wall", (0, 0, 0), (0, 0, 0)), .3, "world")["d_mm"] == 0.0
+
+
+# ---------------------------------------------------------------- bản 3: nhịp hụt, vật được phép chạm, vật cản động, camera
+def test_info_hold_hides_single_glitch(mod):                             # noqa: F811
+    h, ok, bad = mod.InfoHold(1.0), dict(state="READY", ready=True), dict(state="READY", ready=False, why="servo J7")
+    assert h.update(bad, 0.0) is bad                                     # lúc khởi động: lỗi hiện ngay
+    assert h.update(ok, 1.0) is ok
+    assert h.update(bad, 1.2) is ok and h.update(bad, 2.1) is ok         # < 1 s: giữ
+    assert h.update(ok, 2.15) is ok
+    assert h.update(bad, 3.0) is ok and h.update(bad, 4.0) is bad        # kéo dài: báo
+    nh = dict(state="NOT_HOMED", ready=False)
+    assert h.update(ok, 5.0) is ok and h.update(nh, 5.1) is nh           # không phải lỗi chập chờn: báo ngay
+    lost = dict(state="NO_TELEMETRY", ready=False)
+    assert h.update(ok, 6.0) is ok and h.update(lost, 6.2) is ok and h.update(lost, 7.3) is lost
+
+
+def test_released_object_counts_again():
+    """Vật yolo_0 đã thả, đang gắp yolo_1: yolo_0 là vật cản. Ngoài lúc gắp thả thì vẫn bỏ theo tên."""
+    r = rs(("tool_link", "yolo_0", -1, .02))
+    assert hm.closest(r, (), ())[2] == "yolo_0" and hm.closest(r, ("yolo_",), ()) is None
+
+
+def test_task_excl_only_while_running_and_fresh():
+    t = hm.Task(1.0)
+    t.update(json.dumps(dict(state="RUN", excl=["yolo_1", "cam_obs_7", "yolo_1:base_link"])), 10.0)
+    assert t.active(10.5) and t.excl == ("yolo_1", "cam_obs_7", "yolo_1:base_link") and not t.active(11.5)
+    t.update(json.dumps(dict(state="DONE", excl=[])), 12.0)
+    assert not t.active(12.1)
+    for x in ("hỏng", "[]", '{"excl": 3}'):
+        t.update(x, 13.0)
+
+
+def test_vision_state():
+    v = hm.Vision(1.5)
+    v.update('{"ok": false}', 0.0)
+    assert v.state(0.0) == "off"                                         # chưa từng có camera: không phải "mất"
+    v.update('{"ok": true}', 1.0)
+    assert v.state(2.0) == "ok"
+    v.update('{"ok": false}', 2.0)
+    assert v.state(3.0) == "stale"
+
+
+def obst(c, v=(0.1, 0, 0), size=(40, 40, 100), motion="moving", oid="7"):
+    return hm.parse_obstacles_json(dict(obstacles=[dict(id=oid, center_world_mm=c, size_mm=size, vel_world_mps=v, is_moving=True,
+                                                       motion=motion)]), 5.0)
+
+
+def test_moving_obstacle_distance_and_points():
+    import numpy as np
+    T = hm.base_transform([0.07, 0.25, 0.0], 0.0)
+    q = np.zeros(7)
+    F = hm.kin.fk_frames(q)
+    C, r, ks = hm.robot_spheres(F)
+    tool = C[-1] + T[:3, 3]
+    o = obst([1000 * (tool[0] + 0.02 + 0.10 + r[-1]), 1000 * tool[1], 1000 * tool[2]])
+    d, b, oid, p, pq = hm.closest_moving(q, o, 5.0, T, 0.3)
+    assert abs(d - 0.10) < 0.002 and b == "link7" and oid == "7"
+    assert abs(np.linalg.norm(np.subtract(p, pq)) - d) < 1e-6            # hai điểm nối đúng bằng khoảng cách
+    d2 = hm.closest_moving(q, o, 5.3, T, 0.3)[0]
+    assert abs((d2 - d) - 0.03) < 0.002                                  # dự đoán theo vận tốc 0.1 m/s sau 0.3 s
+    assert hm.closest_moving(q, o, 5.0, T, 0.3, ignore=("cam_obs_7",)) is None
+    assert hm.closest_moving(q, obst([3000, 0, 0]), 5.0, T, 0.3) is None
+    still = obst([1000 * tool[0], 1000 * tool[1], 1000 * tool[2]], v=(0, 0, 0))
+    assert hm.closest_moving(q, still, 5.0, T, 0.3) is None              # đứng yên: đã có trong Planning Scene
+
+
+def test_moving_near_base_not_false_alarm():
+    import numpy as np
+    T = hm.base_transform([0.07, 0.25, 0.0], 0.0)
+    near = [70 - 170, 250, 60]                                           # sát trụ đế, phía sau
+    a, b = hm.closest_moving(np.zeros(7), obst(near), 5.0, T, 0.3), hm.closest_moving(np.zeros(7), obst(near, motion="human"), 5.0, T, 0.3)
+    assert b[1] == "link1" and (a is None or a[1] != "link1")
