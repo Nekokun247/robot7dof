@@ -16,3 +16,13 @@ Bridge tự ghi sai số bám của mỗi quỹ đạo vào `~/robot7dof_logs/tr
 ```
 ros2 run robot7dof_bridge track_report --last 500
 ```
+
+## Dừng robot (bridge >= v0.32.1)
+
+```
+ros2 service call /robot/stop std_srvs/srv/Trigger      # dừng và GIỮ, mọi lệnh chuyển động sau đó bị từ chối
+ros2 service call /robot/resume std_srvs/srv/Trigger    # bỏ giữ (không làm robot chuyển động); cần khi dùng tiếp RViz
+```
+
+Chạy lại `pick_place`, `move_pose`, `/robot/home` hay `/robot/park` cũng tự bỏ giữ. Đây là dừng bằng phần mềm, không thay được công tắc
+nguồn: nó cần bridge, cáp UART và MCU còn hoạt động. Phần mềm tự dừng để lập lại đường thì gọi `/robot/halt`, đừng gọi `/robot/stop`.

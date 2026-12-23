@@ -204,3 +204,72 @@ def test_online_acc_is_read_again_for_each_session(node, monkeypatch):
         val[0] = v
         node._read_online_acc()
         assert node.on_f1_acc_abs == want
+
+
+def _call(node, name):
+    return node.srv[name](None, Msg())
+
+
+def test_user_stop_holds_until_resume(node):
+    """24/12, robot: STOP giữa đường, pick_place gửi quỹ đạo mới và robot chạy tiếp."""
+    q0 = np.radians(node.br.state().position_deg)
+    h = goal(q0, q0 + np.radians([20, 0, 0, 0, 0, 0, 0]), 4.0)
+    assert node._goal(h.request) == 1
+    import threading
+    th = threading.Thread(target=node._execute, args=(h,))
+    th.start()
+    time.sleep(1.5)
+    r = _call(node, "robot/stop")
+    th.join(3.0)
+    assert r.success and h.state == "abort" and not node.br.busy()
+    q = node.br.state().position_deg[0]
+    assert node._goal(h.request) == 0                                    # goal mới: từ chối, và từ chối NGAY
+    t = time.time()
+    r = _call(node, "robot/ready")
+    assert r.success is False and r.message.startswith("ĐÃ NHẬN LỆNH STOP") and time.time() - t < 0.2
+    g = Msg(trajectory=Msg(joint_names=[node.finger], points=[Msg(positions=[0.02])]))
+    assert node._goal_gripper(g) == 0
+    grip = node.br.state().gripper_us
+    node._grip_topic(Msg(data=2300))
+    m = Msg(name=node.names, position=list(np.radians(node.br.state().position_deg)))
+    m.header.frame_id = "7"
+    node._servo_cmd(m)
+    import json
+    out = json.loads(node.pub_servo.out[-1].data)
+    assert out["ok"] is False and out["err"].startswith("ĐÃ NHẬN LỆNH STOP") and not node.br.online_active()
+    h2 = goal(q0, q0)                                                    # goal đã nhận TRƯỚC khi STOP, chạy sau STOP
+    node._execute(h2)
+    assert h2.state == "abort"
+    time.sleep(0.5)
+    assert abs(node.br.state().position_deg[0] - q) < 0.3 and abs(node.br.state().gripper_us - grip) < 40
+    node._publish_info()
+    d = json.loads(node.pub_info.out[-1].data)
+    assert d["held"] is True and d["ready"] is False
+    assert _call(node, "robot/resume").message == "đã bỏ giữ sau STOP"
+    assert _call(node, "robot/ready").success is True and node._goal(h.request) == 1
+    assert _call(node, "robot/resume").message == "robot không bị giữ"
+
+
+def test_halt_does_not_hold_and_home_releases(node):
+    assert _call(node, "robot/halt").success and _call(node, "robot/ready").success
+    _call(node, "robot/stop")
+    assert not _call(node, "robot/ready").success
+    assert _call(node, "robot/home").success and not node.br.hold
+    _call(node, "robot/stop")                                            # STOP giữa lúc homing vẫn dừng và giữ
+    assert node.br.hold
+
+
+def test_stop_racing_with_new_trajectory(node, monkeypatch):
+    """STOP rơi đúng giữa lúc bridge kiểm cờ và lúc luồng gửi quỹ đạo khởi động."""
+    real = node.br.execute
+
+    def late(*a, **k):
+        r = real(*a, **k)
+        node.br.hold = "ĐÃ NHẬN LỆNH STOP"
+        return r
+    monkeypatch.setattr(node.br, "execute", late)
+    q0 = np.radians(node.br.state().position_deg)
+    h = goal(q0, q0 + np.radians([20, 0, 0, 0, 0, 0, 0]), 4.0)
+    t = time.time()
+    node._execute(h)
+    assert h.state == "abort" and time.time() - t < 1.5

@@ -1,5 +1,7 @@
 # Kiểm thử v0.32 trên robot
 
+> **Bước 3 và 4 đã được thay bằng `TEST_v0.32.1.md`.** Ở v0.32, sau STOP `pick_place` tự chạy tiếp (xem `CHANGES_v0.32.1.md`).
+
 **Mục đích:** 50 lượt gắp thả liên tục không dừng nhầm, chuyển động không khác v0.31.1. Khoảng 50 phút, phần lớn robot tự chạy.
 Bước trước đạt mới sang bước sau.
 

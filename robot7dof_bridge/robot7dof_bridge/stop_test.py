@@ -1,4 +1,4 @@
-"""Thử lệnh dừng /robot/stop mà tầng giám sát vật cản bán tĩnh dùng: cho MỘT khớp chạy chậm, gọi /robot/stop giữa
+"""Thử lệnh dừng /robot/halt mà tầng giám sát vật cản bán tĩnh dùng: cho MỘT khớp chạy chậm, gọi /robot/halt giữa
 đường, ghi /joint_states, đo quãng trôi sau lệnh dừng và thời gian tới khi đứng yên. Chạy được cả trên robot ảo lẫn
 robot thật (bridge phải đang chạy và robot đã homing).
 
@@ -88,12 +88,12 @@ def main():
 
     node.create_subscription(JointState, "/joint_states", cb, 50)
     exe = ActionClient(node, ExecuteTrajectory, "execute_trajectory")
-    stop = node.create_client(Trigger, "/robot/stop")
+    stop = node.create_client(Trigger, "/robot/halt")
     ex = SingleThreadedExecutor()
     ex.add_node(node)
     threading.Thread(target=ex.spin, daemon=True).start()
     if not exe.wait_for_server(timeout_sec=10.0) or not stop.wait_for_service(timeout_sec=10.0):
-        print("lỗi: không thấy execute_trajectory (move_group) hoặc /robot/stop (bridge)")
+        print("lỗi: không thấy execute_trajectory (move_group) hoặc /robot/halt (bridge)")
         return 1
     t_w = time.time() + 5.0
     while "q" not in q_now and time.time() < t_w:

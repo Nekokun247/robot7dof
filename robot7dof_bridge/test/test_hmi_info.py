@@ -52,7 +52,7 @@ def test_node_publishes_info(node):                                      # noqa:
     node._publish_info()
     d = json.loads(node.pub_info.out[-1].data)
     assert d["sim"] is True and d["state"] in ("READY", "NOT_HOMED") and set(d) == {
-        "sim", "state", "ready", "why", "homed", "grip", "gripper_us"}
+        "sim", "state", "ready", "why", "homed", "grip", "gripper_us", "held"}
     t = time.perf_counter()
     for _ in range(200):
         node._publish_info()

@@ -20,13 +20,32 @@ class StopShim(Node):
         self.pub = self.create_publisher(JointTrajectory, "/arm_controller/joint_trajectory", 10)
         self.pub_info = self.create_publisher(String, "/robot/info", 1)    # như bridge: báo cho bản sao số Unity
         self.create_timer(1.0, lambda: self.pub_info.publish(String(data='{"sim": true, "state": "SIM"}')))
-        self.create_service(Trigger, "/robot/stop", self.on_stop)
+        # như bridge v0.32.1: stop = dừng và GIỮ (pick_place hỏi /robot/ready, thấy đang giữ thì kết thúc), halt = chỉ dừng.
+        # Ở đây không chặn được bộ điều khiển của Gazebo nhận quỹ đạo mới, chỉ báo cho chương trình biết.
+        self.held = ""
+        self.create_service(Trigger, "/robot/halt", self.on_stop)
+        self.create_service(Trigger, "/robot/stop", self.on_user_stop)
+        self.create_service(Trigger, "/robot/resume", self.on_resume)
+        self.create_service(Trigger, "/robot/ready", self.on_ready)
         self.get_logger().info("sẵn sàng: /robot/stop -> giữ góc khớp hiện tại")
 
     def on_js(self, m):
         idx = {k: i for i, k in enumerate(m.name)}
         if all(j in idx for j in ARM):
             self.q = [m.position[idx[j]] for j in ARM]
+
+    def on_user_stop(self, req, res):
+        self.held = "ĐÃ NHẬN LỆNH STOP (Gazebo): chạy lệnh mới, hoặc gọi /robot/resume"
+        return self.on_stop(req, res)
+
+    def on_resume(self, req, res):
+        res.success, res.message = True, "đã bỏ giữ sau STOP" if self.held else "robot không bị giữ"
+        self.held = ""
+        return res
+
+    def on_ready(self, req, res):
+        res.success, res.message = not self.held, self.held or "sẵn sàng"
+        return res
 
     def on_stop(self, req, res):
         if self.q is None:

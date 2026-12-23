@@ -207,3 +207,22 @@ def test_point_packet_is_all_or_nothing(rig):
     st, sh = L.traj_points(0, [(q, 0), (q, 0), (q, 0)])
     assert st == "OK" and sh["next_index"] == 3
     L.stop()
+
+
+def test_computer_pause_is_reported_and_harmless(rig):
+    """v0.32.1: mục 4 của TEST_v0.32 không cho biết máy tính có khựng thật hay không. Giờ kết quả quỹ đạo tự ghi ra."""
+    m, b = rig
+    real, once = b.link.traj_status, []
+
+    def slow(*a, **k):
+        if not once and b.state().raw["traj"]["played"] > 30:
+            once.append(1)
+            time.sleep(0.6)
+        return real(*a, **k)
+    b.link.traj_status = slow
+    b.execute([0, 1.5, 3], [np.zeros(7), STEP / 2, STEP], [[0] * 7, list(STEP / 3 * 1.5), [0] * 7], wait=False)
+    ok, msg = b.wait(8.0)
+    assert ok and once and m.stat()["underruns"] == 0, msg
+    assert "MÁY TÍNH KHỰNG 1 lần" in msg and 300 < int(msg.split("còn ")[1].split(" ms")[0]) < 700, msg
+    ok, msg = go(b, -STEP)
+    assert ok and "KHỰNG" not in msg, msg

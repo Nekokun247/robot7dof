@@ -137,6 +137,7 @@ AHEAD_S = 1.10               # luôn giữ ~1.1 s điểm chờ trong bộ đệ
                              # máy tính / USB khựng tới ~1 s robot vẫn chạy bình thường
 COMM_TIMEOUT_S = 0.15        # chờ mỗi câu trả lời (bình thường < 10 ms); quá thì gửi lại ngay
 COMM_GIVEUP_S = 3.0          # mất liên lạc liên tục quá 3 s mới bỏ (MCU tự dừng ở điểm cuối đã nhận)
+PAUSE_LOG_S = 0.35           # v0.32.1: vòng gửi điểm đứng lâu hơn mức này (> 2 x COMM_TIMEOUT_S) là máy tính khựng, ghi vào kết quả
 PATIENCE_S = 1.5             # v0.32: bị từ chối vì lý do có thể tự hết thì thử lại chừng này rồi mới báo lỗi
 TRANSIENT = ("ERR_OFFLINE", "ERR_BUSY", "TIMEOUT")   # driver / J7 vừa im lặng, hàng đợi đầy, mất trả lời. Chưa homing, đang homing,
 #                              vượt giới hạn, sai tham số: báo ngay, chờ thêm không giúp gì
@@ -196,6 +197,8 @@ class StreamRunner(threading.Thread):
         self.max_late_ms = 0.0                 # giữ cho tương thích (giờ giấc do MCU lo)
         self.underruns = 0
         self.resends = 0
+        self.pauses, self.pause_max_s = 0, 0.0   # v0.32.1: máy tính khựng (vòng gửi điểm đứng > PAUSE_LOG_S)
+        self.pause_fill = None                # số điểm MCU còn trong bộ đệm ngay sau lần khựng, ít nhất
         self.start_retries = 0                # v0.32: số lần phải mở phiên lại vì bị từ chối tạm thời
         self._ho_req = None                   # v0.22: yêu cầu chuyển giao (keep, end) từ luồng khác
         self._ho_evt = threading.Event()
@@ -289,6 +292,14 @@ class StreamRunner(threading.Thread):
         last_prog = -1
         self.comm_retries = 0
         fail_since = [None]
+        t_loop, after_pause = time.perf_counter(), False
+
+        def seen(sh):
+            """Sau một lần khựng: bộ đệm MCU còn bao nhiêu (câu trả lời đầu tiên có số liệu)."""
+            nonlocal after_pause
+            if after_pause and sh and "fill" in sh:
+                after_pause = False
+                self.pause_fill = sh["fill"] if self.pause_fill is None else min(self.pause_fill, sh["fill"])
 
         def call(fn, *a):
             """Gọi lệnh có trả lời; mất trả lời thì báo None để vòng lặp gửi lại (các lệnh TRAJ_* gửi lại
@@ -307,6 +318,10 @@ class StreamRunner(threading.Thread):
                 return None
         try:
             while True:
+                now = time.perf_counter()
+                if now - t_loop > PAUSE_LOG_S:
+                    self.pauses, self.pause_max_s, after_pause = self.pauses + 1, max(self.pause_max_s, now - t_loop), True
+                t_loop = now
                 if self._stop_evt.is_set():
                     L.stop()
                     return self._finish(False, f"Đã dừng tại t = {played * self.dt:.2f} s")
@@ -334,6 +349,7 @@ class StreamRunner(threading.Thread):
                         L.stop()
                         return self._finish(False, f"TRAJ_POINTS: không có trả lời ({st})")
                     played, state = sh["played"], sh["state"]
+                    seen(dict(sh, fill=sh["fill"] - max(0, sh["next_index"] - idx)) if "fill" in sh else None)   # chưa kể điểm vừa gửi
                     if st == "OK" or st == "ERR_BUSY":
                         idx = sh["next_index"]
                         if st == "ERR_BUSY":
@@ -363,6 +379,7 @@ class StreamRunner(threading.Thread):
                     if ss is None:
                         continue
                     played, state = ss["played"], ss["state"]
+                    seen(ss)
                     self.underruns = ss["underruns"]
                     if state == 4:                                  # DONE
                         self.final_status = ss
@@ -386,6 +403,9 @@ class StreamRunner(threading.Thread):
         extra = f", hụt điểm {self.underruns} lần" if self.underruns else ""
         extra += f", gửi lại {self.resends} lần" if self.resends else ""
         extra += f", mất trả lời {self.comm_retries} lần (đã gửi lại)" if self.comm_retries else ""
+        if self.pauses:
+            left = "" if self.pause_fill is None else f", bộ đệm MCU lúc đó còn {max(0, self.pause_fill) * self.dt_ms} ms"
+            extra += f", MÁY TÍNH KHỰNG {self.pauses} lần (lâu nhất {self.pause_max_s * 1000:.0f} ms{left})"
         extra += f", mở phiên lại {self.start_retries} lần" if self.start_retries else ""
         extra += link_stats_text(L, stats0)
         fs = self.final_status or {}

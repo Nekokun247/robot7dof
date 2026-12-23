@@ -31,6 +31,7 @@ setup(
             "ik_bench = robot7dof_bridge.ik_bench:main",
             "measure_tau = robot7dof_bridge.measure_tau:main",
             "track_report = robot7dof_bridge.track_log:main",
+            "pause_test = robot7dof_bridge.pause_test:main",
             "stop_test = robot7dof_bridge.stop_test:main",
             "vision_scene_sync = robot7dof_bridge.vision_scene_sync:main",
             "hmi_monitor = robot7dof_bridge.hmi_monitor:main",

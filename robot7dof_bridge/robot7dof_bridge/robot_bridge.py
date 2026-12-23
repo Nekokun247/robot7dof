@@ -30,6 +30,7 @@ from typing import Callable, List, Optional, Sequence
 import numpy as np
 
 import track_log
+from pick_safety import STOP_TAG
 import trajectory as trj
 from mcu_time import JointAligner, McuClock
 from pc_tool import (DEFAULT_BAUD, EVT_TELEMETRY, GRIP_STATE, MR_J7, MR_NOT_HOMED, MR_SEQ, parse_telemetry, rec_reason_text, reason_text,
@@ -293,6 +294,7 @@ class RobotBridge:
         self._runner: Optional[StreamRunner] = None
         self.last_track: Optional[dict] = None          # v0.30: báo cáo bám của quỹ đạo gần nhất
         self._online: Optional[OnlineRunner] = None     # giai đoạn 3: phiên điểm đặt trực tuyến (servo_push)
+        self.hold = ""                                  # khác rỗng: đã STOP, từ chối mọi lệnh chuyển động (lý do)
         self._adopt: Optional[dict] = None              # v0.22: phiên TRAJ được chuyển giao, chờ điểm trực tuyến đầu
         self.traj_mode = 3                              # chế độ phát của quỹ đạo nạp trước (bridge.yaml traj_mode)
         self._done = threading.Event()
@@ -324,6 +326,17 @@ class RobotBridge:
             pass
 
     # ------------------------------------------------------------ trạng thái
+    # v0.32.1: STOP của người dùng GIỮ robot tới khi có người cho chạy lại. cancel() chỉ dừng chuyển động đang chạy (tầng giám sát,
+    # MoveIt huỷ goal); nó không giữ, vì phần mềm gọi nó để lập lại đường rồi đi tiếp.
+    def user_stop(self) -> bool:
+        self.hold = f"{STOP_TAG} lúc {time.strftime('%H:%M:%S')}: robot đang được giữ. Cho chạy lại: chạy lệnh mới, hoặc gọi /robot/resume"
+        return self.cancel()                                  # đặt cờ TRƯỚC khi dừng: lệnh tới sau đều bị từ chối
+
+    def resume(self) -> bool:
+        """Bỏ giữ. Không làm robot chuyển động. Trả về True nếu trước đó đang giữ."""
+        was, self.hold = bool(self.hold), ""
+        return was
+
     def _on_event(self, cmd, p):
         if cmd != EVT_TELEMETRY:
             return
@@ -480,6 +493,8 @@ class RobotBridge:
         """(None, False) = chạy được; ngược lại (vì sao, có thể tự hết không)."""
         """None = chạy được. Ngược lại: một câu nói rõ vì sao, khớp nào, làm gì. Firmware >= v0.29 tự báo lý do trong
         telemetry (cùng bảng luật mà MCU dùng để nhận / từ chối); firmware cũ: chỉ xét cờ homing và servo J7."""
+        if self.hold:
+            return self.hold, False
         s = self.state()
         if not s.stamp or time.time() - s.stamp > stale_s:
             return "không có telemetry mới từ MCU: kiểm tra cáp UART / nguồn STM32", True

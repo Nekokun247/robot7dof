@@ -10,8 +10,17 @@ import time
 import numpy as np
 
 
+STOP_TAG = "ĐÃ NHẬN LỆNH STOP"      # đầu câu trả lời của /robot/ready khi robot đang bị giữ sau STOP
+STOP_EXIT = 3                       # mã thoát của pick_place khi dừng vì STOP
+
+
 class Fail(Exception):
     pass
+
+
+class Stopped(Exception):
+    """Người dùng đã gọi /robot/stop. CỐ Ý không kế thừa Fail / RuntimeError: các nhánh "thử lại" bắt hai loại đó, mà sau STOP thì
+    không được thử lại gì cả (24/12: pick_place coi STOP là lỗi quỹ đạo, tự chọn lại tư thế rồi chạy tiếp)."""
 
 
 def ghost_overlap_frac(oc, osz, oyaw_deg, tc, tsz, tyaw_deg, margin_mm=8.0, max_extra_mm=45.0, n=9):

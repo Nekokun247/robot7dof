@@ -35,7 +35,7 @@ from std_msgs.msg import String
 from robot7dof_bridge import kin
 from robot7dof_bridge.cycle_timer import CycleTimer
 from robot7dof_bridge.move_pose import ARM_JOINTS, ERR, MovePose, fmt, make_executor, mat_to_quat, rpy_to_mat
-from robot7dof_bridge.pick_safety import Fail, VisionGate, ghost_overlap_frac
+from robot7dof_bridge.pick_safety import STOP_EXIT, Fail, Stopped, VisionGate, ghost_overlap_frac
 from robot7dof_bridge.scene import SceneClient, default_scene_file, load_yaml, obj_pose_mm, objects_from_yaml
 from robot7dof_bridge.target_vision import (
     TargetFilterConfig,
@@ -1567,6 +1567,8 @@ def main():
                 print(f"đã nạp scene ({len(objs)} đối tượng, giữ nguyên cam_obs_*)" + (f", xoá {', '.join(gone)}" if gone else ""))
 
         mp.current_state()
+        if os.environ.get("ROBOT7DOF_LOOP", "1/1").split("/")[0] in ("", "1"):
+            mp.resume()                                      # người dùng vừa gõ lệnh chạy; lượt 2 trở đi của pick_loop thì không
         bad = mp.robot_problem()                             # v0.29: hỏi trước khi lập kế hoạch, thay vì CONTROL_FAILED sau đó
         if bad:
             raise Fail(bad)
@@ -1601,6 +1603,15 @@ def main():
         print_statistics(mp, pp, a, picked_ids or [obj or "yolo_target"], time.time() - t0, len(picked_ids))
         mp.rec = None
         return 0
+    except Stopped as e:
+        print(f"\nDỪNG: {e}")
+        try:
+            att = sc.attached_objects()
+        except (RuntimeError, TimeoutError):
+            att = {}
+        if att:
+            print(f"  lưu ý: đang kẹp {', '.join(att)}. Chạy lại pick_place sẽ MỞ KẸP ngay ở bước 1: đỡ vật trước.")
+        return STOP_EXIT
     except Fail as e:
         print(f"\nDỪNG: {e}")
         try:

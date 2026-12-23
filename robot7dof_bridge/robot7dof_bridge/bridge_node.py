@@ -11,6 +11,9 @@ nên moveit_controllers.yaml giữ nguyên.
   /gripper_controller/follow_joint_trajectory  (control_msgs/FollowJointTrajectory) right_joint (m) -> xung servo
   /gripper_us                                  (std_msgs/UInt16, µs 1400..2300)    lệnh gripper trực tiếp
   /robot/home, /robot/park, /robot/stop        (std_srvs/Trigger)
+  /robot/stop         v0.32.1: dừng và GIỮ: từ chối mọi lệnh chuyển động tới khi /robot/resume, /robot/home, /robot/park, hoặc
+                      người dùng chạy một chương trình mới (pick_place, move_pose tự gọi resume lúc bắt đầu)
+  /robot/halt         chỉ dừng chuyển động đang chạy, không giữ: cho tầng giám sát vật cản (dừng rồi lập lại đường)
   /robot/ready        (std_srvs/Trigger)             v0.29: chạy được quỹ đạo không; message = vì sao không
   /robot/blackbox     (std_srvs/Trigger)             v0.30: tải hộp đen MCU (~5 s gần nhất) về ~/robot7dof_logs; sự cố thì tự tải
   /robot/servo_cmd    (sensor_msgs/JointState, rad)  giai đoạn 3: điểm đặt trực tuyến 100 Hz của online_exec
@@ -70,7 +73,7 @@ from robot7dof_bridge.safety import SSMConfig                                   
 from robot7dof_bridge.servo_guard import ServoGuard                             # noqa: E402
 
 DEG = math.pi / 180.0
-BRIDGE_REV = "v0.32"
+BRIDGE_REV = "v0.32.1"
 NEED_FW = (0, 32, 0)
 US_MIN, US_MAX = 1400, 2300                                          # giới hạn gripper trong firmware
 
@@ -246,7 +249,9 @@ class RobotBridgeNode(Node):
         self.create_subscription(UInt16, "gripper_us", self._grip_topic, 10, callback_group=self.cb)
         self.create_service(Trigger, "robot/home", self._srv_home, callback_group=self.cb)
         self.create_service(Trigger, "robot/park", self._srv_park, callback_group=self.cb)
-        self.create_service(Trigger, "robot/stop", self._srv_stop, callback_group=self.cb)
+        self.create_service(Trigger, "robot/stop", self._srv_stop, callback_group=self.cb)       # người dùng: dừng và GIỮ
+        self.create_service(Trigger, "robot/resume", self._srv_resume, callback_group=self.cb)   # bỏ giữ (không chuyển động)
+        self.create_service(Trigger, "robot/halt", self._srv_halt, callback_group=self.cb)       # phần mềm: chỉ dừng, không giữ
         self.create_service(Trigger, "robot/ready", self._srv_ready, callback_group=self.cb)
         self.create_service(Trigger, "robot/blackbox", self._srv_blackbox, callback_group=self.cb)
         self.create_service(Trigger, "robot/handoff", self._srv_handoff, callback_group=self.cb)
@@ -375,6 +380,9 @@ class RobotBridgeNode(Node):
 
     def _publish_info(self):
         d = robot_info(self.br.state(), self.sim, self.br.busy(), self.stale_s, self.require_homed)
+        d["held"] = bool(self.br.hold)                               # v0.32.1: đang bị giữ sau STOP
+        if self.br.hold:
+            d.update(ready=False, why=self.br.hold)
         self.pub_info.publish(String(data=json.dumps(self.info_hold.update(d, time.monotonic()), ensure_ascii=False)))
 
     def _ros_time(self, t_pc: float):
@@ -413,6 +421,11 @@ class RobotBridgeNode(Node):
         except ValueError:
             seq = None
         t = self._now()
+        if self.br.hold:                                           # đã STOP: báo cho bộ điều khiển trực tuyến dừng hẳn
+            self.pub_servo.publish(String(data=json.dumps({"seq": msg.header.frame_id, "t": t, "q_sent": [float(x) for x in q], "ok": False,
+                                                           "mode": "stop", "override": False, "lead": 0, "played": 0, "state": 0,
+                                                           "under": 0, "err": self.br.hold})))
+            return
         with self._guard_lock:
             new_session = not self.br.online_active()
             if seq is not None and self._last_seq is not None and not new_session \
@@ -440,6 +453,9 @@ class RobotBridgeNode(Node):
                     self.get_logger().error(f"tầng giám sát lỗi ({e}): giữ yên robot")
             ok, why = self.br.servo_push(np.degrees(q_out), self.on_dt_ms, self.on_prefill, self.on_idle,
                                            self.on_f1, self.on_f1_acc, self.on_mode, self.on_f1_acc_abs)
+            if self.br.hold:                                       # STOP xen vào giữa: phiên vừa mở phải đóng ngay
+                self.br.cancel()
+                ok, why = False, self.br.hold
             # SLS trên MCU (firmware ≥ v0.21) khi có NGƯỜI trong tầm (hồ sơ người, ISO 13855): lớp chặn tốc độ thứ ba,
             # độc lập với PC. Vật cản thường thì không: robot cần tốc độ để lùi tránh.
             va, mode = info.get("v_allow"), info.get("mode")
@@ -462,11 +478,13 @@ class RobotBridgeNode(Node):
 
     # ------------------------------------------------------------ services
     def _srv_home(self, _req, res):
+        self.br.resume()                                             # người dùng ra lệnh rõ ràng: bỏ giữ sau STOP
         st, _ = self.br.home()
         res.success, res.message = st == "OK", f"homing: {st}"
         return res
 
     def _srv_park(self, _req, res):
+        self.br.resume()
         st, _ = self.br.home("park")
         res.success, res.message = st == "OK", f"về 0: {st}"
         return res
@@ -505,8 +523,23 @@ class RobotBridgeNode(Node):
         return res
 
     def _srv_stop(self, _req, res):
+        ok = self.br.user_stop()
+        res.success = ok
+        res.message = ("đã dừng và giữ robot; chạy lệnh mới hoặc gọi /robot/resume để cho chạy lại" if ok
+                       else "MCU không xác nhận lệnh STOP: kiểm tra cáp UART (mọi lệnh chuyển động mới vẫn bị từ chối)")
+        self.get_logger().warn(f"STOP: {res.message}")
+        return res
+
+    def _srv_halt(self, _req, res):
         ok = self.br.cancel()
         res.success, res.message = ok, "đã dừng" if ok else "MCU không xác nhận lệnh STOP: kiểm tra cáp UART"
+        return res
+
+    def _srv_resume(self, _req, res):
+        was = self.br.resume()
+        res.success, res.message = True, "đã bỏ giữ sau STOP" if was else "robot không bị giữ"
+        if was:
+            self.get_logger().info(res.message)
         return res
 
     def _srv_ready(self, _req, res):
@@ -526,6 +559,9 @@ class RobotBridgeNode(Node):
         return res
 
     def _grip_topic(self, msg):
+        if self.br.hold:
+            self.get_logger().warn(f"bỏ lệnh gripper: {self.br.hold}")
+            return
         st, _ = self.br.gripper(int(msg.data), self.grip_ms)
         if st != "OK":
             self.get_logger().warn(f"gripper {msg.data} µs: {st}")
@@ -604,7 +640,11 @@ class RobotBridgeNode(Node):
             gh.publish_feedback(fb)
 
         try:
+            if self.br.hold:                                         # STOP tới giữa lúc nhận goal và lúc chạy
+                raise RuntimeError(self.br.hold)
             self.br.execute(times, pos, vel or None, acc or None, on_progress=progress, wait=False)
+            if self.br.hold:                                         # ... hoặc đúng lúc đang mở quỹ đạo
+                self.br.cancel()
             self.get_logger().info(f"arm: {len(tr.points)} điểm, {times[-1]:.2f} s, {self.br.interp}")
         except Exception as e:                                       # noqa: BLE001
             self.get_logger().error(f"không chạy được quỹ đạo: {e}")
@@ -665,7 +705,7 @@ class RobotBridgeNode(Node):
         if self.finger not in tr.joint_names or not tr.points:
             self.get_logger().error(f"goal gripper phải có khớp {self.finger}")
             return GoalResponse.REJECT
-        bad = self.br.servo_problem("gripper")
+        bad = self.br.hold or self.br.servo_problem("gripper")
         if bad:
             self.get_logger().error(f"từ chối goal gripper: {bad}")
             return GoalResponse.REJECT
@@ -680,7 +720,7 @@ class RobotBridgeNode(Node):
         t_ms = max(self.grip_ms, int(dur * 1000))
         us = self.m_to_us(q)
         res = FollowJointTrajectory.Result()
-        st, _ = self.br.gripper(us, t_ms)
+        st, _ = ("STOP", b"") if self.br.hold else self.br.gripper(us, t_ms)
         if st != "OK":
             res.error_code = FollowJointTrajectory.Result.INVALID_GOAL
             res.error_string = f"servo gripper từ chối: {st}"
@@ -693,6 +733,11 @@ class RobotBridgeNode(Node):
                 gh.canceled()
                 return res
             time.sleep(0.02)
+        if self.br.hold:                                             # đang chạy thì bị STOP: chưa chắc đã kẹp / nhả xong
+            res.error_code = FollowJointTrajectory.Result.PATH_TOLERANCE_VIOLATED
+            res.error_string = self.br.hold
+            gh.abort()
+            return res
         ok, why = self.br.gripper_result()                           # v0.28: xác nhận bằng vị trí đọc về
         if not ok:
             res.error_code = FollowJointTrajectory.Result.GOAL_TOLERANCE_VIOLATED

@@ -62,6 +62,7 @@ from tf2_ros import Buffer, TransformListener
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 from robot7dof_bridge import cbf_qp, geom, kin, smooth
+from robot7dof_bridge.pick_safety import STOP_EXIT, STOP_TAG, Stopped
 from robot7dof_bridge.trajectory import DEFAULT_VMAX
 
 GROUP = "arm"
@@ -234,7 +235,9 @@ class MovePose(Node):
         self.ps_cli = self.create_client(GetPlanningScene, "get_planning_scene")
         self.handoff_cli = self.create_client(Trigger, "/robot/handoff")   # chế độ lai (firmware ≥ v0.22)
         self.scale_pub = self.create_publisher(String, "/robot/traj_scale", 10)   # v0.23: chậm lại / dừng trên đường
-        self.stop_cli = self.create_client(Trigger, "/robot/stop")   # dừng ngay qua bridge (huỷ goal của MoveIt
+        self.halt_cli = self.create_client(Trigger, "/robot/halt")   # dừng ngay, KHÔNG giữ (rồi lập lại đường và đi tiếp)
+        self.resume_cli = self.create_client(Trigger, "/robot/resume")
+        self.stop_cli = self.create_client(Trigger, "/robot/stop")   # bridge cũ chưa có /robot/halt. Dừng ngay qua bridge (huỷ goal của MoveIt
                                                                       # ExecuteTrajectory không dừng được robot)
         self.ready_cli = self.create_client(Trigger, "/robot/ready")  # v0.29: vì sao robot không nhận quỹ đạo
         self.monitor_events = []        # các lần giám sát phát hiện vật cản mới chắn đường và dừng robot
@@ -731,12 +734,33 @@ class MovePose(Node):
         """_execute + báo bắt đầu / kết thúc chuyển động cho đồng hồ chu trình (motion_cb), nếu có."""
         cb = self.motion_cb
         if cb is None:
-            return self._execute(goal, duration, monitor)
+            return self._unless_stopped(self._execute(goal, duration, monitor))
         cb.motion_begin(self.planned_s(goal.trajectory.joint_trajectory, duration))
         try:
-            return self._execute(goal, duration, monitor)
+            return self._unless_stopped(self._execute(goal, duration, monitor))
         finally:
             cb.motion_end()
+
+    def _unless_stopped(self, code):
+        """Chuyển động không thành công vì người dùng STOP: ném Stopped để không nhánh nào thử lại."""
+        if code != MoveItErrorCodes.SUCCESS:
+            self.robot_problem()
+        return code
+
+    def halt(self) -> bool:
+        """Phần mềm tự dừng robot (vật cản mới), sẽ lập lại đường rồi đi tiếp."""
+        for cli in (self.halt_cli, self.stop_cli):
+            if cli.wait_for_service(timeout_sec=0.5):
+                self.wait(cli.call_async(Trigger.Request()), timeout=2.0)
+                return True
+        return False
+
+    def resume(self):
+        """Người dùng vừa chạy một chương trình mới: bỏ trạng thái giữ sau STOP. Không có dịch vụ (Gazebo, bridge cũ): bỏ qua."""
+        if self.resume_cli.wait_for_service(timeout_sec=0.5):
+            r = self.wait(self.resume_cli.call_async(Trigger.Request()), timeout=2.0)
+            if r.message.startswith("đã bỏ giữ"):
+                print("  (robot đang được giữ sau lệnh STOP trước: chương trình mới này cho chạy lại)")
 
     def planned_s(self, jt, duration):
         """Thời lượng dự tính (s) của một quỹ đạo. Trực tuyến mọi đoạn: robot không chạy theo mốc thời gian của quỹ đạo mà theo
@@ -877,8 +901,7 @@ class MovePose(Node):
                     # chế độ lai: cảnh đổi vì vật cản ĐỘNG (camera đưa nó vào Planning Scene) -> né trực tuyến thay vì
                     # dừng rồi lập lại (đường lập trên ảnh chụp của vật đang chạy sẽ sai ngay sau đó)
                     return self._handoff_online(gh, fut, monitor, qs_m, ts_m, t0)
-                if self.stop_cli.wait_for_service(timeout_sec=0.5):
-                    self.wait(self.stop_cli.call_async(Trigger.Request()), timeout=2.0)
+                self.halt()
                 t_stop = time.time()
                 gh.cancel_goal_async()
                 try:
@@ -907,13 +930,16 @@ class MovePose(Node):
         return code
 
     def robot_problem(self, wait_s: float = 0.5):
-        """Hỏi bridge: robot chạy được quỹ đạo không. None = được, hoặc không có dịch vụ (mock, Gazebo, bridge cũ)."""
+        """Hỏi bridge: robot chạy được quỹ đạo không. None = được, hoặc không có dịch vụ (mock, Gazebo, bridge cũ).
+        Robot đang bị giữ sau STOP: ném Stopped."""
         if not self.ready_cli.wait_for_service(timeout_sec=wait_s):
             return None
         try:
             r = self.wait(self.ready_cli.call_async(Trigger.Request()), timeout=3.0)
         except (RuntimeError, TimeoutError):
             return None
+        if not r.success and r.message.startswith(STOP_TAG):
+            raise Stopped(r.message)
         return None if r.success else r.message
 
     def _explain_control_failed(self, code):
@@ -954,8 +980,7 @@ class MovePose(Node):
                     how = f"dừng êm dọc đường sau {info['kept']} điểm"
             elif r is not None:
                 self.get_logger().warn(f"/robot/handoff: {r.message} -> dừng ngay")
-        if how == "dừng" and self.stop_cli.wait_for_service(timeout_sec=0.5):
-            self.wait(self.stop_cli.call_async(Trigger.Request()), timeout=2.0)
+        if how == "dừng" and self.halt():
             gh.cancel_goal_async()
         try:
             self.wait(fut, timeout=10.0)
@@ -1050,7 +1075,8 @@ class MovePose(Node):
         gh = self.wait(self.move.send_goal_async(g))
         if not gh.accepted:
             raise RuntimeError("move_group từ chối goal")
-        code = self._explain_control_failed(self.wait(gh.get_result_async(), timeout=180.0).result.error_code.val)
+        code = self._unless_stopped(
+            self._explain_control_failed(self.wait(gh.get_result_async(), timeout=180.0).result.error_code.val))
         if code == MoveItErrorCodes.SUCCESS and not plan_only and group == GROUP and joints is None:
             self.wait_reached(q)
         return code
@@ -1433,6 +1459,7 @@ def main():
                 return 1
             if a.plan_only:
                 return 0
+            node.resume()
             code = node.exec_joint_path(path, a.speed)
             print(f"  kết quả: {ERR.get(code, code)}")
             return 0 if code == MoveItErrorCodes.SUCCESS else 1
@@ -1441,6 +1468,8 @@ def main():
             print("cần 3 số (x y z) hoặc 6 số (x y z roll pitch yaw)")
             return 2
         node.current_state()
+        if not a.plan_only:
+            node.resume()
         p0, R0 = node.pose(a.frame)
         xyz = np.array(a.vals[:3]) / 1000.0
         if a.rel:
@@ -1471,6 +1500,9 @@ def main():
             print(f"tới nơi  ({a.frame}): {fmt(p1, R1)}")
             print(f"  sai lệch: vị trí {dp:.2f} mm, hướng {dth:.2f}°")
         return 0 if code == MoveItErrorCodes.SUCCESS else 1
+    except Stopped as e:
+        print(f"\nDỪNG: {e}")
+        return STOP_EXIT
     except (RuntimeError, TimeoutError) as e:
         print(f"lỗi: {e}")
         return 1

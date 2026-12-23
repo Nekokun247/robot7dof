@@ -13,7 +13,7 @@ Mọi tham số không phải của pick_loop được chuyển nguyên cho pick
   --max-fail K  dừng sau K lượt lỗi (mặc định 1). > 1 chỉ dùng khi đứng cạnh nút dừng: robot chạy tiếp từ chỗ nó vừa dừng
   --log-dir D   thư mục log (mặc định ~/pick_loop_logs/<thời điểm>): run_001.txt ..., summary.csv
 
-Ctrl+C: dừng lượt đang chạy và in thống kê. Mã thoát: 0 = đủ N lượt đạt, 1 = có lỗi, 130 = bị ngắt, 2 = sai tham số.
+Ctrl+C: dừng lượt đang chạy và in thống kê. Mã thoát: 0 = đủ N lượt đạt, 1 = có lỗi, 130 = bị ngắt hoặc robot được STOP, 2 = sai tham số.
 """
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+
+from robot7dof_bridge.pick_safety import STOP_EXIT
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -116,6 +118,10 @@ def main(argv=None, base_cmd=None) -> int:
                                          {**os.environ, "ROBOT7DOF_LOOP": f"{k}/{a.runs}"})
             if stopped:
                 print(f"\nđã ngắt ở lượt {k} (không tính vào thống kê)")
+                break
+            if rc == STOP_EXIT:                # người dùng STOP robot: dừng cả vòng lặp, kể cả khi --max-fail > 1
+                stopped = True
+                print(f"\nrobot được STOP ở lượt {k}: dừng vòng lặp (không tính vào thống kê)")
                 break
             r = dict(run=k, start=start, seconds=round(time.monotonic() - t0, 1), ok=int(rc == 0),
                      reason="" if rc == 0 else reason_of(text))
