@@ -32,3 +32,22 @@ Cả hai không phải do v0.31.0, và nằm ngoài phần v0.31.0 đã sửa.
 
 Phản ứng khi né vật cản không đổi: giới hạn gia tốc của CBF-QP giữ nguyên.
 Mất liên lạc giữa đường: J7 đi thêm tối đa khoảng 200 ms rồi đứng.
+
+## Bổ sung (24/12/2026, chỉ ở PC): giật mạnh ở nâng / hạ khi trực tuyến
+
+**Firmware không đổi, vẫn v0.31.1, không cần nạp lại.**
+
+Robot thật: đi xa hết giật (0/3), nâng/hạ vẫn 3/3. Chuỗi điểm lệnh ghi được cho thấy lệnh J2 đổi chiều 3–4 lần trong 0.5 s ở cuối đoạn hạ và đầu đoạn nhấc (−0.3 → +2.5 → −3.6 → +1.2 → −3.6 °/s). Hai nguyên nhân ghi ở trên có thật nhưng **không phải** nguyên nhân của phần này.
+
+**Nguyên nhân:** bộ điều khiển trực tuyến luôn cộng thêm một "mục tiêu phụ" đẩy các khâu sát nhau ra xa. Ở tư thế gắp, ngón kẹp cách đế 27 mm nên nó đẩy J2 tới 4.5 °/s, kéo robot khỏi đường thẳng, rồi tắt đột ngột khi hết đường và robot bật trở lại. Lúc sắp kẹp, đầu công cụ lệch ngang tới 2.5 mm và cao hơn đích 3 mm. Quỹ đạo nạp trước không dùng phần này nên không giật.
+
+| Chạy lại đoạn hạ + nhấc + đi xa với mesh thật | Dữ liệu robot | Sau khi sửa (mô phỏng) |
+|---|---|---|
+| Gia tốc lệnh lớn nhất J1–J6 | 237 °/s² | 24 °/s² |
+| Bước nhảy J7 ở chỗ nối đoạn (gia tốc) | 344 °/s² | 2 °/s² |
+
+| File | Thay đổi |
+|---|---|
+| `online_cbf.py` | Mục tiêu phụ chỉ bật khi có vật cản động ở gần, bật và tắt dần trong 0.5 s. Ràng buộc CBF chống va chạm vẫn luôn bật |
+| `online_cbf.py`, `online_exec.py` | Đoạn sau đi tiếp từ điểm lệnh cuối của đoạn trước, không từ góc đọc về (J7 đọc về nhiễu, từng nhảy 1.9°) |
+| `test/test_online.py` | 3 test mới |

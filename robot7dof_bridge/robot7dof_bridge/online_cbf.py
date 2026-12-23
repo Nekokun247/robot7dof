@@ -66,6 +66,7 @@ class OnlineParams:
     ssm: SSMConfig = field(default_factory=SSMConfig)
     sec_gain: float = 0.05
     sec_cap: float = 0.2
+    sec_ramp_s: float = 0.5               # s: bật / tắt mục tiêu phụ dần trong ngần này giây
 
 
 def _brake_table(n=200):
@@ -197,6 +198,26 @@ def online_qp(q, qd_prev, v_ref, prox_static, prox_dyn, p: OnlineParams, planes=
     return qd, info
 
 
+JOIN_TOL = np.radians([0.3] * 6 + [3.0])     # J7: servo đọc về nhiễu ±1°
+
+
+def join_start(qs, q_meas, q_cmd):
+    """Điểm xuất phát của một đường mới và đường đã khớp vào nó. q_cmd = điểm lệnh cuối của đường trước (None: chưa có).
+    Robot còn ở đó (trong JOIN_TOL) thì đi tiếp từ LỆNH, không từ góc đọc về: lấy góc đọc về làm lệnh nhảy một nấc ở mỗi chỗ
+    nối (J7 tới 1.9°). Độ lệch rải dần về 0 dọc đường nên đích giữ nguyên."""
+    qs = np.asarray(qs, float)
+    q0 = np.asarray(q_meas, float)
+    if q_cmd is not None and np.all(np.abs(np.asarray(q_cmd, float) - q0) <= JOIN_TOL):
+        q0 = np.asarray(q_cmd, float)
+    d = q0 - qs[0]
+    if len(qs) < 2 or np.any(np.abs(d) > JOIN_TOL):          # đường không bắt đầu ở chỗ robot đứng: để nguyên
+        return q0, qs
+    c = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(qs, axis=0), axis=1))])
+    if c[-1] < 1e-9:
+        return q0, qs
+    return q0, qs + (1.0 - c / c[-1])[:, None] * d
+
+
 class OnlineTracker:
     """Bám đường trong không gian khớp, mỗi lần gọi step() là MỘT chu kỳ thời gian thực.
 
@@ -214,6 +235,7 @@ class OnlineTracker:
         self.set_path(path)
         self.k = 0
         self.state = "run"
+        self.sec_w = 0.0                                  # trọng số mục tiêu phụ, 0..1
         self.planes = []
         self.stats = {"d_dyn_min": math.inf, "d_static_min": math.inf, "slack_max": 0.0, "n_ssm_active": 0,
                       "n_dyn_active": 0, "t_wait": 0.0, "dev_max": 0.0, "t_step_max": 0.0, "t_step_sum": 0.0,
@@ -298,12 +320,19 @@ class OnlineTracker:
         self.planes = update_planes(self.planes, ps, F, self.k, dt, p.cbf)
         planes = [(c[1], c[2], c[3], c[4]) for c in self.planes]
         v_ref = tan * sd + p.k_q * e * (0.0 if hold else 1.0)
-        if self.secondary is not None and not hold and self.s < self.L:
+        # Mục tiêu phụ (tránh các khâu sát nhau, giới hạn khớp, kỳ dị) CHỈ khi đang né vật cản động: lúc đó robot rời đường đã
+        # lập nên cần nó. Bình thường đường đã được tối ưu lúc lập. Trước 24/12 nó luôn bật và tắt đột ngột khi hết đường: ở tư
+        # thế gắp (ngón kẹp cách đế 27 mm) nó đẩy J2 tới 4.5 °/s, robot giật mạnh ở cuối đoạn hạ, đầu đoạn nhấc, và đầu công
+        # cụ lệch khỏi đường thẳng ~3 mm.
+        want = 1.0 if (dyn_near and not hold and self.s < self.L) else 0.0
+        dw = dt / max(p.sec_ramp_s, dt)
+        self.sec_w = min(want, self.sec_w + dw) if want > self.sec_w else max(want, self.sec_w - dw)
+        if self.secondary is not None and self.sec_w > 0.0:
             g = p.sec_gain * kin.null_gradient(q, F, self.secondary, [x for x in ps if x.is_self])
             gn = float(np.linalg.norm(g))
             if gn > p.sec_cap:
                 g *= p.sec_cap / gn
-            v_ref = v_ref + g
+            v_ref = v_ref + self.sec_w * g
         qd, info = online_qp(q, self.qd, v_ref, ps, pd, p, planes, F=F)
         q_new = np.clip(q + dt * qd, kin.Q_MIN, kin.Q_MAX)
         self.qd = (q_new - q) / dt

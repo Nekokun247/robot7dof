@@ -28,7 +28,7 @@ from rclpy import ok as rclpy_ok
 
 from robot7dof_bridge import kin
 from robot7dof_bridge.dyn_obstacles import ObstacleStore, dyn_proximities, parse_obstacles_json
-from robot7dof_bridge.online_cbf import OnlineParams, OnlineTracker
+from robot7dof_bridge.online_cbf import OnlineParams, OnlineTracker, join_start
 from robot7dof_bridge.safety import box_distance, robot_spheres
 
 MAX_BURST = 6              # tính bù tối đa ngần này điểm trong một lần thức
@@ -71,6 +71,7 @@ class OnlineExec:
         self._apply_bridge_params()
         self.qlog = os.environ.get("ROBOT7DOF_ONLINE_QLOG")      # CSV điểm đặt: giờ PHÁT trên MCU (số điểm × dt), q1..q7
         self.qt = 0.0
+        self.q_cmd = None                     # điểm lệnh cuối của đoạn trước (join_start)
         self._refresh_stop = threading.Event()
         import atexit
         atexit.register(self._refresh_stop.set)              # luồng nền dừng trước khi rclpy giải phóng node
@@ -263,7 +264,10 @@ class OnlineExec:
         # vật cản tĩnh: như tầng giám sát bán tĩnh, đường được phép sát hơn d_s nếu lúc lập đã sát như vậy
         if d_plan is not None and d_plan < p.cbf.d_safe:
             p.cbf.d0 = max(0.0, d_plan - 0.001 - p.cbf.e_track)
-        q0 = node.arm_q() if start is None else np.asarray(start["q"], float)
+        if start is None:
+            q0, qs = join_start(qs, node.arm_q(), self.q_cmd)
+        else:
+            q0 = np.asarray(start["q"], float)
         res = None
         if self.worker is not None:
             res = self.worker.run(dict(qs=[np.asarray(x, float) for x in qs], p=p, exclude=tuple(exclude), what=what,
@@ -277,6 +281,7 @@ class OnlineExec:
             res = control_loop(self, qs, p, exclude, what, d_plan, timeout, start, q0, T, node.far_secondary,
                                self.cam_prefix)
         code, reason, q_last, rec = res
+        self.q_cmd = None if q_last is None else np.asarray(q_last, float).copy()
         self.qt = rec.pop("qt", self.qt)
         # chờ MCU phát hết các điểm đã gửi và robot đứng yên
         if code == MoveItErrorCodes.SUCCESS:

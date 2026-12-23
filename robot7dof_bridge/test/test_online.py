@@ -598,3 +598,52 @@ def test_direction_changes_gradually_along_a_dense_path():
     tr = OnlineTracker(Z, OnlineParams())
     assert np.allclose(tr._ref(0.4)[1], np.eye(7)[0]) and np.allclose(tr._ref(0.6)[1], np.eye(7)[1])
     assert np.allclose(tr._ref(0.5)[1], 0.5 * (np.eye(7)[0] + np.eye(7)[1]))
+
+
+def _finger_pair(q):
+    """Một cặp tự va chạm giả: ngón kẹp cách đế 27 mm (tư thế gắp thật), đẩy đầu công cụ lên."""
+    p = kin.fk(q)[:3, 3]
+    n = np.array([0.0, 0.0, 1.0])
+    return [kin.Proximity(0.027, 7, p, n, 0, p - 0.027 * n, "left_link", "base_link")]
+
+
+def test_secondary_task_is_off_without_moving_obstacle():
+    """24/12: mục tiêu phụ luôn bật kéo robot khỏi đường khi ngón kẹp sát đế rồi tắt đột ngột -> giật mạnh ở nâng / hạ."""
+    x = _finger_pair(Q_A)[0]
+    assert x.is_self
+    sec = kin.NullWeights(**{**kin.NULL_OFF, "joint_limit": 10.0, "manip": kin.MANIP_GAIN, "self_coll": 6.0})
+    assert np.linalg.norm(0.05 * kin.null_gradient(Q_A, kin.fk_frames(Q_A), sec, [x])) > 0.02      # lực đẩy có thật
+    P = Q_A + np.linspace(0, 1, 40)[:, None] * np.radians([0, -8, 2, -10, 1, 19, 0])
+    out = []
+    for s in (sec, None):
+        tr = OnlineTracker(P, OnlineParams(v_path=0.2), secondary=s, static_fn=_finger_pair)
+        Qc, _, _ = simulate(tr)
+        out.append(Qc)
+        a = np.degrees(np.diff(np.diff(np.vstack([P[:1], Qc]), axis=0), axis=0)) / 1e-4
+        assert tr.state == "done" and tr.stats["dev_max"] < math.radians(0.3) and np.abs(a).max() < 40
+    assert len(out[0]) == len(out[1]) and np.allclose(out[0], out[1])
+
+
+def test_secondary_task_ramps_when_moving_obstacle_is_near():
+    ob = DynObstacle("1", kin.fk_frames(Q_B)[4][:3, 3] + np.array([0.17, 0, 0]), np.full(3, 0.05), 0.0, np.zeros(3), 0.01, 0.0,
+                     True, "moving")
+    sec = kin.NullWeights(**{**kin.NULL_OFF, "joint_limit": 10.0, "manip": kin.MANIP_GAIN, "self_coll": 6.0})
+    tr = OnlineTracker([Q_B, Q_B + 0.3], OnlineParams(v_path=0.2), secondary=sec,
+                       dyn_fn=lambda q, t: sphere_proximities(kin.fk_frames(q), [ob], t, I4))
+    w = []
+    for k in range(80):
+        tr.step(k * 0.01)
+        w.append(tr.sec_w)
+    assert max(w) > 0.5 and np.abs(np.diff(w)).max() <= 0.02 + 1e-9
+
+
+def test_join_start_continues_from_last_command():
+    from online_cbf import join_start
+    qs = Q_A + np.linspace(0, 1, 30)[:, None] * 0.4
+    cmd = Q_A + np.radians([0.03, -0.04, 0, 0.02, 0, 0, 1.9])
+    q0, q2 = join_start(qs, Q_A, cmd)
+    assert np.allclose(q0, cmd) and np.allclose(q2[0], cmd) and np.allclose(q2[-1], qs[-1])
+    assert np.abs(np.diff(q2, axis=0) - np.diff(qs, axis=0)).max() < np.radians(0.1)
+    q0, q2 = join_start(qs, Q_A, Q_A + np.radians(5.0))                        # robot đã bị dời: đi từ góc đọc về
+    assert np.allclose(q0, Q_A) and np.allclose(q2, qs)
+    assert np.allclose(join_start(qs, Q_A, None)[0], Q_A)
