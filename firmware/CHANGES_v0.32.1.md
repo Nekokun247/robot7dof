@@ -5,7 +5,7 @@
 | Mục | Kết quả |
 |---|---|
 | Gắp thả liên tục | 25/25 (yêu cầu 50, còn 25 lượt) |
-| CAN, UART, servo | 0 lỗi, 0 khung phải gửi lại, 0 lần hụt điểm |
+| CAN, UART, servo | 0 lỗi, 0 khung phải gửi lại; quỹ đạo nạp trước 0 lần hụt điểm (trực tuyến: 1 lần lúc hết mỗi phiên, như trước) |
 | Bám đường | lệch ≤ 0.07°, đầu công cụ ≤ 0.35 mm |
 | Trực tuyến | không rung (0) |
 | STOP tới bus CAN | lâu nhất 2.0 ms |
