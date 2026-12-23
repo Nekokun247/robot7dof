@@ -198,6 +198,9 @@ def online_qp(q, qd_prev, v_ref, prox_static, prox_dyn, p: OnlineParams, planes=
     return qd, info
 
 
+# In ra lúc khởi động và ở mỗi đoạn: biết chắc robot đang chạy mã nào. Đổi mỗi khi sửa cách sinh điểm.
+CONTROLLER_REV = "24/12-3"
+
 JOIN_TOL = np.radians([0.3] * 6 + [3.0])     # J7: servo đọc về nhiễu ±1°
 
 
@@ -239,7 +242,7 @@ class OnlineTracker:
         self.planes = []
         self.stats = {"d_dyn_min": math.inf, "d_static_min": math.inf, "slack_max": 0.0, "n_ssm_active": 0,
                       "n_dyn_active": 0, "t_wait": 0.0, "dev_max": 0.0, "t_step_max": 0.0, "t_step_sum": 0.0,
-                      "v_allow_min": math.inf, "pair_dyn": "", "pair_static": ""}
+                      "v_allow_min": math.inf, "pair_dyn": "", "pair_static": "", "a_cmd": np.zeros(kin.N)}
 
     def set_path(self, path):
         P = np.asarray(path, float)
@@ -335,7 +338,9 @@ class OnlineTracker:
             v_ref = v_ref + self.sec_w * g
         qd, info = online_qp(q, self.qd, v_ref, ps, pd, p, planes, F=F)
         q_new = np.clip(q + dt * qd, kin.Q_MIN, kin.Q_MAX)
-        self.qd = (q_new - q) / dt
+        qd_new = (q_new - q) / dt
+        st["a_cmd"] = np.maximum(st["a_cmd"], np.abs(qd_new - self.qd) / dt)       # rad/s²: lệnh giật thì số này lớn
+        self.qd = qd_new
         self.q = q_new
         self.k += 1
         # tới đích? (vẫn chạy QP mỗi chu kỳ: đang giữ ở đích mà vật cản lao tới thì robot vẫn né, rồi quay về)

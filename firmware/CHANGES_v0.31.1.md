@@ -51,3 +51,4 @@ Robot thật: đi xa hết giật (0/3), nâng/hạ vẫn 3/3. Chuỗi điểm l
 | `online_cbf.py` | Mục tiêu phụ chỉ bật khi có vật cản động ở gần, bật và tắt dần trong 0.5 s. Ràng buộc CBF chống va chạm vẫn luôn bật |
 | `online_cbf.py`, `online_exec.py` | Đoạn sau đi tiếp từ điểm lệnh cuối của đoạn trước, không từ góc đọc về (J7 đọc về nhiễu, từng nhảy 1.9°) |
 | `test/test_online.py` | 3 test mới |
+| `online_cbf.py`, `online_exec.py` | In phiên bản bộ điều khiển (`CONTROLLER_REV`) lúc khởi động; sau mỗi đoạn in gia tốc lớn nhất của lệnh và nấc nhảy ở chỗ nối, cảnh báo `LỆNH GIẬT` khi vượt mức |

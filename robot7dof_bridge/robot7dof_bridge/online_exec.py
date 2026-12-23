@@ -28,7 +28,7 @@ from rclpy import ok as rclpy_ok
 
 from robot7dof_bridge import kin
 from robot7dof_bridge.dyn_obstacles import ObstacleStore, dyn_proximities, parse_obstacles_json
-from robot7dof_bridge.online_cbf import OnlineParams, OnlineTracker, join_start
+from robot7dof_bridge.online_cbf import CONTROLLER_REV, OnlineParams, OnlineTracker, join_start
 from robot7dof_bridge.safety import box_distance, robot_spheres
 
 MAX_BURST = 6              # tính bù tối đa ngần này điểm trong một lần thức
@@ -68,6 +68,7 @@ class OnlineExec:
         self.auto = True                  # chế độ lai (mặc định): chỉ trực tuyến khi có vật cản động ở gần
         self.n_handoff = 0
         self._T = None
+        self.log(f"  bộ điều khiển trực tuyến bản {CONTROLLER_REV} ({os.path.dirname(os.path.abspath(__file__))})")
         self._apply_bridge_params()
         self.qlog = os.environ.get("ROBOT7DOF_ONLINE_QLOG")      # CSV điểm đặt: giờ PHÁT trên MCU (số điểm × dt), q1..q7
         self.qt = 0.0
@@ -268,6 +269,7 @@ class OnlineExec:
             q0, qs = join_start(qs, node.arm_q(), self.q_cmd)
         else:
             q0 = np.asarray(start["q"], float)
+        jump = np.degrees(np.abs(q0 - (q0 if self.q_cmd is None else self.q_cmd)))       # nấc nhảy của lệnh ở chỗ nối đoạn
         res = None
         if self.worker is not None:
             res = self.worker.run(dict(qs=[np.asarray(x, float) for x in qs], p=p, exclude=tuple(exclude), what=what,
@@ -299,6 +301,9 @@ class OnlineExec:
                  f"chu kỳ tính {rec['t_step_ms_mean']}/{rec['t_step_ms_max']} ms, tính bù {rec['late']} lần, "
                  f"bộ đệm MCU thấp nhất {rec['lead_min']} điểm" + rec.get("where", "")
                  + (f" -> {reason}" if reason else ""))
+        a, j = np.asarray(rec["a_cmd_dps2"]), int(np.argmax(rec["a_cmd_dps2"]))
+        self.log(f"    lệnh [{rec.get('rev', 'mã CŨ')}]: gia tốc lớn nhất J{j + 1} {a[j]:.0f} °/s², nấc nối J{int(np.argmax(jump)) + 1} "
+                 f"{jump.max():.2f}°" + ("  <-- LỆNH GIẬT" if a[j] > 60 or jump[:6].max() > 0.05 else ""))
         return code
 
 
@@ -318,7 +323,7 @@ def empty_rec(what, code, reason, qt=0.0):
             "d_dyn_min_mm": None, "pair_dyn": "", "d_static_min_mm": None, "slack_max": 0.0, "slack_static_max": 0.0,
             "ssm_active": 0, "dyn_active": 0, "t_wait": 0.0, "dev_max_deg": 0.0, "t_step_ms_max": 0.0,
             "t_step_ms_mean": 0.0, "late": 0, "lead_min": None, "resync": 0, "override": 0, "lead_mean": None,
-            "modes": {}, "qt": qt}
+            "modes": {}, "qt": qt, "a_cmd_dps2": [0.0] * 7, "rev": CONTROLLER_REV}
 
 
 def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, secondary, cam_prefix):
@@ -476,4 +481,5 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
            "late": n_late, "lead_min": lead_min, "resync": n_resync, "override": n_override,
            "lead_mean": round(float(np.mean(lead_hist)), 2) if lead_hist else None, "modes": modes}
     rec["qt"] = rt.qt
+    rec["rev"], rec["a_cmd_dps2"] = CONTROLLER_REV, [round(float(v), 1) for v in np.degrees(s["a_cmd"])]
     return code, reason, q_last, rec
