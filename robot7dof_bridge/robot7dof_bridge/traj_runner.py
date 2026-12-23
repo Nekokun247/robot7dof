@@ -374,6 +374,7 @@ class OnlineRunner(threading.Thread):
         self.ending = False
         self._vlim = 100                     # % giới hạn tốc độ an toàn (SLS) muốn đặt trên MCU
         self._vlim_sent = 100
+        self._under0 = 0
         self.safety_fw = False               # firmware có SAFETY_CFG (v0.21)
 
     # ---------------- giao diện cho bridge
@@ -412,8 +413,8 @@ class OnlineRunner(threading.Thread):
                     self._st["lead"] = int(sh["fill"])
                 else:
                     self._st["lead"] = max(0, self._st["next_index"] - self._st["played"])
-                if "underruns" in sh:
-                    self._st["underruns"] = sh["underruns"]
+                if "underruns" in sh:                       # MCU đếm từ lúc khởi động: chỉ báo phần của phiên này
+                    self._st["underruns"] = sh["underruns"] - self._under0
 
     def _finish(self, ok, msg):
         with self._cv:
@@ -442,6 +443,7 @@ class OnlineRunner(threading.Thread):
                 st, info = L.traj_begin(self.dt_ms, self.prefill, 0, self.mode, 0, FB_PCT_DEFAULT)
                 if st != "OK":
                     return self._finish(False, f"TRAJ_BEGIN bị từ chối: {st}{why_rejected(L)}")
+                self._under0 = (L.traj_status(timeout=COMM_TIMEOUT_S)[1] or {}).get("underruns", 0)
             except Exception as e:                              # noqa: BLE001
                 return self._finish(False, f"TRAJ_BEGIN lỗi: {e}")
         with self._cv:

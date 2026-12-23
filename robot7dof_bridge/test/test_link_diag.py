@@ -252,6 +252,8 @@ class FakeSerial:
             self.rx.put(pc.build_frame(cmd | 0x80, seq, self.replies[cmd](frame)))
         return len(frame)
 
+    in_waiting = 0
+
     def read(self, size):
         try:
             return self.rx.get(timeout=0.01)

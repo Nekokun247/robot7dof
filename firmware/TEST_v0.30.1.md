@@ -27,6 +27,8 @@ python3 $PCT /dev/ttyACM0 linkdiag --clear
 
 ## B. Trực tuyến 10 ms
 
+> **Không làm theo phần này nữa** (23/12: robot giật do lỗi ở PC). Dùng `TEST_v0.30.1_online.md`.
+
 Terminal 1:
 
 ```bash

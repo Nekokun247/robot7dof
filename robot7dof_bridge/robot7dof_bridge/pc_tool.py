@@ -456,7 +456,9 @@ class RobotLink:
     def _reader(self):
         buf = bytearray()
         while self._run:
-            buf += self.ser.read(256)
+            # Chờ byte ĐẦU TIÊN rồi lấy hết phần đã tới. read(256) đợi đủ 256 byte hoặc hết 50 ms mới trả về, nên mọi trả lời bị
+            # giữ lại tới ~48 ms: trực tuyến 10 ms chỉ gửi được 62 điểm/s, robot chạy 30 ms rồi khựng 18 ms (23/12/2026)
+            buf += self.ser.read(max(1, self.ser.in_waiting))
             while True:
                 i = buf.find(b"\xAA\x55")
                 if i < 0:
@@ -956,6 +958,32 @@ def rec_command(link, out=None, freeze=False, clear=False):
         link.rec_info(2)
 
 
+RTT_OK_MS = 15.0             # 3 điểm x 10 ms mỗi khung, một khung một lúc: quá ~20 ms là bộ đệm trực tuyến bắt đầu cạn
+
+
+def measure_rtt(link, n: int = 300) -> list:
+    """Thời gian một lượt PING (ms), telemetry 20 ms như lúc bridge chạy. Không ra lệnh chuyển động nào."""
+    link.telemetry(20)
+    time.sleep(0.3)
+    out = []
+    try:
+        for k in range(n):
+            t = time.perf_counter()
+            link.request("PING", timeout=1.0)
+            out.append(1000.0 * (time.perf_counter() - t))
+            time.sleep(0.003 + 0.0007 * (k % 10))        # không để pha trùng với telemetry
+    finally:
+        link.telemetry(0)
+    return out
+
+
+def print_rtt(link, n: int):
+    v = sorted(measure_rtt(link, n))
+    p95 = v[int(0.95 * (len(v) - 1))]
+    print(f"Hỏi - đáp {len(v)} lượt: trung vị {v[len(v) // 2]:.1f} ms, 95 % dưới {p95:.1f} ms, lớn nhất {v[-1]:.1f} ms -> "
+          + ("ĐẠT" if p95 <= RTT_OK_MS else f"CHẬM (cần 95 % dưới {RTT_OK_MS:.0f} ms): đừng chạy --online"))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("port")
@@ -970,6 +998,8 @@ def main():
     s.add_argument("--out", help="tên file CSV")
     s.add_argument("--freeze", action="store_true", help="đóng băng ngay để xem ~5 s vừa qua, tải xong thì ghi tiếp")
     s.add_argument("--clear", action="store_true", help="tải xong thì xoá, cho MCU ghi tiếp")
+    s = sub.add_parser("rtt", help="đo thời gian hỏi - đáp với MCU khi telemetry đang chạy (robot đứng yên)")
+    s.add_argument("--n", type=int, default=300)
     s = sub.add_parser("linkdiag"); s.add_argument("--clear", action="store_true", help="xoá bộ đếm sau khi đọc")
     s = sub.add_parser("cancfg"); s.add_argument("--auto", type=int, help="chu kỳ driver tự gửi vị trí (ms): 0 = tắt, 5..100. "
                                                          "Từ firmware v0.26 mặc định 0; chỉ bật để thử nghiệm")
@@ -1012,11 +1042,12 @@ def main():
     link = RobotLink(a.port, a.baud)
     # linkdiag/diag/ping chỉ in kết quả; telemetry (nếu MCU vẫn đang gửi) không in đè lên
     watch = a.cmd in ("monitor", "move", "movesync", "home", "homeseq")
-    link.on_event = None if a.cmd in ("linkdiag", "diag", "ping", "cancfg", "motion", "track", "rec") else print_event if watch else print_reply_event
+    link.on_event = None if a.cmd in ("linkdiag", "rtt", "diag", "ping", "cancfg", "motion", "track", "rec") else print_event if watch else print_reply_event
     time.sleep(0.1)
 
     if a.cmd == "ping":       print(link.ping())
     elif a.cmd == "linkdiag": print_link_diag(link, a.clear)
+    elif a.cmd == "rtt": print_rtt(link, a.n)
     elif a.cmd == "motion":   print_motion(link)
     elif a.cmd == "track":    print_track(link)
     elif a.cmd == "rec":      rec_command(link, a.out, a.freeze, a.clear)

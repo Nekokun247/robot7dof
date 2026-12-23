@@ -316,6 +316,8 @@ def test_close_stops_reader_before_port():
     class Port:
         reading, closed, bad = False, False, False
 
+        in_waiting = 0
+
         def read(self, _n):
             self.reading = True
             time.sleep(0.05)

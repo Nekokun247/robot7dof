@@ -31,3 +31,24 @@ Lỗi 80–300 mm: ngay khi bắt đầu quỹ đạo mới, telemetry còn mang
 Test hụt điểm trên mã cũ: phát 40/240 điểm, khớp đi 2.44°/15°, vẫn báo DONE. Trên mã mới: 240/240 điểm, tới đích.
 
 Cách thử trên robot: `TEST_v0.30.1.md`.
+
+## Bổ sung 23/12/2026, chỉ ở PC: robot giật khi chạy trực tuyến
+
+Số đo trên robot (4 phiên): cứ 3 điểm hụt một lần, mỗi vòng 48 ms, chỉ 62 điểm/s thay cho 100. CAN, UART và nhịp MCU không có lỗi nào.
+
+Nguyên nhân: luồng nhận trong `pc_tool.py` gọi `ser.read(256)`, đợi đủ 256 byte hoặc hết 50 ms mới trả về. Trả lời của MCU bị giữ lại, trong khi PC gửi mỗi lần một khung 3 điểm (30 ms) rồi chờ trả lời.
+
+| Cổng nối tiếp ảo, 600 điểm | Trước | Sau |
+|---|---|---|
+| Hỏi – đáp, trung vị | 47 ms | 1.8 ms |
+| Hụt điểm | 225 lần | 1 lần (lúc hết đường, bình thường) |
+
+Trên robot thật còn cộng trễ USB / WSL, phải đo bằng `pc_tool rtt`. Mô phỏng: dưới khoảng 20 ms không hụt, 30 ms bắt đầu hụt.
+
+| File (`robot7dof_bridge/robot7dof_bridge/`) | Thay đổi |
+|---|---|
+| `pc_tool.py` | Đọc ngay khi có byte; lệnh mới `rtt` |
+| `traj_runner.py` | `hụt điểm` ở phiên trực tuyến tính riêng từng phiên (trước đây cộng dồn từ lúc MCU khởi động) |
+| `online_check.py` | Mới: thử trực tuyến bằng chuyển động 5°, không cần ROS |
+
+Cách thử: `TEST_v0.30.1_online.md`.
