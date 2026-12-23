@@ -340,22 +340,25 @@ class SimLink:
             if first_index > self.tj_next:
                 return "ERR_PARAM", self._tj_short()
             st = "OK"
+            new, last = [], self.tj_last                     # v0.32: kiểm cả gói rồi mới nhận, như Traj_Push
             for i, (q_in, g) in enumerate(points):
                 if first_index + i < self.tj_next:
                     continue
-                if len(self.tj_buf) >= 64:
-                    st = "ERR_BUSY" if first_index + i == self.tj_next else "OK"
-                    break
                 q = np.asarray(q_in, float)
-                if self.tj_last is not None:
-                    bad = np.abs(q - self.tj_last) > self.vmax[:7] * self.tj_dt * 1.5 + 0.02
+                if last is not None:
+                    bad = np.abs(q - last) > self.vmax[:7] * self.tj_dt * 1.5 + 0.02
                 else:
                     ref = np.r_[self.q[:6], self._j7_now()]
                     bad = np.abs(q - ref) > np.r_[[3.0] * 6, 5.0]
                 if not self._check(q) or bad.any():
-                    st = "ERR_LIMIT"
+                    return "ERR_LIMIT", self._tj_short()
+                new.append((q.copy(), int(g or 0)))
+                last = q
+            for k, (q, g) in enumerate(new):
+                if len(self.tj_buf) >= 64:
+                    st = "ERR_BUSY" if k == 0 else "OK"
                     break
-                self.tj_buf.append((q.copy(), int(g or 0)))
+                self.tj_buf.append((q, g))
                 self.tj_last = q.copy()
                 self.tj_next += 1
             return st, self._tj_short()

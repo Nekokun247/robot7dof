@@ -48,7 +48,7 @@ robot_bridge:
     # Đối chiếu vị trí thật sau khi chạy xong quỹ đạo
     goal_tol_deg: 1.0        # J1..J6
     goal_tol_j7_deg: 2.5     # J7 servo (vị trí đọc về nhiễu khoảng ±1°)
-    settle_timeout_s: 0.4
+    settle_timeout_s: 1.0    # s: chờ tối đa để vào dung sai rồi mới báo lỗi; vào là đi tiếp ngay, không chậm hơn
     stale_s: 0.5             # telemetry cũ hơn mức này = mất liên lạc, từ chối goal
     j7_deadband_deg: 1.5     # J7 đứng yên: giữ giá trị, chỉ cập nhật khi lệch quá mức nhiễu servo
     require_homed: true      # robot thật: từ chối quỹ đạo khi chưa homing

@@ -150,11 +150,22 @@ bool pcf_dup_check(PcfDupGuard *g, uint8_t cmd, uint8_t seq, uint8_t len, uint16
         if (e->used && e->cmd == cmd && e->seq == seq && e->len == len && e->crc == crc &&
             (uint32_t)(now_ms - e->t_ms) <= g->window_ms) {
             g->hits++;
+            g->last = (uint8_t)i;
             return true;
         }
     }
     PcfDupEntry *w = &g->e[g->next];
     w->t_ms = now_ms; w->crc = crc; w->cmd = cmd; w->seq = seq; w->len = len; w->used = 1;
+    w->rep_len = 0;
+    g->last = g->next;
     g->next = (uint8_t)((g->next + 1u) % PCF_DUP_N);
     return false;
+}
+
+void pcf_dup_store(PcfDupGuard *g, const uint8_t *reply, uint8_t n)
+{
+    PcfDupEntry *e = &g->e[g->last];
+    if (!e->used || n > PCF_REPLY_MAX) return;
+    memcpy(e->rep, reply, n);
+    e->rep_len = n;
 }

@@ -23,7 +23,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from pc_tool import why_rejected, why_stopped
+from pc_tool import link_stats, link_stats_text, why_rejected, why_stopped
 from trajectory import Trajectory
 
 DRIVER_VEL_FACTOR = 1.3      # vmax driver = 1.3 x đỉnh vận tốc của quỹ đạo
@@ -137,12 +137,43 @@ AHEAD_S = 1.10               # luôn giữ ~1.1 s điểm chờ trong bộ đệ
                              # máy tính / USB khựng tới ~1 s robot vẫn chạy bình thường
 COMM_TIMEOUT_S = 0.15        # chờ mỗi câu trả lời (bình thường < 10 ms); quá thì gửi lại ngay
 COMM_GIVEUP_S = 3.0          # mất liên lạc liên tục quá 3 s mới bỏ (MCU tự dừng ở điểm cuối đã nhận)
+PATIENCE_S = 1.5             # v0.32: bị từ chối vì lý do có thể tự hết thì thử lại chừng này rồi mới báo lỗi
+TRANSIENT = ("ERR_OFFLINE", "ERR_BUSY", "TIMEOUT")   # driver / J7 vừa im lặng, hàng đợi đầy, mất trả lời. Chưa homing, đang homing,
+#                              vượt giới hạn, sai tham số: báo ngay, chờ thêm không giúp gì
 PREFILL = 8                  # MCU bắt đầu chạy khi có đủ 8 điểm (160 ms, > cửa sổ nhìn trước 100 ms)
 VEL_GAIN_X100 = 0            # chỉ chế độ 0 (v0.14): 0 = mặc định firmware 110
 MODE_DEFAULT = 3             # v0.16: 3 = F1/FC như v0.13, MCU canh nhịp (mặc định); 0/1/2 = các cách dùng FB/FD
 FB_PCT_DEFAULT = 60          # bù vòng kín theo vị trí đọc về (%)
 MODE_NAMES = {0: "FB v0.14", 1: "FB nhìn trước", 2: "FD nhìn trước", 3: "F1/FC như v0.13"}
 TRAJ_STATE = ["IDLE", "FILL", "RUN", "STARVED", "DONE", "ABORTED"]
+
+
+def safe_stop(link) -> bool:
+    """Gửi STOP; False nếu MCU không xác nhận (không ném lỗi, để luồng gọi còn báo được kết quả)."""
+    try:
+        return link.stop()[0] == "OK"
+    except Exception:                                # noqa: BLE001
+        return False
+
+
+def open_session(link, setup, begin, stopped=lambda: False, patience_s: Optional[float] = None):
+    """v0.32: STREAM_SETUP (setup, có thể None) rồi TRAJ_BEGIN (begin), thử lại cả cặp khi lý do từ chối có thể tự hết.
+    Chưa điểm nào được gửi nên làm lại từ đầu không ảnh hưởng gì. Trả về (trạng thái, tên lệnh, info của TRAJ_BEGIN, số lần thử lại)."""
+    t_end = time.perf_counter() + (PATIENCE_S if patience_s is None else patience_s)
+    n = 0
+    while True:
+        what, info = "STREAM_SETUP", None
+        try:
+            st = setup()[0] if setup is not None else "OK"
+            if st == "OK":
+                what = "TRAJ_BEGIN"
+                st, info = begin()
+        except TimeoutError:
+            st = "TIMEOUT"
+        if st not in TRANSIENT or stopped() or time.perf_counter() >= t_end:
+            return st, what, info, n
+        n += 1
+        time.sleep(0.05)
 
 
 class StreamRunner(threading.Thread):
@@ -165,6 +196,7 @@ class StreamRunner(threading.Thread):
         self.max_late_ms = 0.0                 # giữ cho tương thích (giờ giấc do MCU lo)
         self.underruns = 0
         self.resends = 0
+        self.start_retries = 0                # v0.32: số lần phải mở phiên lại vì bị từ chối tạm thời
         self._ho_req = None                   # v0.22: yêu cầu chuyển giao (keep, end) từ luồng khác
         self._ho_evt = threading.Event()
         self.handoff_info = None
@@ -218,19 +250,27 @@ class StreamRunner(threading.Thread):
         L = self.link
         t, q, grip = self._points()
         n = len(t)
+        stats0 = link_stats(L)
         try:
+            setup = None
             if self.mode == 3:                       # F1 cho từng driver, tính y như v0.13
                 vpk, _, _, _ = self.traj.peaks()
                 lim = self.traj.limits
                 vel = np.clip(vpk[:6] * DRIVER_VEL_FACTOR, 1.0, lim.vmax[:6])
                 acc = driver_acc(self.traj)
-                st = L.stream_setup(list(vel), list(acc))[0]
-                if st != "OK":
-                    return self._finish(False, f"STREAM_SETUP bị từ chối: {st}{why_rejected(L)}")
-            st, info = L.traj_begin(self.dt_ms, self.prefill, self.gain, self.mode, self.look, self.fb_pct,
-                                    *shape_args(self.mode))
+                setup = lambda: L.stream_setup(list(vel), list(acc))               # noqa: E731
+            st, what, info, self.start_retries = open_session(
+                L, setup, lambda: L.traj_begin(self.dt_ms, self.prefill, self.gain, self.mode, self.look, self.fb_pct,
+                                               *shape_args(self.mode)), self._stop_evt.is_set)
         except Exception as e:                       # noqa: BLE001
             return self._finish(False, f"TRAJ_BEGIN lỗi: {e}")
+        if self._stop_evt.is_set():                  # người dùng dừng trong lúc còn đang mở phiên
+            safe_stop(L)
+            return self._finish(False, "Đã dừng tại t = 0.00 s")
+        if st == "TIMEOUT":
+            return self._finish(False, f"{what} lỗi: không có phản hồi từ MCU trong {PATIENCE_S} s")
+        if st != "OK" and what == "STREAM_SETUP":
+            return self._finish(False, f"STREAM_SETUP bị từ chối: {st}{why_rejected(L)}")
         if st == "ERR_PARAM" and self.mode == 3:
             return self._finish(False, "TRAJ_BEGIN: firmware chưa có chế độ 3 (F1/FC do MCU canh nhịp). "
                                        "Hãy nạp firmware v0.16.")
@@ -346,6 +386,8 @@ class StreamRunner(threading.Thread):
         extra = f", hụt điểm {self.underruns} lần" if self.underruns else ""
         extra += f", gửi lại {self.resends} lần" if self.resends else ""
         extra += f", mất trả lời {self.comm_retries} lần (đã gửi lại)" if self.comm_retries else ""
+        extra += f", mở phiên lại {self.start_retries} lần" if self.start_retries else ""
+        extra += link_stats_text(L, stats0)
         fs = self.final_status or {}
         if fs.get("mode") == 3:
             extra += f"\n   [F1/FC như v0.13, MCU canh nhịp] nhịp trễ {fs['late_ticks']}, lỗi gửi CAN {fs['tx_fail']}"
@@ -361,7 +403,9 @@ class StreamRunner(threading.Thread):
 SERVO_DT_MS = 10             # chu kỳ phát điểm của MCU khi điều khiển trực tuyến (100 Hz)
 SERVO_PREFILL = 2            # MCU bắt đầu phát khi có 2 điểm (20 ms)
 SERVO_IDLE_S = 0.25          # không có điểm mới quá lâu: TRAJ_END (MCU phát nốt bộ đệm rồi đứng yên)
-SERVO_WD_MS = 150            # firmware ≥ v0.21: mất liên lạc PC quá 150 ms giữa phiên -> MCU tự dừng có điều khiển
+SERVO_WD_MS = 300            # firmware ≥ v0.21: mất liên lạc PC quá 300 ms giữa phiên -> MCU tự dừng có điều khiển. v0.32: 150 -> 300:
+#                              150 đúng bằng COMM_TIMEOUT_S nên MẤT MỘT GÓI là hết hạn, phiên bị huỷ. Hết điểm (~80 ms) thì
+#                              robot đã đứng yên tại điểm cuối rồi, watchdog chỉ quyết định khi nào bỏ hẳn phiên
 
 
 class OnlineRunner(threading.Thread):
@@ -399,6 +443,8 @@ class OnlineRunner(threading.Thread):
         self._vlim = 100                     # % giới hạn tốc độ an toàn (SLS) muốn đặt trên MCU
         self._vlim_sent = 100
         self._under0 = 0
+        self._halts0 = 0
+        self._t_ok = 0.0
         self.safety_fw = False               # firmware có SAFETY_CFG (v0.21)
 
     # ---------------- giao diện cho bridge
@@ -422,6 +468,27 @@ class OnlineRunner(threading.Thread):
         self._stop_evt.set()
         with self._cv:
             self._cv.notify()
+
+    @staticmethod
+    def _ask(fn, *a):
+        """Lệnh gửi lại được (đọc, TRAJ_END, SAFETY_CFG): một lần mất trả lời không làm hỏng phiên."""
+        t_end = time.perf_counter() + COMM_GIVEUP_S
+        while True:
+            try:
+                return fn(*a, timeout=COMM_TIMEOUT_S)
+            except TimeoutError:
+                if time.perf_counter() >= t_end:
+                    raise
+
+    def _why_closed(self) -> str:
+        """Phiên bị MCU tự đóng: watchdog liên lạc, hoặc firmware tự dừng (driver mất nguồn...)."""
+        try:
+            _, sf = self.link.safety_cfg(timeout=COMM_TIMEOUT_S)
+            if sf and sf["halts"] != self._halts0:
+                return f"MCU đã tự dừng robot vì không nhận được gì từ máy tính quá {SERVO_WD_MS} ms"
+        except Exception:                                       # noqa: BLE001 - chỉ để giải thích
+            pass
+        return why_stopped(self.link).strip(" ()")
 
     def _upd(self, sh):
         if sh:
@@ -460,33 +527,45 @@ class OnlineRunner(threading.Thread):
             self._upd(self.adopt)
         else:
             try:
+                setup = None
                 if self.mode == 3:                              # F1: tốc độ / gia tốc tối đa của driver cho mọi điểm
                     acc = self.amax[:6] * (3.0 if self.acc_dps2 > 0 else self.acc_factor)
                     if self.acc_dps2 > 0:
                         acc = np.minimum(acc, self.acc_dps2)
-                    st = L.stream_setup(list(self.vmax[:6]), list(acc))[0]
-                    if st != "OK":
-                        return self._finish(False, f"STREAM_SETUP bị từ chối: {st}{why_rejected(L)}")
-                st, info = L.traj_begin(self.dt_ms, self.prefill, 0, self.mode, 0, FB_PCT_DEFAULT, *shape_args(self.mode))
+                    setup = lambda: L.stream_setup(list(self.vmax[:6]), list(acc))   # noqa: E731
+                st, what, info, _ = open_session(
+                    L, setup, lambda: L.traj_begin(self.dt_ms, self.prefill, 0, self.mode, 0, FB_PCT_DEFAULT, *shape_args(self.mode)),
+                    self._stop_evt.is_set)
+                if self._stop_evt.is_set():
+                    L.stop()
+                    return self._finish(False, "đã dừng")
+                if st == "TIMEOUT":
+                    return self._finish(False, f"{what} lỗi: không có phản hồi từ MCU trong {PATIENCE_S} s")
+                if st != "OK" and what == "STREAM_SETUP":
+                    return self._finish(False, f"STREAM_SETUP bị từ chối: {st}{why_rejected(L)}")
                 if st == "ERR_LEN" and shape_args(self.mode):
                     return self._finish(False, f"TRAJ_BEGIN: {NEED_V031}")
                 if st != "OK":
                     return self._finish(False, f"TRAJ_BEGIN bị từ chối: {st}{why_rejected(L)}")
-                self._under0 = (L.traj_status(timeout=COMM_TIMEOUT_S)[1] or {}).get("underruns", 0)
+                self._under0 = (self._ask(L.traj_status)[1] or {}).get("underruns", 0)
             except Exception as e:                              # noqa: BLE001
                 return self._finish(False, f"TRAJ_BEGIN lỗi: {e}")
         with self._cv:
             self._st["begun"] = True
         if hasattr(L, "safety_cfg"):                            # v0.21: watchdog liên lạc + cờ trực tuyến
             try:
-                st, _ = L.safety_cfg(SERVO_WD_MS, 100, 1, timeout=COMM_TIMEOUT_S)
+                st, sf = self._ask(L.safety_cfg, SERVO_WD_MS, 100, 1)
                 self.safety_fw = st == "OK"
+                self._halts0 = (sf or {}).get("halts", 0)
             except Exception:                                   # noqa: BLE001 - firmware cũ: bỏ qua
                 self.safety_fw = False
         per = (info or {}).get("per_frame", 3) or 3
         last_poll = 0.0
+        self._t_ok = time.perf_counter()
         try:
             while not self._stop_evt.is_set():
+                if time.perf_counter() - self._t_ok > COMM_GIVEUP_S:
+                    raise TimeoutError(f"mất liên lạc với MCU quá {COMM_GIVEUP_S:.0f} s")
                 with self._cv:
                     if not self._q:
                         self._cv.wait(timeout=self.dt / 2)
@@ -503,6 +582,7 @@ class OnlineRunner(threading.Thread):
                         st, sh = L.traj_points(idx, pts, timeout=COMM_TIMEOUT_S)
                     except TimeoutError:                        # mất trả lời: gửi lại (MCU bỏ điểm trùng)
                         continue
+                    self._t_ok = time.perf_counter()
                     if st in ("OK", "ERR_BUSY"):
                         n_ok = (sh or {}).get("next_index", idx + len(pts)) - idx
                         with self._cv:
@@ -517,6 +597,8 @@ class OnlineRunner(threading.Thread):
                         self._upd(sh)
                     else:
                         why = "điểm vượt giới hạn / nhảy quá xa" if st == "ERR_LIMIT" else st
+                        if st == "ERR_PARAM":                    # MCU đã tự kết thúc phiên: nói rõ vì sao thay cho mã lỗi
+                            why = self._why_closed() or why
                         L.stop()
                         return self._finish(False, f"MCU từ chối điểm trực tuyến {idx}: {why}")
                     continue
@@ -529,10 +611,10 @@ class OnlineRunner(threading.Thread):
                         if self._q or time.perf_counter() - self._t_last_push <= self.idle_s:
                             continue
                         self.ending = True
-                    L.traj_end(timeout=COMM_TIMEOUT_S)
+                    self._ask(L.traj_end)
                     t_end = time.perf_counter() + 2.0
                     while time.perf_counter() < t_end:
-                        st, ss = L.traj_status(timeout=COMM_TIMEOUT_S)
+                        st, ss = self._ask(L.traj_status)
                         self._upd(ss)
                         if ss and ss["state"] in (0, 4, 5):
                             break
@@ -545,6 +627,7 @@ class OnlineRunner(threading.Thread):
                         st, ss = L.traj_status(timeout=COMM_TIMEOUT_S)
                     except TimeoutError:
                         continue
+                    self._t_ok = time.perf_counter()
                     self._upd(ss)
                     if ss and ss["state"] in (0, 5):
                         return self._finish(False, f"phiên trực tuyến bị huỷ trên MCU{why_stopped(L)}")

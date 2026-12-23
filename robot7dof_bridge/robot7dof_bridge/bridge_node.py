@@ -59,7 +59,7 @@ from sensor_msgs.msg import JointState                               # noqa: E40
 from std_msgs.msg import String, UInt16                              # noqa: E402
 from std_srvs.srv import Trigger                                     # noqa: E402
 
-from robot_bridge import RobotBridge                                 # noqa: E402
+from robot_bridge import PATIENCE_S, RobotBridge                     # noqa: E402
 from pc_tool import DEFAULT_BAUD, MR_J7, MR_NOT_HOMED, reason_text       # noqa: E402
 
 import json                                                          # noqa: E402
@@ -70,6 +70,8 @@ from robot7dof_bridge.safety import SSMConfig                                   
 from robot7dof_bridge.servo_guard import ServoGuard                             # noqa: E402
 
 DEG = math.pi / 180.0
+BRIDGE_REV = "v0.32"
+NEED_FW = (0, 32, 0)
 US_MIN, US_MAX = 1400, 2300                                          # giới hạn gripper trong firmware
 
 
@@ -136,7 +138,7 @@ class RobotBridgeNode(Node):
         dp("gripper_time_ms", 400)
         dp("goal_tol_deg", 1.0)            # sai lệch cho phép J1..J6 khi kết thúc quỹ đạo
         dp("goal_tol_j7_deg", 2.5)         # J7 (servo, telemetry nhiễu ±1°)
-        dp("settle_timeout_s", 0.4)        # chờ tối đa sau điểm cuối để vị trí đọc về kịp cập nhật
+        dp("settle_timeout_s", 1.0)        # chờ tối đa sau điểm cuối để vị trí vào dung sai (vào là đi tiếp ngay). v0.32: 0.4 -> 1.0
         dp("stale_s", 0.5)                 # telemetry cũ hơn mức này = mất liên lạc
         dp("j7_deadband_deg", 1.5)         # J7 đứng yên: chỉ cập nhật khi lệch quá mức nhiễu của servo
         dp("require_homed", True)          # robot thật: từ chối quỹ đạo khi chưa homing (robot ảo bỏ qua)
@@ -275,7 +277,25 @@ class RobotBridgeNode(Node):
         self.get_logger().info(f"v0.31: làm mượt {traj_runner.DRIVER_SMOOTH}, gửi đích trước {traj_runner.DRIVER_LEAD_PCT} %, sàn gia tốc "
                                f"x{traj_runner.DRIVER_ACC_MIN_FACTOR}, trực tuyến "
                                + (f"{self.on_f1_acc_abs:.0f} °/s²" if self.on_f1_acc_abs > 0 else f"x{self.on_f1_acc}") + ("" if on else " (tắt)"))
+        threading.Thread(target=self._report_fw, daemon=True).start()
         self.get_logger().info(f"robot_bridge sẵn sàng ({'ROBOT ẢO' if sim else p('port')})")
+
+    def _report_fw(self):
+        """In phiên bản firmware đang chạy trên MCU, để biết chắc đã nạp đúng bản."""
+        if self.sim:
+            return
+        try:
+            self.br.wait_state(10.0)
+            st, m = self.br.link.motion_status()
+            fw = m["fw"] if st == "OK" and m else "cũ hơn 0.29"
+            ok = st == "OK" and m and tuple(int(x) for x in fw.split(".")) >= NEED_FW
+            txt = f"firmware MCU {fw}, bridge {BRIDGE_REV}"
+            if ok:
+                self.get_logger().info(txt)
+            else:
+                self.get_logger().warn(txt + ": hãy nạp firmware mới, nếu không gói bị mất chỉ được cứu một phần")
+        except Exception as e:                                       # noqa: BLE001 - chỉ để thông báo
+            self.get_logger().warn(f"chưa đọc được phiên bản firmware: {e}")
 
     # ------------------------------------------------------------ đổi đơn vị gripper
     def us_to_m(self, us: int) -> float:
@@ -422,7 +442,7 @@ class RobotBridgeNode(Node):
         return res
 
     def _srv_park(self, _req, res):
-        st, _ = self.br.link.home_seq("park")
+        st, _ = self.br.home("park")
         res.success, res.message = st == "OK", f"về 0: {st}"
         return res
 
@@ -460,8 +480,8 @@ class RobotBridgeNode(Node):
         return res
 
     def _srv_stop(self, _req, res):
-        self.br.cancel()
-        res.success, res.message = True, "đã dừng"
+        ok = self.br.cancel()
+        res.success, res.message = ok, "đã dừng" if ok else "MCU không xác nhận lệnh STOP: kiểm tra cáp UART"
         return res
 
     def _srv_ready(self, _req, res):
@@ -491,6 +511,9 @@ class RobotBridgeNode(Node):
         if bad:
             self.get_logger().error(f"từ chối goal: {bad}")
             return GoalResponse.REJECT
+        t_end = time.time() + PATIENCE_S                             # v0.32: quỹ đạo trước có thể đang đóng (vừa bị dừng)
+        while self.br.busy() and time.time() < t_end:
+            time.sleep(0.02)
         if self.br.busy():
             self.get_logger().warn("đang chạy quỹ đạo khác: từ chối goal mới")
             return GoalResponse.REJECT

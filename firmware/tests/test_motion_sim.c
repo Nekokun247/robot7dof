@@ -64,7 +64,16 @@ bool Servo_Stop(uint8_t id) { g_sv_stop[id]++; g_sv_cmd[id] = (uint16_t)(g_sv_po
 void Servo_StreamEnd(uint8_t id) { (void)id; }
 void Servo_StreamKeepAlive(uint8_t id) { (void)id; }
 void Servo_StreamSlot(uint16_t q) { (void)q; }
-uint8_t Servo_GripState(uint8_t id) { (void)id; return 0; }
+uint8_t Servo_GripState(uint8_t id)
+{
+    (void)id;
+#ifdef SIM_MCU                                              /* sim_mcu.c: bridge thật cần trạng thái gripper như firmware báo */
+    if (!g_sv_cmd[1] || fabs(g_sv_cmd[1] - g_sv_pos[1]) > 1.0) return g_sv_cmd[1] ? 1 : 4;
+    return g_sv_cmd[1] == 1500 ? 2 : g_sv_cmd[1] == 2300 ? 3 : g_sv_cmd[1] == 1800 ? 4 : 6;
+#else
+    return 0;
+#endif
+}
 void Servo_SetLimits(uint8_t id, uint16_t a, uint16_t b) { (void)id; (void)a; (void)b; }
 static struct { bool on; uint32_t n, still; double lo, hi; } g_j7v;      /* tốc độ J7 mỗi ms (µs xung / ms) */
 static void servo_step(void)
@@ -83,9 +92,11 @@ static void servo_step(void)
 
 /* ---------------- phần còn lại ---------------- */
 static int g_ev_state, g_ev_joint, g_ev_err, g_btn;
+#ifndef SIM_MCU                                             /* sim_mcu.c dùng pc_link.c thật */
 bool PcLink_Post(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t n)
 { (void)seq; (void)n; if (cmd == PC_EVT_HOME_SEQ) { g_ev_state = p[0]; if (p[0] == HS_FAILED) { g_ev_joint = p[1]; g_ev_err = p[2]; } } return true; }
 TickType_t PcLink_LastRxTick(void) { return g_us / 1000u; }
+#endif
 void App_Heartbeat(AppHb id) { (void)id; }
 bool App_PcWatchdogTripped(void) { return false; }
 uint8_t App_ResetCause(void) { return 0; }
@@ -637,6 +648,7 @@ static void s_fuzz(int steps)
     CHECK_EQ(g_collisions, 0);
 }
 
+#ifndef SIM_MCU
 int main(int argc, char **argv)
 {
     int seed = argc > 1 ? atoi(argv[1]) : 0;
@@ -663,3 +675,4 @@ int main(int argc, char **argv)
     int rc = test_done("test_motion_sim");
     fflush(NULL); _Exit(rc);
 }
+#endif /* SIM_MCU */

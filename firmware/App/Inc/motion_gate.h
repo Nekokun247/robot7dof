@@ -128,11 +128,14 @@ static inline uint8_t mg_raw_class(uint8_t code)
 {
     switch (code) {
     case 0x9A:                                                  /* home: chạy và đặt lại gốc */
+    case 0x06:                                                  /* v0.32: cân chỉnh encoder: motor tự quay */
         return MG_RAW_MOTION | MG_RAW_COORD;
     case 0xFD: case 0xFB: case 0xFC: case 0xCD: case 0xCB: case 0xF1: case 0xF5: case 0xF6: case 0xFF: case 0xAA:
+    case 0xC5: case 0xC6:                                       /* v0.32: mô-men / tốc độ có giới hạn */
         return MG_RAW_MOTION;
     case 0x0A:                                                  /* đặt vị trí hiện tại = 0 */
     case 0x0F:                                                  /* khôi phục mặc định */
+    case 0x08:                                                  /* v0.32: khởi động lại driver: mất toạ độ */
     case 0xD4: case 0xD5: case 0x4F: case 0x48:                 /* chiều dương, loại firmware, độ phân giải góc, cấu hình */
         return MG_RAW_COORD;
     default:                                                    /* đọc; FE / 9C (dừng); F3; 0E; ... : luôn cho qua */

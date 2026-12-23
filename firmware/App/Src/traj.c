@@ -166,6 +166,7 @@ RbStatus Traj_SetShape(uint8_t smooth, uint8_t lead_pct)
     return RB_OK;
 }
 
+#define TRAJ_PUSH_MAX   ((PC_MAX_PAYLOAD - 4) / TRAJ_PT_WIRE_BYTES)      /* 3 điểm mỗi khung */
 RbStatus Traj_Push(uint32_t first_index, const uint8_t *wire, uint8_t n)
 {
     uint8_t st = s_state;
@@ -174,10 +175,16 @@ RbStatus Traj_Push(uint32_t first_index, const uint8_t *wire, uint8_t n)
     if (first_index > s_next_index) return RB_ERR_PARAM;          /* thiếu điểm: PC gửi lại từ next */
 
     uint32_t skip = s_next_index - first_index;                   /* điểm trùng (PC gửi lại) */
-    RbStatus res = RB_OK;
-    for (uint32_t i = skip; i < n; i++) {
-        if (s_head - s_tail >= TRAJ_BUF_LEN) { res = (i == skip) ? RB_ERR_BUSY : RB_OK; break; }
+    if (skip >= n) { wake_task(); return RB_OK; }
+    if (n > TRAJ_PUSH_MAX) return RB_ERR_LEN;
 
+    /* v0.32: kiểm HẾT các điểm mới của gói rồi mới nhận. Trước đây điểm đứng trước điểm hỏng vẫn vào bộ đệm và được phát, nên
+     * câu trả lời "bị từ chối" không đúng với việc robot làm. Bộ đệm sắp đầy thì vẫn nhận được bao nhiêu hay bấy nhiêu. */
+    TrajPt  pts[TRAJ_PUSH_MAX];
+    int32_t last[NUM_JOINTS];
+    bool    have_last = s_have_last;
+    memcpy(last, s_last_q, sizeof last);
+    for (uint32_t i = skip; i < n; i++) {
         TrajPt pt;
         const uint8_t *p = &wire[i * TRAJ_PT_WIRE_BYTES];
         for (uint8_t j = 0; j < NUM_JOINTS; j++) pt.q[j] = rd32le(&p[4 * j]);
@@ -187,18 +194,25 @@ RbStatus Traj_Push(uint32_t first_index, const uint8_t *wire, uint8_t n)
         bool bad = false;
         for (uint8_t j = 0; j < NUM_JOINTS && !bad; j++) {
             if (!Robot_InLimit(j, pt.q[j])) { bad = true; break; }
-            if (s_have_last) {
-                if (iabs(pt.q[j] - s_last_q[j]) > max_step_cdeg(j)) bad = true;
+            if (have_last) {
+                if (iabs(pt.q[j] - last[j]) > max_step_cdeg(j)) bad = true;
             } else {
                 int32_t tol = (j < NUM_STEPPERS) ? TRAJ_START_TOL_CDEG : TRAJ_START_TOL_J7_CDEG;
                 if (iabs(pt.q[j] - Robot_JointCdeg(j)) > tol) bad = true;
             }
         }
         if (pt.grip != 0 && (pt.grip < GRIPPER_MIN_US || pt.grip > GRIPPER_MAX_US)) bad = true;
-        if (bad) { res = RB_ERR_LIMIT; break; }
+        if (bad) return RB_ERR_LIMIT;
+        pts[i] = pt;
+        memcpy(last, pt.q, sizeof last);
+        have_last = true;
+    }
 
-        s_buf[s_head % TRAJ_BUF_LEN] = pt;
-        memcpy(s_last_q, pt.q, sizeof s_last_q);
+    RbStatus res = RB_OK;
+    for (uint32_t i = skip; i < n; i++) {
+        if (s_head - s_tail >= TRAJ_BUF_LEN) { res = (i == skip) ? RB_ERR_BUSY : RB_OK; break; }
+        s_buf[s_head % TRAJ_BUF_LEN] = pts[i];
+        memcpy(s_last_q, pts[i].q, sizeof s_last_q);
         s_have_last = true;
         __DMB();                                 /* dữ liệu điểm ghi xong trước khi công bố */
         s_head++;

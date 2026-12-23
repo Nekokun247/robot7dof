@@ -56,6 +56,15 @@ python3 robot7dof_bridge/robot7dof_bridge/pc_tool.py /dev/ttyACM0 rec       # t�
 
 Chi tiết: `CHANGES_v0.30.md`; bản vá hụt điểm: `CHANGES_v0.30.1.md`.
 
+## Mất gói, STOP (từ v0.32)
+
+PC gửi lại nguyên khung khi không thấy trả lời; MCU không thực thi lần hai mà phát lại câu trả lời cũ (`App/Inc/pc_frame.h`). Lệnh mới
+có câu trả lời dài hơn `PCF_REPLY_MAX` thì phải là lệnh chỉ đọc (`dup_exempt` trong `pc_link.c`). STOP không đi qua hàng đợi CAN; mọi
+lệnh làm motor chạy phải có trong `mg_raw_class()` để STOP bỏ được nó khi còn đang chờ.
+
+`tests/sim_mcu.c`: STM32 ảo chạy nguyên mã này qua cổng nối tiếp ảo, dùng cho `robot7dof_bridge/test/test_lossy_link.py`.
+Chi tiết: `CHANGES_v0.32.md`.
+
 ## Bus servo J7 + gripper (từ v0.28.1)
 
 v0.28.2: bus im lặng khi gripper chạy (`CHANGES_v0.28.2.md`).
@@ -76,7 +85,7 @@ khung tới driver k khi driver k có thể đang phát. Từ v0.26, MCU là bê
 - khi chạy quỹ đạo, vị trí được đọc theo lịch ngay sau mỗi lô lệnh (`ZDT_PB_*`), mỗi khớp ≤ 20 ms ở dt 10 ms.
 
 ```
-py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 linkdiag   # trang 2: lô lệnh, lỗi CAN; 3: nhật ký lỗi; 4: lập lịch; 5: driver; 6: bus servo
+py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 linkdiag   # trang 2: lô lệnh, lỗi CAN; 3: nhật ký lỗi; 4: lập lịch; 5: driver; 6: bus servo; 7: gửi lại, STOP
 ```
 
 **Từ v0.27: đặt `Response = Receive` trên cả 6 driver.** `Both` / `Reached` làm driver tự gửi khung `9F` khi tới đích,

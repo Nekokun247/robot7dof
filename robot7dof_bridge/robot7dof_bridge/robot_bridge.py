@@ -32,9 +32,9 @@ import numpy as np
 import track_log
 import trajectory as trj
 from mcu_time import JointAligner, McuClock
-from pc_tool import (DEFAULT_BAUD, EVT_TELEMETRY, GRIP_STATE, MR_J7, MR_NOT_HOMED, parse_telemetry, rec_reason_text, reason_text,
+from pc_tool import (DEFAULT_BAUD, EVT_TELEMETRY, GRIP_STATE, MR_J7, MR_NOT_HOMED, MR_SEQ, parse_telemetry, rec_reason_text, reason_text,
                      write_rec_csv)
-from traj_runner import OnlineRunner, StreamRunner
+from traj_runner import PATIENCE_S, OnlineRunner, StreamRunner, safe_stop
 from trajectory import JointLimits
 
 NJ = 7
@@ -453,8 +453,10 @@ class RobotBridge:
         raise TimeoutError("chưa nhận được telemetry từ robot")
 
     # ------------------------------------------------------------ v0.28: servo J7 / gripper còn sống không
-    def servo_problem(self, which: str, wait_s: float = 0.6) -> Optional[str]:
-        """which = 'j7' | 'gripper'. None = còn trả lời. Chờ tối đa wait_s: một vài lần đọc hụt không phải là chết."""
+    def servo_problem(self, which: str, wait_s: float = PATIENCE_S) -> Optional[str]:
+        """which = 'j7' | 'gripper'. None = còn trả lời. Chờ tối đa wait_s: một vài lần đọc hụt không phải là chết.
+        v0.32: 0.6 -> 1.5 s. Firmware coi servo mất 5 lần đọc liền (~0.3 s) là chết và từ đó chỉ hỏi lại mỗi 0.5 s, nên 0.6 s chỉ
+        đủ một lần hỏi lại; 1.5 s đủ hai đến ba lần."""
         bit, name = {"j7": (6, "servo J7"), "gripper": (7, "servo gripper")}[which]
         t_end = time.time() + wait_s
         while not (self.state().online >> bit) & 1:
@@ -464,12 +466,23 @@ class RobotBridge:
         return None
 
     # ------------------------------------------------------------ v0.29: robot có chạy được quỹ đạo lúc này không
-    def ready_problem(self, stale_s: float = 0.5, require_homed: bool = True) -> Optional[str]:
+    def ready_problem(self, stale_s: float = 0.5, require_homed: bool = True, wait_s: float = PATIENCE_S) -> Optional[str]:
+        """Như ready_now(), nhưng lý do có thể tự hết (telemetry vừa trễ, driver / servo J7 vừa im lặng) thì chờ tối đa wait_s.
+        Chưa homing, đang homing: báo ngay."""
+        t_end = time.time() + wait_s
+        while True:
+            bad, transient = self.ready_now(stale_s, require_homed)
+            if bad is None or not transient or time.time() >= t_end:
+                return bad
+            time.sleep(0.03)
+
+    def ready_now(self, stale_s: float = 0.5, require_homed: bool = True):
+        """(None, False) = chạy được; ngược lại (vì sao, có thể tự hết không)."""
         """None = chạy được. Ngược lại: một câu nói rõ vì sao, khớp nào, làm gì. Firmware >= v0.29 tự báo lý do trong
         telemetry (cùng bảng luật mà MCU dùng để nhận / từ chối); firmware cũ: chỉ xét cờ homing và servo J7."""
         s = self.state()
         if not s.stamp or time.time() - s.stamp > stale_s:
-            return "không có telemetry mới từ MCU: kiểm tra cáp UART / nguồn STM32"
+            return "không có telemetry mới từ MCU: kiểm tra cáp UART / nguồn STM32", True
         block = s.raw.get("motion_block", 0) if s.raw.get("motion_state", 0) else (0 if s.homed else MR_NOT_HOMED)
         if block == MR_NOT_HOMED and not require_homed and not s.raw.get("motion_state", 0):
             block = 0                                        # robot ảo / firmware cũ: MCU không chặn
@@ -482,8 +495,8 @@ class RobotBridge:
                         joints = m["block_joints"]
                 except Exception:                            # noqa: BLE001 - chỉ thiếu tên khớp
                     pass
-            return "robot chưa sẵn sàng, " + reason_text(block, joints)
-        return self.servo_problem("j7")                      # có chờ: một vài lần đọc hụt không phải là chết
+            return "robot chưa sẵn sàng, " + reason_text(block, joints), block not in (MR_NOT_HOMED, MR_SEQ)
+        return self.servo_problem("j7", 0.0), True
 
     def gripper_result(self, timeout_s: float = 3.0) -> tuple[bool, str]:
         """Sau khi hết thời gian chạy: chờ firmware kết luận trạng thái gripper từ vị trí ĐỌC VỀ (không tin riêng thời gian)."""
@@ -633,6 +646,8 @@ class RobotBridge:
                 wait: bool = True, timeout: Optional[float] = None):
         """Chạy quỹ đạo (t_k [s], q_k [°], tuỳ chọn v_k [°/s]). gripper_events: [(t, us), ...].
         wait=True: chờ xong, trả về (ok, thông báo). wait=False: trả về ngay (dùng result())."""
+        if self._runner is not None and self._done.is_set():
+            self._runner.join(PATIENCE_S)                     # v0.32: đã báo kết quả nhưng luồng chưa thoát hẳn (máy bận) không phải là bận
         if self.busy():
             raise RuntimeError("đang chạy quỹ đạo khác - gọi cancel() trước")
         t = np.asarray(times, float)
@@ -736,14 +751,29 @@ class RobotBridge:
             self._runner.stop()
         if self._online is not None:
             self._online.stop()
-        self.link.stop(0xFF)
+        if not safe_stop(self.link):                          # các luồng gửi quỹ đạo cũng tự gửi STOP khi thoát
+            self.on_log("MCU không xác nhận lệnh STOP: kiểm tra cáp UART (mất liên lạc thì robot tự đứng ở điểm cuối đã nhận)", True)
+            return False
+        return True
 
     # ------------------------------------------------------------ lệnh khác
     def gripper(self, us: int, t_ms: int = 400):
-        return self.link.servo_move(1, int(us), t_ms)
+        """Không ném TimeoutError (v0.32): trạng thái "TIMEOUT" khi MCU không trả lời dù đã gửi lại."""
+        t_end = time.time() + PATIENCE_S
+        while True:
+            try:
+                r = self.link.servo_move(1, int(us), t_ms)
+            except TimeoutError:
+                r = ("TIMEOUT", b"")
+            if r[0] not in ("ERR_BUSY", "TIMEOUT") or time.time() >= t_end:
+                return r
+            time.sleep(0.05)
 
-    def home(self):
-        return self.link.home_seq("start")
+    def home(self, action: str = "start"):
+        try:
+            return self.link.home_seq(action)
+        except TimeoutError:
+            return "TIMEOUT", b""
 
     def stop(self):
         self.cancel()

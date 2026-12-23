@@ -200,7 +200,7 @@ def online_qp(q, qd_prev, v_ref, prox_static, prox_dyn, p: OnlineParams, planes=
 
 
 # In ra lúc khởi động và ở mỗi đoạn: biết chắc robot đang chạy mã nào. Đổi mỗi khi sửa cách sinh điểm.
-CONTROLLER_REV = "24/12-5"
+CONTROLLER_REV = "24/12-6"
 
 JOIN_TOL = np.radians([0.3] * 6 + [3.0])     # J7: servo đọc về nhiễu ±1°
 

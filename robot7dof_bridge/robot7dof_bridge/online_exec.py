@@ -43,6 +43,8 @@ T_TTC = float(os.environ.get("ROBOT7DOF_HYBRID_TTC", "1.0"))   # còn < T_TTC gi
 # trong giới hạn allowed_execution_duration_scaling 2.0 của MoveIt kể cả phần bridge kéo giãn ~20 %)
 SLOW_M = float(os.environ.get("ROBOT7DOF_SLOW_M", "0.30"))
 SLOW_MIN = float(os.environ.get("ROBOT7DOF_SLOW_MIN", "0.7"))
+SILENT_HOLD_S = 0.3        # v0.32: bridge im lặng quá mức này -> ngừng gửi điểm, robot đứng yên ở điểm cuối, chờ tiếp
+SILENT_FAIL_S = 1.0        # ... quá mức này mới báo lỗi (trước v0.32: báo lỗi ngay ở 0.3 s)
 KEEPALIVE_S = 0.1          # lâu hơn mức này không có /robot/servo_state mới -> vẫn tính và gửi 1 điểm
 LEAD_TARGET = int(os.environ.get("ROBOT7DOF_ONLINE_LEAD", "8"))
 
@@ -384,7 +386,8 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
         st = rt.state()
         if st is not None:
             t_state = time.perf_counter() if st.get("seq") != last_seq_seen else t_state
-        if time.perf_counter() - t_state > 0.3:              # bridge không trả lời: dừng (MCU tự đứng yên)
+        silent = time.perf_counter() - t_state
+        if silent > SILENT_FAIL_S:                           # bridge không trả lời: dừng (MCU tự đứng yên)
             code, reason = MoveItErrorCodes.CONTROL_FAILED, "mất /robot/servo_state từ bridge"
             break
         hold = False
@@ -425,6 +428,8 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
         n_make = int(min(MAX_BURST, max(0, math.ceil(LEAD_TARGET - lead_est))))
         if seq == seq0 or time.perf_counter() - t_state > KEEPALIVE_S:
             n_make = max(n_make, 1)                        # điểm đầu / lâu không có trạng thái: vẫn gửi 1 điểm
+        if silent > SILENT_HOLD_S:
+            n_make = 0                                     # im lâu: thôi gửi (hàng đợi ROS chỉ 50 tin), chờ bridge trả lời lại
         stop = False
         for _ in range(n_make):
             # vật cản dự đoán tới lúc MCU thật sự phát điểm này (sau ~lead điểm), không phải lúc tính

@@ -242,6 +242,25 @@ static void test_dup_guard(void)
     CHECK_EQ(dups, 0);
 }
 
+/* v0.32: khung gửi lại được trả bằng đúng câu trả lời của lần thực thi, kể cả khi có khung khác xen giữa */
+static void test_dup_reply(void)
+{
+    PcfDupGuard g; pcf_dup_init(&g, 1000);
+    uint8_t a[PCF_REPLY_MAX + 1u];
+    for (unsigned i = 0; i < sizeof a; i++) a[i] = (uint8_t)i;
+    CHECK(!pcf_dup_check(&g, 0x18, 1, 5, 0x11, 10)); pcf_dup_store(&g, a, 3);
+    CHECK(!pcf_dup_check(&g, 0x35, 2, 34, 0x22, 11)); pcf_dup_store(&g, &a[5], 11);
+    CHECK(!pcf_dup_check(&g, 0x29, 3, 3, 0x33, 12)); pcf_dup_store(&g, a, PCF_REPLY_MAX);
+    CHECK(!pcf_dup_check(&g, 0x26, 4, 0, 0x44, 13)); pcf_dup_store(&g, a, PCF_REPLY_MAX + 1u);   /* quá dài: không giữ, không tràn */
+    CHECK_EQ(g.e[g.last].rep_len, 0);
+    CHECK(pcf_dup_check(&g, 0x18, 1, 5, 0x11, 50)); CHECK_EQ(g.e[g.last].rep_len, 3); CHECK(!memcmp(g.e[g.last].rep, a, 3));
+    CHECK(pcf_dup_check(&g, 0x35, 2, 34, 0x22, 51)); CHECK_EQ(g.e[g.last].rep_len, 11); CHECK_EQ(g.e[g.last].rep[0], 5);
+    CHECK(pcf_dup_check(&g, 0x29, 3, 3, 0x33, 52)); CHECK_EQ(g.e[g.last].rep_len, PCF_REPLY_MAX);
+    for (int i = 0; i < (int)PCF_DUP_N; i++) CHECK(!pcf_dup_check(&g, 0x35, (uint8_t)(10 + i), 34, 7, 60));   /* mục cũ bị dùng lại */
+    CHECK_EQ(g.e[g.last].rep_len, 0);                          /* không trả nhầm câu trả lời của lệnh trước */
+    CHECK(!pcf_dup_check(&g, 0x18, 1, 5, 0x11, 61));
+}
+
 int main(void)
 {
     test_crc_table();
@@ -250,5 +269,6 @@ int main(void)
     test_len_boundary();
     test_noise();
     test_dup_guard();
+    test_dup_reply();
     return test_done("test_pc_frame");
 }

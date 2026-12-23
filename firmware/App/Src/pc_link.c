@@ -44,12 +44,15 @@ static volatile TickType_t s_last_rx;
 static PcfParser         s_parser;                     /* v0.24: chỉ task pcRx dùng */
 #if PC_DUP_GUARD
 static PcfDupGuard       s_dup;
+static bool              s_dup_open;                   /* v0.32: lệnh đang xử lý nằm trong lịch sử -> giữ câu trả lời của nó */
 #endif
+static volatile uint32_t s_replayed;                   /* v0.32: số câu trả lời gửi lại cho khung PC gửi lại */
 static volatile uint32_t s_txq_drop;                   /* v0.24: gói MCU -> PC bỏ vì hàng đợi đầy */
 static uint8_t           s_tlm_seq;                    /* v0.24: chỉ task tlm ghi */
 /* v0.24: mốc của bộ đếm khung khi LINK_DIAG xoá (GET_DIAG vẫn báo số tích luỹ từ lúc khởi động) */
 typedef struct { uint32_t ok, crc, len, skip, stale, dup, txq; } FrameBase;
 static FrameBase         s_fbase;
+static uint32_t          s_replayed0;
 
 /* ------------------------------ tiện ích -------------------------------- */
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
@@ -132,6 +135,10 @@ bool PcLink_PostTelemetry(const uint8_t *payload, uint8_t len)
  *   2 x { u32 đọc được, u32 không trả lời, u32 lần mất dài nhất (ms), u32 trả lời max, trung bình (us),
  *         u16 số lần liên tiếp không trả lời, u16 số lần mất liên lạc,
  *         u16 gửi lại vì không nhúc nhích, u16 không trả lời khi chạy quỹ đạo }
+ * Trang 7 (v0.32: độ bền), 32 byte:
+ *   u8 page=7 | u8 layout=1 | u32 uptime_ms | u8 fw_minor | u8 fw_patch
+ *   u32 câu trả lời đã gửi lại cho khung PC gửi lại
+ *   STOP: u32 số FE đã gửi, us lần cuối, us lớn nhất (từ lúc yêu cầu tới FIFO phát), lệnh cũ bị bỏ, số lần phải thử lại
  * clear = 1: xoá bộ đếm của trang đó SAU khi đóng gói (GET_DIAG không bị ảnh hưởng). */
 #define LINK_DIAG_LAYOUT  1u
 static uint8_t *w16s(uint8_t *p, uint32_t v) { if (v > 0xFFFFu) v = 0xFFFFu; p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); return p + 2; }
@@ -191,6 +198,13 @@ static uint8_t build_link_diag(uint8_t page, bool clear, uint8_t *o)
             q = wr16(q, s->resend); q = wr16(q, s->stream_miss);
         }
         if (clear) Servo_ClearHealth();
+    } else if (page == 7) {
+        ZdtStopStats ss;
+        Zdt_GetStopStats(&ss);
+        *q++ = FW_VERSION_MINOR; *q++ = FW_VERSION_PATCH;
+        q = wr32(q, s_replayed - s_replayed0);
+        q = wr32(q, ss.n); q = wr32(q, ss.last_us); q = wr32(q, ss.max_us); q = wr32(q, ss.dropped); q = wr32(q, ss.retry);
+        if (clear) { Zdt_ClearStopStats(); s_replayed0 = s_replayed; }
     } else if (page == 5) {
         for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
             const ZdtMotorState *s = Zdt_State(g_joint_cfg[j].addr);
@@ -283,6 +297,9 @@ static void reply(uint8_t cmd, uint8_t seq, uint8_t status, const uint8_t *extra
     if (n > PC_MAX_PAYLOAD - 1) n = PC_MAX_PAYLOAD - 1;
     p[0] = status;
     if (n) memcpy(&p[1], extra, n);
+#if PC_DUP_GUARD
+    if (s_dup_open) pcf_dup_store(&s_dup, p, (uint8_t)(n + 1u));
+#endif
     PcLink_Post((uint8_t)(cmd | 0x80u), seq, p, (uint8_t)(n + 1u));
 }
 
@@ -348,7 +365,7 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     }
     case PC_CMD_LINK_DIAG: {            /* v0.24: [u8 page [, u8 clear]] */
         if (len < 1 || len > 2) { st = RB_ERR_LEN; break; }
-        if (p[0] > 6) { st = RB_ERR_PARAM; break; }
+        if (p[0] > 7) { st = RB_ERR_PARAM; break; }
         uint8_t d[PC_MAX_PAYLOAD - 1];
         reply(cmd, seq, RB_OK, d, build_link_diag(p[0], len == 2 && p[1] != 0, d));
         return;
@@ -669,11 +686,20 @@ static void on_frame(void *ctx, uint8_t cmd, uint8_t seq, const uint8_t *p, uint
         pcf_dup_clear(&s_dup);                         /* PC mở kết nối mới: SEQ bắt đầu lại */
     } else if (!dup_exempt(cmd, len) &&
                pcf_dup_check(&s_dup, cmd, seq, len, crc, (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS))) {
-        return;                                        /* khung lặp: bỏ, không trả lời (đếm trong s_dup.hits) */
+        /* v0.32: không thực thi lại, chỉ gửi lại câu trả lời cũ. PC gửi lại nghĩa là PC còn sống: tính cho watchdog. */
+        const PcfDupEntry *e = &s_dup.e[s_dup.last];
+        s_last_rx = xTaskGetTickCount();
+        if (e->rep_len && PcLink_Post((uint8_t)(cmd | 0x80u), seq, e->rep, e->rep_len)) s_replayed++;
+        return;
+    } else {
+        s_dup_open = !dup_exempt(cmd, len);
     }
 #endif
     s_last_rx = xTaskGetTickCount();
     dispatch(cmd, seq, p, len);
+#if PC_DUP_GUARD
+    s_dup_open = false;
+#endif
 }
 
 static void PcRxTask(void *arg)

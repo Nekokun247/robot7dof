@@ -81,10 +81,14 @@ typedef struct { uint32_t id; uint8_t n, d[8]; uint32_t t_ready; } Fr;
 static Fr g_fifo[3]; static int g_fifo_n;                 /* FIFO phát của MCU */
 static Fr g_drv[7][8]; static int g_drv_n[7];             /* khung chờ phát của từng driver */
 static Fr g_cur; static int g_cur_src = -1; static uint32_t g_cur_end;   /* -1 rảnh, 0 MCU, 1..6 driver */
-static int g_collisions, g_ff, g_fc, g_r36, g_r3c, g_silent_mask;
+static int g_case; static int g_collisions, g_ff, g_fc, g_r36, g_r3c, g_silent_mask;
 static int g_ack_fc = 1;                                  /* driver có trả "FC 02" không (Response Both / Receive) */
 static int g_notify_9f;                                   /* driver tự gửi "FD 9F" khi tới đích (Response Both / Reached) */
 static int g_n9f;
+/* v0.32: nhật ký khung MCU đã phát xong, bus chết (không ai ACK), lệnh từ task khác tới ở thời điểm bất kỳ */
+typedef struct { uint32_t t; uint8_t addr, pkt, d[8]; } BusRec;
+static BusRec g_log[4096]; static int g_log_n, g_bus_dead;
+static void (*g_at_fn)(void); static uint32_t g_at_us;
 static uint32_t frame_us(uint8_t n) { return 2u * (67u + 8u * n + (54u + 8u * n) / 10u); }   /* 500 kbit/s, có bit nhồi TB */
 
 HAL_StatusTypeDef HAL_FDCAN_ConfigFilter(FDCAN_HandleTypeDef *h, FDCAN_FilterTypeDef *f) { (void)h; (void)f; return HAL_OK; }
@@ -141,12 +145,12 @@ static void drv_rx(const Fr *f)                            /* driver nhận khun
 #endif
 static void bus_try_start(void)
 {
-    if (g_cur_src >= 0) return;
+    if (g_cur_src >= 0 || g_bus_dead) return;
     int win = -1; uint32_t id = 0xFFFFFFFFu;
     if (g_fifo_n) { win = 0; id = g_fifo[0].id; }
     for (int a = 1; a <= 6; a++)
         if (g_drv_n[a] && g_drv[a][0].t_ready <= g_us) {
-            if (win == 0 && g_drv[a][0].id == id) g_collisions++;        /* MCU và driver cùng ID, cùng lúc */
+            if (win == 0 && g_drv[a][0].id == id) { g_collisions++; if (getenv("VC")) printf("VC t=%u a=%d mcu=%02X drv=%02X rdy=%u fifo_rdy=%u case=%d\n",(unsigned)g_us,a,g_fifo[0].d[0],g_drv[a][0].d[0],(unsigned)g_drv[a][0].t_ready,(unsigned)g_fifo[0].t_ready,g_case); }        /* MCU và driver cùng ID, cùng lúc */
             if (g_drv[a][0].id < id) { win = a; id = g_drv[a][0].id; }
         }
     if (win < 0) return;
@@ -159,6 +163,10 @@ static void bus_finish(void)
     g_cur_src = -1;
     if (src == 0) {
         memmove(g_fifo, g_fifo + 1, sizeof(Fr) * 2); g_fifo_n--;
+        if (g_log_n < (int)(sizeof g_log / sizeof g_log[0])) {
+            BusRec *l = &g_log[g_log_n++];
+            l->t = g_us; l->addr = (uint8_t)(f.id >> 8); l->pkt = (uint8_t)f.id; memcpy(l->d, f.d, 8);
+        }
         drv_rx(&f);
         if (g_fifo_n == 0) HAL_FDCAN_TxFifoEmptyCallback(&hfdcan1);
     } else {
@@ -208,12 +216,13 @@ static void sim_until(uint32_t t, int stop)                 /* 1: dừng khi có
     if (t <= g_us) t = g_us + 1;
     while (g_us < t) {
         /* Chỉ dừng khi CanTxTask đang ngủ và không còn việc: cắt ngang giữa lúc gửi sẽ làm mất một lệnh (lỗi của test) */
-        if (g_us >= g_end_us && stop == 1 && !s_txq->n && s_pb_i >= s_pb_n && !g_fifo_n) longjmp(g_done, 1);
+        if (g_us >= g_end_us && stop == 1 && !s_txq->n && s_pb_i >= s_pb_n && (!g_fifo_n || g_bus_dead)) longjmp(g_done, 1);
         g_us++; g_stub_dwt.CYCCNT = g_us;
         if (g_cur_src >= 0 && g_us >= g_cur_end) bus_finish();
         if (g_us == g_next_traj) { if (traj_on()) { traj_step(); g_next_traj += g_dt; } }
         if (!g_ended && g_us >= g_traj_to) { g_ended = 1; (void)Zdt_PostCycleEnd(); }
         if (g_us == g_next_poll) poll_step();
+        if (g_at_fn && g_us == g_at_us) { void (*fn)(void) = g_at_fn; g_at_fn = NULL; fn(); }
         drv_9f_step();
 #ifdef SIM_EMBED
         sim_step();
@@ -269,6 +278,135 @@ static void run_case(uint32_t dt, int ack, uint32_t phase_us)
                               (unsigned)dt, ack ? "có" : "không", (unsigned)end_gap, g_collisions);
 }
 
+/* ---------------- v0.32: STOP ----------------
+ * Mỗi lệnh chuyển động mang số thứ tự trong 4 byte vị trí nên biết được trên bus là lệnh xếp TRƯỚC hay SAU STOP. */
+static uint32_t g_no, g_stop_no, g_stop_t; static bool g_stop_ok; static uint8_t g_stop_addr;
+static void put_fc(uint8_t a) { uint32_t n = ++g_no; uint8_t b[] = { 0xFC, (uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n }; (void)Zdt_SendRaw(a, b, sizeof b, 0); }
+static void put_batch(void) { for (uint8_t a = 1; a <= 6; a++) put_fc(a); (void)Zdt_SyncStartBatch(g_us, 0, false, 0); }
+static void put_setup(void) { for (uint8_t a = 1; a <= 6; a++) (void)Zdt_FastSetup(a, 1000, 1000, 10000, ZDT_MODE_ABS, true, 0); }
+static void do_stop(void) { g_stop_t = g_us; g_stop_no = g_no; g_stop_ok = Zdt_Stop(g_stop_addr, false); }
+static int log_find(int from, uint8_t addr, uint8_t code)
+{ for (int i = from; i < g_log_n; i++) if (g_log[i].addr == addr && g_log[i].d[0] == code && g_log[i].pkt == 0) return i; return -1; }
+static uint32_t fc_no(const BusRec *l) { return (uint32_t)l->d[1] << 24 | (uint32_t)l->d[2] << 16 | (uint32_t)l->d[3] << 8 | l->d[4]; }
+
+static void stop_begin(void)
+{ g_traj_from = g_traj_to = 0; g_ended = 1; g_next_traj = 0; g_stall_from = g_stall_to = -1; g_stop_addr = 0; sim_run(50u); phase_jump(rnd_n(3000u)); g_log_n = 0; g_no = 0; }
+
+static void test_stop(void)
+{
+    uint32_t worst = 0;
+    g_ack_fc = 1; g_notify_9f = 0; g_collisions = 0;
+    g_case = 1;
+    /* 1. Hàng đợi đang có F1 x 6 (12 khung) và 3 lô điểm; STOP tới ở thời điểm bất kỳ */
+    for (int k = 0; k < 300; k++) {
+        stop_begin();
+        put_setup(); put_batch(); put_batch(); put_batch();
+        g_at_fn = do_stop; g_at_us = g_us + 1u + rnd_n(16000u);
+        sim_run(60u);
+        CHECK(g_stop_ok);
+        int fe = log_find(0, 0, 0xFE);
+        CHECK(fe >= 0);
+        if (fe < 0) continue;
+        uint32_t lat = g_log[fe].t - g_stop_t;
+        if (lat > worst) worst = lat;
+        int fc = 0, ff = 0;
+        for (int i = 0; i < fe; i++) { fc += g_log[i].d[0] == 0xFC && g_log[i].addr; ff += g_log[i].d[0] == 0xFF && !g_log[i].addr; }
+        CHECK_EQ(fc, 6 * ff);                                /* không cắt giữa lô: driver không giữ lại điểm chờ FF */
+        for (int i = fe + 1; i < g_log_n; i++) CHECK(!(g_log[i].d[0] == 0xFC || g_log[i].d[0] == 0xFF || g_log[i].d[0] == 0xF1));
+    }
+    printf("  STOP khi hàng đợi có 25 lệnh: tới bus chậm nhất %u us\n", (unsigned)worst);
+    CHECK(worst < 8000u);
+
+    g_case = 2;
+    /* 2. Hàng đợi ĐẦY: STOP không được bị từ chối */
+    stop_begin();
+    while (Zdt_SendRaw(1, (const uint8_t[]){ 0xFC, 0, 0, 0, 9 }, 5, 0)) { }
+    do_stop();
+    CHECK(g_stop_ok);
+    sim_run(200u);
+    CHECK(log_find(0, 0, 0xFE) >= 0);
+
+    g_case = 3;
+    /* 3. Lệnh xếp SAU STOP phải được gửi đủ, đúng thứ tự, sau FE */
+    stop_begin();
+    put_batch(); do_stop(); put_setup(); put_batch();
+    sim_run(60u);
+    { int fe = log_find(0, 0, 0xFE), f1 = log_find(0, 1, 0xF1), n = 0;
+      CHECK(fe >= 0 && f1 > fe);
+      for (int i = fe + 1; i < g_log_n; i++) if (g_log[i].d[0] == 0xFC && g_log[i].addr) { CHECK(fc_no(&g_log[i]) > g_stop_no); n++; }
+      CHECK_EQ(n, 6); }
+
+    g_case = 4;
+    /* 4. Dừng MỘT khớp: các khớp kia vẫn nhận điểm đã xếp, khớp bị dừng thì không */
+    stop_begin();
+    put_batch(); g_stop_addr = 3; do_stop();
+    sim_run(60u);
+    { int fe = log_find(0, 3, 0xFE), c3 = log_find(fe < 0 ? 0 : fe, 3, 0xFC);
+      CHECK(fe >= 0); CHECK_EQ(c3, -1); CHECK(log_find(0, 5, 0xFC) >= 0); }
+
+    int nc = g_collisions;
+    g_case = 5;
+    /* 5. Bus chết (driver mất nguồn, đứt dây) rồi sống lại: FE vẫn ra; không có lệnh cũ nào chạy sau đó. full = 1: FIFO phần cứng
+     * đã kẹt đầy trước khi có STOP. (FIFO phần cứng giữ tối đa 3 khung đã nạp, chúng ra khi bus sống lại nhưng thiếu FF.) */
+    for (int full = 0; full <= 1; full++) {
+        ZdtStopStats ss;
+        stop_begin(); Zdt_ClearStopStats();
+        g_bus_dead = 1;
+        put_batch(); if (full) sim_run(8u);
+        do_stop(); put_batch();
+        sim_run(400u);
+        g_bus_dead = 0;
+        sim_run(100u);
+        int fe = log_find(0, 0, 0xFE);
+        CHECK(fe >= 0);
+        int old = 0, ff = 0;
+        for (int i = fe < 0 ? 0 : fe; i < g_log_n; i++) {
+            old += g_log[i].d[0] == 0xFC && g_log[i].addr && fc_no(&g_log[i]) <= g_stop_no;
+            ff += g_log[i].d[0] == 0xFF && !g_log[i].addr;
+        }
+        CHECK_EQ(old, 0); CHECK_EQ(ff, 0);
+        Zdt_GetStopStats(&ss);
+        if (full) CHECK(ss.retry > 0);
+        CHECK(ss.dropped > 0);
+        put_batch(); sim_run(30u);                           /* bus sống lại: lệnh mới chạy bình thường */
+        CHECK(log_find(fe, 0, 0xFF) > fe);
+    }
+
+    g_collisions = nc;                                       /* bus chết lâu hơn khoá chờ trả lời: va chạm lúc sống lại không tính */
+    g_case = 6;
+    /* 6. 9C (thoát home) vẫn đi trước FE như cũ */
+    stop_begin();
+    (void)Zdt_Home(2, 3, false); sim_run(5u);
+    (void)Zdt_HomeAbort(2); do_stop(); sim_run(30u);
+    { int c = log_find(0, 2, 0x9C), fe = log_find(0, 0, 0xFE); CHECK(c >= 0 && fe > c); }
+    CHECK_EQ(g_collisions, 0);
+
+    /* 7. Trộn ngẫu nhiên lô điểm, F1, STOP toàn bộ / từng khớp ở mọi thời điểm. So với bản chép tay: sau FE toàn bộ không còn
+     * điểm nào có số thứ tự <= số lúc STOP; mọi điểm xếp sau STOP cuối cùng đều tới đủ. */
+    g_case = 7;
+    stop_begin();
+    for (int k = 0; k < 4000; k++) {
+        if (k % 40 == 0) { sim_run(60u); g_log_n = 0; }
+        uint32_t r = rnd_n(100u), no0 = g_no;
+        if (r < 45u) { if (uxQueueMessagesWaiting(s_txq) + 7u <= CAN_TXQ_LEN) put_batch(); }
+        else if (r < 55u) { if (uxQueueMessagesWaiting(s_txq) + 6u <= CAN_TXQ_LEN) put_setup(); }
+        else if (r < 75u) {
+            g_stop_addr = 0; do_stop();
+            bool more = rnd_n(2u) && uxQueueMessagesWaiting(s_txq) + 7u <= CAN_TXQ_LEN;
+            if (more) put_batch();
+            sim_run(70u);
+            int fe = -1; for (int i = 0; i < g_log_n; i++) if (g_log[i].d[0] == 0xFE && !g_log[i].addr && g_log[i].t >= g_stop_t) { fe = i; break; }
+            CHECK(fe >= 0);
+            int n = 0;
+            for (int i = fe + 1; fe >= 0 && i < g_log_n; i++) if (g_log[i].d[0] == 0xFC && g_log[i].addr) { CHECK(fc_no(&g_log[i]) > no0); n++; }
+            CHECK_EQ(n, more ? 6 : 0);
+        } else if (r < 85u) { g_stop_addr = (uint8_t)(1u + rnd_n(6u)); do_stop(); }
+        else sim_run(rnd_n(8u));
+    }
+    sim_run(100u);
+    CHECK_EQ(uxQueueMessagesWaiting(s_txq), 0); CHECK_EQ(s_stop_req, 0); CHECK(!s_sync_open);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) g_rng = (uint32_t)atoi(argv[1]) * 2654435761u + 1u;      /* hạt ngẫu nhiên khác: ./test_can_bus_sim 7 */
@@ -314,6 +452,7 @@ int main(int argc, char **argv)
         else { CHECK_EQ(g_collisions, 0); CHECK_EQ(st.unsol_n, 0); CHECK_EQ(st.timeout_ctl, 0); }
         g_notify_9f = 0; memset(g_9f_at, 0, sizeof g_9f_at);
     }
+    test_stop();
     return test_done("test_can_bus_sim");
 }
 #endif /* SIM_EMBED */

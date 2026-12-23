@@ -57,18 +57,26 @@ void pcf_idle(PcfParser *p, PcfFrameCb cb, void *ctx);
  * PCF_DUP_N khung gần nhất VÀ trong window_ms thì bị bỏ (không thực thi, không trả lời) và được đếm.
  * PC (RobotLink) tăng SEQ sau mỗi khung, nên một khung hợp lệ không thể trùng cả SEQ lẫn nội dung với
  * một khung trong 255 khung trước nó. Người gọi xoá lịch sử khi nhận PING (PC mở kết nối mới, SEQ
- * bắt đầu lại), để một chương trình chạy lại ngay không bị nhầm là khung lặp. */
+ * bắt đầu lại), để một chương trình chạy lại ngay không bị nhầm là khung lặp.
+ *
+ * v0.32: mỗi mục còn giữ câu trả lời đã gửi. PC không thấy trả lời thì gửi lại NGUYÊN khung đó (cùng SEQ): nếu lệnh chưa tới,
+ * nó được thực thi như thường; nếu lệnh đã tới mà câu trả lời bị mất, MCU gửi lại câu trả lời cũ và KHÔNG thực thi lần hai.
+ * Nhờ vậy gửi lại an toàn với mọi lệnh, kể cả MOVE, GRIPPER, HOME_SEQ. v0.24..v0.31 bỏ khung lặp trong im lặng. */
 #define PCF_DUP_N       32u
+#define PCF_REPLY_MAX   72u         /* dài nhất trong các lệnh qua bộ lọc: TRAJ_TRIM 68 byte */
 
 typedef struct {
     uint32_t t_ms;
     uint16_t crc;
     uint8_t  cmd, seq, len, used;
+    uint8_t  rep_len;               /* 0 = chưa có / quá dài để giữ */
+    uint8_t  rep[PCF_REPLY_MAX];
 } PcfDupEntry;
 
 typedef struct {
     PcfDupEntry e[PCF_DUP_N];
     uint8_t     next;
+    uint8_t     last;           /* mục của lần pcf_dup_check gần nhất: khung lặp trùng với nó, hoặc khung mới vừa ghi */
     uint32_t    window_ms;
     uint32_t    hits;           /* số khung bị bỏ vì lặp */
 } PcfDupGuard;
@@ -77,5 +85,7 @@ void pcf_dup_init(PcfDupGuard *g, uint32_t window_ms);
 void pcf_dup_clear(PcfDupGuard *g);   /* xoá lịch sử (giữ bộ đếm) */
 /* true = khung lặp (nên bỏ). false = khung mới, đã được ghi vào lịch sử. */
 bool pcf_dup_check(PcfDupGuard *g, uint8_t cmd, uint8_t seq, uint8_t len, uint16_t crc, uint32_t now_ms);
+/* Giữ câu trả lời của khung vừa được pcf_dup_check ghi vào lịch sử. */
+void pcf_dup_store(PcfDupGuard *g, const uint8_t *reply, uint8_t n);
 
 #endif /* PC_FRAME_H */

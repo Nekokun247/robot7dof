@@ -47,10 +47,12 @@ static void raw_class(void)
 {
     static const uint8_t stop_read[] = { 0xFE, 0x9C, 0x0E, 0xF3, 0x36, 0x3A, 0x3B, 0x3C, 0x1A, 0x1F, 0x22, 0x42, 0x43, 0x4C, 0x50, 0x11 };
     for (unsigned i = 0; i < sizeof stop_read; i++) CHECK_EQ(mg_raw_class(stop_read[i]), 0);
-    static const uint8_t mv[] = { 0xFD, 0xFB, 0xFC, 0xCD, 0xCB, 0xF1, 0xF5, 0xF6, 0xFF, 0xAA };
+    static const uint8_t mv[] = { 0xFD, 0xFB, 0xFC, 0xCD, 0xCB, 0xF1, 0xF5, 0xF6, 0xFF, 0xAA, 0xC5, 0xC6 };
     for (unsigned i = 0; i < sizeof mv; i++) CHECK_EQ(mg_raw_class(mv[i]), MG_RAW_MOTION);
     CHECK_EQ(mg_raw_class(0x9A), MG_RAW_MOTION | MG_RAW_COORD);
+    CHECK_EQ(mg_raw_class(0x06), MG_RAW_MOTION | MG_RAW_COORD);
     CHECK_EQ(mg_raw_class(0x0A), MG_RAW_COORD);
+    CHECK_EQ(mg_raw_class(0x08), MG_RAW_COORD);
     CHECK_EQ(mg_raw_class(0x48), MG_RAW_COORD);
 }
 

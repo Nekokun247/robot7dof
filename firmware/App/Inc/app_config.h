@@ -9,8 +9,8 @@
 #include <stdint.h>
 
 #define FW_VERSION_MAJOR        0
-#define FW_VERSION_MINOR        31
-#define FW_VERSION_PATCH        1       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
+#define FW_VERSION_MINOR        32
+#define FW_VERSION_PATCH        0       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */
@@ -277,7 +277,9 @@
  * Băng thông cần ở 100 Hz ~15 kB/s mỗi chiều, 460800 cho ~46 kB/s. Phía PC: pc_tool.DEFAULT_BAUD.     */
 #define PC_UART_BAUD            460800u
 
-/* v0.24: bỏ khung lệnh thay đổi trạng thái trùng hệt (cmd, seq, nội dung) một khung đã nhận trong 32 khung
+/* v0.32: khung PC gửi lại (trùng hệt) không được thực thi lần hai, MCU gửi lại câu trả lời cũ (pc_frame.h). PC phải gửi lại
+ * trong PC_DUP_WINDOW_MS và trước khi gửi thêm 32 khung khác (pc_tool.RobotLink: RETRY_WINDOW_S, RETRY_FRAMES).
+ * v0.24: bỏ khung lệnh thay đổi trạng thái trùng hệt (cmd, seq, nội dung) một khung đã nhận trong 32 khung
  * và PC_DUP_WINDOW_MS gần nhất (phòng vệ thứ hai cho lỗi phát lại bộ đệm UART; xem pc_frame.h).
  * Lệnh đọc, PING, STOP không bao giờ bị lọc. PING xoá lịch sử (PC mở kết nối mới). 0 = tắt.          */
 #define PC_DUP_GUARD            1

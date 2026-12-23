@@ -129,7 +129,17 @@ typedef struct {
 } ZdtSchedStats;
 void Zdt_GetSchedStats(ZdtSchedStats *o);
 void Zdt_ClearSchedStats(void);
-bool Zdt_Stop(uint8_t addr, bool sync);                                        /* FE */
+/* FE. v0.32: sync = false đi đường ưu tiên, trước mọi lệnh đang chờ; luôn trả true. Lệnh chuyển động tới driver đó (addr 0: mọi
+ * driver) đã xếp hàng trước STOP bị bỏ. */
+bool Zdt_Stop(uint8_t addr, bool sync);
+typedef struct {
+    uint32_t n;             /* số khung FE đã gửi */
+    uint32_t last_us, max_us;   /* từ lúc gọi Zdt_Stop tới khi FE vào FIFO phát */
+    uint32_t dropped;       /* lệnh chuyển động bị bỏ vì xếp trước STOP / bus chết */
+    uint32_t retry;         /* lần gửi FE / 9C không được, đã thử lại */
+} ZdtStopStats;
+void Zdt_GetStopStats(ZdtStopStats *o);
+void Zdt_ClearStopStats(void);
 bool Zdt_Home(uint8_t addr, uint8_t mode, bool sync);                          /* 9A */
 bool Zdt_HomeAbort(uint8_t addr);                                              /* 9C */
 /* v0.29: phát hiện driver mất nguồn (power_mark.h). Mark: gửi 50 01 và bắt đầu theo dõi; Unmark: thôi theo dõi (không gửi

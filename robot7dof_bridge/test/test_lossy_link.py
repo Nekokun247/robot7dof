@@ -1,0 +1,209 @@
+"""v0.32: phần mềm PC thật nói chuyện với STM32 ảo chạy NGUYÊN mã firmware (firmware/tests/sim_mcu.c) qua đường truyền bị hỏng ở mức byte.
+Cần gcc (Linux); không có thì bỏ qua. Không có servo thật, UART thật, driver thật ở đây."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "robot7dof_bridge" / "robot7dof_bridge"), str(ROOT / "robot7dof_bridge")]
+import traj_runner                                                    # noqa: E402
+from pc_tool import MR_J7                                             # noqa: E402,F401
+from robot_bridge import RobotBridge                                  # noqa: E402
+
+FW = ROOT / "firmware"
+pytestmark = pytest.mark.skipif(os.name != "posix" or not shutil.which("gcc") or not (FW / "tests" / "sim_mcu.c").exists(),
+                                reason="cần gcc trên Linux và thư mục firmware")
+
+
+@pytest.fixture(scope="session")
+def exe(tmp_path_factory):
+    out = tmp_path_factory.mktemp("mcu") / "sim_mcu"
+    src = ["pc_frame", "motion", "monitor", "robot", "traj", "home_seq"]
+    subprocess.run(["gcc", "-std=gnu11", "-O2", "-w", "-DSTART_BTN_Pin=8", "-DSTART_BTN_GPIO_Port=GPIOA", "-I", "tests/stubs", "-I", "App/Inc",
+                    "-I", "tests", "tests/sim_mcu.c", *[f"App/Src/{s}.c" for s in src], "-pthread", "-lm", "-o", str(out)], cwd=FW, check=True)
+    return out
+
+
+class Mcu:
+    def __init__(self, exe, seed):
+        self.p = subprocess.Popen([str(exe), str(seed)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        self.port = self.p.stdout.readline().split()[1]
+
+    def __call__(self, c):
+        self.p.stdin.write(c + "\n")
+        self.p.stdin.flush()
+
+    def stat(self):
+        self("stat")
+        return json.loads(self.p.stdout.readline())
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait(5)
+
+
+@pytest.fixture
+def rig(exe, monkeypatch):
+    for k, v in dict(DRIVER_LEAD_PCT=100, DRIVER_SMOOTH=4, DRIVER_ACC_FACTOR=1.0, DRIVER_ACC_MIN_FACTOR=0.5).items():
+        monkeypatch.setattr(traj_runner, k, v)               # như bridge.yaml
+    m = Mcu(exe, 5)
+    b = RobotBridge(m.port, 460800)
+    b.save_logs, b.on_log = False, lambda *a: None
+    b.wait_state(5.0)
+    assert b.ready_problem(wait_s=5.0) is None
+    yield m, b
+    m("loss 0 0")
+    b.close()
+    m.close()
+
+
+def go(b, dq, T=0.8, **kw):
+    q = np.array(b.state().position_deg)
+    g = q + np.asarray(dq, float)
+    return b.execute([0, T / 2, T], [q, (q + g) / 2, g], [[0] * 7, list((g - q) / T * 1.5), [0] * 7], **kw)
+
+
+STEP = np.array([6, 4, 4, -4, 4, 4, 6.0])
+
+
+def online(b, sec, amp=3.0, until_err=False):
+    """Điểm đặt 100 Hz, giữ ~8 điểm chờ như online_exec. Trả về (số điểm, các lỗi)."""
+    q = np.array(b.state().position_deg)
+    t0, i, err = time.perf_counter(), 0, []
+    while time.perf_counter() - t0 < sec:
+        st = b.servo_status()
+        if (st.get("lead", 0) + st.get("queued", 0) if st.get("alive") else 0) < 8:
+            i += 1
+            ok, why = b.servo_push(q + amp * np.sin(i * 0.012) * np.array([1, .8, .5, 1, 1, 1, 0]), 10, 2, .25, 100., 3.0, 3, 120.)
+            if not ok:
+                err.append(why)
+                if until_err:
+                    break
+        time.sleep(0.002)
+    return i, err
+
+
+@pytest.mark.parametrize("loss", [0.01, 0.04])
+def test_lossy_pick_cycle_never_fails_never_repeats(rig, loss):
+    m, b = rig
+    m(f"loss {loss} {loss}")
+    n = 8
+    for k in range(n):
+        ok, msg = go(b, STEP if k % 2 == 0 else -STEP, timeout=15)
+        assert ok, msg
+        assert b.gripper(2300 if k % 2 == 0 else 1500, 100)[0] == "OK"
+    m("loss 0 0")
+    time.sleep(0.2)
+    s = m.stat()
+    assert b.link.stats["resent"] > 0 and s["crc"] > 0, "đường truyền giả chưa làm hỏng khung nào"
+    assert s["grip_moves"] == n, "một lệnh gripper bị mất hoặc chạy hai lần"
+    assert max(abs(x) for x in s["q"]) < 0.05
+
+
+def test_lost_reply_is_replayed_not_executed_again(rig):
+    m, b = rig
+    m("cuttx 60")                                            # lệnh tới, câu trả lời mất
+    time.sleep(0.005)
+    assert b.link.servo_move(1, 1500, 100)[0] == "OK"
+    s = m.stat()
+    assert (s["grip_moves"], s["replayed"] >= 1) == (1, True)
+    st, d = b.link.link_diag(7)
+    assert st == "OK" and d["replayed"] == s["replayed"] and tuple(int(x) for x in d["fw"].split(".")) >= (0, 32, 0)
+
+
+def test_online_survives_lost_frames_and_short_cut(rig):
+    m, b = rig
+    m("loss 0.02 0.02")
+    n, err = online(b, 4.0)
+    assert not err and n > 350, (n, err)
+    m("loss 0 0")
+    m("cut 200")                                             # trước v0.32: MẤT MỘT GÓI là phiên bị huỷ
+    n, err = online(b, 2.0)
+    assert not err and m.stat()["halts"] == 0, err
+
+
+def test_online_long_cut_stops_robot_with_reason(rig):
+    m, b = rig
+    online(b, 0.6)
+    m("cut 900")
+    _, err = online(b, 8.0, until_err=True)
+    assert len(err) == 1 and "không nhận được gì từ máy tính" in err[0], err
+    assert m.stat()["halts"] == 1
+    time.sleep(0.5)
+    assert online(b, 0.6)[1] == []                           # phiên mới mở được ngay
+
+
+def test_preloaded_trajectory_ignores_800ms_cut(rig):
+    m, b = rig
+    b.execute([0, 1, 2], [np.zeros(7), STEP / 2, STEP], [[0] * 7, list(STEP / 2 * 1.5), [0] * 7], wait=False)
+    time.sleep(0.6)
+    m("cut 800")
+    ok, msg = b.wait(8.0)
+    assert ok and m.stat()["underruns"] == 0, msg
+
+
+def test_transient_rejections_wait_permanent_ones_do_not(rig):
+    m, b = rig
+    m("j7 900")
+    time.sleep(0.1)
+    t = time.time()
+    assert b.ready_problem() is None and 0.4 < time.time() - t < 1.5
+    m("j7 700")                                              # MCU từ chối TRAJ_BEGIN lúc J7 im: bộ gửi quỹ đạo tự thử lại
+    time.sleep(0.05)
+    ok, msg = go(b, STEP)
+    assert ok and b._runner.start_retries > 0, msg
+    m("can 1100")                                            # bus CAN đứt chốc lát lúc rảnh
+    time.sleep(0.9)
+    ok, msg = go(b, -STEP)
+    assert ok, msg
+    m("j7 4000")
+    time.sleep(0.4)
+    t = time.time()
+    assert "J7" in b.ready_problem() and time.time() - t < 2.0
+    ok, msg = go(b, STEP)
+    assert not ok and "ERR_OFFLINE" in msg
+    time.sleep(1.8)
+    assert b.link.set_zero(1)[0] == "OK"                     # mất homing J1: phải báo ngay, không chờ
+    time.sleep(0.2)
+    t = time.time()
+    assert "HOMING" in b.ready_problem() and time.time() - t < 0.5
+    ok, msg = go(b, [0] * 7)
+    assert not ok and "NOT_HOMED" in msg and b._runner.start_retries == 0
+
+
+def test_stop_on_bad_link(rig):
+    m, b = rig
+    b.execute([0, 2, 4], [np.zeros(7), STEP * 2, STEP * 4], [[0] * 7, list(STEP * 1.5), [0] * 7], wait=False)
+    time.sleep(1.5)
+    m("loss 0.2 0.2")
+    assert b.cancel()
+    b.wait(3.0)
+    m("loss 0 0")
+    time.sleep(0.5)
+    a = m.stat()
+    time.sleep(0.4)
+    c = m.stat()
+    assert a["q"] == c["q"] and 1.0 < c["q"][0] < 20.0       # đứng yên giữa đường
+    assert a["stop_max_us"] < 10000
+
+
+def test_point_packet_is_all_or_nothing(rig):
+    _, b = rig
+    L = b.link
+    assert L.stream_setup([50] * 6, [100] * 6)[0] == "OK"
+    assert L.traj_begin(20, 8, 0, 3, 0, 60)[0] == "OK"
+    q = np.array(b.state().position_deg)
+    far = q.copy()
+    far[2] += 40.0
+    st, sh = L.traj_points(0, [(q, 0), (q, 0), (far, 0)])
+    assert st == "ERR_LIMIT" and (sh["next_index"], sh["fill"]) == (0, 0)
+    st, sh = L.traj_points(0, [(q, 0), (q, 0), (q, 0)])
+    assert st == "OK" and sh["next_index"] == 3
+    L.stop()

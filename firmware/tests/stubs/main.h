@@ -45,6 +45,8 @@ enum { FDCAN_EXTENDED_ID = 1, FDCAN_FILTER_MASK, FDCAN_FILTER_TO_RXFIFO0, FDCAN_
 #define FDCAN_CCCR_INIT 1u
 #define __DMB() ((void)0)
 #define CLEAR_BIT(r, b) ((r) &= ~(b))
+HAL_StatusTypeDef HAL_UART_Init(UART_HandleTypeDef *h);
+void Error_Handler(void);
 HAL_StatusTypeDef HAL_FDCAN_ConfigFilter(FDCAN_HandleTypeDef *h, FDCAN_FilterTypeDef *f);
 HAL_StatusTypeDef HAL_FDCAN_ConfigGlobalFilter(FDCAN_HandleTypeDef *h, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
 HAL_StatusTypeDef HAL_FDCAN_ActivateNotification(FDCAN_HandleTypeDef *h, uint32_t it, uint32_t buf);

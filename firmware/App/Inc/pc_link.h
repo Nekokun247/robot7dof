@@ -57,7 +57,8 @@
 #define PC_CMD_LINK_DIAG        0x2B    /* v0.24: [u8 page [, u8 clear]] -> chẩn đoán đường truyền (page 0) / nhịp quỹ đạo +
                                            tuổi số đọc vị trí (page 1) / v0.25: bus CAN, lô lệnh, driver tự gửi (page 2) /
                                            v0.25.1: nhật ký lỗi giao thức CAN (page 3).
-                                           v0.26: lập lịch bus CAN (page 4). v0.27: Response của driver, kiểm chứng nhận biết hoàn thành (page 5).
+                                           v0.26: lập lịch bus CAN (page 4). v0.27: Response của driver, kiểm chứng nhận biết hoàn thành (page 5). v0.28: bus servo (page 6).
+                                           v0.32: câu trả lời gửi lại, độ trễ STOP (page 7).
                                            clear = 1: xoá bộ đếm của trang SAU khi đọc.
                                            Bố cục: xem build_link_diag trong pc_link.c và pc_tool.parse_link_diag */
 #define PC_CMD_CAN_CFG          0x2C    /* v0.25: [] đọc / [u8 auto_ms] đặt chu kỳ driver tự gửi vị trí (v0.26: mặc định 0, chỉ để thử nghiệm): 0 = tắt (MCU hỏi

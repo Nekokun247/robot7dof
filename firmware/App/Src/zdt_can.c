@@ -11,6 +11,7 @@
 #include "autorep.h"
 #include "can_sched.h"
 #include "done_detect.h"
+#include "motion_gate.h"
 #include <string.h>
 
 extern FDCAN_HandleTypeDef hfdcan1;
@@ -34,7 +35,23 @@ typedef struct {
     uint8_t  pb_pos;            /* v0.26: sau lệnh này, lên lịch đọc vị trí pb_pos khớp (0 = không) */
     uint8_t  pb_flags;          /* v0.26: ... và đọc cờ 1 khớp */
     uint8_t  pb_win_ms;         /* v0.26.1: PollTask nghỉ bao lâu kể từ lịch này; 0 = không nghỉ (cuối phiên) */
+    uint16_t epoch;             /* v0.32: số lần STOP của địa chỉ này lúc tạo lệnh; cũ hơn s_epoch = xếp trước STOP -> bỏ */
 } ZdtCmd;
+
+/* v0.32: STOP không đi qua hàng đợi. Trước đây FE xếp sau mọi lệnh đang chờ (mô phỏng: tới 18 ms với F1 x 6 + 3 lô điểm), bị
+ * TỪ CHỐI khi hàng đợi đầy, và mất hẳn nếu bus đang chết. Giờ mỗi địa chỉ có một ô yêu cầu, CanTxTask xem trước hàng đợi:
+ *  - Không cắt giữa một lô đồng bộ đang gửi dở (FC x 6 rồi FF): driver giữ lại lệnh chờ FF, và FF bất kỳ sau này sẽ làm nó chạy
+ *    (manual 5.3.16; manual không nói FE có xoá lệnh đang giữ). Gửi nốt lô (~2 ms) rồi FE.
+ *  - Lệnh làm motor chạy được tạo TRƯỚC STOP mà chưa gửi thì bỏ; lệnh tạo sau STOP gửi bình thường.
+ *  - Gửi FE không được (bus chết) thì giữ yêu cầu và thử lại; trong lúc đó mọi lệnh chuyển động bị bỏ, nên khi bus sống lại
+ *    robot không chạy theo lệnh cũ. */
+#define STOP_BATCH_MAX_MS   10u                                 /* lô dở không xong trong chừng này: FE đi ngay */
+static volatile uint16_t s_epoch[ZDT_MAX_ADDR + 1];             /* [0] = lệnh broadcast */
+static volatile uint32_t s_stop_req, s_abort_req;               /* bit 0 = FE broadcast, bit a = FE / 9C tới driver a */
+static volatile uint32_t s_stop_cyc;                            /* lúc có yêu cầu đang chờ (đo độ trễ) */
+static volatile TickType_t s_stop_tick;
+static bool              s_sync_open;                           /* chỉ CanTxTask: có driver đang giữ lệnh chờ FF */
+static volatile ZdtStopStats s_stop_st;
 
 /* v0.26.1: MỌI lệnh phải được tạo qua hàm này. v0.26 khai báo ZdtCmd rồi gán từng trường, bỏ sót pb_pos/pb_flags ở
  * Zdt_SendRaw nên mỗi lệnh mang giá trị rác -> lên lịch đọc thừa (robot 22/12: 84048 lịch cho 12012 lô). */
@@ -43,6 +60,7 @@ static void cmd_init(ZdtCmd *c, uint8_t addr)
     memset(c, 0, sizeof *c);
     c->addr = addr;
     c->t_cyc = AppTime_Cyc();
+    if (addr <= ZDT_MAX_ADDR) c->epoch = s_epoch[addr];
 }
 
 #define ZDT_ADDR_MARKER     0xFFu   /* v0.26: mục hàng đợi không gửi khung nào, chỉ mang lịch đọc (pb_*) */
@@ -500,11 +518,72 @@ static void pb_schedule(uint8_t n_pos, bool flags, uint8_t win_ms)
     s_pb_cycles++;
 }
 
+/* Lệnh có cờ đồng bộ: driver giữ lại chờ FF. FC theo cờ của F1, firmware luôn đặt F1 với sync = 1. */
+static bool cmd_waits_ff(const ZdtCmd *c)
+{
+    const uint8_t *b = c->data;
+    switch (b[0]) {
+    case 0xFC:            return true;
+    case 0xFB: case 0xCB: return c->len > 9u && b[9] != 0u;
+    case 0xFD: case 0xCD: return c->len > 13u && b[13] != 0u;
+    case 0xF6:            return c->len > 6u && b[6] != 0u;
+    case 0x9A:            return c->len > 2u && b[2] != 0u;
+    default:              return false;
+    }
+}
+
+/* Gửi một yêu cầu 9C / FE đang chờ. true = đã gửi hoặc đang chờ khoá; false = bus không nhận (yêu cầu còn nguyên). */
+static bool stop_service(void)
+{
+    uint8_t a = 0;
+    bool abort_home = false;
+    uint32_t ab = s_abort_req, st = s_stop_req;
+    if (ab) {                                          /* 9C trước FE, như thứ tự cũ của home_seq.c */
+        abort_home = true;
+        for (a = 1; a <= ZDT_MAX_ADDR && !(ab & (1uL << a)); a++) { }
+    } else if (!(st & 1u)) {
+        for (a = 1; a <= ZDT_MAX_ADDR && !(st & (1uL << a)); a++) { }
+    }
+    if (a > ZDT_MAX_ADDR) { s_abort_req = 0; return true; }
+    if (a != ZDT_BROADCAST && addr_locked_count(a)) { ulTaskNotifyTake(pdTRUE, 1); return true; }
+
+    uint32_t took, t0 = s_stop_cyc;
+    ZdtCmd c;
+    cmd_init(&c, a);
+    taskENTER_CRITICAL();                              /* xoá TRƯỚC khi gửi: STOP mới tới giữa chừng sẽ được gửi thêm lần nữa */
+    if (abort_home) { took = 1uL << a; s_abort_req &= ~took; }
+    else            { took = a ? (1uL << a) : s_stop_req; s_stop_req &= ~took; }
+    taskEXIT_CRITICAL();
+    if (abort_home) { c.len = 2; c.data[0] = 0x9C; c.data[1] = 0x48; }
+    else            { c.len = 3; c.data[0] = 0xFE; c.data[1] = 0x98; c.data[2] = 0; }
+    lock_before_send(&c);
+    dd_on_tx(&c);
+    if (!send_cmd(&c)) {
+        lock_cancel(&c);
+        taskENTER_CRITICAL();
+        if (abort_home) s_abort_req |= took; else s_stop_req |= took;
+        s_stop_st.retry++;
+        taskEXIT_CRITICAL();
+        return false;
+    }
+    if (a == ZDT_BROADCAST) s_sync_open = false;
+    if (!abort_home) {
+        uint32_t us = AppTime_CycToUs(AppTime_Cyc() - t0);
+        taskENTER_CRITICAL();
+        s_stop_st.n++;
+        s_stop_st.last_us = us;
+        if (us > s_stop_st.max_us) s_stop_st.max_us = us;
+        taskEXIT_CRITICAL();
+    }
+    return true;
+}
+
 static void CanTxTask(void *arg)
 {
     (void)arg;
     ZdtCmd c;
     bool deferring = false;
+    bool stop_failed = false;                          /* v0.32: FE vừa không gửi được: cho hàng đợi chạy một vòng rồi thử lại */
     uint32_t defer_t0 = 0;
 
     for (;;) {
@@ -531,7 +610,28 @@ static void CanTxTask(void *arg)
 
         UBaseType_t waiting = uxQueueMessagesWaiting(s_txq);
         if (waiting > s_txq_peak) s_txq_peak = (uint8_t)waiting;
+        /* 0. v0.32: STOP. Lô dở thì gửi nốt lô trước (phần còn lại của lô đang ở đầu hàng đợi). */
+        bool dead = stop_failed;                              /* vòng này: bus không nhận FE */
+        stop_failed = false;
+        if ((s_stop_req | s_abort_req) && !dead &&
+            !(s_sync_open && waiting > 0u && (TickType_t)(xTaskGetTickCount() - s_stop_tick) < pdMS_TO_TICKS(STOP_BATCH_MAX_MS))) {
+            stop_failed = !stop_service();
+            continue;
+        }
         if (xQueuePeek(s_txq, &c, 0) == pdTRUE) {             /* 1. điều khiển (giữ đúng thứ tự hàng đợi) */
+            if (c.len > 0u && c.addr <= ZDT_MAX_ADDR && (mg_raw_class(c.data[0]) & MG_RAW_MOTION)) {
+                uint32_t req = s_stop_req;
+                bool old = c.epoch != s_epoch[c.addr];        /* tạo trước một STOP của driver này */
+                if (req && !dead && !s_sync_open) continue;   /* STOP vừa tới sau lần xem ở trên */
+                bool finishing = s_sync_open && (req & (1u | (1uL << c.addr)));   /* đang gửi nốt lô trước khi FE */
+                if (dead || (old && !finishing)) {
+                    (void)xQueueReceive(s_txq, &c, 0);
+                    s_stop_st.dropped++;
+                    deferring = false;
+                    if (dead) s_sync_open = false;
+                    continue;
+                }
+            }
             bool unicast = (c.len > 0u && c.addr != ZDT_BROADCAST && c.addr != ZDT_ADDR_MARKER);
             if (unicast && (addr_locked_count(c.addr) || higher_pending(&c))) {   /* v0.26: driver đích đang (có thể) phát */
                 if (!deferring) { deferring = true; defer_t0 = AppTime_Cyc(); }
@@ -551,6 +651,8 @@ static void CanTxTask(void *arg)
                 dd_on_tx(&c);
                 sent = send_cmd(&c);
                 if (!sent) lock_cancel(&c);
+                if (c.data[0] == 0xFF && c.addr == ZDT_BROADCAST) s_sync_open = false;
+                else if (sent && cmd_waits_ff(&c)) s_sync_open = true;
             }
             if (sent) {                                        /* v0.24: đo độ trễ hàng đợi + FIFO */
                 uint32_t now = AppTime_Cyc();
@@ -1003,8 +1105,38 @@ bool Zdt_SetPosReport(uint8_t addr, uint16_t ms)
 
 bool Zdt_Stop(uint8_t addr, bool sync)
 {
-    uint8_t b[] = { 0xFE, 0x98, sync ? 1 : 0 };
-    return send(addr, b, sizeof b);
+    if (sync) {                                /* dừng chờ FF: là một phần của lô đồng bộ, đi theo hàng đợi */
+        uint8_t b[] = { 0xFE, 0x98, 1 };
+        return send(addr, b, sizeof b);
+    }
+    if (addr > ZDT_MAX_ADDR) return false;
+    taskENTER_CRITICAL();
+    if (!s_stop_req) { s_stop_cyc = AppTime_Cyc(); s_stop_tick = xTaskGetTickCount(); }
+    if (addr == ZDT_BROADCAST) {
+        for (uint8_t a = 0; a <= ZDT_MAX_ADDR; a++) s_epoch[a]++;
+        s_stop_req = 1u;                       /* gồm cả các yêu cầu từng driver đang chờ */
+    } else {
+        s_epoch[addr]++;
+        if (!(s_stop_req & 1u)) s_stop_req |= 1uL << addr;
+    }
+    taskEXIT_CRITICAL();
+    xTaskNotifyGive(s_tx_task);
+    return true;                               /* v0.32: không bao giờ bị từ chối */
+}
+
+void Zdt_GetStopStats(ZdtStopStats *o)
+{
+    taskENTER_CRITICAL();
+    o->n = s_stop_st.n; o->last_us = s_stop_st.last_us; o->max_us = s_stop_st.max_us;
+    o->dropped = s_stop_st.dropped; o->retry = s_stop_st.retry;
+    taskEXIT_CRITICAL();
+}
+
+void Zdt_ClearStopStats(void)
+{
+    taskENTER_CRITICAL();
+    s_stop_st.n = 0; s_stop_st.last_us = 0; s_stop_st.max_us = 0; s_stop_st.dropped = 0; s_stop_st.retry = 0;
+    taskEXIT_CRITICAL();
 }
 
 bool Zdt_Home(uint8_t addr, uint8_t mode, bool sync)
@@ -1021,8 +1153,13 @@ bool Zdt_Home(uint8_t addr, uint8_t mode, bool sync)
 
 bool Zdt_HomeAbort(uint8_t addr)
 {
-    uint8_t b[] = { 0x9C, 0x48 };
-    return send(addr, b, sizeof b);
+    if (addr == ZDT_BROADCAST || addr > ZDT_MAX_ADDR) return false;
+    taskENTER_CRITICAL();
+    if (!s_stop_req && !s_abort_req) s_stop_tick = xTaskGetTickCount();
+    s_abort_req |= 1uL << addr;                /* v0.32: cùng đường ưu tiên với FE, gửi trước FE */
+    taskEXIT_CRITICAL();
+    xTaskNotifyGive(s_tx_task);
+    return true;
 }
 
 static bool send_power_mark(uint8_t addr)

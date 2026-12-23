@@ -17,6 +17,7 @@ Ví dụ:
   python pc_tool.py COM5 servoraw "#000PVER!"
 """
 import argparse
+import os
 import struct
 import sys
 import threading
@@ -86,6 +87,15 @@ def crc16_ccitt(data: bytes, crc: int = 0xFFFF) -> int:
         for _ in range(8):
             crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
     return crc
+
+
+# v0.32: mất trả lời thì RobotLink gửi lại NGUYÊN khung đó (cùng SEQ). MCU >= v0.32 không thực thi lần hai mà gửi lại câu trả lời
+# cũ; v0.24..v0.31 bỏ khung lặp trong im lặng, nên gửi lại vẫn an toàn nhưng chỉ cứu được khi chính LỆNH bị mất.
+# MCU chỉ nhớ 32 khung và 1 s gần nhất (pc_frame.h PCF_DUP_N, PC_DUP_WINDOW_MS): gửi lại muộn hơn thì lệnh có thể chạy hai lần.
+RETRY_FIRST_S = 0.1          # lần gửi lại đầu tiên (bình thường trả lời < 10 ms), các lần sau cách gấp đôi
+RETRY_MIN_S = 0.03           # với lệnh có thời gian chờ ngắn (điểm quỹ đạo, STOP)
+RETRY_WINDOW_S = 0.7
+RETRY_FRAMES = 24
 
 
 class ProtocolMismatchError(RuntimeError):
@@ -169,6 +179,19 @@ def why_stopped(link, fresh_ms: int = 5000) -> str:
     if st != "OK" or not m or not m["stop"]["n"] or m["stop"]["age_ms"] > fresh_ms:
         return ""
     return f" ({reason_text(m['stop']['reason'], m['stop']['joints'])})"
+
+
+def link_stats(link) -> dict:
+    """v0.32: số khung gửi lại tới lúc này (robot ảo: không có)."""
+    return dict(getattr(link, "stats", None) or {})
+
+
+def link_stats_text(link, before: dict) -> str:
+    """', đường truyền: gửi lại 3 khung' nếu từ lúc before có mất gói, '' nếu không."""
+    d = {k: v - before.get(k, 0) for k, v in link_stats(link).items()}
+    if not d.get("resent"):
+        return ""
+    return f", đường truyền: gửi lại {d['resent']} khung" + (f", {d['lost']} lần quá hạn" if d.get("lost") else "")
 
 
 def parse_traj_report(p: bytes) -> dict:
@@ -348,6 +371,11 @@ def parse_link_diag(p: bytes) -> dict:
         d.update(traj_state=st, dt_ms=dt, cycle=dict(zip(_LD1_CYCLE, cyc)),
                  pos_age_ms=[None if a == 0xFFFF else a for a in age], pos_gap_max_ms=list(gap),
                  can_ctl=dict(lat_max_us=lat, late=late, sent=sent, txq_peak=peak))
+    elif page == 7:
+        if len(p) != 32:
+            raise ProtocolMismatchError(f"LINK_DIAG trang 7: {len(p)} byte, cần 32")
+        mn, pt, rep, n, last, mx, drop, retry = struct.unpack_from("<BB6I", p, 6)
+        d.update(fw=f"0.{mn}.{pt}", replayed=rep, stop=dict(n=n, last_us=last, max_us=mx, dropped=drop, retry=retry))
     elif page == 6:
         if len(p) not in (72, 80):
             raise ProtocolMismatchError(f"LINK_DIAG trang 6: {len(p)} byte, cần 80")
@@ -430,12 +458,14 @@ class RobotLink:
 
     def __init__(self, port: str, baud: int = DEFAULT_BAUD):
         self.ser = serial.Serial(port, baud, timeout=0.05)
-        self.seq = 0
+        self.seq = os.urandom(1)[0]              # v0.32: chương trình chạy lại ngay không trùng SEQ với lần trước (MCU nhớ 1 s)
+        self.stats = dict(resent=0, recovered=0, lost=0)   # v0.32: khung gửi lại; lệnh được cứu; lệnh vẫn không có trả lời
+        self._n_tx = 0                           # số khung đã ghi ra cổng
         self.tlm = TelemetryCounter()            # v0.24: số gói telemetry nhận / mất
         self.replies = {}
         self.cv = threading.Condition()
         self._wlock = threading.Lock()          # khoá ghi cổng + cấp số SEQ
-        self._waiting = set()                   # SEQ của các request đang chờ trả lời
+        self._waiting = {}                      # SEQ của các request đang chờ trả lời -> mã trả lời mong đợi
         self.post_errors = []                   # (tên lệnh, trạng thái) của lệnh post() bị MCU từ chối
         self._post_names = {}
         self.on_event = None
@@ -479,12 +509,13 @@ class RobotLink:
                 cmd, seq, payload = body[1], body[2], body[3:]
                 if 0x80 <= cmd < 0xC0:       # trả lời lệnh
                     with self.cv:
-                        if seq in self._waiting:
+                        if self._waiting.get(seq) == cmd and payload:
                             self.replies[seq] = (cmd, payload)
                             self.cv.notify_all()
-                        elif payload and payload[0] != 0:      # lệnh post() bị từ chối
-                            name = self._post_names.get(seq, hex(cmd & 0x7F))
-                            self.post_errors.append((name, STATUS.get(payload[0], payload[0])))
+                        else:                                  # lệnh post(), hoặc câu trả lời thứ hai của lệnh đã gửi lại
+                            name = self._post_names.pop(seq, None)
+                            if name and payload and payload[0] != 0:
+                                self.post_errors.append((name, STATUS.get(payload[0], payload[0])))
                 else:
                     if cmd == EVT_TELEMETRY:
                         self.tlm.update(seq)
@@ -492,34 +523,64 @@ class RobotLink:
                         self.on_event(cmd, payload)
 
     # ------------------------------------------------------------ gửi
-    def _send(self, name: str, payload: bytes, wait: bool) -> int:
+    def _send(self, name: str, payload: bytes, wait: bool) -> tuple:
         with self._wlock:
             self.seq = (self.seq + 1) & 0xFF
             seq = self.seq
             with self.cv:
                 self.replies.pop(seq, None)
                 if wait:
-                    self._waiting.add(seq)
+                    self._waiting[seq] = CMD[name] | 0x80
+                    self._post_names.pop(seq, None)
                 else:
-                    self._waiting.discard(seq)
+                    self._waiting.pop(seq, None)
                     self._post_names[seq] = name
-            self.ser.write(build_frame(CMD[name], seq, payload))
-        return seq
+            frame = build_frame(CMD[name], seq, payload)
+            self.ser.write(frame)
+            self._n_tx += 1
+            return seq, frame, self._n_tx
+
+    def _resend(self, frame: bytes, n0: int) -> bool:
+        """Gửi lại nguyên khung nếu MCU chắc chắn còn nhớ nó. n0: số thứ tự khung lúc gửi lần đầu."""
+        with self._wlock:
+            if self._n_tx - n0 >= RETRY_FRAMES:
+                return False
+            self.ser.write(frame)
+            self._n_tx += 1
+            self.stats["resent"] += 1
+        return True
 
     def request(self, name: str, payload: bytes = b"", timeout: float = 0.5):
-        """Gửi lệnh và CHỜ trả lời. Trả về (trạng thái, dữ liệu)."""
-        seq = self._send(name, payload, wait=True)
-        t_end = time.time() + timeout
-        with self.cv:
-            try:
-                while seq not in self.replies:
-                    left = t_end - time.time()
-                    if left <= 0:
-                        raise TimeoutError(f"{name}: không có phản hồi")
-                    self.cv.wait(left)
-                cmd, p = self.replies.pop(seq)
-            finally:
-                self._waiting.discard(seq)
+        """Gửi lệnh và CHỜ trả lời, tự gửi lại khi mất gói (v0.32). Trả về (trạng thái, dữ liệu)."""
+        t0 = time.perf_counter()
+        seq, frame, n0 = self._send(name, payload, wait=True)
+        gap = min(RETRY_FIRST_S, max(RETRY_MIN_S, timeout / 5.0))
+        t_next, again = t0 + gap, 0
+        try:
+            while True:
+                with self.cv:
+                    while seq not in self.replies:
+                        now = time.perf_counter()
+                        if now >= t0 + timeout:
+                            self.stats["lost"] += 1
+                            raise TimeoutError(f"{name}: không có phản hồi")
+                        if now >= t_next:
+                            break
+                        self.cv.wait(min(t_next, t0 + timeout) - now)
+                    if seq in self.replies:
+                        cmd, p = self.replies.pop(seq)
+                        self.stats["recovered"] += again > 0
+                        break
+                # ngoài khoá cv: ghi cổng có thể chậm, luồng đọc vẫn phải chạy
+                gap *= 2
+                t_next += gap
+                if t_next > t0 + RETRY_WINDOW_S or not self._resend(frame, n0):
+                    t_next = float("inf")                    # MCU có thể đã quên khung này: chỉ còn chờ
+                else:
+                    again += 1
+        finally:
+            with self.cv:
+                self._waiting.pop(seq, None)
         status = STATUS.get(p[0], hex(p[0]))
         return status, p[1:]
 
@@ -539,7 +600,19 @@ class RobotLink:
         return st, parse_telemetry(p) if st == "OK" else None
     def telemetry(self, ms):            return self.request("SET_TELEMETRY", struct.pack("<H", ms))
     def enable(self, mask, en):         return self.request("ENABLE", bytes([mask, 1 if en else 0]))
-    def stop(self, mask=0xFF):          return self.request("STOP", bytes([mask]))
+    def stop(self, mask=0xFF, tries=3):
+        """STOP lặp lại vô hại, nên thử tới khi MCU xác nhận (v0.32). Hết lượt: báo TimeoutError như trước."""
+        for k in range(tries):
+            try:
+                r = self.request("STOP", bytes([mask]), timeout=0.15 if k < tries - 1 else 0.5)
+            except TimeoutError:
+                if k == tries - 1:
+                    raise
+                continue
+            if r[0] != "ERR_BUSY":                       # hàng đợi servo đầy: J1-J6 đã nhận, J7 / gripper thì chưa
+                break
+            time.sleep(0.02)
+        return r
     def home(self, mask, mode):         return self.request("HOME", bytes([mask, mode]))
     def set_zero(self, mask):           return self.request("SET_ZERO", bytes([mask]))
     def clear_protect(self, mask=0x3F): return self.request("CLEAR_PROTECT", bytes([mask]))
@@ -869,6 +942,12 @@ def print_link_diag(link, clear=False):
               f"khung driver tự phát {d4['unsol_n']}"
               + (f" (gần nhất: driver {d4['unsol_addr']}, mã 0x{d4['unsol_code']:02X})" if d4['unsol_n'] else ""))
         print(f"  đọc sau lô: {d4['pb_cycles']} nhịp, {d4['pb_reads']} lệnh đọc, bỏ dở {d4['pb_drop']}")
+    st7, d7 = link.link_diag(7, clear)            # v0.32
+    if d7 is not None:
+        s = d7["stop"]
+        print(f"Độ bền    : firmware {d7['fw']}; MCU phát lại {d7['replayed']} câu trả lời (khung bị mất, PC đã gửi lại)")
+        print(f"  STOP    : {s['n']} lần, tới bus CAN lâu nhất {s['max_us'] / 1000:.1f} ms (lần cuối {s['last_us'] / 1000:.1f} ms), "
+              f"bỏ {s['dropped']} lệnh cũ, thử lại {s['retry']} lần")
     st6, d6 = link.link_diag(6, clear)            # v0.28
     if d6 is not None:
         print(f"Bus servo : {d6['frames']} khung, mất/sai echo {d6['echo_bad']}, khởi tạo lại USART2 {d6['reinit']} lần, "
