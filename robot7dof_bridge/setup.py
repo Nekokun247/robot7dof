@@ -33,6 +33,7 @@ setup(
             "track_report = robot7dof_bridge.track_log:main",
             "stop_test = robot7dof_bridge.stop_test:main",
             "vision_scene_sync = robot7dof_bridge.vision_scene_sync:main",
+            "hmi_monitor = robot7dof_bridge.hmi_monitor:main",
             "dyn_obstacle_sim = robot7dof_bridge.dyn_obstacle_sim:main",
         ],
     },

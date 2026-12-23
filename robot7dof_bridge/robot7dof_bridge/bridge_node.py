@@ -60,7 +60,7 @@ from std_msgs.msg import String, UInt16                              # noqa: E40
 from std_srvs.srv import Trigger                                     # noqa: E402
 
 from robot_bridge import RobotBridge                                 # noqa: E402
-from pc_tool import DEFAULT_BAUD                                     # noqa: E402
+from pc_tool import DEFAULT_BAUD, MR_J7, MR_NOT_HOMED, reason_text       # noqa: E402
 
 import json                                                          # noqa: E402
 import threading                                                     # noqa: E402
@@ -71,6 +71,40 @@ from robot7dof_bridge.servo_guard import ServoGuard                             
 
 DEG = math.pi / 180.0
 US_MIN, US_MAX = 1400, 2300                                          # giới hạn gripper trong firmware
+
+
+INFO_STATE = ["UNKNOWN", "NO_DRIVER", "NOT_HOMED", "HOMING", "PARKING", "READY", "RUN"]     # cùng số với MgState (motion_gate.h)
+
+
+def robot_info(s, sim: bool, busy: bool, stale_s: float, require_homed: bool, now=None) -> dict:
+    """Trạng thái cho màn hình giám sát, CHỈ lấy từ telemetry đã nhận: không gửi gì xuống UART, không chờ.
+    (/robot/ready đầy đủ hơn vì hỏi thêm MCU, nhưng có thể chờ tới gần 1 s nên không gọi định kỳ được.)"""
+    now = time.time() if now is None else now
+    out = {"sim": bool(sim), "state": "NO_TELEMETRY", "ready": False, "why": "", "homed": False, "grip": 0, "gripper_us": 0}
+    if not s.stamp or now - s.stamp > stale_s:
+        out["why"] = "không có telemetry mới từ MCU: kiểm tra cáp UART / nguồn STM32"
+        return out
+    raw = s.raw or {}
+    ms, sysf = raw.get("motion_state", 0), raw.get("sys", 0)
+    block = raw.get("motion_block", 0) if ms else 0
+    if ms and ms < len(INFO_STATE):
+        st = INFO_STATE[ms]
+    elif sysf & 0x80:                                            # firmware < v0.29 không báo motion_state
+        st = "PARKING"
+    elif sysf & 0x20:
+        st = "HOMING"
+    else:
+        st = "RUN" if busy else ("READY" if s.homed or not require_homed else "NOT_HOMED")
+    if not s.homed and st == "NOT_HOMED":
+        block = block or MR_NOT_HOMED
+    j7_ok = bool((s.online >> 6) & 1)
+    out.update(state=st, homed=bool(s.homed), grip=int(raw.get("grip_state", 0)), gripper_us=int(s.gripper_us or 0))
+    if st == "READY" and not block and not j7_ok:
+        block = MR_J7
+    out["ready"] = st == "READY" and not block
+    if not out["ready"] and block:
+        out["why"] = reason_text(block)
+    return out
 
 
 class RobotBridgeNode(Node):
@@ -199,10 +233,10 @@ class RobotBridgeNode(Node):
             self, FollowJointTrajectory, "gripper_controller/follow_joint_trajectory",
             execute_callback=self._execute_gripper, goal_callback=self._goal_gripper,
             cancel_callback=lambda _g: CancelResponse.ACCEPT, callback_group=self.cb)
-        # bản sao số Unity: phân biệt robot thật / robot ảo. Phát lặp 1 Hz vì ROS-TCP-Endpoint không nhận tin latched.
+        # bản sao số Unity: robot thật / ảo + trạng thái robot. Phát lặp 5 Hz vì ROS-TCP-Endpoint không nhận tin latched.
+        self.sim = sim
         self.pub_info = self.create_publisher(String, "robot/info", 1)
-        self._info_msg = String(data=json.dumps({"sim": sim}))
-        self.create_timer(1.0, lambda: self.pub_info.publish(self._info_msg), callback_group=self.cb)
+        self.create_timer(0.2, self._publish_info, callback_group=self.cb)
         # ---- giai đoạn 3
         self.on_dt_ms, self.on_prefill = int(p("online_dt_ms")), int(p("online_prefill"))
         self.on_idle = float(p("online_idle_s"))
@@ -293,6 +327,10 @@ class RobotBridgeNode(Node):
         m.position = [x * DEG for x in q] + [g, g]
         m.velocity = [x * DEG for x in v] + [0.0, 0.0]
         self.pub.publish(m)
+
+    def _publish_info(self):
+        self.pub_info.publish(String(data=json.dumps(robot_info(self.br.state(), self.sim, self.br.busy(), self.stale_s,
+                                                                self.require_homed), ensure_ascii=False)))
 
     def _ros_time(self, t_pc: float):
         """time.time() -> dấu thời gian ROS (đúng cả khi đồng hồ ROS khác đồng hồ máy)"""

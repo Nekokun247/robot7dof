@@ -52,7 +52,10 @@ def setup(context):
                     mc.joint_limits],
     )
 
-    out = [bridge, scene_tools]
+    # khoảng cách robot – vật cản cho bản sao số Unity; chỉ tính khi có node nghe /robot/clearance
+    hmi_monitor = Node(package="robot7dof_bridge", executable="hmi_monitor", name="hmi_monitor", output="screen")
+
+    out = [bridge, scene_tools, hmi_monitor]
 
     vis = context.launch_configurations.get("vision", "auto").lower()
     sim = context.launch_configurations.get("sim", "false").lower() in ("1", "true", "yes")
