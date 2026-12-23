@@ -1,0 +1,34 @@
+# Firmware v0.31.1: hết giật khi chạy trực tuyến
+
+## Kết quả v0.31.0 trên robot (24/12/2026)
+
+| | A: cũ | B: mới × 1.0 | C: mới, tới × 0.5 |
+|---|---|---|---|
+| Rung cuối hành trình (người dùng chấm) | 3 | 2 | **1** |
+| Lệch đường lớn nhất J1–J6 | 1.34° | 0.05° | 0.05° |
+| Đầu công cụ (tính từ encoder motor) | 9.5 mm | 0.2 mm | 0.3 mm |
+
+`pick_loop` 20/20 với C, 0 lỗi CAN/UART. **Từ bản này C là cấu hình mặc định.**
+
+Trực tuyến vẫn giật, dù J1–J6 bám sát (lệch ≤ 0.07°, trễ 10 ms) và không hụt điểm. Vậy lệnh gửi xuống bị giật, hoặc khớp giật là J7, khớp duy nhất không có trong báo cáo bám.
+
+## Nguyên nhân
+
+1. **J7 chạy rồi đứng, 10 lần/s (firmware, có từ v0.19).** Mỗi 100 ms J7 nhận đích ở trước 200 ms. Quỹ đạo nạp trước có 1.3 s trong bộ đệm nên đủ. Trực tuyến chỉ có khoảng 70 ms, nên J7 tới đích sớm rồi đứng chờ. Mô phỏng ở 5 °/s: đứng yên 40 % thời gian khi đệm 7 điểm, 80 % khi đệm 3 điểm, giữa các lần đứng vọt tới 9–27 °/s.
+2. **Tăng và hãm tốc đột ngột (PC, `online_cbf.py`).** Tốc độ dọc đường tăng thẳng trong 0.3 s, gia tốc nhảy bậc ở mỗi đầu đoạn. Vận tốc khớp còn đi bậc thang ở từng đỉnh của đường 80 điểm. Mô hình khung đàn hồi 4 Hz: lắc gấp khoảng 2–3 lần quỹ đạo nạp trước.
+
+Cả hai không phải do v0.31.0, và nằm ngoài phần v0.31.0 đã sửa.
+
+## Thay đổi
+
+| File | Thay đổi |
+|---|---|
+| `firmware/App/Src/traj.c` | Bộ đệm ngắn hơn 200 ms mà quỹ đạo chưa hết: đích J7 kéo dài theo tốc độ đang có, trong giới hạn khớp. Mô phỏng: 4.6–5.3 °/s, không lúc nào đứng |
+| `firmware/App/Src/robot.c` | Hết quỹ đạo: J7 được chốt đúng điểm cuối |
+| `robot7dof_bridge/.../online_cbf.py` | Tăng và hãm tốc dạng chữ S trong 0.8 s; đổi hướng dần quanh đỉnh. Mỗi đoạn trực tuyến dài thêm khoảng 0.3 s |
+| `robot7dof_bridge/config/bridge.yaml` | Cấu hình C là mặc định (`driver_smooth` 4, `driver_lead_pct` 100, `driver_acc_min_factor` 0.5, `online_f1_acc_dps2` 120). **Cần firmware từ v0.31** |
+| `online_check.py` | Thử được riêng J7: `--joints 7` |
+| Test | J7 trực tuyến trong `test_motion_sim.c`; 2 test tốc độ và đổi hướng trong `test_online.py` |
+
+Phản ứng khi né vật cản không đổi: giới hạn gia tốc của CBF-QP giữ nguyên.
+Mất liên lạc giữa đường: J7 đi thêm tối đa khoảng 200 ms rồi đứng.

@@ -6,7 +6,9 @@
   python3 online_check.py --sim                              # robot ảo
 
 Trình tự: đo hỏi - đáp (chậm thì dừng, robot chưa chạy) -> kiểm robot sẵn sàng -> chạy -> in số lần hụt điểm và sai số bám.
-Mỗi khớp đi về phía xa giới hạn hơn. J7 đứng yên. Ctrl+C: dừng robot."""
+  python3 online_check.py /dev/ttyACM0 --joints 7 --deg 10   # riêng servo J7 (không có trong số đo bám: nhìn và nghe)
+
+Mỗi khớp đi về phía xa giới hạn hơn. Ctrl+C: dừng robot."""
 from __future__ import annotations
 
 import argparse
@@ -33,7 +35,7 @@ def path_point(q0, step, t, T):
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("port", nargs="?", default="/dev/ttyACM0")
-    ap.add_argument("--joints", default="4,5,6", help="các khớp cùng chạy, trong J1..J6")
+    ap.add_argument("--joints", default="4,5,6", help="các khớp cùng chạy, trong J1..J7")
     ap.add_argument("--deg", type=float, default=5.0, help="biên độ mỗi khớp (°), tối đa 10")
     ap.add_argument("--time", type=float, default=4.0, help="thời gian đi và về (s), tối thiểu 3")
     ap.add_argument("--acc", type=float, default=3.0, help="hệ số gia tốc F1 (online_f1_acc_factor)")
@@ -42,8 +44,8 @@ def main() -> int:
     ap.add_argument("--sim", action="store_true")
     a = ap.parse_args()
     js = sorted({int(x) for x in a.joints.split(",")})
-    if not js or min(js) < 1 or max(js) > 6 or not 0 < a.deg <= 10 or a.time < 3 or not 0.5 <= a.acc <= 3:
-        ap.error("--joints trong 1..6, --deg 0..10, --time >= 3, --acc 0.5..3")
+    if not js or min(js) < 1 or max(js) > 7 or not 0 < a.deg <= 10 or a.time < 3 or not 0.5 <= a.acc <= 3:
+        ap.error("--joints trong 1..7, --deg 0..10, --time >= 3, --acc 0.5..3")
 
     if not 0 <= a.lead <= 120 or (a.acc_dps2 and not 60 <= a.acc_dps2 <= 540):
         ap.error("--lead 0..120, --acc-dps2 60..540")

@@ -64,6 +64,7 @@ static bool              s_have_cur;
 static volatile uint8_t  s_smooth, s_lead_pct;
 static int32_t           s_hist[SHAPE_H_MAX][NUM_STEPPERS];                     /* các điểm đã lấy ra TRƯỚC s_cur, mới nhất ở [0] */
 static uint8_t           s_hist_n;
+static int32_t           s_hist7[SHAPE_H_MAX];                                  /* v0.31.1: như s_hist, cho J7 */
 static int32_t           s_tgt[NUM_STEPPERS];                                   /* đích đã gửi gần nhất (0.001°) */
 static bool              s_have_tgt;
 static volatile bool     s_cut;                                                 /* phiên bị cắt giữa chừng: không kéo về điểm cuối */
@@ -440,6 +441,16 @@ static void j7_ahead(uint32_t gen, const TrajPt *pt)
         uint32_t avail = s_head - s_tail;
         k = (lead < avail) ? lead : avail;
         if (k) v = s_buf[(s_tail + k - 1) % TRAJ_BUF_LEN].q[J7_INDEX];
+        /* v0.31.1: bộ đệm ngắn hơn LEAD mà quỹ đạo CHƯA hết (trực tuyến: ~70 ms so với 200 ms). Trước đây đích và T bị rút ngắn
+         * theo: J7 chạy tới rồi đứng chờ lệnh sau, 10 lần/s. Nay kéo dài theo tốc độ đang có để J7 còn đang chạy khi lệnh sau tới. */
+        uint32_t span = k + s_hist_n;
+        if (!s_end && k < lead && span >= 3u) {
+            int32_t v0 = s_hist_n ? s_hist7[s_hist_n - 1] : s_cur.q[J7_INDEX];
+            v += (int32_t)((int64_t)(v - v0) * (int32_t)(lead - k) / (int32_t)span);
+            if (v < g_j7_cfg.min_cdeg) v = g_j7_cfg.min_cdeg;
+            if (v > g_j7_cfg.max_cdeg) v = g_j7_cfg.max_cdeg;
+            k = lead;
+        }
     }
     taskEXIT_CRITICAL();
     uint32_t t = k ? tms * k / lead : dt;          /* gần cuối quỹ đạo: đích gần hơn -> T ngắn lại */
@@ -502,6 +513,8 @@ static void hist_push(void)
 {
     memmove(&s_hist[1], &s_hist[0], sizeof s_hist - sizeof s_hist[0]);
     memcpy(&s_hist[0], s_cur.q, sizeof s_hist[0]);
+    memmove(&s_hist7[1], &s_hist7[0], sizeof s_hist7 - sizeof s_hist7[0]);
+    s_hist7[0] = s_cur.q[J7_INDEX];
     if (s_hist_n < SHAPE_H_MAX) s_hist_n++;
 }
 
@@ -598,7 +611,7 @@ static void TrajTask(void *arg)
                 if (s_have_cur) s_frac = RATE_ONE;
                 if (s_gen != gen) break;
                 if (s_end) {                              /* phát xong */
-                    if (s_smooth && !s_cut && s_have_tgt) Robot_TrajSettle(s_cur.q);   /* v0.31: chốt đúng điểm cuối */
+                    if (!s_cut && s_have_cur) Robot_TrajSettle(s_cur.q, s_have_tgt);   /* v0.31: chốt đúng điểm cuối */
                     set_state_if(gen, TRAJ_DONE);
                     Robot_TrajFinish();
                     break;

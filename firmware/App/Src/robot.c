@@ -687,10 +687,14 @@ void Robot_TrajSetTarget(const int32_t tgt_mdeg[NUM_STEPPERS])      /* chỉ tas
 }
 
 /* Gọi TRƯỚC khi phiên chuyển sang DONE: Traj_Active() trong mutex bảo đảm không có lệnh chạy nào lọt ra sau STOP */
-void Robot_TrajSettle(const int32_t q[NUM_JOINTS])
+void Robot_TrajSettle(const int32_t q[NUM_JOINTS], bool steppers)
 {
     xSemaphoreTake(s_mtx, portMAX_DELAY);
-    if (Traj_Active() && s_stream_ready) {
+    if (Traj_Active()) {
+        uint16_t pwm = Robot_J7CdegToPwm(q[J7_INDEX]);
+        if (pwm != s_traj_j7_pwm && Servo_StreamTarget(SERVO_ID_J7, pwm, TRAJ_J7_SETTLE_MS)) s_traj_j7_pwm = pwm;
+    }
+    if (steppers && Traj_Active() && s_stream_ready) {
         bool ok = true;
         for (uint8_t j = 0; j < NUM_STEPPERS; j++) ok &= Zdt_FastPos(g_joint_cfg[j].addr, Robot_JointToMotorCmd(j, q[j]));
         ok &= Zdt_SyncStart();

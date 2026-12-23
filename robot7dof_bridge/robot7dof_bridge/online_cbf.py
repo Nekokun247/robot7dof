@@ -57,7 +57,8 @@ class OnlineParams:
     e_lag: float = math.radians(3.0)
     e_max: float = math.radians(25.0)
     sigma_min: float = 0.2
-    ramp_s: float = 0.3
+    ramp_s: float = 0.8                   # s: tăng tốc / hãm dạng chữ S ở hai đầu đường (trước 24/12: hình thang 0.3 s)
+    w_blend: float = 0.02                 # rad: đổi hướng dần quanh mỗi đỉnh của đường gấp khúc trong khoảng này
     tol: float = math.radians(0.3)        # sai lệch điểm cuối để coi là tới đích
     stuck_s: float = 1.0                  # không tiến được ngần này giây ⇒ xét kẹt
     wait_s: float = 4.0                   # kẹt do vật cản ĐỘNG ở gần: chờ tối đa ngần này giây (vật cản đi qua)
@@ -65,6 +66,24 @@ class OnlineParams:
     ssm: SSMConfig = field(default_factory=SSMConfig)
     sec_gain: float = 0.05
     sec_cap: float = 0.2
+
+
+def _brake_table(n=200):
+    """Hãm chữ S: v = V(1 − 3u² + 2u³), u = t/T. Trả về (quãng còn lại / (V·T), v / V), tăng dần, để tra v theo quãng."""
+    u = np.linspace(1.0, 0.0, n)
+    return 0.5 - u + u ** 3 - 0.5 * u ** 4, 1.0 - 3 * u ** 2 + 2 * u ** 3
+
+
+_BRAKE_X, _BRAKE_V = _brake_table()
+
+
+def path_speed(t_run, rem, p: OnlineParams):
+    """Tốc độ dọc đường / v_path, 0..1: chữ S theo thời gian lúc khởi hành, chữ S theo quãng còn lại lúc về đích. Gia tốc
+    liên tục nên không gõ vào khung tay máy như dốc thẳng."""
+    u = min(1.0, t_run / max(p.ramp_s, 1e-6))
+    go = u * u * (3.0 - 2.0 * u)
+    stop = float(np.interp(rem / max(p.v_path * p.ramp_s, 1e-9), _BRAKE_X, _BRAKE_V))
+    return max(min(go, stop), 0.01 if rem > 0 else 0.0)      # sàn 1 %: chắc chắn đi hết đường
 
 
 def _box_with_accel(lo, hi, qd, dt, p: OnlineParams):
@@ -222,6 +241,16 @@ class OnlineTracker:
         i = int(np.clip(np.searchsorted(self.cum, sv, side="right") - 1, 0, len(self.seg) - 1))
         u = (sv - self.cum[i]) / self.seg[i]
         t = (self.P[i + 1] - self.P[i]) / self.seg[i]
+        # đổi hướng dần quanh hai đỉnh của đoạn: hướng nhảy bậc ở mỗi đỉnh làm vận tốc khớp đi bậc thang (~30 lần/s với
+        # đường thẳng 80 điểm)
+        w = min(self.p.w_blend, 0.5 * self.seg[i])
+        a, b = sv - self.cum[i], self.cum[i + 1] - sv
+        if w > 0 and a < w and i > 0:
+            f, t2 = 0.5 * (1.0 - max(a, 0.0) / w), (self.P[i] - self.P[i - 1]) / self.seg[i - 1]
+            t = (1 - f) * t + f * t2
+        elif w > 0 and b < w and i + 1 < len(self.seg):
+            f, t2 = 0.5 * (1.0 - max(b, 0.0) / w), (self.P[i + 2] - self.P[i + 1]) / self.seg[i + 1]
+            t = (1 - f) * t + f * t2
         return self.P[i] + min(max(u, 0.0), 1.0) * (self.P[i + 1] - self.P[i]), t
 
     def resync(self, q, qd=None):
@@ -261,8 +290,7 @@ class OnlineTracker:
         else:
             sigma = 0.0
         sc = 0.0 if hold else max(min(speed_scale, 1.0), 0.0)
-        v_nom = p.v_path * sc * min(1.0, (self.t_run + dt) / p.ramp_s,
-                                    math.sqrt(max(self.L - self.s, 0.0) / max(p.v_path * p.ramp_s, 1e-9)))
+        v_nom = p.v_path * sc * path_speed(self.t_run + dt, self.L - self.s, p)
         sd = v_nom * sigma if self.s < self.L else 0.0
         self.s = min(self.L, self.s + sd * dt)
         if not hold:

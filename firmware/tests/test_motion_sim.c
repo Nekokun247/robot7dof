@@ -66,12 +66,18 @@ void Servo_StreamKeepAlive(uint8_t id) { (void)id; }
 void Servo_StreamSlot(uint16_t q) { (void)q; }
 uint8_t Servo_GripState(uint8_t id) { (void)id; return 0; }
 void Servo_SetLimits(uint8_t id, uint16_t a, uint16_t b) { (void)id; (void)a; (void)b; }
+static struct { bool on; uint32_t n, still; double lo, hi; } g_j7v;      /* tốc độ J7 mỗi ms (µs xung / ms) */
 static void servo_step(void)
 {
+    double p0 = g_sv_pos[0];
     for (int i = 0; i < 2; i++) {
         if (!g_sv_cmd[i]) continue;
         double e = g_sv_cmd[i] - g_sv_pos[i], s = g_sv_rate[i];
         g_sv_pos[i] += e > s ? s : e < -s ? -s : e;
+    }
+    if (g_j7v.on) {
+        double v = fabs(g_sv_pos[0] - p0); g_j7v.n++; if (v < 1e-9) g_j7v.still++;
+        if (v < g_j7v.lo) g_j7v.lo = v; if (v > g_j7v.hi) g_j7v.hi = v;
     }
 }
 
@@ -495,6 +501,28 @@ static void s_shape(uint16_t dt, int32_t amp, uint32_t n, uint32_t gap_every, ui
     printf("  gửi đích trước dt %u ms, %u ‰%s: lệch đường %.2f° -> %.2f°, trễ %u -> %u ms\n", dt, permille, gap_every ? ", có hụt điểm" : "", dev[0] / 100, dev[1] / 100, lag[0], lag[1]);
     g_trap = 0;
 }
+/* v0.31.1: J7 khi bộ đệm chỉ có `depth` điểm 10 ms (trực tuyến). Đoạn chạy đều phải không có lúc nào đứng, và dừng đúng đích. */
+static void s_j7_online(uint32_t depth)
+{
+    enum { N = 400 }; uint32_t i = 0, t0 = g_us / 1000u;
+    for (int j = 0; j < 7; j++) g_base[j] = Robot_JointCdeg((uint8_t)j);
+    CHECK_EQ(Robot_StreamSetup(kV, kA), RB_OK); sim_run(4); CHECK_EQ(Traj_Begin(10, 2, 0, 3, 0, 0), RB_OK);
+    CHECK_EQ(Traj_SetSafety(150, 100, TRAJ_SAFE_ONLINE), RB_OK);
+    int32_t q7 = 0; memset(&g_j7v, 0, sizeof g_j7v); g_j7v.lo = 1e9;
+    for (uint32_t t; (t = g_us / 1000u - t0) < N * 10u + 100u; ) {
+        TrajStatus st; Traj_GetStatus(&st);
+        while (i < N && st.fill < depth) {                                       /* 0.5 s tăng tốc, đều 5 °/s, 0.5 s hãm */
+            double x = i * 0.01, T = N * 0.01, s = x < .5 ? x * x : x < T - .5 ? x - .25 : T - .5 - (T - x) * (T - x);
+            uint8_t w[TRAJ_PT_WIRE_BYTES] = { 0 }; for (int j = 0; j < 7; j++) { int32_t q = g_base[j] + (j == 6 ? (int32_t)lround(500 * s) : 0); if (j == 6) q7 = q; memcpy(w + 4 * j, &q, 4); }
+            CHECK_EQ(Traj_Push(i++, w, 1), RB_OK); Traj_GetStatus(&st);
+        }
+        g_j7v.on = t > 1000 && t < 3200; sim_run(2);
+    }
+    g_j7v.on = false; CHECK(g_j7v.n > 2000); sim_run(200); CHECK_EQ(Traj_End(), RB_OK); sim_run(300); CHECK_EQ(traj_state(), TRAJ_DONE);
+    CHECK(fabs(g_sv_pos[0] - Robot_J7CdegToPwm(q7)) <= 1.0);
+    printf("  J7 trực tuyến, đệm %u điểm: đứng yên %u %% thời gian lúc chạy đều, tốc độ %.1f..%.1f °/s (đặt 5.0)\n", depth, (unsigned)(g_j7v.still * 100 / g_j7v.n), g_j7v.lo * 135, g_j7v.hi * 135);
+    CHECK_EQ(g_j7v.still, 0); CHECK(g_j7v.hi * 135 < 7.5); CHECK(g_j7v.lo * 135 > 3.0);
+}
 /* STOP và mất liên lạc khi đang gửi đích trước: STOP thì không lệnh chạy nào ra nữa; mất liên lạc thì robot hãm tại chỗ, không quay đầu */
 static void s_shape_stop(void)
 {
@@ -626,7 +654,7 @@ int main(int argc, char **argv)
         s_power_loss(3, 300); s_power_loss(1, 60); s_power_loss(6, 1800); s_cable(); s_no_mark(1); s_no_mark(2); s_coord_commands();
 #ifndef OLD_FW
         s_track(20, 1500, 150); s_track(10, 2000, 200); s_track(40, 1500, 90); s_underrun(10, 2, 0, 0, 1000); s_underrun(10, 2, 40, 60, 1000); s_underrun(20, 5, 100, 400, 1000); s_underrun(20, 5, 60, 200, 500);
-        s_shape(20, 1500, 200, 0, 1000); s_shape(10, 1500, 400, 0, 1000); s_shape(20, 1500, 200, 0, 500); s_shape(20, 1500, 200, 45, 1000); s_shape_stop();
+        s_shape(20, 1500, 200, 0, 1000); s_shape(10, 1500, 400, 0, 1000); s_shape(20, 1500, 200, 0, 500); s_shape(20, 1500, 200, 45, 1000); s_shape_stop(); s_j7_online(7); s_j7_online(3);
         s_recorder(); s_telemetry(); s_setup_vs_poll();
 #endif
     } else { sim_run(3000); scatter(); CHECK(home_ok()); }

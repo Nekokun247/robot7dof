@@ -568,3 +568,33 @@ def test_not_following_reports_robot_that_did_not_move():
     f, q = ns["not_following"], np.radians([10, 20, 30, 40, 50, 60, 70.0])
     assert f(q, q) is None and f(q, q + np.radians([2.5, 0, 0, 0, 0, 0, 9])) is None
     assert "J3" in f(q, q - np.radians([0, 0, 25, 0, 0, 0, 0]))
+
+
+def test_path_speed_is_smooth_and_reaches_the_end():
+    """24/12: khởi hành và về đích dạng chữ S. Gia tốc không nhảy bậc, đi hết đường, không vượt v_path."""
+    from online_cbf import path_speed
+    p = OnlineParams(v_path=0.2)
+    for L in (0.02, 0.1, 0.5, 1.2):
+        s, t, v = 0.0, 0.0, [0.0]
+        while s < L and t < 60:
+            v.append(p.v_path * path_speed(t + p.dt, L - s, p))
+            s += v[-1] * p.dt
+            t += p.dt
+        a = np.diff(np.r_[v, 0.0]) / p.dt
+        assert t < L / p.v_path + 2.5 and max(v) <= p.v_path + 1e-9
+        if L >= 0.5:                                          # đủ dài để chạy đều
+            assert np.abs(a).max() < 1.6 * p.v_path / p.ramp_s
+            assert np.abs(np.diff(a[1:-1])).max() < 0.4 * p.v_path / p.ramp_s     # hình thang cũ: 1.0; phần còn lại là sàn 1 % ở cuối
+
+
+def test_direction_changes_gradually_along_a_dense_path():
+    """Đường 80 điểm cong đều: vận tốc khớp không đi bậc thang; đường gấp khúc thưa: chỉ bo trong w_blend."""
+    u = np.linspace(0, 1, 80)[:, None]
+    P = np.hstack([0.4 * u, 0.3 * u ** 2, np.zeros((80, 5))])
+    tr = OnlineTracker(P, OnlineParams(v_path=0.2))
+    t = np.array([tr._ref(s)[1] for s in np.linspace(0, tr.L * 0.999, 2000)])
+    assert np.abs(np.diff(t, axis=0)).max() < 2e-3
+    Z = np.zeros((3, 7)); Z[1, 0] = 0.5; Z[2, 0], Z[2, 1] = 0.5, 0.5
+    tr = OnlineTracker(Z, OnlineParams())
+    assert np.allclose(tr._ref(0.4)[1], np.eye(7)[0]) and np.allclose(tr._ref(0.6)[1], np.eye(7)[1])
+    assert np.allclose(tr._ref(0.5)[1], 0.5 * (np.eye(7)[0] + np.eye(7)[1]))
