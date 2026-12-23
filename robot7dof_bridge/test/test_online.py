@@ -662,3 +662,17 @@ def test_preplanned_path_with_other_j7_starts_smoothly(j7):
     Qc, _, _ = simulate(tr)
     a = np.degrees(np.diff(np.diff(np.vstack([[q0], Qc]), axis=0), axis=0)) / 1e-4
     assert tr.state == "done" and np.abs(a).max() < 30 and np.allclose(Qc[-1], plan[-1], atol=1e-3)
+
+
+def test_stop_ramp_is_independent_of_start_ramp():
+    from online_cbf import path_speed
+    a, b = OnlineParams(v_path=0.2), OnlineParams(v_path=0.2, ramp_stop_s=1.6)
+    assert path_speed(0.3, 1.0, a) == path_speed(0.3, 1.0, b)                  # khởi hành như nhau
+    assert path_speed(9.0, 0.09, a) > 0.99 and path_speed(9.0, 0.09, b) < 0.9  # hãm sớm hơn
+    T = []
+    for p in (a, b):
+        tr = OnlineTracker(Q_A + np.linspace(0, 1, 40)[:, None] * np.radians([0, -8, 0, -11, 0, 19, 0]), p)
+        Qc, _, _ = simulate(tr)
+        assert tr.state == "done"
+        T.append(len(Qc) * 0.01)
+    assert 0.3 < T[1] - T[0] < 0.5

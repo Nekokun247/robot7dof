@@ -310,6 +310,15 @@ class RobotBridgeNode(Node):
         t = self._now()
         self.obs_store.update(parse_obstacles_json(data, t), t)
 
+    def _read_online_acc(self):
+        """Mỗi phiên trực tuyến mới đọc lại gia tốc F1: đổi được bằng `ros2 param set /robot_bridge online_f1_acc_dps2 60.0`
+        khi launch đang chạy. F1 là cấu hình của cả phiên nên không đổi giữa phiên."""
+        v = float(self.get_parameter("online_f1_acc_dps2").value)
+        v = 0.0 if v <= 0 else min(540.0, max(40.0, v))
+        if v != self.on_f1_acc_abs:
+            self.on_f1_acc_abs = v
+            self.get_logger().info(f"phiên trực tuyến: gia tốc F1 {v:.0f} °/s²" if v else f"phiên trực tuyến: gia tốc F1 x{self.on_f1_acc}")
+
     def _servo_cmd(self, msg):
         try:
             idx = [list(msg.name).index(n) for n in self.names]
@@ -328,6 +337,7 @@ class RobotBridgeNode(Node):
                 return                                             # điểm cũ đến muộn: bỏ
             self._last_seq = seq
             if new_session:
+                self._read_online_acc()
                 ad = self.br.adopt_pending()
                 if ad is not None:                                 # tiếp quản quỹ đạo nạp trước: bắt đầu từ điểm cuối
                     dts = ad["dt_ms"] / 1000.0                     # MCU còn giữ, với vận tốc đang có

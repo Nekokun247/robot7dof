@@ -58,3 +58,10 @@ Robot thật: đi xa hết giật (0/3), nâng/hạ vẫn 3/3. Chuỗi điểm l
 Bản 24/12-3 chạy trên robot: đi xa, hạ và rút tay không đã êm; riêng bước nhấc vật còn giật mức 2, nhật ký báo J2 115 °/s².
 Đường nhấc được lập trước lúc kẹp, với góc J7 lệch 0.6° so với góc thật. `pick_place` ghép góc thật vào đầu đường, nên robot xoay J7 bù chênh lệch trong 0.4 s rồi bật J2, J6 trong một nhịp 10 ms.
 `join_start` nay bỏ điểm ghép và rải độ lệch dọc đường. Mô phỏng: 115 → 17 °/s², đích giữ nguyên. Thêm test với J7 lệch −2.5° đến +1.5°.
+
+### Bản 24/12-5: núm chỉnh để tìm nguyên nhân rung cuối hành trình
+
+Bản 24/12-4 trên robot: đi xa, hạ, nhấc đều 0/3; cuối hành trình 2/3, như nhau ở tốc độ 0.2 và 0.4. Hành vi mặc định không đổi so với 24/12-4.
+
+- `pick_place --online-stop <s>`: thời gian hãm về đích (mặc định 0.8).
+- `online_f1_acc_dps2` đọc lại ở mỗi phiên trực tuyến, đổi được bằng `ros2 param set` khi launch đang chạy.

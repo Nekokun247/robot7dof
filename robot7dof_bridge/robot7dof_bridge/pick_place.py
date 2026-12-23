@@ -1215,6 +1215,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="giai đoạn 3: chạy mọi đoạn bằng CBF-QP trực tuyến 100 Hz (vật cản động, SSM ISO 10218-2)")
     ap.add_argument("--online-always", action="store_true",
                     help="với --online: chạy MỌI đoạn bằng CBF-QP trực tuyến (mặc định: lai — chỉ khi có vật cản động ở gần)")
+    ap.add_argument("--online-stop", type=float, default=None, help="thời gian hãm về đích khi trực tuyến (s, 0.3..3; mặc định 0.8)")
     ap.add_argument("--online-speed", type=float, default=None, help="tốc độ tiến dọc đường khi trực tuyến (rad/s)")
     ap.add_argument("--obstacles-topic", default="/obstacles/json", help="nguồn vật cản động (camera / dyn_obstacle_sim)")
     return ap
@@ -1282,6 +1283,8 @@ def configure_planner(mp: MovePose, pp: PickPlace, a):
         op.cbf.alpha, op.cbf.e_track, op.cbf.tau = mp.cbf_params.alpha, mp.cbf_params.e_track, mp.cbf_params.tau
         if a.online_speed:
             op.v_path = float(a.online_speed)
+        if a.online_stop:
+            op.ramp_stop_s = min(3.0, max(0.3, float(a.online_stop)))
         mp.online = OnlineExec(mp, op, obstacles_topic=a.obstacles_topic)
         mp.online.auto = not a.online_always
         print(("LAI: quỹ đạo nạp trước, chuyển sang " if mp.online.auto else "TRỰC TUYẾN mọi đoạn: ")

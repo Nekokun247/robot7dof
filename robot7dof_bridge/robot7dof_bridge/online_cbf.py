@@ -58,6 +58,7 @@ class OnlineParams:
     e_max: float = math.radians(25.0)
     sigma_min: float = 0.2
     ramp_s: float = 0.8                   # s: tăng tốc / hãm dạng chữ S ở hai đầu đường (trước 24/12: hình thang 0.3 s)
+    ramp_stop_s: float = 0.8              # s: thời gian hãm về đích, chỉnh riêng (pick_place --online-stop)
     w_blend: float = 0.02                 # rad: đổi hướng dần quanh mỗi đỉnh của đường gấp khúc trong khoảng này
     tol: float = math.radians(0.3)        # sai lệch điểm cuối để coi là tới đích
     stuck_s: float = 1.0                  # không tiến được ngần này giây ⇒ xét kẹt
@@ -83,7 +84,7 @@ def path_speed(t_run, rem, p: OnlineParams):
     liên tục nên không gõ vào khung tay máy như dốc thẳng."""
     u = min(1.0, t_run / max(p.ramp_s, 1e-6))
     go = u * u * (3.0 - 2.0 * u)
-    stop = float(np.interp(rem / max(p.v_path * p.ramp_s, 1e-9), _BRAKE_X, _BRAKE_V))
+    stop = float(np.interp(rem / max(p.v_path * p.ramp_stop_s, 1e-9), _BRAKE_X, _BRAKE_V))
     return max(min(go, stop), 0.01 if rem > 0 else 0.0)      # sàn 1 %: chắc chắn đi hết đường
 
 
@@ -199,7 +200,7 @@ def online_qp(q, qd_prev, v_ref, prox_static, prox_dyn, p: OnlineParams, planes=
 
 
 # In ra lúc khởi động và ở mỗi đoạn: biết chắc robot đang chạy mã nào. Đổi mỗi khi sửa cách sinh điểm.
-CONTROLLER_REV = "24/12-4"
+CONTROLLER_REV = "24/12-5"
 
 JOIN_TOL = np.radians([0.3] * 6 + [3.0])     # J7: servo đọc về nhiễu ±1°
 

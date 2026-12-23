@@ -302,7 +302,7 @@ class OnlineExec:
                  f"bộ đệm MCU thấp nhất {rec['lead_min']} điểm" + rec.get("where", "")
                  + (f" -> {reason}" if reason else ""))
         a, j = np.asarray(rec["a_cmd_dps2"]), int(np.argmax(rec["a_cmd_dps2"]))
-        self.log(f"    lệnh [{rec.get('rev', 'mã CŨ')}]: gia tốc lớn nhất J{j + 1} {a[j]:.0f} °/s², nấc nối J{int(np.argmax(jump)) + 1} "
+        self.log(f"    lệnh [{rec.get('rev', 'mã CŨ')}, hãm {p.ramp_stop_s:g} s]: gia tốc lớn nhất J{j + 1} {a[j]:.0f} °/s², nấc nối J{int(np.argmax(jump)) + 1} "
                  f"{jump.max():.2f}°" + ("  <-- LỆNH GIẬT" if a[j] > 60 or jump[:6].max() > 0.05 else ""))
         return code
 

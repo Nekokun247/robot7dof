@@ -195,3 +195,12 @@ def test_blackbox_and_ready_services(node):
     assert node.srv["robot/ready"](None, Msg()).success is True
     node.br.on_log("thử", True)
     assert ("error", "thử") in node.logs
+
+
+def test_online_acc_is_read_again_for_each_session(node, monkeypatch):
+    val = [120.0]
+    monkeypatch.setattr(node, "get_parameter", lambda n: type("P", (), {"value": val[0]})())
+    for v, want in ((60.0, 60.0), (0.0, 0.0), (5.0, 40.0), (9999.0, 540.0)):
+        val[0] = v
+        node._read_online_acc()
+        assert node.on_f1_acc_abs == want
