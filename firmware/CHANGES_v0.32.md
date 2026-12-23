@@ -48,10 +48,10 @@ STM32 ảo (`tests/sim_mcu.c`) chạy nguyên mã firmware với bus CAN và 6 d
 | | PC cũ | PC mới |
 |---|---|---|
 | Nhiễu nặng (1 % khung hỏng, đứt 50–300 ms, J7 im tới 0.9 s), mỗi lượt 1 quỹ đạo + 1 gripper | lỗi 35/50 | lỗi **0/100**, gripper chạy đúng 100 lần |
-| Trực tuyến 6 s, 1 % khung hỏng | phiên bị huỷ 3 lần | **0 lỗi, 0 hụt điểm** |
+| Trực tuyến 6 s, 1 % khung hỏng | lỗi 3 lần, phiên bị huỷ | **0 lỗi, 0 hụt điểm** |
 | STOP tới bus chậm nhất, hàng đợi 25 lệnh | 18 ms (firmware cũ) | **4.2 ms** |
 
-Hai cột đầu dùng cùng firmware 0.32 nên chỉ so phần PC. Servo, UART, FreeRTOS thật không có trong mô phỏng.
+Hai hàng đầu dùng cùng firmware 0.32 nên chỉ so phần PC. Servo, UART, FreeRTOS thật không có trong mô phỏng.
 Test firmware đạt hết. Test bridge: 179 đạt, 4 bỏ qua, 1 không chạy được vì máy thử không có `rclpy` (có từ trước).
 
 ## Tương thích
