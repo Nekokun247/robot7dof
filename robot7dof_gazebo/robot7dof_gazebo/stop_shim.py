@@ -1,6 +1,8 @@
 """Dịch vụ /robot/stop cho Gazebo. Trên robot thật, node cầu nối (bridge) cung cấp dịch vụ này để tầng giám sát
 dừng robot ngay; trong Gazebo không có node cầu nối, nên node này thay thế: gửi cho arm_controller một quỹ đạo
 một điểm giữ nguyên góc khớp hiện tại -> bộ điều khiển bỏ quỹ đạo đang chạy và đứng lại."""
+import json
+
 import rclpy
 from builtin_interfaces.msg import Duration
 from rclpy.node import Node
@@ -19,10 +21,10 @@ class StopShim(Node):
         self.create_subscription(JointState, "/joint_states", self.on_js, 20)
         self.pub = self.create_publisher(JointTrajectory, "/arm_controller/joint_trajectory", 10)
         self.pub_info = self.create_publisher(String, "/robot/info", 1)    # như bridge: báo cho bản sao số Unity
-        self.create_timer(1.0, lambda: self.pub_info.publish(String(data='{"sim": true, "state": "SIM"}')))
         # như bridge v0.32.1: stop = dừng và GIỮ (pick_place hỏi /robot/ready, thấy đang giữ thì kết thúc), halt = chỉ dừng.
         # Ở đây không chặn được bộ điều khiển của Gazebo nhận quỹ đạo mới, chỉ báo cho chương trình biết.
         self.held = ""
+        self.create_timer(1.0, self.publish_info)
         self.create_service(Trigger, "/robot/halt", self.on_stop)
         self.create_service(Trigger, "/robot/stop", self.on_user_stop)
         self.create_service(Trigger, "/robot/resume", self.on_resume)
@@ -34,13 +36,20 @@ class StopShim(Node):
         if all(j in idx for j in ARM):
             self.q = [m.position[idx[j]] for j in ARM]
 
+    def publish_info(self):
+        d = {"sim": True, "state": "SIM", "held": bool(self.held), "ready": not self.held, "why": self.held,
+             "code": "STOPPED" if self.held else ""}
+        self.pub_info.publish(String(data=json.dumps(d, ensure_ascii=False)))
+
     def on_user_stop(self, req, res):
         self.held = "ĐÃ NHẬN LỆNH STOP (Gazebo): chạy lệnh mới, hoặc gọi /robot/resume"
+        self.publish_info()                                      # màn hình biết ngay, không chờ nhịp 1 s
         return self.on_stop(req, res)
 
     def on_resume(self, req, res):
         res.success, res.message = True, "đã bỏ giữ sau STOP" if self.held else "robot không bị giữ"
         self.held = ""
+        self.publish_info()
         return res
 
     def on_ready(self, req, res):

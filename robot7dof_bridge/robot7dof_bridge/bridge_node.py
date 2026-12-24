@@ -69,6 +69,7 @@ import json                                                          # noqa: E40
 import threading                                                     # noqa: E402
 
 from robot7dof_bridge.dyn_obstacles import ObstacleStore, parse_obstacles_json   # noqa: E402
+from robot7dof_bridge.hmi_reason import block_code                              # noqa: E402
 from robot7dof_bridge.safety import SSMConfig                                   # noqa: E402
 from robot7dof_bridge.servo_guard import ServoGuard                             # noqa: E402
 
@@ -85,9 +86,9 @@ def robot_info(s, sim: bool, busy: bool, stale_s: float, require_homed: bool, no
     """Trạng thái cho màn hình giám sát, CHỈ lấy từ telemetry đã nhận: không gửi gì xuống UART, không chờ.
     (/robot/ready đầy đủ hơn vì hỏi thêm MCU, nhưng có thể chờ tới gần 1 s nên không gọi định kỳ được.)"""
     now = time.time() if now is None else now
-    out = {"sim": bool(sim), "state": "NO_TELEMETRY", "ready": False, "why": "", "homed": False, "grip": 0, "gripper_us": 0}
+    out = {"sim": bool(sim), "state": "NO_TELEMETRY", "ready": False, "why": "", "code": "", "homed": False, "grip": 0, "gripper_us": 0}
     if not s.stamp or now - s.stamp > stale_s:
-        out["why"] = "không có telemetry mới từ MCU: kiểm tra cáp UART / nguồn STM32"
+        out["why"], out["code"] = "không có telemetry mới từ MCU: kiểm tra cáp UART / nguồn STM32", "NO_TELEMETRY"
         return out
     raw = s.raw or {}
     ms, sysf = raw.get("motion_state", 0), raw.get("sys", 0)
@@ -108,7 +109,7 @@ def robot_info(s, sim: bool, busy: bool, stale_s: float, require_homed: bool, no
         block = MR_J7
     out["ready"] = st == "READY" and not block
     if not out["ready"] and block:
-        out["why"] = reason_text(block)
+        out["why"], out["code"] = reason_text(block), block_code(block)
     return out
 
 
@@ -117,13 +118,16 @@ INFO_HOLD_S = 1.0
 
 class InfoHold:
     """Chỉ đổi sang trạng thái LỖI khi lỗi kéo dài INFO_HOLD_S: một nhịp đọc hụt (J7, driver, gói telemetry) tự hết, v0.32 cũng
-    chờ như vậy trước khi báo. Trạng thái không phải lỗi (homing, đang chạy, chưa homing...) hiện ngay. Chỉ dùng cho hiển thị."""
+    chờ như vậy trước khi báo. Trạng thái không phải lỗi (homing, đang chạy, chưa homing...) và lệnh STOP (held) hiện ngay.
+    Chỉ dùng cho hiển thị."""
 
     def __init__(self, hold_s: float = INFO_HOLD_S):
         self.hold_s, self.shown, self.t_bad = hold_s, None, None
 
     @staticmethod
     def is_fault(d):
+        if d.get("held"):                                        # người dùng STOP: không phải nhịp đọc hụt, không được chờ
+            return False
         return d["state"] in ("NO_TELEMETRY", "NO_DRIVER") or (d["state"] == "READY" and not d["ready"])
 
     def update(self, d, now):
@@ -380,7 +384,7 @@ class RobotBridgeNode(Node):
         d = robot_info(self.br.state(), self.sim, self.br.busy(), self.stale_s, self.require_homed)
         d["held"] = bool(self.br.hold)                               # v0.32.1: đang bị giữ sau STOP
         if self.br.hold:
-            d.update(ready=False, why=self.br.hold)
+            d.update(ready=False, why=self.br.hold, code="STOPPED")
         self.pub_info.publish(String(data=json.dumps(self.info_hold.update(d, time.monotonic()), ensure_ascii=False)))
 
     def _ros_time(self, t_pc: float):

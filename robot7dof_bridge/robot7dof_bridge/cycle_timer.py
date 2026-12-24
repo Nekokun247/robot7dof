@@ -22,6 +22,8 @@ import time
 from collections import deque
 from pathlib import Path
 
+from robot7dof_bridge.hmi_reason import code_of
+
 STAGES = [                       # (khoá, nhãn, dự tính mặc định s, thuộc nhóm tốc độ, phần ngoài chuyển động mặc định s)
     ("open", "Mở kẹp", 0.8, None, 0.8),
     ("approach", "Tới điểm chờ", 6.0, "far", 1.5),
@@ -222,7 +224,7 @@ class CycleTimer:
         now = self.clock()
         o = dict(state=self.state, obj=self.obj, run=self.run, runs=self.runs, stage=KEYS.index(self.cur) if self.cur else -1,
                  label=LABEL.get(self.cur, ""), elapsed=0.0, est0=-1.0, remain=-1.0, basis=self.basis, hist_n=self.hist_n,
-                 avg=-1.0 if self.avg is None else round(self.avg, 1), why=self.why, stages=[])
+                 avg=-1.0 if self.avg is None else round(self.avg, 1), why=self.why, code=code_of(self.why), stages=[])
         if self.t0 is not None:
             o["elapsed"] = round((self.t_end or now) - self.t0, 2)
         if self.est0 is None:

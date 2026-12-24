@@ -5,17 +5,16 @@
      b. vật cản ĐỘNG trong /obstacles/json: mô hình cầu của robot (safety.robot_spheres), như tầng giám sát trong bridge.
         Cần vì mô phỏng vật cản động không đưa vật vào Planning Scene.
    {"near": true, "d_mm": 57.3, "range_mm": 300, "body": "link5", "other": "wall", "moving": false, "vision": "ok",
-    "p": [x, y, z], "q": [x, y, z], "frame": "world"}
+    "warn_mm": 25, "danger_mm": 10, "p": [x, y, z], "q": [x, y, z], "frame": "world"}
      p, q: điểm gần nhất trên robot và trên vật (m). near = false (d_mm = -1): không có gì trong range_mm.
      (Không dùng null: JsonUtility của Unity đọc null thành 0, tức "đang chạm".)
      vision: "ok" | "stale" (đã có luồng vật cản từ camera nhưng nay mất, hoặc Planning Scene không nhận) | "off" (chưa từng có).
+     warn_mm, danger_mm: ngưỡng hiển thị ứng với vật đang báo, lấy từ chính các tham số điều khiển (xem thresholds()).
      KHÔNG phát gì khi thiếu góc khớp mới hoặc dịch vụ không trả lời -> phía nhận phải coi im lặng là "không biết", không phải "an toàn".
    Vật được phép chạm: trong lúc gắp thả lấy đúng danh sách "excl" của /task/state (vật đang gắp + bóng mờ cam_obs_* của nó),
    nên vật ĐÃ thả vẫn được tính là vật cản. Ngoài lúc gắp thả: bỏ theo tên (target_prefixes, target_ids).
 
-2. /twin/ping -> /twin/pong: trả nguyên chuỗi nhận được + "|<giờ máy ROS>", để Unity đo độ trễ khứ hồi và độ lệch đồng hồ.
-
-3. /task/state: chương trình gắp thả tắt giữa chừng (Ctrl+C, lỗi) thường không kịp gửi tin kết thúc. Khi topic không còn ai phát mà
+2. /task/state: chương trình gắp thả tắt giữa chừng (Ctrl+C, lỗi) thường không kịp gửi tin kết thúc. Khi topic không còn ai phát mà
    trạng thái cuối vẫn là đang chạy, node này gửi thay một tin FAIL với các số đo cuối cùng.
 
 Chỉ để HIỂN THỊ. Tránh va chạm vẫn do MoveIt, CBF-QP và servo_guard; node này không ra lệnh cho robot.
@@ -28,8 +27,10 @@ import time
 import numpy as np
 
 from robot7dof_bridge import kin
+from robot7dof_bridge.cbf_qp import CBFParams
 from robot7dof_bridge.dyn_obstacles import ObstacleStore, parse_obstacles_json
-from robot7dof_bridge.safety import box_distance, robot_spheres
+from robot7dof_bridge.hmi_reason import code_of
+from robot7dof_bridge.safety import SSMConfig, box_distance, protective_distance, robot_spheres, stop_distance
 
 ARM = [f"joint{i}" for i in range(1, 8)]
 
@@ -57,6 +58,20 @@ def closest(rs, prefixes, exact, frame_links=("cam_",)):
         if best is None or d < best[0]:
             best = (d, b, o, (p.x, p.y, p.z), (q.x, q.y, q.z))
     return best
+
+
+def thresholds(cbf: CBFParams, ssm: SSMConfig) -> dict:
+    """Ngưỡng hiển thị (cảnh báo, nguy hiểm) theo m, suy từ các tham số mà bộ điều khiển đang dùng, không đặt tay.
+      vật tĩnh: nguy hiểm = khoảng an toàn d_s của CBF-QP (bộ lập đường không bao giờ cố ý đi gần hơn);
+                cảnh báo  = d_s + bất định vị trí vật Z_d + bất định vị trí robot Z_r (sai số có thể ăn hết d_s).
+      vật động: cảnh báo  = khoảng cách bảo vệ S_p của SSM khi robot ở tốc độ giảm v_reduced, vật đứng yên;
+                nguy hiểm = quãng dừng ở tốc độ đó + Z_d + Z_r (đã quá muộn để kịp phản ứng rồi mới dừng)."""
+    z = ssm.Z_d + ssm.Z_r
+    return {False: (cbf.d_safe + z, cbf.d_safe),
+            True: (protective_distance(0.0, ssm.v_reduced, ssm), stop_distance(ssm.v_reduced, ssm) + z)}
+
+
+LIMITS = thresholds(CBFParams(), SSMConfig())
 
 
 def base_transform(xyz, yaw_deg):
@@ -90,6 +105,8 @@ def closest_moving(q, obstacles, t, T_wb, range_m, ignore=()):
 def message(best, range_m: float, frame: str, moving: bool = False, vision: str = "off") -> dict:
     out = {"near": False, "d_mm": -1.0, "range_mm": round(1000 * range_m), "body": "", "other": "", "moving": False, "vision": vision,
            "p": [0.0] * 3, "q": [0.0] * 3, "frame": frame}
+    warn, danger = LIMITS[bool(moving)]
+    out.update(warn_mm=round(1000 * warn), danger_mm=round(1000 * danger))
     if best is not None:
         d, b, o, p, q = best
         out.update(near=True, d_mm=round(1000 * max(d, 0.0), 1), body=b, other=o, moving=bool(moving),
@@ -98,9 +115,15 @@ def message(best, range_m: float, frame: str, moving: bool = False, vision: str 
 
 
 class Task:
-    """Danh sách vật được phép chạm của bước gắp thả đang chạy."""
+    """Danh sách vật được phép chạm của bước gắp thả đang chạy.
+
+    Lúc gắn / tháo vật, danh sách đổi trước khi scene_tools nhận được cảnh mới khoảng 50 ms: danh sách mới (cube:base_link) đi với cảnh
+    cũ (cube còn nằm trên bàn) cho ra "0 mm, nguy hiểm" giả. Vì vậy danh sách vừa hết hạn còn được giữ thêm GRACE_S."""
+
+    GRACE_S = 0.5
 
     def __init__(self, stale_s: float = 1.0):
+        self.old, self.t_old = (), -1e9
         self.stale_s, self.t, self.run, self.excl = stale_s, -1e9, False, ()
         self.last = None
 
@@ -108,6 +131,8 @@ class Task:
         try:
             d = json.loads(text)
             excl = tuple(str(x) for x in d.get("excl", []))
+            if excl != self.excl:
+                self.old, self.t_old = self.excl, now
             self.t, self.run, self.excl, self.last = now, d.get("state") == "RUN", excl, d
         except (ValueError, AttributeError, TypeError):
             pass
@@ -116,7 +141,12 @@ class Task:
         """Tin FAIL thay cho chương trình đã tắt giữa chừng, hoặc None."""
         if self.last is None or self.last.get("state") not in ("RUN", "DETECT") or other_publishers > 0 or now - self.t < self.stale_s:
             return None
-        return {**self.last, "state": "FAIL", "why": "chương trình gắp thả đã kết thúc giữa chừng", "remain": 0.0, "excl": []}
+        why = "chương trình gắp thả đã kết thúc giữa chừng"
+        return {**self.last, "state": "FAIL", "why": why, "code": code_of(why), "remain": 0.0, "excl": []}
+
+    def allowed(self, now):
+        """Danh sách dùng để tính khoảng cách lúc này."""
+        return self.excl + tuple(x for x in self.old if x not in self.excl) if now - self.t_old < self.GRACE_S else self.excl
 
     def active(self, now):
         return self.run and now - self.t < self.stale_s
@@ -168,16 +198,11 @@ def main():
             self.create_subscription(String, str(dp("obstacles_topic", "/obstacles/json").value), self.on_obs, 5)
             self.pub = self.create_publisher(String, "/robot/clearance", 2)
             self.pub_task = self.create_publisher(String, "/task/state", 5)
-            self.pub_pong = self.create_publisher(String, "/twin/pong", 5)
-            self.create_subscription(String, "/twin/ping", self.on_ping, 5)
             self.cli = self.create_client(ComputeDistances, "/scene_tools/compute_distances")
             self.create_timer(1.0 / rate, self.tick)
 
         def ros_s(self):
             return self.get_clock().now().nanoseconds * 1e-9
-
-        def on_ping(self, m):
-            self.pub_pong.publish(String(data=f"{m.data[:64]}|{time.time():.3f}"))
 
         def on_js(self, m):
             i = {n: k for k, n in enumerate(m.name)}
@@ -215,7 +240,7 @@ def main():
                 return
             rq = ComputeDistances.Request()
             rq.positions, rq.max_distance, rq.include_self = self.q, self.range_m, True
-            self.call_excl = list(self.task.excl) if self.task.active(now) else None
+            self.call_excl = list(self.task.allowed(now)) if self.task.active(now) else None
             if self.call_excl:
                 rq.ignore = self.call_excl
             self.t_call, self.call_q = now, self.q

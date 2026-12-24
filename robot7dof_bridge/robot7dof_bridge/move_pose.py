@@ -456,11 +456,11 @@ class MovePose(Node):
         cur = dict(zip(js.name, js.position))
         return np.array([cur[j] for j in ARM_JOINTS])
 
-    def T_base(self, frame):
+    def T_base(self, frame, wait_s: float = 2.0):
         """Ma trận 4×4 đổi toạ độ từ `frame` sang base_link (hệ {0} của bảng DH)."""
         if frame == "base_link":
             return np.eye(4)
-        tr = self.tf.lookup_transform("base_link", frame, Time(), Duration(seconds=2.0)).transform
+        tr = self.tf.lookup_transform("base_link", frame, Time(), Duration(seconds=wait_s)).transform
         T = np.eye(4)
         T[:3, :3] = quat_to_mat(tr.rotation.x, tr.rotation.y, tr.rotation.z, tr.rotation.w)
         T[:3, 3] = [tr.translation.x, tr.translation.y, tr.translation.z]
@@ -750,8 +750,8 @@ class MovePose(Node):
         try:
             if self.path_pub.get_subscription_count() == 0 or not jt.points:
                 return
-            if self._T_world is None:
-                self._T_world = np.linalg.inv(self.T_base("world"))
+            if self._T_world is None:                            # wait_s = 0: chưa có TF thì bỏ qua lần này, robot không phải chờ
+                self._T_world = np.linalg.inv(self.T_base("world", wait_s=0.0))
             idx = [list(jt.joint_names).index(j) for j in ARM_JOINTS]
             m = Path()
             m.header.frame_id = "world"

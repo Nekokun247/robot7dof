@@ -52,7 +52,7 @@ def test_node_publishes_info(node):                                      # noqa:
     node._publish_info()
     d = json.loads(node.pub_info.out[-1].data)
     assert d["sim"] is True and d["state"] in ("READY", "NOT_HOMED") and set(d) == {
-        "sim", "state", "ready", "why", "homed", "grip", "gripper_us", "held"}
+        "sim", "state", "ready", "why", "code", "homed", "grip", "gripper_us", "held"}
     t = time.perf_counter()
     for _ in range(200):
         node._publish_info()
@@ -176,3 +176,48 @@ def test_task_orphan():
     assert d["state"] == "FAIL" and d["elapsed"] == 12.5 and d["excl"] == [] and "giữa chừng" in d["why"]
     t.update(json.dumps(d), 12.1)
     assert t.orphan(20.0, 0) is None and not t.active(12.2)
+
+
+def test_held_shows_at_once(node):                                       # noqa: F811
+    """Người dùng STOP phải hiện ngay ở nhịp phát kế tiếp, không bị bộ lọc chớp lỗi giữ lại 1 s."""
+    for _ in range(3):
+        node._publish_info()
+    node.br.user_stop()
+    node._publish_info()
+    d = json.loads(node.pub_info.out[-1].data)
+    assert d["held"] and not d["ready"] and d["code"] == "STOPPED"
+    node.br.resume()
+    node._publish_info()
+    d = json.loads(node.pub_info.out[-1].data)
+    assert not d["held"] and d["code"] == ""
+
+
+def test_info_hold_still_filters_blips(mod):                             # noqa: F811
+    h, ok, bad = mod.InfoHold(1.0), dict(state="READY", ready=True), dict(state="READY", ready=False)
+    assert h.update(ok, 0.0) is ok and h.update(bad, 0.1) is ok and h.update(bad, 1.2) is bad and h.update(ok, 1.3) is ok
+
+
+def test_info_codes(mod):                                                # noqa: F811
+    assert info(mod, js(homed=False, motion_state=2, motion_block=5))["code"] == "NOT_HOMED"
+    assert info(mod, js(online=0x3F, motion_state=5, motion_block=0))["code"] == "J7_OFFLINE"
+    assert info(mod, js(motion_state=5), now=101.0)["code"] == "NO_TELEMETRY"
+    assert info(mod, js(motion_state=5))["code"] == ""
+
+
+def test_thresholds_come_from_controller():
+    """Ngưỡng hiển thị đi theo tham số điều khiển: đổi d_s hay SSM thì màn hình đổi theo."""
+    from robot7dof_bridge.cbf_qp import CBFParams
+    from robot7dof_bridge.safety import SSMConfig
+    s, m = hm.message(None, .3, "world"), hm.message((.02, "link5", "vat", (0, 0, 0), (0, 0, 0)), .3, "world", moving=True)
+    assert (s["warn_mm"], s["danger_mm"]) == (25, 10) and (m["warn_mm"], m["danger_mm"]) == (89, 51)
+    a = hm.thresholds(CBFParams(d0=0.02), SSMConfig(Z_d=0.02))
+    assert abs(a[False][1] - 0.022) < 1e-9 and abs(a[False][0] - 0.047) < 1e-9 and a[True][0] > a[True][1] > 0.051
+
+
+def test_allowed_list_overlaps_on_change():
+    """Lúc gắn vật, danh sách mới tới trước cảnh mới: vật vừa kẹp không được báo là vật cản trong khoảng đó."""
+    t, say = hm.Task(1.0), lambda *e: json.dumps(dict(state="RUN", excl=list(e)))
+    t.update(say("cube"), 1.0)
+    assert t.allowed(1.0) == ("cube",)
+    t.update(say("cube:base_link"), 2.0)
+    assert t.allowed(2.1) == ("cube:base_link", "cube") and t.allowed(2.6) == ("cube:base_link",)
