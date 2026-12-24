@@ -64,3 +64,23 @@ def test_orphan_message_clears_known():
     t.update(json.dumps(dict(state="RUN", elapsed=1.0, excl=[], stages=[], known=[[1, 2, 3, 4, 5]], held=[1, 2, 3])), 10.0)
     d = t.orphan(12.0, 0)
     assert d["known"] == [] and d["held"] is None
+
+
+def test_still_there_after_operator_confirm():
+    """Vật bị dời / lấy đi trong lúc chờ xác nhận trên màn hình: không được gắp vào chỗ cũ."""
+    import types
+    from robot7dof_bridge.pick_place import still_there
+    from robot7dof_bridge.target_vision import TargetFilterConfig
+    tgt = types.SimpleNamespace(center_mm=[400.0, 200.0, 25.0])
+
+    class Cli:
+        def __init__(self, xy):
+            self.xy = xy
+
+        def wait_for_target(self, cfg, timeout_s):
+            assert cfg.base_xy_mm == (400.0, 200.0) and cfg.reach_mm == (0.0, 40.0) and cfg.settle_s == 0.0
+            return None if self.xy is None else types.SimpleNamespace(center_mm=[*self.xy, 25.0])
+
+    fcfg = TargetFilterConfig(base_xy_mm=(70.0, 250.0), reach_mm=(100.0, 500.0), settle_s=0.5)
+    assert still_there(Cli((403.0, 198.0)), fcfg, tgt)
+    assert not still_there(Cli((420.0, 200.0)), fcfg, tgt) and not still_there(Cli(None), fcfg, tgt)

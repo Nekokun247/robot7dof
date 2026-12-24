@@ -13,6 +13,7 @@ Chế độ thị giác YOLO-seg (/targets/json, Phần F):
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import builtins
 import itertools
 import json
@@ -1489,14 +1490,20 @@ def run_yolo_cycles(mp, sc, pp, yolo_cli, a, place, mode, rpy, place_rpy_list):
         if pp.vision.enabled:
             pp.wait_target_released(tgt.center_mm, tgt.size_mm, tgt.yaw_deg)
 
-        if a.hmi_confirm and not HmiConfirm(mp).ask(tgt):
-            print(f"  người vận hành bỏ qua '{obj_id}' -> quét lại")
-            remove_from_scene(sc, obj_id)
-            pp.target_box = None
-            mp.scene_changed()
-            ignore_zones.append((tgt.center_mm[0], tgt.center_mm[1], max(float(a.place_ignore_radius), 0.5 * max(tgt.size_mm[:2]) + 15.0)))
-            slot_idx = prev_slot_idx
-            continue
+        if a.hmi_confirm:
+            yes = HmiConfirm(mp).ask(tgt)
+            if not yes:
+                print(f"  người vận hành bỏ qua '{obj_id}' -> quét lại")
+                ignore_zones.append((tgt.center_mm[0], tgt.center_mm[1], max(float(a.place_ignore_radius), 0.5 * max(tgt.size_mm[:2]) + 15.0)))
+            elif not still_there(yolo_cli, fcfg, tgt):
+                print(f"  '{obj_id}' không còn ở chỗ đã xác nhận ({yolo_cli.last_diag or 'đã dời đi'}) -> quét lại và hỏi lại")
+                yes = False
+            if not yes:
+                remove_from_scene(sc, obj_id)
+                pp.target_box = None
+                mp.scene_changed()
+                slot_idx = prev_slot_idx
+                continue
 
         ign_r = max(float(a.place_ignore_radius), 0.5 * max(tgt.size_mm[:2]) + 15.0)
         is_last = (len(picked_ids) + 1 >= n_cycles) or (not a.loop)
@@ -1524,6 +1531,14 @@ def run_yolo_cycles(mp, sc, pp, yolo_cli, a, place, mode, rpy, place_rpy_list):
         if ran:
             print(f"  chỉnh cuối về home: J1–J6 lệch {e0:.3f}° → {e1:.3f}°")
     return picked_ids
+
+
+def still_there(yolo_cli, fcfg, tgt, tol_mm=10.0) -> bool:
+    """Người vận hành có thể để robot chờ rất lâu: khoá lại vật bằng khung hình MỚI quanh chỗ đã xác nhận, lệch quá tol_mm thì không gắp."""
+    x, y = float(tgt.center_mm[0]), float(tgt.center_mm[1])
+    near = dataclasses.replace(fcfg, base_xy_mm=(x, y), reach_mm=(0.0, 40.0), settle_s=0.0)
+    now = yolo_cli.wait_for_target(near, timeout_s=4.0)
+    return now is not None and math.hypot(now.center_mm[0] - x, now.center_mm[1] - y) <= tol_mm
 
 
 class HmiConfirm:
