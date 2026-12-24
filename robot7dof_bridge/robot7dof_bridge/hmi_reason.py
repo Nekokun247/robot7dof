@@ -9,13 +9,16 @@ test_hmi_reason.py đọc mã nguồn và báo lỗi nếu có câu Fail mới c
 
 CODES = ("STOPPED", "CANCELLED", "PROCESS_LOST", "NO_TELEMETRY", "NO_DRIVER", "NOT_HOMED", "J7_OFFLINE", "POWER_LOST", "BUSY", "STOPPING",
          "VISION_LOST", "TARGET_MISSING", "TARGET_SHAPE", "TARGET_SIZE", "PLACE_TILT", "PLACE_BLOCKED", "NO_IK", "PATH_BLOCKED",
-         "START_COLLISION", "GOAL_COLLISION", "PLAN_FAILED", "PLAN_TIMEOUT", "EXEC_FAILED", "JOINT_LIMIT", "SOFTWARE", "CONFIG", "OTHER")
+         "START_COLLISION", "GOAL_COLLISION", "PLAN_FAILED", "PLAN_TIMEOUT", "EXEC_FAILED", "JOINT_LIMIT", "SOFTWARE", "CONFIG",
+         "ESTOP", "CYCLE", "MODE", "NO_CYCLE", "UNSUPPORTED", "PICK_EXPIRED", "GRIP_FAILED",       # hmi_gateway
+         "OTHER")
 
 # Cùng thứ tự với MOTION_REASON trong pc_tool.py (= MgReason của firmware)
-BLOCK_CODES = ("", "BUSY", "BUSY", "NO_DRIVER", "NO_DRIVER", "NOT_HOMED", "J7_OFFLINE", "POWER_LOST", "STOPPING", "STOPPED")
+BLOCK_CODES = ("", "BUSY", "BUSY", "NO_DRIVER", "NO_DRIVER", "NOT_HOMED", "J7_OFFLINE", "POWER_LOST", "STOPPING", "ESTOP")
 
 # Xét từ trên xuống, khớp cụm đầu tiên thì dừng: cụm cụ thể đứng trước cụm chung.
 _RULES = (
+    ("ESTOP", ("nút e-stop đang nhả",)),
     ("STOPPED", ("đã nhận lệnh stop", "nút e-stop")),
     ("CANCELLED", ("người dùng huỷ",)),
     ("PROCESS_LOST", ("kết thúc giữa chừng",)),

@@ -55,7 +55,11 @@ def setup(context):
     # khoảng cách robot – vật cản cho bản sao số Unity; chỉ tính khi có node nghe /robot/clearance
     hmi_monitor = Node(package="robot7dof_bridge", executable="hmi_monitor", name="hmi_monitor", output="screen")
 
-    out = [bridge, scene_tools, hmi_monitor]
+    # nhận lệnh vận hành từ Unity (FK, IK, Home, tay kẹp, chạy chu trình...), trả lời từng lệnh; tham số: config/hmi.yaml
+    hmi_gateway = Node(package="robot7dof_bridge", executable="hmi_gateway", name=None, output="screen",
+                       parameters=[LaunchConfiguration("hmi_params")])
+
+    out = [bridge, scene_tools, hmi_monitor, hmi_gateway]
 
     vis = context.launch_configurations.get("vision", "auto").lower()
     sim = context.launch_configurations.get("sim", "false").lower() in ("1", "true", "yes")
@@ -84,5 +88,7 @@ def generate_launch_description():
         DeclareLaunchArgument("vision_params", default_value="", description="file yaml tham số vision_scene_sync"),
         DeclareLaunchArgument("params", default_value=PathJoinSubstitution(
             [FindPackageShare("robot7dof_bridge"), "config", "bridge.yaml"]), description="file tham số của node"),
+        DeclareLaunchArgument("hmi_params", default_value=PathJoinSubstitution(
+            [FindPackageShare("robot7dof_bridge"), "config", "hmi.yaml"]), description="file tham số của hmi_gateway"),
         OpaqueFunction(function=setup),
     ])

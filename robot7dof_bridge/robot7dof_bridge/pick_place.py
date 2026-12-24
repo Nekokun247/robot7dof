@@ -18,6 +18,7 @@ import itertools
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -154,6 +155,7 @@ class PlanFail(Fail):
 class PickPlace:
     def __init__(self, mp: MovePose, sc: SceneClient, cfg: dict, step: bool):
         self.mp, self.sc, self.step = mp, sc, step
+        self.scene_name = ""                   # tên kịch bản: lịch sử thời gian chỉ so với chính kịch bản đó
         self.p = {**DEF_PICK, **(cfg.get("pick") or {})}
         self.cfg = cfg
         self.n = 0
@@ -662,7 +664,7 @@ class PickPlace:
     def run(self, obj_id, *a, **k):
         """Một chu trình gắp thả, có đo thời gian dự tính / thực tế."""
         self.timer.begin(obj_id, self.mode_key(), self.p["speed"], self.p["speed_slow"], self.run_i, self.run_n,
-                         learn=not self.step)
+                         learn=not self.step, task=f"{self.scene_name}|{re.sub(r'_[0-9]+$', '', str(obj_id))}")
         try:
             out = self._run(obj_id, *a, **k)
         except KeyboardInterrupt:
@@ -1218,6 +1220,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--place-xy", type=float, nargs="+", metavar="x y [yaw]", help="chỗ thả (mm, độ), hệ world")
     ap.add_argument("--no-load", action="store_true", help="không nạp lại scene.yaml")
     ap.add_argument("--step", action="store_true", help="chờ Enter trước mỗi bước")
+    ap.add_argument("--hmi-confirm", action="store_true", help="với --from-yolo: chờ xác nhận trên màn hình Unity trước khi gắp mỗi vật")
     ap.add_argument("--grasp", choices=["top", "side"], default=None, help="top | side")
     ap.add_argument("--rpy", type=float, nargs="+", metavar="roll pitch [yaw]", help="hướng gripper cố định khi gắp")
     ap.add_argument("--line", choices=["own", "cbf", "paper", "moveit"], default="cbf", help="luật đi thẳng")
@@ -1406,6 +1409,14 @@ def run_yolo_cycles(mp, sc, pp, yolo_cli, a, place, mode, rpy, place_rpy_list):
             f"cỡ {tgt.size_mm[0]:.0f}x{tgt.size_mm[1]:.0f}x{tgt.size_mm[2]:.0f} mm, yaw={tgt.yaw_deg:+.1f}° -> '{obj_id}'"
         )
 
+        if a.hmi_confirm and not HmiConfirm(mp).ask(tgt):
+            print(f"  người vận hành bỏ qua '{obj_id}' -> quét lại")
+            remove_from_scene(sc, obj_id)
+            mp.scene_changed()
+            ignore_zones.append((tgt.center_mm[0], tgt.center_mm[1], max(float(a.place_ignore_radius), 0.5 * max(tgt.size_mm[:2]) + 15.0)))
+            slot_idx = prev_slot_idx
+            continue
+
         ign_r = max(float(a.place_ignore_radius), 0.5 * max(tgt.size_mm[:2]) + 15.0)
         is_last = (len(picked_ids) + 1 >= n_cycles) or (not a.loop)
         try:
@@ -1428,6 +1439,43 @@ def run_yolo_cycles(mp, sc, pp, yolo_cli, a, place, mode, rpy, place_rpy_list):
         if ran:
             print(f"  chỉnh cuối về home: J1–J6 lệch {e0:.3f}° → {e1:.3f}°")
     return picked_ids
+
+
+class HmiConfirm:
+    """--hmi-confirm: hỏi người vận hành trên Unity trước khi gắp vật vừa định vị. Phát lại 2 lần mỗi giây để màn hình vào sau vẫn
+    thấy; không có câu trả lời thì robot đứng chờ, không tự gắp."""
+    _n = 0
+
+    def __init__(self, mp):
+        self.mp, self.ans = mp, None
+        HmiConfirm._n += 1
+        self.id = f"{os.getpid()}-{HmiConfirm._n}"
+        self.pub = mp.create_publisher(String, "/hmi/pick_request", 5)
+        self.sub = mp.create_subscription(String, "/hmi/pick_answer", self._on, 10)
+
+    def _on(self, m):
+        try:
+            d = json.loads(m.data)
+            if d.get("id") == self.id:
+                self.ans = bool(d["ok"])
+        except (ValueError, KeyError, AttributeError):
+            pass
+
+    def ask(self, tgt) -> bool:
+        d = dict(id=self.id, show=True, name=str(tgt.name), conf=round(float(tgt.conf), 2), xyz=[round(float(v), 1) for v in tgt.center_mm],
+                 size=[round(float(v), 1) for v in tgt.size_mm], yaw=round(float(tgt.yaw_deg), 1))
+        print("  chờ xác nhận gắp trên màn hình vận hành ...", flush=True)
+        try:
+            while self.ans is None:
+                self.pub.publish(String(data=json.dumps(d, ensure_ascii=False)))
+                self.mp.robot_problem()                      # STOP trong lúc chờ: ném Stopped
+                t_end = time.time() + 0.5
+                while self.ans is None and time.time() < t_end:
+                    time.sleep(0.02)
+            return self.ans
+        finally:
+            self.pub.publish(String(data=json.dumps(dict(d, show=False), ensure_ascii=False)))
+            self.mp.destroy_subscription(self.sub)
 
 
 class TaskPublisher:
@@ -1588,6 +1636,7 @@ def main():
         place_rpy_list = [float(v) for v in place_rpy] if place_rpy is not None else None
 
         pp = PickPlace(mp, sc, cfg, a.step)
+        pp.scene_name = os.path.splitext(os.path.basename(str(a.file)))[0]
         configure_planner(mp, pp, a)
         pp.vision.setup(mp, a.vision_gate, a.vision_wait)
         task_pub = TaskPublisher(mp, pp)

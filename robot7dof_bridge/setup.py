@@ -36,6 +36,7 @@ setup(
             "stop_online = robot7dof_bridge.stop_online:main",
             "vision_scene_sync = robot7dof_bridge.vision_scene_sync:main",
             "hmi_monitor = robot7dof_bridge.hmi_monitor:main",
+            "hmi_gateway = robot7dof_bridge.hmi_gateway:main",
             "dyn_obstacle_sim = robot7dof_bridge.dyn_obstacle_sim:main",
         ],
     },

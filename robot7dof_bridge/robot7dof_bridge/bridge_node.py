@@ -384,7 +384,7 @@ class RobotBridgeNode(Node):
         d = robot_info(self.br.state(), self.sim, self.br.busy(), self.stale_s, self.require_homed)
         d["held"] = bool(self.br.hold)                               # v0.32.1: đang bị giữ sau STOP
         if self.br.hold:
-            d.update(ready=False, why=self.br.hold, code="STOPPED")
+            d.update(ready=False, why=self.br.hold, code="ESTOP" if d["code"] == "ESTOP" else "STOPPED")
         self.pub_info.publish(String(data=json.dumps(self.info_hold.update(d, time.monotonic()), ensure_ascii=False)))
 
     def _ros_time(self, t_pc: float):

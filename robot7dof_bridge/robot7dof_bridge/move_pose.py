@@ -54,10 +54,11 @@ from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from robot7dof_scene_tools.srv import CheckStates, ComputeDistances
 from sensor_msgs.msg import JointState
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 from trajectory_msgs.msg import JointTrajectoryPoint
@@ -217,8 +218,8 @@ MONITOR_FAST_S = 0.03     # chu kỳ kiểm lại phần đường còn lại ng
 RECHECK_S = 1.5           # kiểm lại liên tục trong ngần này giây sau mỗi lần cảnh đổi
 
 class MovePose(Node):
-    def __init__(self):
-        super().__init__("move_pose")
+    def __init__(self, name="move_pose", obey_pause=True):
+        super().__init__(name)
         self.rec = None
         self._tl = threading.local()           # trạng thái giả định theo luồng (assume)
         self.tf = Buffer()
@@ -271,6 +272,11 @@ class MovePose(Node):
         # paper = tầng cao bài báo ICMT2025 mở rộng 7 bậc (đối chứng)
         self.line_method = "own"
         self.path_pub = self.create_publisher(Path, "/planned_tcp_path", 2)     # quỹ đạo dự tính cho bản sao số Unity
+        # tạm dừng từ Unity (hmi_gateway): giữ robot ở ĐẦU đoạn chuyển động kế tiếp, không cắt ngang đoạn đang chạy
+        self.paused = False
+        if obey_pause:
+            self.create_subscription(Bool, "/hmi/pause", lambda m: setattr(self, "paused", bool(m.data)), QoSProfile(
+                depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self._T_world = None                   # base_link -> world (đế cố định nên chỉ tra một lần)
         self.motion_cb = None                  # cycle_timer.CycleTimer: đo thời gian chuyển động (chỉ theo dõi)
         self.online = None                     # giai đoạn 3: online_exec.OnlineExec khi chạy pick_place --online
@@ -735,6 +741,7 @@ class MovePose(Node):
 
     def execute(self, goal, duration, monitor=None):
         """_execute + báo bắt đầu / kết thúc chuyển động cho đồng hồ chu trình (motion_cb), nếu có."""
+        self._pause_gate()
         self._show_path(goal.trajectory.joint_trajectory)
         cb = self.motion_cb
         if cb is None:
@@ -744,6 +751,23 @@ class MovePose(Node):
             return self._unless_stopped(self._execute(goal, duration, monitor))
         finally:
             cb.motion_end()
+
+    def _pause_gate(self):
+        """Đang tạm dừng thì chờ ở đây. STOP trong lúc chờ: robot_problem ném Stopped như mọi chỗ khác. Đường đã lập trước khi chờ vẫn
+        được kiểm lại với cảnh hiện tại ngay trước khi chạy (path_risk trong _execute)."""
+        if not self.paused:
+            return
+        print("  (tạm dừng theo lệnh từ màn hình vận hành)", flush=True)
+        if self.motion_cb is not None:
+            self.motion_cb.pause(True)
+        try:
+            while self.paused:
+                self.robot_problem()
+                time.sleep(0.2)
+        finally:
+            if self.motion_cb is not None:
+                self.motion_cb.pause(False)
+        print("  (chạy tiếp)", flush=True)
 
     def _show_path(self, jt, n_max=60):
         """Phát đường đầu công cụ (world, m) của quỹ đạo SẮP chạy. Chỉ để hiển thị: lỗi ở đây không được chặn robot."""
@@ -1080,6 +1104,8 @@ class MovePose(Node):
         """Lập kế hoạch OMPL (tránh va chạm) tới bộ góc q rồi chạy (move_action)."""
         if not self.move.wait_for_server(timeout_sec=10.0):
             raise RuntimeError("không thấy action move_action của move_group")
+        if not plan_only:
+            self._pause_gate()
         g = MoveGroup.Goal()
         r = g.request
         r.group_name = group

@@ -141,3 +141,20 @@ def test_json_has_no_null(tm):
     assert d["state"] == "DETECT" and d["elapsed"] == 3.0 and d["run"] == 2 and "null" not in json.dumps(d)
     cycle(t, c, each=lambda _k: json.dumps(t.snapshot()).index("null") if "null" in json.dumps(t.snapshot()) else None)
     assert "null" not in json.dumps(t.snapshot())
+
+
+def test_history_is_per_task_and_pause_not_learned(tm):
+    t, c = tm
+    cycle(t, c, task="D01|cube")
+    t.begin("cube", "sim|cbf", task="D02|cube")
+    assert t.snapshot()["basis"] == "default"                            # kịch bản khác: không lấy số của D01
+    t.end(False, "x")
+    t.begin("cube", "sim|cbf", task="D01|cube")
+    assert t.snapshot()["hist_n"] == 1
+    t.pause(True)
+    assert t.snapshot()["paused"] and t.snapshot()["interrupted"]
+    t.pause(False)
+    t.stage("open")
+    t.end(True)
+    t.begin("cube", "sim|cbf", task="D01|cube")
+    assert t.snapshot()["hist_n"] == 1 and not t.snapshot()["paused"]

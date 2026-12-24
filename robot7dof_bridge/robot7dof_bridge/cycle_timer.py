@@ -2,7 +2,7 @@
 
 Dự tính của một bước, lấy nguồn tốt nhất đang có:
   1. plan    : đã lập được đường của bước đó -> thời lượng quỹ đạo x tỉ số (thực tế / thời lượng) + phần ngoài chuyển động
-  2. history : trung vị HIST_N chu trình đạt gần nhất CÙNG chế độ chạy (robot thật/ảo, luật đi, tốc độ)
+  2. history : trung vị HIST_N chu trình đạt gần nhất CÙNG việc (kịch bản + loại vật) và CÙNG chế độ (robot thật/ảo, luật đi, tốc độ)
   3. default : bảng DEFAULT_S co theo tốc độ — chỉ dùng cho lần chạy đầu tiên, sai số lớn
 Con số "dự tính" để so sánh (est0) được CHỐT lúc bắt đầu chu trình, không sửa về sau. "còn lại" thì cập nhật liên tục.
 
@@ -59,15 +59,15 @@ def _safe(f):
     return g
 
 
-def load_history(path, key: str, n: int = HIST_N) -> list:
-    """n chu trình ĐẠT gần nhất có cùng chế độ. Dòng hỏng (mất điện lúc ghi) bị bỏ qua."""
+def load_history(path, key: str, n: int = HIST_N, task: str = "") -> list:
+    """n chu trình ĐẠT gần nhất có cùng chế độ và cùng việc. Dòng hỏng (mất điện lúc ghi) bị bỏ qua."""
     out = deque(maxlen=n)
     try:
         with open(path, encoding="utf-8") as f:
             for line in f:
                 try:
                     r = json.loads(line)
-                    if r.get("ok") and r.get("learn", True) and r.get("mode") == key and float(r["act"]) > 0 \
+                    if r.get("ok") and r.get("learn", True) and r.get("mode") == key and r.get("task", "") == task and float(r["act"]) > 0 \
                             and all(float(s["act"]) >= 0 for s in r["stages"].values()):
                         out.append(r)
                 except (ValueError, AttributeError, KeyError, TypeError):
@@ -89,7 +89,8 @@ class CycleTimer:
         self._reset()
 
     def _reset(self):
-        self.obj, self.mode, self.why = "", "", ""
+        self.obj, self.mode, self.task, self.why = "", "", "", ""
+        self.paused = self.interrupted = False
         self.run, self.runs, self.learn = 1, 1, True
         self.t0 = self.t_stage = self.t_end = None
         self.cur = None
@@ -112,10 +113,11 @@ class CycleTimer:
         self._emit()
 
     @_safe
-    def begin(self, obj, mode, speed=0.5, speed_slow=0.2, run=1, runs=1, learn=True):
+    def begin(self, obj, mode, speed=0.5, speed_slow=0.2, run=1, runs=1, learn=True, task=""):
         self._reset()
+        self.task = str(task)
         self.obj, self.mode, self.run, self.runs, self.learn = str(obj), str(mode), int(run), int(runs), bool(learn)
-        hist = load_history(self.path, self.mode)
+        hist = load_history(self.path, self.mode, task=self.task)
         self.hist_n = len(hist)
         k_sp = {"far": REF_SPEED["far"] / max(0.05, float(speed)), "slow": REF_SPEED["slow"] / max(0.02, float(speed_slow))}
         for key, _, t_def, grp, over in STAGES:
@@ -175,6 +177,14 @@ class CycleTimer:
             self._t_motion = self._p_motion = None
 
     @_safe
+    def pause(self, on):
+        """Người vận hành tạm dừng: chu trình này không dùng làm lịch sử dự tính nữa."""
+        self.paused = bool(on)
+        if on:
+            self.learn, self.interrupted = False, True
+        self._emit()
+
+    @_safe
     def end(self, ok, why=""):
         if self.state != "RUN":
             return
@@ -191,7 +201,7 @@ class CycleTimer:
         for k, a in self.actual.items():
             st[k] = dict(est=round(self.base[k], 3), act=round(a, 3), plan=self._r(self.plan_s.get(k)), move=self._r(self.move_s.get(k)),
                          n=self.n_motion.get(k, 0))
-        row = dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), ok=bool(ok), why=self.why, obj=self.obj, mode=self.mode, learn=self.learn,
+        row = dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), ok=bool(ok), why=self.why, obj=self.obj, mode=self.mode, task=self.task, learn=self.learn,
                    run=self.run, runs=self.runs, est=round(self.est0, 3), act=round(self.t_end - self.t0, 3), basis=self.basis,
                    hist_n=self.hist_n, stages=st)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -224,7 +234,8 @@ class CycleTimer:
         now = self.clock()
         o = dict(state=self.state, obj=self.obj, run=self.run, runs=self.runs, stage=KEYS.index(self.cur) if self.cur else -1,
                  label=LABEL.get(self.cur, ""), elapsed=0.0, est0=-1.0, remain=-1.0, basis=self.basis, hist_n=self.hist_n,
-                 avg=-1.0 if self.avg is None else round(self.avg, 1), why=self.why, code=code_of(self.why), stages=[])
+                 avg=-1.0 if self.avg is None else round(self.avg, 1), why=self.why, code=code_of(self.why), paused=self.paused,
+                 interrupted=self.interrupted, stages=[])
         if self.t0 is not None:
             o["elapsed"] = round((self.t_end or now) - self.t0, 2)
         if self.est0 is None:

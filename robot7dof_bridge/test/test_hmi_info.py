@@ -221,3 +221,14 @@ def test_allowed_list_overlaps_on_change():
     assert t.allowed(1.0) == ("cube",)
     t.update(say("cube:base_link"), 2.0)
     assert t.allowed(2.1) == ("cube:base_link", "cube") and t.allowed(2.6) == ("cube:base_link",)
+
+
+def test_released_button_named_in_info(node, mod, monkeypatch):          # noqa: F811
+    """Nút trên robot đang nhả: màn hình phải nói đúng nút đó, kể cả khi bridge cũng đang giữ sau lệnh dừng."""
+    real = mod.robot_info
+    monkeypatch.setattr(mod, "robot_info", lambda *a, **k: dict(real(*a, **k), ready=False, code="ESTOP"))
+    node.br.user_stop()
+    node._publish_info()
+    d = json.loads(node.pub_info.out[-1].data)
+    assert d["held"] and d["code"] == "ESTOP"
+    node.br.resume()

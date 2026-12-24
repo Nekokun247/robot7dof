@@ -1,0 +1,9 @@
+# Tham số của hmi_gateway (lệnh vận hành từ Unity). Sửa xong thì chạy lại launch.
+hmi_gateway:
+  ros__parameters:
+    # Nút "Chạy" gọi pick_loop với đúng các tham số này. Dùng camera: "-n 1 --from-yolo --hmi-confirm" + các tham số bạn hay dùng
+    cycle_args: "-n 1 --scene D01_ban_tinh"
+    speed_manual: 0.2        # FK, IK: Velocity/Accel Scaling
+    speed_home: 0.3          # Home (về góc 0)
+    grip_squeeze_us: 60      # sau khi chạm vật, servo ép thêm ngần này µs (0.08 mm khe mỗi µs)
+    log_dir: "~/robot7dof_logs"
