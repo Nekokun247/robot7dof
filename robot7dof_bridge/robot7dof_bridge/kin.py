@@ -356,6 +356,39 @@ def grasp_penalty(dpsi_deg):
     return A_GRASP * min(1.0, dpsi_deg / GRASP_REF_DEG)
 
 
+A_COM, COM_REF_MM = 1.0, 25.0   # phạt A_com·min(1, đòn/25 mm); 25 mm = chiều dài má ngón tì lên vật (grasp_depth mặc định)
+BRAKE_G = 0.15                  # gia tốc đầu công cụ / g khi hãm gấp: J1..J4 cùng hãm hết bảng ACC_DPS2 ở tầm 0.45 m ~ 1.5 m/s²
+FINGER_LEN_MM = 47.0            # đầu ngón -> thân gripper
+
+
+def grasp_lever_mm(R_tool, tip_mm, center_mm, size_mm, yaw_deg):
+    """Cánh tay đòn hiệu dụng (mm) làm vật xoay quanh trục kẹp (trục y của tool), với mô-men = khối lượng·g·đòn:
+        đòn = |((c − p) × ẑ)·y|  +  BRAKE_G·|(c − p) vuông góc y|
+              (trọng lực, luôn có)     (hãm gấp, theo hướng xấu nhất)
+    p = giữa đoạn ngón nằm trong vật, c = trọng tâm (coi vật đồng chất). Trụ đứng: size = [đường kính, đường kính, cao]."""
+    R = np.asarray(R_tool, float)
+    c, tip = np.asarray(center_mm, float), np.asarray(tip_mm, float)
+    a = math.radians(yaw_deg)
+    Ro = np.array([[math.cos(a), -math.sin(a), 0.0], [math.sin(a), math.cos(a), 0.0], [0.0, 0.0, 1.0]])
+    o, d, h = Ro.T @ (tip - c), -(Ro.T @ R[:, 2]), np.asarray(size_mm, float) / 2.0
+    lo, hi = 0.0, FINGER_LEN_MM                          # đoạn ngón, tính từ đầu ngón ngược về gripper, cắt với hình hộp
+    for i in range(3):
+        if abs(d[i]) < 1e-9:
+            if abs(o[i]) > h[i]:
+                hi = -1.0
+            continue
+        t0, t1 = sorted(((-h[i] - o[i]) / d[i], (h[i] - o[i]) / d[i]))
+        lo, hi = max(lo, t0), min(hi, t1)
+    p = tip - R[:, 2] * (0.5 * (lo + hi) if hi >= lo else 0.0)
+    r, y = c - p, R[:, 1]
+    return abs(float(np.cross(r, [0.0, 0.0, 1.0]) @ y)) + BRAKE_G * float(np.linalg.norm(r - (r @ y) * y))
+
+
+def com_penalty(lever_mm):
+    """Thành phần trọng tâm của điểm phạt khi so các kiểu gắp (--grasp auto)."""
+    return A_COM * min(1.0, lever_mm / COM_REF_MM)
+
+
 # ---------------------------------------------------------------- một bước DLS có tập hoạt động
 def dls_step(q, J, e, lam2):
     """Δq = J_fᵀ (J_f J_fᵀ + λ² I)⁻¹ e; khoá các khớp đang ở giới hạn mà bước muốn vượt ra ngoài."""

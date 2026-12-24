@@ -36,9 +36,9 @@ pick:                        # tham số kẹp
   speed_slow: 0.4            # cho đoạn hạ / nhấc thẳng
   max_tilt: 30               # độ: cho phép nghiêng tool khi tư thế chuẩn va chạm (vật sát vật cản)
   min_lift: 30               # mm: tối thiểu phải nhấc thẳng được sau khi kẹp (phần còn lại do OMPL)
-  grasp: top                 # top: từ trên xuống | side: từ bên hông (ghi đè bằng --grasp)
+  grasp: top                 # top: từ trên xuống | side: từ bên hông | auto: tự chọn (ghi đè bằng --grasp)
   # side_yaw: 0              # side: hướng tiến vào vật (độ, hệ world); bỏ trống = hướng từ đế robot tới vật
-  # grasp_rpy: [-90, -90]    # hướng gripper cố định khi gắp [roll, pitch] hoặc [roll, pitch, yaw] (độ); ghi đè grasp
+  # grasp_rpy: [-90, -90]    # hướng gripper cố định khi gắp [roll, pitch] hoặc [roll, pitch, yaw] (độ); ghi đè grasp, nhưng --grasp trên dòng lệnh thắng
   # place_rpy: [-180, 0]     # hướng gripper cố định khi thả (như grasp_rpy); bỏ trống = giữ độ nghiêng như lúc gắp
   # lift_extra: 60           # mm: nhấc thêm rồi thử lại khi OMPL không lập được đường tới chỗ thả
   # floor_z: 0               # mm: mặt bàn trong hệ world: độ cao chỗ thả + mô hình khoảng cách của IK vi phân

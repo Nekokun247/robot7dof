@@ -298,3 +298,31 @@ def test_stop_test_analyse_measures_drift_and_stop_time():
     assert abs(m["drift_deg"] - 1.0) < 0.15
     assert 150 <= m["t_stop_ms"] <= 260
     assert m["hold_deg"] < 0.05
+
+
+def test_line_finishes_near_stretched_arm():
+    """Tool thẳng đứng, lùi lên 105 mm ở tầm ngang 435 mm (kịch bản S08): σ_min của J nhỏ, mục tiêu phụ làm sai số cuối tắt
+    chậm. Trước 25/12/2026 dừng cách đích ~2 mm và loại oan ("không hội tụ"). Tư thế đầu lấy từ IK ngẫu nhiên có hạt giống."""
+    from robot7dof_bridge.move_pose import rpy_to_mat
+    rng = np.random.default_rng(0)
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = rpy_to_mat(math.pi, 0, math.radians(20)), [0.400, 0.170, 0.067]
+    U = T.copy()
+    U[2, 3] += 0.105
+    n = 0
+    for _ in range(40):
+        q = rng.uniform(k.Q_MIN * 0.8, k.Q_MAX * 0.8)
+        for _ in range(120):
+            e = k.pose_error(T, k.fk(q))
+            if np.linalg.norm(e) < 1e-4:
+                break
+            J = k.jacobian(k.fk_frames(q))
+            q = np.clip(q + J.T @ np.linalg.solve(J @ J.T + 1e-5 * np.eye(6), e), k.Q_MIN, k.Q_MAX)
+        else:
+            continue
+        r = c.track_line(q, U, None, "cbf", v_lin=0.05, secondary=k.NullWeights(q_ref=q))
+        assert r.ok and r.final_err[0] < 0.5 and r.final_err[1] < 0.5, r.reason
+        n += 1
+        if n == 8:
+            return
+    raise AssertionError(f"chỉ tìm được {n} tư thế đầu")

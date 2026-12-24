@@ -35,7 +35,7 @@ _RULES = (
     ("TARGET_SIZE", ("quá rộng so với khe",)),
     ("PLACE_TILT", ("làm vật nghiêng",)),
     ("PLACE_BLOCKED", ("ô thả dự kiến",)),
-    ("CONFIG", ("--place-rpy",)),
+    ("CONFIG", ("pick.grasp", "--place-rpy")),
     ("NO_IK", ("không có nghiệm ik", "có nghiệm ik tại", "no_ik_solution")),
     ("PATH_BLOCKED", ("vật cản mới chắn đường", "không có tư thế nào đi thẳng", "va chạm sau", "bị chặn: ràng buộc an toàn")),
     ("PLAN_FAILED", ("không đưa được tay tới điểm chờ",)),

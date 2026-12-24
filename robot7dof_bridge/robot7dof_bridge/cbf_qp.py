@@ -467,6 +467,9 @@ def path_clearance(path, dist_fn, max_step=math.radians(1.0)):
     return (None if d_all == math.inf else d_all, p_all, None if d_arm == math.inf else d_arm, p_arm)
 
 
+NEAR_GOAL = 6e-3     # m (kể cả 0.1 m x góc rad): gần đích hơn mức này mà hết giờ thì thử đi nốt không có mục tiêu phụ
+
+
 def min_jerk(tau):
     """s(τ) = 10τ³ − 15τ⁴ + 6τ⁵ và ds/dτ, τ ∈ [0, 1]."""
     tau = min(max(tau, 0.0), 1.0)
@@ -502,7 +505,9 @@ def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_
     mman, best_e, best_k, last_active = math.inf, math.inf, 0, 0
     cache = []          # mặt phẳng tách đã gặp: (bước, khâu k, điểm trong hệ {k}, p_O, n, tên cặp)
     reason, ok = "", False
-    for k in range(n_max):
+    k = -1
+    while k + 1 < n_max:
+        k += 1
         tau = min(k * dt / Tdur, 1.0)
         s, ds = min_jerk(tau)
         sd = ds / Tdur if k * dt < Tdur else 0.0
@@ -527,6 +532,13 @@ def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_
             n_viol += 1
         eg = kin.pose_error(T_goal, F[-1])
         eg_n = float(np.linalg.norm(eg[:3]) + 0.1 * np.linalg.norm(eg[3:]))
+        if (secondary is not None and eg_n < NEAR_GOAL
+                and (k == n_max - 1 or (k * dt > Tdur and (k - best_k) * dt > stuck_s))
+                and (np.linalg.norm(eg[:3]) >= accept_p or np.linalg.norm(eg[3:]) >= accept_o)):
+            # Sắp bị loại dù chỉ còn cách đích ~1 mm: gần tư thế duỗi, σ_min² của J nhỏ ngang μ nên số hạng μ‖q̇ − q̇_phụ‖²
+            # làm sai số cuối tắt rất chậm. Bỏ mục tiêu phụ và cho thêm settle_s để đi nốt. Đường đang đạt thì không vào đây.
+            secondary, best_e, best_k = None, eg_n, k
+            n_max = k + 1 + int(settle_s / dt)
         if k * dt >= Tdur and np.linalg.norm(eg[:3]) < tol_p and np.linalg.norm(eg[3:]) < tol_o:
             ok = True
             break

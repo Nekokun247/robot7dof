@@ -3,6 +3,7 @@
 #   bash test/run_scenes.sh                                   # mọi kịch bản, --line cbf, đoạn đi xa OMPL + lọc CBF-QP
 #   bash test/run_scenes.sh "own cbf" S02_tru_tron S07_vat_tru_tron
 #   GLOBAL=cbf+plan bash test/run_scenes.sh cbf               # đoạn đi xa: ompl+cbf (mặc định) | cbf+plan | ompl | cbf
+#   GRASP=auto bash test/run_scenes.sh cbf                    # kiểu gắp: top | side | auto (bỏ trống: theo kịch bản)
 # RUN_DIR=<thư mục lib của gói> để gọi thẳng file chạy (không qua ros2 run), vd. khi ros2 CLI thiếu
 bin() { if [ -n "$RUN_DIR" ]; then echo "$RUN_DIR/$1"; else echo "ros2 run robot7dof_bridge $1"; fi; }
 GLOBAL=${GLOBAL:-ompl+cbf}
@@ -16,7 +17,7 @@ printf "%-22s | %-6s | %-8s | %-6s | %-8s | %s\n" "kịch bản" "line" "đi xa"
 for s in $SCENES; do
   for L in $LINES; do
     log="$OUT/${s}_${L}_${GLOBAL}.log"
-    timeout 900 $(bin pick_place) --scene "$s" --line "$L" --global "$GLOBAL" > "$log" 2>&1
+    timeout 900 $(bin pick_place) --scene "$s" --line "$L" --global "$GLOBAL" ${GRASP:+--grasp $GRASP} > "$log" 2>&1
     res=$(grep -E "^XONG|^DỪNG" "$log" | head -1 | cut -c1-5)
     t=$(grep "thời gian toàn bộ" "$log" | grep -oE "[0-9.]+ s")
     st=$(grep "cả quá trình" "$log" | sed 's/.*cả quá trình[^:]*: //' | cut -c1-150)

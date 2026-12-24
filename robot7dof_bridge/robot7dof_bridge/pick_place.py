@@ -24,7 +24,9 @@ import signal
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Callable, Optional
 
 import numpy as np
 import rclpy
@@ -65,11 +67,15 @@ DEF_PICK = dict(
     min_lift=30,
 )
 FINGER_MIN_MM, FINGER_MAX_MM = 5.0, 30.0
+GRASP_MODES = ("top", "side", "auto")
+KIND_NAME = {"top": "trên", "side": "hông"}
 
 LINE_NAME = {"own": "IK vi phân tự viết", "cbf": "CBF-QP", "paper": "luật bài báo ICMT2025"}
 RELEASE_MM = 4.0
 PLACE_ALIGN_MM = 60.0
 EVAL_FIRST = 5
+EVAL_CAP = 24                       # --grasp auto: vòng chấm điểm đầu xét tối đa chừng này hướng của một kiểu gắp
+EVAL_TRIES = 3                      # --grasp auto: số lần gieo IK mỗi hướng ở vòng đầu (một kiểu gắp: 6)
 RANK_TOP = 2
 DEFER_TIME_S = 15.0
 PLACE_CLEARANCE_MM = 2.0
@@ -88,17 +94,45 @@ def print(*a, **k):  # noqa: A001
     builtins.print(*a, **k)
 
 
+def new_count():
+    """Bộ đếm của một lần chọn tư thế; by_kind = số lần lập đường xa hỏng theo kiểu gắp."""
+    return SimpleNamespace(tried=0, n_ik=0, plan_fail=0, last_err=None, by_kind={})
+
+
+def grasp_kind(R):
+    """Kiểu gắp suy từ trục tiến của tool: chúi xuống hơn ~49° so với mặt ngang là gắp từ trên."""
+    return "top" if R[2, 2] < -0.75 else "side"
+
+
+@dataclass(frozen=True)
+class GraspRef:
+    """Vật đang gắp, dùng để chấm chất lượng kẹp. Không đổi sau khi tạo (luồng lập trước đọc cùng lúc)."""
+
+    axes: Optional[tuple]                       # ba trục của hộp; None = trụ tròn (kẹp hướng nào cũng phẳng)
+    center: tuple
+    size: tuple
+    yaw: float
+    auto: bool = False                          # so gắp trên với gắp hông: tính điểm trọng tâm, kiểm tra trước chỗ thả
+    place_ok: Optional[Callable] = None         # place_ok(R, đầu ngón mm) -> có nghiệm IK ở chỗ thả hay không
+
+    def kind(self, R):
+        return grasp_kind(R) if self.auto else ""
+
+    def lever_mm(self, R, tip_mm):
+        return kin.grasp_lever_mm(R, tip_mm, self.center, self.size, self.yaw)
+
+
 class Prefetch:
     """Tính trước phương án tới điểm chờ trong luồng nền với bộ tham số bất biến (không race condition)."""
 
-    def __init__(self, pp, cands, what, after_mm, q, joints=None, excl=None, grasp_axes=None, ghost_ids=()):
+    def __init__(self, pp, cands, what, after_mm, q, joints=None, excl=None, grasp=None, ghost_ids=()):
         self.pp, self.what = pp, what
         self.excl = tuple(pp.excl if excl is None else excl)
-        self.grasp_axes = None if grasp_axes is None else [np.array(v, float) for v in grasp_axes]
+        self.grasp = grasp
         self.ghost_ids = tuple(ghost_ids)
-        self.cnt = SimpleNamespace(tried=0, n_ik=0, plan_fail=0, last_err=None)
+        self.cnt = new_count()
         self.gen = pp.access_options(
-            cands, what, after_mm, self.cnt, excl=self.excl, grasp_axes=self.grasp_axes
+            cands, what, after_mm, self.cnt, excl=self.excl, grasp=self.grasp
         )
         self.q = np.asarray(q, float)
         self.joints = dict(joints or {})
@@ -186,7 +220,6 @@ class PickPlace:
         self.approach_info = None
         self.approach_goal = None
         self.lift_path, self.lift_info = None, None
-        self.grasp_axes = None
         self.stats = []
         self.line_rec = []
         self.floor_z_mm = float(self.p.get("floor_z") or 0.0)
@@ -218,10 +251,12 @@ class PickPlace:
         if self._base_xy_cache is not None:
             return self._base_xy_cache
         try:
-            b = self.mp.tf.lookup_transform(FRAME, "base_link", Time()).transform.translation
+            # chờ TF: vừa khởi động thì chưa có, mà trả (0, 0) là sai hướng đế -> vật và sai tầm với của YOLO
+            b = self.mp.tf.lookup_transform(FRAME, "base_link", Time(), RclDuration(seconds=2.0)).transform.translation
             self._base_xy_cache = (float(b.x * 1000.0), float(b.y * 1000.0))
             return self._base_xy_cache
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            print(f"  CẢNH BÁO: không đọc được TF {FRAME} -> base_link ({e}); tạm coi đế ở (0, 0)")
             return 0.0, 0.0
 
     def target_ghost_obstacles(self, c_mm, size_mm, margin_mm=8.0, world=None, yaw_deg=0.0) -> tuple[str, ...]:
@@ -437,7 +472,7 @@ class PickPlace:
     def tilts(self, R, axes=("y", "x"), flips=(0.0, math.pi), signs=(1, -1)):
         return [(lb, Rc) for _, lb, Rc in self._tilts_with_deg(R, axes=axes, flips=flips, signs=signs)]
 
-    def _cand_sols(self, cands, excl, grasp_axes=None):
+    def _cand_sols(self, cands, excl, grasp=None):
         tries = 6 if len(cands) > 3 else 16
 
         def solve(c, n=None):
@@ -456,21 +491,44 @@ class PickPlace:
             if not sols:
                 return None
             ranked = self.mp.rank_solutions(
-                sols[: max(n_rank, 6) if n else n_rank], exclude=excl, with_score=True, top=RANK_TOP
+                sols[: max(n_rank, 6) if n == 16 else n_rank], exclude=excl, with_score=True, top=RANK_TOP
             )
             _, tier, pen, info = ranked[0]
-            if grasp_axes is not None:
-                info = dict(info, grasp_deg=kin.grasp_misalignment_deg(c[1], grasp_axes))
-                pen += kin.grasp_penalty(info["grasp_deg"])
+            if grasp is not None:
+                info = dict(info, lever_mm=grasp.lever_mm(c[1], c[3]))
+                if grasp.axes is not None:
+                    info["grasp_deg"] = kin.grasp_misalignment_deg(c[1], grasp.axes)
+                    pen += kin.grasp_penalty(info["grasp_deg"])
+                if grasp.auto:
+                    pen += kin.com_penalty(info["lever_mm"])
             return tier, pen, c, [r[0] for r in ranked], info
 
-        scored, i, good, any0 = [], 0, False, False
-        while i < len(cands) and (len(scored) < EVAL_FIRST or (not good and time.time() < t_end)):
-            sc = score(cands[i])
-            i += 1
+        kind = grasp.kind if grasp is not None else (lambda _R: "")
+        n_ok, n_seen = {}, {}
+        for c in cands:
+            n_ok[kind(c[1])] = n_seen[kind(c[1])] = 0
+
+        def enough(k):                       # nhiều kiểu gắp: không sa lầy ở một kiểu không với tới
+            return n_ok[k] >= EVAL_FIRST or (len(n_ok) > 1 and n_seen[k] >= EVAL_CAP)
+
+        scored, rest, missed, good, any0 = [], list(cands), [], False, False
+        while rest:
+            short = {k for k in n_ok if not enough(k)}
+            i = next((i for i, c in enumerate(rest) if kind(c[1]) in short), None)
+            if i is None:                    # mọi kiểu đã đủ: chỉ xét thêm khi chưa có hướng nào tốt
+                if good or time.time() >= t_end:
+                    break
+                i = 0
+            c = rest.pop(i)
+            n_seen[kind(c[1])] += 1
+            sc = score(c, EVAL_TRIES if len(n_ok) > 1 else None)
             if sc is not None:
+                n_ok[kind(c[1])] += 1
                 scored.append(sc)
                 good |= sc[0] == 0 and sc[4]["margin_deg"] >= kin.M_GOOD_DEG
+            elif len(n_ok) > 1:
+                missed.append(c)             # vòng đầu gieo IK ít lần: còn cơ hội ở lượt sau, với đủ số lần gieo
+        rest += missed
         scored.sort(key=lambda s: s[:2])
         if len(scored) > 1:
             b = scored[0][4]
@@ -482,14 +540,22 @@ class PickPlace:
                     if b["obst_mm"] < 59.5
                     else "thân tay cách vật cản ≥ 60 mm"
                 )
-                + (f", kẹp lệch mặt vật {b['grasp_deg']:.0f}°)" if "grasp_deg" in b else ")")
+                + (f", kẹp lệch mặt vật {b['grasp_deg']:.0f}°" if "grasp_deg" in b else "")
+                + (f", đòn trọng tâm {b['lever_mm']:.0f} mm)" if "lever_mm" in b else ")")
             )
+        if grasp is not None and grasp.auto:
+            for k in n_ok:
+                s = next((s for s in scored if kind(s[2][1]) == k), None)
+                print(f"    gắp từ {KIND_NAME[k]}: xét {n_seen[k]} hướng, {n_ok[k]} có nghiệm" + (
+                    f", tốt nhất {s[1]:.2f} điểm phạt{' (sát giới hạn khớp)' if s[0] else ''}: khớp {s[4]['margin_deg']:.0f}°, "
+                    f"đổi dáng {math.degrees(s[4]['shape_rad']):.0f}°, vật cản {s[4]['obst_mm']:.0f} mm, đòn {s[4]['lever_mm']:.0f} mm"
+                    if s else ""))
         deferred = [s for s in scored if s[0] > 0]
         for s in scored:
             if s[0] == 0:
                 any0 = True
                 yield s[2], s[3]
-        for c in cands[i:]:
+        for c in rest:
             sc = score(c)
             if sc is None:
                 continue
@@ -512,7 +578,7 @@ class PickPlace:
             for s in sorted(deferred, key=lambda s: s[:2]):
                 yield s[2], s[3]
 
-    def prefetch(self, cands, what, after_mm, q, finger_mm, excl=None, grasp_axes=None, ghost_ids=()):
+    def prefetch(self, cands, what, after_mm, q, finger_mm, excl=None, grasp=None, ghost_ids=()):
         if not self.use_prefetch or self.line == "moveit":
             return None
         v = max(FINGER_MIN_MM, min(finger_mm, FINGER_MAX_MM)) / 1000.0
@@ -520,17 +586,22 @@ class PickPlace:
         joints = {n: v for n in (FINGER, FINGER_MIMIC) if n in names}
         return Prefetch(
             self, cands, what, after_mm, q, joints,
-            excl=excl, grasp_axes=grasp_axes, ghost_ids=ghost_ids,
+            excl=excl, grasp=grasp, ghost_ids=ghost_ids,
         )
 
-    def access_options(self, cands, what, after_mm, cnt, excl=None, grasp_axes=None):
+    def access_options(self, cands, what, after_mm, cnt, excl=None, grasp=None):
         excl = tuple(self.excl if excl is None else excl)
         weak = []
         lazy, final = [], [False]
         fn_goal = self.mp.dist_fn(excl) if self.line == "cbf" else None
+        auto = grasp is not None and grasp.auto
+
+        def stop(R):                         # kiểu gắp này đã hỏng đủ số lần lập đường xa
+            return cnt.by_kind.get(grasp.kind(R) if auto else "", 0) >= self.max_plan_fail
+
 
         def cand_iter():
-            yield from self._cand_sols(cands, excl, grasp_axes=grasp_axes)
+            yield from self._cand_sols(cands, excl, grasp=grasp)
             final[0] = True
             if lazy:
                 print(f"  (xét {len(lazy)} nghiệm đã hoãn vì điểm đích cách vật cản < d_s)")
@@ -539,8 +610,10 @@ class PickPlace:
         for c_, sols in cand_iter():
             label, Rc, p_up_mm, p_dn_mm, data = c_
             cnt.n_ik += bool(len(sols)) and not final[0]
-            if cnt.plan_fail >= self.max_plan_fail:
-                break
+            if stop(Rc):
+                if all(stop(c[1]) for c in cands):
+                    break                    # mọi kiểu đã hết lượt: không giải IK thêm cho các hướng còn lại
+                continue
             up = np.asarray(p_up_mm, float) / 1000.0
             dn = np.asarray(p_dn_mm, float) / 1000.0
             queue = [(q, False) for q in sols[: 3 if len(cands) > 3 else 6]]
@@ -651,36 +724,39 @@ class PickPlace:
                                 weak.append((dm * 1000 - 500.0, opt, ""))
                                 polish(q_dn, polished)
                                 continue
+                    if auto and grasp.place_ok is not None and not grasp.place_ok(Rc, p_dn_mm):
+                        print(f"  tư thế thứ {cnt.tried} ({label}): cầm kiểu này không với tới chỗ thả -> để dành")
+                        weak.append((-2000.0, opt, ""))
+                        break
                     yield opt
-                    if cnt.plan_fail >= self.max_plan_fail:
+                    if stop(Rc):
                         break
                     continue
                 print(f"  tư thế thứ {cnt.tried} ({label}): đi thẳng tới {what} chỉ được {f_dn * 100:.0f} %")
             if deferred_here:
                 lazy.append((c_, deferred_here))
         for pm, opt, why in sorted(weak, key=lambda w: -w[0]):
-            if cnt.plan_fail >= self.max_plan_fail:
-                break
-            if pm < -700:
+            if stop(opt[2]):
+                continue
+            if pm < -1900:
+                print("  CẢNH BÁO: dùng kiểu cầm chưa tìm được nghiệm IK ở chỗ thả")
+            elif pm < -700:
                 print(f"  CẢNH BÁO: dùng tư thế sát mép va chạm ({why})")
             elif pm < -400:
                 print(f"  CẢNH BÁO: dùng tư thế đoạn thẳng cách vật cản < d_s ({pm + 500:.0f} mm)")
             yield opt
 
-    def access(self, cands, speed, what, after_mm=None, pre=None, grasp_axes=None):
+    def access(self, cands, speed, what, after_mm=None, pre=None, grasp=None):
         self.vision.require(f"tới {what}")
         taken = pre.take(self) if pre is not None else None
         if taken is not None:
             gen, first, cnt = taken
             options = itertools.chain([first] if first is not None else [], gen)
         else:
-            cnt = SimpleNamespace(tried=0, n_ik=0, plan_fail=0, last_err=None)
-            ga = self.grasp_axes if grasp_axes is None else grasp_axes
-            options = self.access_options(cands, what, after_mm, cnt, excl=self.excl, grasp_axes=ga)
+            cnt = new_count()
+            options = self.access_options(cands, what, after_mm, cnt, excl=self.excl, grasp=grasp)
 
         for opt in options:
-            if cnt.plan_fail >= self.max_plan_fail:
-                break
             n, label, Rc, p_up_mm, p_dn_mm, data, q_up, path, r_up, goal, a_ok, lift = opt
             self.approach_path, self.approach_info, self.approach_goal, self.after_ok_mm = path, r_up, goal, a_ok
             self.lift_path, self.lift_info = lift
@@ -691,6 +767,8 @@ class PickPlace:
                 return Rc, np.asarray(p_up_mm, float), np.asarray(p_dn_mm, float), data
             cnt.last_err = ERR.get(code, code)
             cnt.plan_fail += 1
+            k = grasp.kind(Rc) if grasp is not None else ""
+            cnt.by_kind[k] = cnt.by_kind.get(k, 0) + 1
             print(f"    -> {self.glob_name()} không đưa được tay tới tư thế này ({cnt.last_err}), thử tư thế kế tiếp")
         tried, plan_fail, last_err, n_ik = cnt.tried, cnt.plan_fail, cnt.last_err, cnt.n_ik
         if plan_fail:
@@ -905,7 +983,7 @@ class PickPlace:
             zs.append(top - 12.0)
         return zs
 
-    def side_candidates(self, c, size, yaw, gap_open):
+    def side_candidates(self, c, size, yaw, gap_open, faces_only=False):
         P = self.p
         sx, sy, sz = size
         if P.get("side_yaw") is not None:
@@ -913,10 +991,16 @@ class PickPlace:
         else:
             bx, by = self.base_xy_mm()
             th0 = math.degrees(math.atan2(c[1] - by, c[0] - bx))
+        offs = [0, 30, -30, 60, -60]
+        if not getattr(self, "round", False) and P.get("side_yaw") is None:
+            # hộp: tiến vuông góc với mặt vật trước (hai má ngón áp phẳng), rồi mới tới các hướng chéo
+            face = sorted(((yaw + 90.0 * k - th0 + 180.0) % 360.0 - 180.0 for k in range(4)), key=abs)
+            face = [f for f in face if abs(f) <= 95.0]       # bỏ mặt sau lưng vật: tay phải vòng qua vật
+            offs = face if faces_only else face + [o for o in offs if all(abs(o - f) > 5.0 for f in face)]
         zs = self.grasp_heights(c, sz)
         out = []
         for z in zs:
-            for off in (0, 30, -30, 60, -60):
+            for off in offs:
                 th = math.radians(th0 + off)
                 d = np.array([math.cos(th), math.sin(th), 0.0])
                 half_depth = self.extent(d, size, yaw) / 2
@@ -935,6 +1019,36 @@ class PickPlace:
             f"từ bên hông, đầu ngón vượt mặt gần {min(P['grasp_depth'], 40):.0f} mm, "
             f"kẹp ở z {zs[0]:.0f}…{zs[-1]:.0f} mm"
         )
+
+    def auto_candidates(self, c, size, yaw, gap_open):
+        """Gộp gắp từ trên và từ bên hông, xen kẽ; kiểu nào thắng do điểm phạt chung quyết định. Gắp hông giữ thứ tự
+        độ cao -> mặt vật -> độ chúi 0/15/30°, nên vòng chấm đầu gặp đủ các độ chúi (nằm ngang sát ván thường chạm ván)."""
+        top = [x for x in self.top_candidates(c, size, yaw)[0] if x[4] <= gap_open - 8.0]
+        side = self.side_candidates(c, size, yaw, gap_open, faces_only=True)[0]
+        top = [(f"từ trên, {x[0]}",) + tuple(x[1:]) for x in top]
+        side = [(f"từ hông, {x[0]}",) + tuple(x[1:]) for x in side]
+        out = [x for pair in itertools.zip_longest(top, side) for x in pair if x is not None]
+        return out, f"tự chọn kiểu: {len(top)} hướng từ trên, {len(side)} hướng từ bên hông"
+
+    def place_checker(self, c, size, yaw, place, place_rpy, world):
+        """Hàm (R, đầu ngón) -> kiểu cầm này có nghiệm IK không va chạm ở chỗ thả (chưa kể vật cầm trên tay)."""
+        seen = {}
+
+        def ok(R, tip_mm):
+            off = np.asarray(tip_mm, float) - c
+            key = (tuple(np.round(R, 3).ravel()), tuple(np.round(off, 1)))
+            if key not in seen:
+                try:
+                    pc, _ = self.place_candidates(R, off, c, size, yaw, tuple(place), place_rpy, world=world)
+                except Fail:
+                    pc = []
+                seen[key] = any(
+                    self.mp.solve_ik(FRAME, np.asarray(x[3], float) / 1000.0, x[1], tries=3, perturb=1.0, all_solutions=True)
+                    for x in pc
+                )
+            return seen[key]
+
+        return ok
 
     def rpy_candidates(self, c, size, yaw, gap_open, roll_deg, pitch_deg, yaw_deg=None):
         P = self.p
@@ -1093,7 +1207,6 @@ class PickPlace:
         self.lift_path = self.lift_info = None
         self._ghost_anchor = None
         self._ghost_ids = ()
-        self.grasp_axes = None
         self.excl = ()
 
         try:
@@ -1114,6 +1227,8 @@ class PickPlace:
                 cands, desc = self.rpy_candidates(c, size, yaw, gap_open, *rpy)
             elif mode == "side":
                 cands, desc = self.side_candidates(c, size, yaw, gap_open)
+            elif mode == "auto":
+                cands, desc = self.auto_candidates(c, size, yaw, gap_open)
             else:
                 cands, desc = self.top_candidates(c, size, yaw)
             if not cands or min(x[4] for x in cands) > gap_open - 8:
@@ -1135,23 +1250,21 @@ class PickPlace:
             self.set_target(c, size)
 
             ca, sa = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
-            pick_axes = (
-                None
-                if self.round
-                else [np.array([ca, sa, 0.0]), np.array([-sa, ca, 0.0]), np.array([0.0, 0.0, 1.0])]
+            axes = None if self.round else ((ca, sa, 0.0), (-sa, ca, 0.0), (0.0, 0.0, 1.0))
+            ref = GraspRef(
+                axes, tuple(c), tuple(size), float(yaw), auto=mode == "auto",
+                place_ok=self.place_checker(c, size, yaw, place_xy_yaw, place_rpy, world) if mode == "auto" else None,
             )
-            self.grasp_axes = pick_axes
             pre = self.prefetch(
                 cands, "vật", [0, 0, P["lift"]], self.mp.arm_q(), P["open"],
-                excl=self.excl, grasp_axes=pick_axes, ghost_ids=ghosts,
+                excl=self.excl, grasp=ref, ghost_ids=ghosts,
             )
             self.say(f"mở gripper ({P['open']} mm)", "open")
             self.gripper(P["open"])
             self.say(f"tới điểm chờ cách vật {P['approach']} mm ({self.glob_name()}, tránh vật cản)", "approach")
             R_used, p_up, p_dn, width = self.access(
-                cands, P["speed"], "vật", after_mm=[0, 0, P["lift"]], pre=pre, grasp_axes=pick_axes
+                cands, P["speed"], "vật", after_mm=[0, 0, P["lift"]], pre=pre, grasp=ref
             )
-            self.grasp_axes = None
 
             self._ghost_anchor = (c, size, yaw)
             self._refresh_excl_with_ghosts()
@@ -1166,7 +1279,7 @@ class PickPlace:
                     print(f"  {e}\n    -> chọn lại tư thế kẹp với cảnh hiện tại (lần {att + 1})")
                     self._refresh_excl_with_ghosts()
                     R_used, p_up, p_dn, width = self.access(
-                        cands, P["speed"], "vật", after_mm=[0, 0, P["lift"]], grasp_axes=pick_axes
+                        cands, P["speed"], "vật", after_mm=[0, 0, P["lift"]], grasp=ref
                     )
 
             self.say(f"gắn '{obj_id}' vào tay", "close")
@@ -1190,7 +1303,7 @@ class PickPlace:
             if self.lift_path is not None and lift >= P["lift"] - 1:
                 pre = self.prefetch(
                     pc, "chỗ thả", None, self.lift_path[-1], close_mm,
-                    excl=place_excl, grasp_axes=None, ghost_ids=(),
+                    excl=place_excl, grasp=None, ghost_ids=(),
                 )
             self.say(f"đóng gripper ({close_mm:.1f} mm, vật rộng {width:.0f} mm, ép {P['squeeze']:.1f} mm/ngón)")
             self.gripper(close_mm)
@@ -1215,7 +1328,7 @@ class PickPlace:
             )
             try:
                 with self.mp.no_settle():                # ngay sau là đoạn hạ thẳng
-                    R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", pre=pre, grasp_axes=None)
+                    R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", pre=pre, grasp=None)
             except PlanFail as e:
                 extra = P.get("lift_extra", 60)
                 print(f"  {e}\n    -> nhấc thêm {extra} mm rồi thử lại")
@@ -1223,7 +1336,7 @@ class PickPlace:
                     self.straight([0, 0, extra], P["speed_slow"], min_mm=10.0)
                 except Fail as e2:
                     print(f"  không nhấc thêm được ({e2})")
-                R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", grasp_axes=None)
+                R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", grasp=None)
             self.say("hạ thẳng xuống chỗ thả", "lower")
             for att in range(3):
                 try:
@@ -1233,7 +1346,7 @@ class PickPlace:
                     if att == 2 or self.line == "moveit":
                         raise
                     print(f"  {e}\n    -> chọn lại tư thế thả với cảnh hiện tại (lần {att + 1})")
-                    R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", grasp_axes=None)
+                    R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", grasp=None)
             rel = min(P["open"], width / 2.0 + RELEASE_MM)
             self.say(f"nhả vật ({rel:.1f} mm, mỗi ngón cách mặt vật {rel - width / 2.0:.0f} mm)", "release")
             self.gripper(rel)
@@ -1278,7 +1391,6 @@ class PickPlace:
         finally:
             self._ghost_anchor = None
             self._ghost_ids = ()
-            self.grasp_axes = None
             self.excl = ()
 
 
@@ -1293,7 +1405,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-load", action="store_true", help="không nạp lại scene.yaml")
     ap.add_argument("--step", action="store_true", help="chờ Enter trước mỗi bước")
     ap.add_argument("--hmi-confirm", action="store_true", help="với --from-yolo: chờ xác nhận trên màn hình Unity trước khi gắp mỗi vật")
-    ap.add_argument("--grasp", choices=["top", "side"], default=None, help="top | side")
+    ap.add_argument("--grasp", choices=list(GRASP_MODES), default=None,
+                    help="top: từ trên | side: từ bên hông | auto: tự chọn. Ghi đè pick.grasp và pick.grasp_rpy của kịch bản")
     ap.add_argument("--rpy", type=float, nargs="+", metavar="roll pitch [yaw]", help="hướng gripper cố định khi gắp")
     ap.add_argument("--line", choices=["own", "cbf", "paper", "moveit"], default="cbf", help="luật đi thẳng")
     ap.add_argument("--global", dest="glob", choices=["ompl", "cbf", "ompl+cbf", "cbf+plan"], default="ompl+cbf",
@@ -1726,13 +1839,18 @@ def main():
         if bad:
             raise Fail(bad)
         mode = a.grasp or (cfg.get("pick") or {}).get("grasp", "top")
+        if mode not in GRASP_MODES:
+            raise Fail(f"pick.grasp = '{mode}' không hợp lệ (chọn {' | '.join(GRASP_MODES)})")
         rpy = None
         if a.rpy is not None:
+            if a.grasp is not None:
+                print(f"--rpy và --grasp {a.grasp} mâu thuẫn nhau: chỉ dùng một trong hai")
+                return 2
             if len(a.rpy) not in (2, 3):
                 print("--rpy cần 2 số (roll pitch) hoặc 3 số (roll pitch yaw)")
                 return 2
             rpy = (a.rpy[0], a.rpy[1], a.rpy[2] if len(a.rpy) == 3 else None)
-        elif (cfg.get("pick") or {}).get("grasp_rpy") is not None:
+        elif a.grasp is None and (cfg.get("pick") or {}).get("grasp_rpy") is not None:
             g = list(cfg["pick"]["grasp_rpy"])
             rpy = (g[0], g[1], g[2] if len(g) > 2 else None)
         place_rpy = a.place_rpy or (cfg.get("pick") or {}).get("place_rpy")
