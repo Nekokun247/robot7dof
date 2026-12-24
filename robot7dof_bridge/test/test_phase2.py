@@ -97,3 +97,42 @@ def test_ompl_inproc_planners_avoid_obstacle():
         assert path is not None, name
         assert np.allclose(path[0], a) and np.allclose(path[-1], b)
         assert smooth.path_ok(path, ok, step=0.01), name
+
+
+def _dense_path():
+    """Đường có 300 điểm chụm trong 1° ở giữa (chỗ bo góc), như quỹ đạo S03 ngày 24/12."""
+    g = np.r_[np.linspace(0, 0.45, 40), np.linspace(0.45, 0.46, 300)[1:], np.linspace(0.46, 1.0, 45)[1:]]
+    return g[:, None] * np.radians([30, -15, 28, 8, 5, 30, 110])[None, :]
+
+
+def test_time_law_has_no_velocity_spike_on_dense_points():
+    from robot7dof_bridge.move_pose import VMAX, time_law
+    qs = _dense_path()
+    for sp in (0.2, 0.4, 0.7):
+        ts, v, _ = time_law(qs, sp)
+        assert np.all(np.diff(ts) > 0)
+        assert (np.abs(v) / VMAX).max() <= sp * 1.01
+        assert (np.abs(np.diff(qs, axis=0) / np.diff(ts)[:, None]) / VMAX).max() <= sp * 1.01
+    dup = np.repeat(np.linspace(np.zeros(7), np.radians([20.0] * 7), 30), 3, axis=0)      # điểm trùng nhau
+    ts, v, _ = time_law(dup, 0.4)
+    assert np.all(np.diff(ts) > 0) and np.all(np.isfinite(v)) and abs(ts[-1] - time_law(dup[::3], 0.4)[0][-1]) < 1e-3
+
+
+def test_retime_never_exceeds_joint_table_even_with_spiky_input():
+    """Lưới an toàn ở bridge: gai số trong vận tốc gửi tới không được biến thành giới hạn (3.55 s bị nén còn 0.66 s)."""
+    from robot_bridge import A_CAP, V_CAP
+    qs = _dense_path()
+    t, p, _, _ = _trap(qs, 0.7)
+    for i in range(1, len(t)):                                    # ép cách nhau 1 ms kiểu cũ -> trễ dồn rồi "đuổi kịp"
+        t[i] = max(t[i], t[i - 1] + 1e-3)
+    v = np.gradient(p, t, axis=0)
+    v[0] = v[-1] = 0.0
+    a = np.gradient(v, t, axis=0)
+    a[0] = a[-1] = 0.0
+    assert (np.abs(v) / V_CAP).max() > 1.5
+    for law in (retime_scurve, retime_quintic):
+        _, Q, T = law(t, p, v, a, 0.02)
+        qd = np.diff(Q[:-1], axis=0) / 0.02
+        assert T > 0.6 * t[-1], T
+        assert (np.abs(qd) / V_CAP).max() <= 1.03
+        assert (np.abs(np.diff(qd, axis=0) / 0.02) / A_CAP).max() <= 1.3

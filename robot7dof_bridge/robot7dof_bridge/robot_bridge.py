@@ -40,6 +40,16 @@ from trajectory import JointLimits
 
 NJ = 7
 START_TOL_DEG = 0.5          # điểm đầu quỹ đạo lệch vị trí hiện tại hơn mức này -> chèn đoạn nối
+V_CAP, A_CAP = np.asarray(trj.DEFAULT_VMAX, float), np.asarray(trj.DEFAULT_AMAX, float)      # °/s, °/s²: bảng khớp của firmware
+
+
+def _peak_limits(vel, acc):
+    """Giới hạn để lập lại luật thời gian: đỉnh vận tốc / gia tốc của quỹ đạo gửi tới, nhưng KHÔNG BAO GIỜ quá bảng giới hạn khớp.
+    Trước 24/12 thiếu phần chặn: một gai số trong quỹ đạo gửi tới (vài điểm sát nhau) nâng "giới hạn" lên hàng chục lần và đoạn
+    3.55 s bị nén còn 0.4–1 s (S03, mô phỏng); MCU thường từ chối, nhưng có lần đã nhận và chạy."""
+    v = np.clip(np.abs(vel).max(axis=0), 1e-3, V_CAP)
+    a = np.clip(np.abs(acc).max(axis=0), 1e-3, A_CAP) if acc is not None else v * 2.0
+    return v, a
 
 
 @dataclass
@@ -147,8 +157,7 @@ def retime_quintic(times: Sequence[float], pos: np.ndarray, vel: np.ndarray, acc
         return np.array([0.0, dt]), np.vstack([Q[0], Q[-1]]), dt
     keep = np.r_[True, ds > 1e-9]                                   # bỏ điểm trùng để S tăng ngặt
     S, Q = S[keep], Q[keep]
-    vlim = np.maximum(np.abs(V).max(axis=0), 1e-3)
-    alim = np.maximum(np.abs(acc).max(axis=0), 1e-3) if acc is not None else vlim * 2.0
+    vlim, alim = _peak_limits(V, acc)
     dQ = np.gradient(Q, S, axis=0)                                  # dq/ds
     ddQ = np.gradient(dQ, S, axis=0)                                # d2q/ds2
 
@@ -199,8 +208,7 @@ def retime_scurve(times: Sequence[float], pos: np.ndarray, vel: np.ndarray, acc:
         return np.array([0.0, dt]), np.vstack([Q[0], Q[-1]]), dt
     keep = np.r_[True, ds > 1e-9]
     S, Q = S[keep], Q[keep]
-    vlim = np.maximum(np.abs(V0).max(axis=0), 1e-3)
-    alim = np.maximum(np.abs(acc).max(axis=0), 1e-3) if acc is not None else vlim * 2.0
+    vlim, alim = _peak_limits(V0, acc)
     dQ = np.gradient(Q, S, axis=0)
     ddQ = np.gradient(dQ, S, axis=0)
 

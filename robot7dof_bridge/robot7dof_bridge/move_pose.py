@@ -185,18 +185,16 @@ def time_law(qs, speed):
     else:
         T = 2 * t_acc + (D - v_s * t_acc) / v_s
 
-    def p_of_t(t):
-        if t < t_acc:
-            return 0.5 * a_s * t * t
-        if t > T - t_acc:
-            return D - 0.5 * a_s * (T - t) ** 2
-        return 0.5 * a_s * t_acc ** 2 + v_s * (t - t_acc)
-    tt = np.linspace(0.0, T, 4001)
-    pp = np.array([p_of_t(t) for t in tt])
-    ts = np.interp(p, pp, tt)
+    # t(p) viết thẳng công thức. Trước 24/12 tra ngược bảng 4001 điểm rồi ép các điểm cách nhau >= 1 ms bằng cách đẩy lùi từng điểm:
+    # chỗ đường có hàng trăm điểm rất sát nhau thì thời gian bị đẩy trễ dần rồi phải "đuổi kịp" trong vài ms -> gai vận tốc gấp
+    # nhiều lần giới hạn (S03: J7 494 °/s), bridge lấy đỉnh đó làm giới hạn và nén cả đoạn đi.
+    p1 = 0.5 * a_s * t_acc ** 2
+    ts = np.where(p < p1, np.sqrt(2.0 * p / a_s),
+                  np.where(p > D - p1, T - np.sqrt(np.maximum(2.0 * (D - p) / a_s, 0.0)), t_acc + (p - p1) / v_s))
     ts[0], ts[-1] = 0.0, max(T, 0.2)
-    for i in range(1, len(ts)):                                      # chống trùng thời điểm
-        ts[i] = max(ts[i], ts[i - 1] + 1e-3)
+    dt = np.diff(ts)
+    if np.any(dt < 1e-6):                                            # điểm trùng nhau: giãn 1 µs, các điểm sau dời theo
+        ts = np.concatenate([[0.0], np.cumsum(np.maximum(dt, 1e-6))])
     v = np.gradient(qs, ts, axis=0)
     v[0] = v[-1] = 0.0
     a = np.gradient(v, ts, axis=0)
