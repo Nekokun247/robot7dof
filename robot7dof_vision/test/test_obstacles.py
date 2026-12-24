@@ -209,12 +209,14 @@ def _tracker_scene(size=(80, 50, 100), pos=(40, 20), seed=11):
     return rng, z0, scene, box_px, det, tr
 
 
-def _run(tr, det, rng, depth_fn, occ, t, n):
+def _run(tr, det, rng, depth_fn, occ, t, n, empty=True):
+    """empty=True: như obstacle_detector thật (v0.3.1, có bằng chứng trống); False: quy tắc cũ chỉ theo tỷ lệ che."""
     pub = None
     for _ in range(n):
         t += 0.1
         f = depth_fn()
-        pub = tr.update(det.detect(f, occ), stamp=t, occlusion=occ)
+        pub = tr.update(det.detect(f, occ), stamp=t, occlusion=occ,
+                        empty_fn=(lambda sl: det.empty_patch(f, sl)) if empty else None)
     return pub, t
 
 
@@ -321,24 +323,24 @@ def test_split_fragment_of_occluded_obstacle_absorbed():
     assert np.all(np.asarray(pub[0][1].size_mm) >= size0 - 1.0)
 
 
-def _startup_ghost(reset):
+def _startup_ghost(reset, empty=False):
     """Trước MoveIt: chỉ có TF khâu cố định -> mặt nạ nhỏ ở đế, xa cánh tay -> bóng ma cánh tay bị 'xác nhận tự do'.
     MoveIt lên: mặt nạ đủ khâu phủ cánh tay. reset=True mô phỏng obstacle_detector gọi reset_free() lúc đủ khâu."""
     rng, z0, scene, box_px, det, tr = _tracker_scene(size=(60, 50, 350))   # 'scene' = cánh tay robot
     base_only = np.zeros_like(box_px)
     base_only[650:, 600:700] = True                                       # mặt nạ thiếu: chỉ quanh đế
-    pub, t = _run(tr, det, rng, lambda: frames(scene, 1, rng)[0], base_only, 0.0, 6)
+    pub, t = _run(tr, det, rng, lambda: frames(scene, 1, rng)[0], base_only, 0.0, 6, empty)
     assert len(pub) == 1
     if reset:
         tr.reset_free()
     full = cv2.dilate(box_px.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
     f_robot = lambda: np.where(full, 0, frames(scene, 1, rng)[0]).astype(np.uint16)
-    pub, t = _run(tr, det, rng, f_robot, full, t, 8)
+    pub, t = _run(tr, det, rng, f_robot, full, t, 8, empty)
     return pub
 
 
 def test_startup_ghost_dropped_after_mask_becomes_complete():
-    assert _startup_ghost(reset=True) == []
+    assert _startup_ghost(reset=True) == [] and _startup_ghost(reset=True, empty=True) == []
 
 
 def test_startup_ghost_is_held_without_reset():

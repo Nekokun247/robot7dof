@@ -68,6 +68,19 @@ def depth_msg_to_m(msg):
     return depth_to_meters(image_to_numpy(msg), enc)
 
 
+def depth_bias_signature(folder=DATA_DIR):
+    """Dấu nhận dạng các bản đồ hiệu chỉnh depth_bias_*.yaml đang có (rỗng nếu chưa có). Lưu kèm ảnh nền: chạy lại
+    depth_flatfield mà quên chụp lại nền thì mặt ván sai HÌNH DẠNG, tự bù trôi (chỉ dịch cả tấm) không sửa được."""
+    import glob
+    import hashlib
+    h = hashlib.sha1()
+    files = sorted(glob.glob(os.path.join(folder, "depth_bias_*.yaml")))
+    for f in files:
+        with open(f, "rb") as fh:
+            h.update(os.path.basename(f).encode() + b"\0" + fh.read())
+    return h.hexdigest()[:12] if files else ""
+
+
 _INTR_CACHE = {}
 
 

@@ -159,6 +159,7 @@ class YoloDetector(Node):
         )
         self.stats = {"n": 0, "infer": [], "measure": [], "no_depth": 0, "n_pub": 0}
         self._pub_mk_ids = set()
+        self._t_align = 0.0
 
         self.add_post_set_parameters_callback(self._after_set)
         self.pub_json = self.create_publisher(String, "/targets/json", 10)
@@ -398,7 +399,12 @@ class YoloDetector(Node):
                 ]
             else:
                 depth = depth16_view(dmsg)
-                need_others = (self.measurer.plane is None) and (len(dets) > 1)
+                now = time.monotonic()
+                if now - self._t_align >= 1.0:
+                    self._t_align = now
+                    if self.measurer.track_background(depth):
+                        self.smoother.set_basis(plane_basis(self.measurer.plane))
+                need_others = len(dets) > 1 and self._near_each_other(dets, self.measurer.p)
                 masks = [rasterize(poly, depth.shape) for *_, poly in dets] if need_others else None
                 for i, (c, n, s, poly) in enumerate(dets):
                     others = None
@@ -423,6 +429,13 @@ class YoloDetector(Node):
 
         self.publish(cmsg.header, targets, 1000.0 * (t1 - t0), world_frame)
         self._publish_debug(cmsg.header, bgr, targets)
+
+    @staticmethod
+    def _near_each_other(dets, p):
+        """Có hai vật sát nhau tới mức phần nở / vành quanh vật chạm nhau không (nếu không thì khỏi dựng mặt nạ cả khung)."""
+        r = p.ring_out_px + 4
+        bb = [(poly[:, 0].min() - r, poly[:, 1].min() - r, poly[:, 0].max() + r, poly[:, 1].max() + r) for *_, poly in dets]
+        return any(a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3] for i, a in enumerate(bb) for b in bb[i + 1:])
 
     def _publish_debug(self, header, bgr, targets):
         """Ảnh vẽ kết quả, chỉ tính khi có node nhận. Gọi sau khi đã phát /targets/json nên không làm trễ kết quả."""

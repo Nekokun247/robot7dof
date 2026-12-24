@@ -142,7 +142,7 @@ class Task:
         if self.last is None or self.last.get("state") not in ("RUN", "DETECT") or other_publishers > 0 or now - self.t < self.stale_s:
             return None
         why = "chương trình gắp thả đã kết thúc giữa chừng"
-        return {**self.last, "state": "FAIL", "why": why, "code": code_of(why), "remain": 0.0, "excl": []}
+        return {**self.last, "state": "FAIL", "why": why, "code": code_of(why), "remain": 0.0, "excl": [], "known": [], "held": None}
 
     def allowed(self, now):
         """Danh sách dùng để tính khoảng cách lúc này."""

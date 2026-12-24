@@ -18,6 +18,8 @@ import math
 import cv2
 import numpy as np
 
+from .board_ref import OffsetEstimator, background_reference, shift_depth, shift_plane
+
 _K3 = np.ones((3, 3), np.uint8)
 _K5 = np.ones((5, 5), np.uint8)
 _KER_CACHE = {3: _K3, 5: _K5}
@@ -80,6 +82,45 @@ class Background:
             bg.meta["plane_version"] = PLANE_VERSION
             bg.meta["plane_refit"] = True
         return bg
+
+    def shifted(self, o):
+        """Ảnh nền sau phép 1/z' = 1/z + o (1/m): cho khớp ảnh đang chạy khi độ sâu camera đã trôi so với lúc chụp nền."""
+        return Background(shift_depth(self.depth, o), self.sigma, self.K, self.D,
+                          None if self.plane is None else shift_plane(self.plane, o), self.meta)
+
+    def plane_depth_mm(self, rays):
+        """Độ sâu (mm, float32) của mặt phẳng ván tại từng điểm ảnh."""
+        n, d0 = self.plane[:3], float(self.plane[3])
+        den = rays[0] * np.float32(n[0]) + rays[1] * np.float32(n[1]) + np.float32(n[2])
+        return (np.float32(-d0 * 1000.0) / den).astype(np.float32)
+
+    def blind_mask(self, rays, above_mm=15.0):
+        """Điểm mà lúc chụp nền KHÔNG thấy mặt ván (robot / vật che, hoặc mất độ sâu): ở đó không phát hiện được vật cản."""
+        z = self.plane_depth_mm(rays)
+        return (self.depth == 0) | (self.depth.astype(np.float32) < z - above_mm)
+
+
+def merge_backgrounds(old: Background, new: Background, near_mm=3.0):
+    """Gộp hai ảnh nền chụp khi robot ở hai tư thế khác nhau: mỗi điểm lấy độ sâu XA hơn (mặt ván thật), nên chỗ robot che ở lần
+    này được bù bằng lần kia. Ảnh cũ được dịch cho khớp độ trôi của ảnh mới trước khi gộp."""
+    if old.depth.shape != new.depth.shape:
+        raise ValueError(f"hai ảnh nền khác cỡ: {old.depth.shape[::-1]} và {new.depth.shape[::-1]}")
+    if not np.allclose(old.K, new.K, rtol=2e-3):
+        raise ValueError("hai ảnh nền chụp với thông số nội khác nhau")
+    rays = pixel_rays(new.depth.shape, new.K, new.D)
+    ref = background_reference(old.depth, old.plane, rays)
+    o = OffsetEstimator(ref).measure(new.depth) if ref is not None else None
+    if o is None:
+        raise ValueError("hai ảnh nền không có phần mặt ván chung đủ lớn để so")
+    od = shift_depth(old.depth, o)
+    use_old = (od > 0) & ((new.depth == 0) | (od.astype(np.int32) > new.depth.astype(np.int32) + near_mm))
+    depth = np.where(use_old, od, new.depth).astype(np.uint16)
+    sigma = np.where(use_old, old.sigma, new.sigma).astype(np.float32)
+    bg = Background(depth, sigma, new.K, new.D)
+    bg.plane = fit_plane(depth, bg.K, bg.D)
+    bg.meta = {**new.meta, "valid_pct": float(100 * np.mean(depth > 0)), "merged": int(old.meta.get("merged", 1)) + 1,
+               "merge_shift": float(o)}
+    return bg
 
 
 def background_from_frames(frames, K, D, max_sigma_mm=6.0):
@@ -388,14 +429,31 @@ class ObstacleDetector:
         self.rx, self.ry = pixel_rays(bg.depth.shape, bg.K, bg.D)
         if bg.plane is None:
             raise ValueError("ảnh nền chưa có mặt phẳng ván")
+        self.workspace = None if workspace_mask is None else np.asarray(workspace_mask, bool)
+        self._bg0 = bg                       # ảnh nền gốc (đã vá vùng mù nếu có), chưa dịch
+        self.shift = 0.0                     # phần dịch 1/z đang áp vào self.bg
+        self.align = None                    # OffsetEstimator so ảnh đang chạy với ảnh nền gốc
+        self._heal_n = None
+        self._t_align = self._t_heal = None
+        self.n_healed = 0
+        self.edge_zone = None
+        self._full_mask = np.zeros(bg.depth.shape, np.uint8)
+        self._roi = None
+        self._roi_pad = 0
+        self._bg_thresh_roi = None
+        self._thresh_key = None
+        self._build_maps()
+        self.last_mask = None
+
+    def _build_maps(self):
+        """Tính sẵn các bản đồ chiếu tĩnh từ self.bg (gọi lại khi ảnh nền được dịch hoặc vá)."""
+        bg = self.bg
         self.e1, self.e2, self.n = plane_basis(bg.plane)
         self.d0 = float(bg.plane[3])
         d0_mm = np.float32(self.d0 * 1000.0)
         n_32 = self.n.astype(np.float32)
         e1_32 = self.e1.astype(np.float32)
         e2_32 = self.e2.astype(np.float32)
-
-        # Tính sẵn các bản đồ chiếu tĩnh 1 lần duy nhất (không ép kiểu ảnh nền hay nhân 3D mỗi khung)
         self._neg_rn = (-(self.rx * n_32[0] + self.ry * n_32[1] + n_32[2])).astype(np.float32)
         self._re1 = (self.rx * e1_32[0] + self.ry * e1_32[1] + e1_32[2]).astype(np.float32)
         self._re2 = (self.rx * e2_32[0] + self.ry * e2_32[1] + e2_32[2]).astype(np.float32)
@@ -403,20 +461,87 @@ class ObstacleDetector:
         self._bg_h0 = np.where(bg_pos, bg.depth.astype(np.float32) * self._neg_rn, d0_mm).astype(np.float32)
         self._bg_s0 = np.where(bg_pos, (-0.001) * self._bg_h0, np.float32(-self.d0)).astype(np.float32)
 
-        self.base_valid = bg_pos if workspace_mask is None else (bg_pos & workspace_mask)
+        self.base_valid = bg_pos if self.workspace is None else (bg_pos & self.workspace)
         ys, xs = np.nonzero(self.base_valid)
         self._valid_bounds = (int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1) if ys.size else None
-
-        self.edge_zone = None
         self._build_edge_zone()
+        self._setup_roi(max(int(self.p.open_px), int(self.p.close_px), 11, self._roi_pad))
 
-        self._full_mask = np.zeros(bg.depth.shape, np.uint8)
-        self._roi = None
-        self._roi_pad = 0
-        self._bg_thresh_roi = None
-        self._thresh_key = None
-        self._setup_roi(max(int(self.p.open_px), int(self.p.close_px), 11))
-        self.last_mask = None
+    # ------------------------------------------------------------------ giữ ảnh nền khớp với camera
+    def track_background(self, depth16, t_now, exclude=None, align_s=1.0, heal_s=0.33, heal_n=10):
+        """Gọi mỗi khung trước detect(). (1) Mỗi align_s giây so mặt ván đang thấy với ảnh nền, dịch ảnh nền theo độ trôi.
+        (2) Vá vùng mù: điểm lúc chụp nền bị robot che mà nay thấy đúng mặt ván heal_n lần liền thì nhận làm nền.
+        Trả về True nếu ảnh nền vừa đổi (Tracker cần set_camera lại)."""
+        changed = False
+        if self.align is None:
+            ref = background_reference(self._bg0.depth, self._bg0.plane, (self.rx, self.ry), self.workspace)
+            self.align = OffsetEstimator(ref, max_abs=0.025, snap_n=2) if ref is not None else False
+        # cả mặt ván lệch bậc (vd. depth_filter vừa bù trôi lần đầu): so lại ngay trong khung này, nếu không thì cả ván thành vật
+        # cản. Vật / robot che quá nửa ván cũng làm moved() báo động, khi đó phép so đầy đủ vẫn ra đúng mặt ván (~1 ms).
+        jump = bool(self.align) and self.align.moved(depth16)
+        if self.align and (jump or self._t_align is None or t_now - self._t_align >= align_s or t_now < self._t_align):
+            self._t_align = t_now
+            changed |= self._realign(depth16, exclude, jump)
+        if heal_n > 0 and (self._t_heal is None or t_now - self._t_heal >= heal_s or t_now < self._t_heal):
+            self._t_heal = t_now
+            changed |= self._heal(depth16, exclude, int(heal_n))
+        return changed
+
+    def _realign(self, depth16, exclude=None, jump=False):
+        d = depth16
+        if exclude is not None:
+            d = np.where(exclude, 0, depth16).astype(np.uint16)
+        v = self.align.update(d)
+        if jump and self.align.n_bad == 0 and v is not None and abs(self.align.last - v) > self.align.snap:
+            v = self.align.value = self.align.last
+        if v is None or abs(v - self.shift) < 0.0008:           # < 0.4 mm ở 0.7 m
+            return False
+        self.shift = float(v)
+        self.bg = self._bg0.shifted(self.shift)
+        self._build_maps()
+        return True
+
+    def _heal(self, depth16, exclude, need):
+        bg = self.bg
+        if self._heal_n is None:
+            b = bg.blind_mask((self.rx, self.ry))
+            if self.workspace is not None:
+                b &= self.workspace
+            self._blind = b
+            self._heal_n = np.zeros(b.shape, np.uint8)
+            self._zp = None
+        if not self._blind.any():
+            return False
+        if self._zp is None or self._zp[0] != self.shift:
+            self._zp = (self.shift, bg.plane_depth_mm((self.rx, self.ry)))
+        near = self._blind & (depth16 > 0) & (np.abs(depth16.astype(np.float32) - self._zp[1]) < 4.0)
+        if exclude is not None:
+            near &= ~exclude
+        self._heal_n = np.where(near, np.minimum(self._heal_n, 250) + 1, 0).astype(np.uint8)
+        done = self._heal_n >= need
+        if int(np.count_nonzero(done)) < 60:
+            return False
+        d0 = shift_depth(depth16, -self.shift)                    # về hệ của ảnh nền gốc
+        depth = np.where(done, d0, self._bg0.depth).astype(np.uint16)
+        sig = np.where(done, np.maximum(1.5, float(np.median(self._bg0.sigma[self._bg0.depth > 0]))), self._bg0.sigma)
+        self._bg0 = Background(depth, sig.astype(np.float32), self._bg0.K, self._bg0.D, self._bg0.plane, self._bg0.meta)
+        self.bg = self._bg0 if self.shift == 0.0 else self._bg0.shifted(self.shift)
+        self._blind &= ~done
+        self._heal_n[done] = 0
+        self.n_healed += int(np.count_nonzero(done))
+        self._build_maps()
+        return True
+
+    def blind_pct(self):
+        """% vùng ván (trong vùng làm việc) mà ảnh nền chưa thấy được mặt ván."""
+        b = self._blind if self._heal_n is not None else self.bg.blind_mask((self.rx, self.ry))
+        ws = self.workspace if self.workspace is not None else np.ones(b.shape, bool)
+        return 100.0 * float(np.count_nonzero(b & ws)) / max(int(np.count_nonzero(ws)), 1)
+
+    def empty_patch(self, depth16, sl, tol_mm=5):
+        """Trong khung cắt sl: điểm đo được độ sâu và ở đó là mặt nền trống (không có gì nhô lên)."""
+        d, b = depth16[sl], self.bg.depth[sl]
+        return (d > 0) & (b > 0) & (d.astype(np.int32) + int(tol_mm) >= b)
 
     def _build_edge_zone(self):
         """Dựng vùng rìa tiếp giáp miền mất độ sâu (gọi lại khi đổi edge_px / edge_min_hole_px)."""
@@ -681,7 +806,8 @@ class Tracker:
                  K=None, D=None, basis=None,
                  h_median_win=3, h_deadband_mm=2.5, h_alpha=0.30,
                  occ_frac=0.03, occ_hold_s=60.0, occ_grow_mm=15.0, occ_absorb_mm=20.0,
-                 free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5, contam_frac=0.02):
+                 free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5, contam_frac=0.02,
+                 hold_s=0.3, free_s=0.2, empty_frac=0.15):
         self.match = float(match_m)
         # Che khuất bởi thân robot (cần mặt nạ robot):
         #  - Track chỉ được GIỮ khi bị che nếu đã "xác nhận tự do": từng được thấy với mặt nạ robot có mặt mà khối
@@ -708,6 +834,15 @@ class Tracker:
         # robot nở resid_px >= contam_frac: phần lớn là thân robot (mặt nạ trễ khi robot lướt qua) dính vào vật ->
         # KHÔNG nhận kích thước mới, giữ nguyên khối cũ; nhận lại khi robot đã rời xa.
         self.contam_frac = float(contam_frac)
+        # Thời gian tính bằng GIÂY bên cạnh số khung, để hành vi không đổi theo tốc độ khung (10 fps: 5 khung = 0.5 s, 30 fps
+        # chỉ còn 0.17 s). Track mất phát hiện chỉ bị xóa khi quá CẢ hold khung lẫn hold_s; xác nhận tự do cần CẢ confirm khung
+        # lẫn free_s.
+        self.hold_s = float(hold_s)
+        self.free_s = float(free_s)
+        # Bằng chứng trống: khối đang giữ mà phần KHÔNG bị robot che lại thấy rõ mặt nền trống nhiều hơn lúc xác nhận quá
+        # empty_frac diện tích khối -> khối đó sai (vd. phình theo tay người lúc đặt vật) hoặc vật đã bị lấy đi -> thôi giữ.
+        # So theo SỐ ĐIỂM so với lúc xác nhận, nên vật lõm / chữ L (khối bao vốn có chỗ trống) vẫn được giữ đúng.
+        self.empty_frac = float(empty_frac)
         self.confirm = int(confirm)
         self.confirm_moving = int(confirm_moving) if confirm_moving is not None else int(confirm)
         self.hold = int(hold)
@@ -765,6 +900,30 @@ class Tracker:
             return 0.0
         return int(np.count_nonzero(occ_mask[y0:y1, x0:x1] & (patch > 0))) / area
 
+    def empty_count(self, o, occ_mask, empty_fn):
+        """(số điểm thấy nền trống, tổng số điểm) trong khối bao, chỉ tính phần không bị robot che."""
+        poly, foot = o.poly_px, o.foot_px
+        if poly is None or foot is None:
+            if self.K is None or self.D is None:
+                return 0, 0
+            poly, foot = _project_box_px(o.center_cam, o.R_cam, o.size_mm, self.K, self.D)
+        hull = cv2.convexHull(np.asarray(list(poly) + list(foot), np.float32)).reshape(-1, 2)
+        c = hull.mean(0)
+        hull = c + (hull - c) * 0.92                      # bỏ viền: sai số khối bao và điểm lẫn ở mép
+        h, w = occ_mask.shape
+        x0, y0 = np.maximum(np.floor(hull.min(0)).astype(int), 0)
+        x1, y1 = np.minimum(np.ceil(hull.max(0)).astype(int) + 1, (w, h))
+        if x1 <= x0 or y1 <= y0:
+            return 0, 0
+        patch = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        cv2.fillConvexPoly(patch, np.rint(hull - [x0, y0]).astype(np.int32), 1)
+        area = int(cv2.countNonZero(patch))
+        sl = (slice(int(y0), int(y1)), slice(int(x0), int(x1)))
+        return int(np.count_nonzero((patch > 0) & ~occ_mask[sl] & empty_fn(sl))), area
+
+    def _verified(self, tr):
+        return tr.get("free", 0) >= self.confirm and tr.get("free_t", 0.0) >= self.free_s - 1e-3
+
     @staticmethod
     def _inside_footprint(o, base_pt, margin_m):
         """Điểm (hệ camera) có nằm trong đáy khối o (nới margin_m) theo hai trục cạnh dài/ngắn không."""
@@ -778,6 +937,7 @@ class Tracker:
         sai, vd. chỉ có TF khâu cố định khi MoveIt chưa chạy, nên bóng ma của thân robot có thể đã được xác nhận)."""
         for tr in self.tracks:
             tr["free"] = 0
+            tr["free_t"] = 0.0
             tr["obs"].occluded = False
 
     def _freeze_occluded(self, tr, t_now):
@@ -840,8 +1000,10 @@ class Tracker:
                 out.append((t["id"], o))
         return out
 
-    def update(self, obs, stamp=None, occlusion=None):
-        """occlusion: mặt nạ bool (cỡ ảnh) thân robot, hoặc None (không có mặt nạ: không giữ/không xác nhận)."""
+    def update(self, obs, stamp=None, occlusion=None, empty_fn=None):
+        """occlusion: mặt nạ bool (cỡ ảnh) thân robot, hoặc None (không có mặt nạ: không giữ/không xác nhận).
+        empty_fn(sl) -> bool: điểm thấy nền trống trong khung cắt sl (ObstacleDetector.empty_patch); None = chỉ dùng quy tắc
+        tỷ lệ che occ_hold_frac."""
         if stamp is None:
             self._clock += self.default_dt
             t_now = self._clock
@@ -870,8 +1032,13 @@ class Tracker:
                 near_frac = [self.occluded_fraction(o, near) for o in obs]
             for ti, tr in enumerate(self.tracks):
                 cover[ti] = self.occluded_fraction(tr["obs"], occlusion)
-                if (tr.get("free", 0) >= self.confirm and not tr["moving"] and cover[ti] >= self.occ_frac
+                if (self._verified(tr) and not tr["moving"] and cover[ti] >= self.occ_frac
                         and (t_now - tr.get("t_vis", tr["t"])) <= self.occ_hold_s):
+                    if empty_fn is not None:
+                        ne, na = self.empty_count(tr["obs"], occlusion, empty_fn)
+                        if ne > tr.get("e0", 0) + self.empty_frac * na:
+                            tr["obs"].occluded = False           # phần thấy được là mặt nền trống: khối đang giữ sai
+                            continue
                     occ.add(ti)
 
         # 1. Dự đoán vị trí tâm đáy của tất cả track tới thời điểm t_now
@@ -911,7 +1078,7 @@ class Tracker:
         # 3. Cập nhật track khớp và track tạm mất
         for ti, tr in enumerate(self.tracks):
             dt, p_pred, p00_p, p01_p, p11_p = preds[ti]
-            if ti in occ and ti not in matched_tr and cover.get(ti, 0.0) < self.occ_hold_frac:
+            if ti in occ and empty_fn is None and ti not in matched_tr and cover.get(ti, 0.0) < self.occ_hold_frac:
                 occ.discard(ti)                      # phần lớn khối thấy được mà trống: vật đã bị lấy đi
                 tr["obs"].occluded = False
             if ti in occ:
@@ -959,7 +1126,7 @@ class Tracker:
 
             oi = matched_tr[ti]
             raw = obs[oi]
-            if (near_frac is not None and tr.get("free", 0) >= self.confirm and not tr["moving"]
+            if (near_frac is not None and self._verified(tr) and not tr["moving"]
                     and near_frac[oi] >= self.contam_frac and self._grows(raw, tr["obs"])):
                 # thân robot dính vào vật (xem __init__): giữ khối cũ, không tính miss
                 self._freeze_occluded(tr, t_now)
@@ -1137,8 +1304,12 @@ class Tracker:
         if occlusion is not None:
             for ti, tr in enumerate(self.tracks):
                 if ti in matched_tr and ti not in occ and cover.get(ti, 1.0) < self.free_frac:
+                    if tr.get("free", 0) > 0:
+                        tr["free_t"] = tr.get("free_t", 0.0) + min(max(t_now - tr.get("t_free", t_now), 0.0), 0.2)
                     tr["free"] = tr.get("free", 0) + 1
-                    tr["t_vis"] = t_now
+                    tr["t_vis"] = tr["t_free"] = t_now
+                    if empty_fn is not None:
+                        tr["e0"] = self.empty_count(tr["obs"], occlusion, empty_fn)[0]
                     tr["obs"].occluded = False
 
         # 4. Tạo track mới cho phát hiện chưa khớp (trừ mảnh vụn của vật đang bị che: gộp vào vật đó)
@@ -1171,7 +1342,8 @@ class Tracker:
                 })
                 self.next_id += 1
 
-        self.tracks = [t for t in self.tracks if t["miss"] <= self.hold]
+        self.tracks = [t for t in self.tracks
+                       if t["miss"] <= self.hold or t_now - t["t_obs"] < self.hold_s - 1e-6]
         return self._published()
 
 

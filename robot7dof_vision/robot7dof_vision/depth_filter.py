@@ -15,9 +15,16 @@ căn + lọc ở độ phân giải thấp; camera_info ra cũng co k lần. Dù
 chạy node thứ hai depth_filter_fast -> /camera/depth_fast/...): HD 1280x800 lọc 37 ms/khung, k = 2 còn ~9.6 ms, k = 4
 ~2.4 ms (đo 17/12) -> vật cản theo kịp 30 khung/s trong khi luồng HD vẫn phục vụ YOLO / đo vật gắp.
 
+TỰ BÙ TRÔI (auto_offset, v0.3.1): độ sâu của camera trôi theo nhiệt độ / mỗi lần khởi động dù camera không xê dịch. Node đo
+lại mặt ván mỗi giây, so với mặt phẳng z = board_z_mm của world qua TF (hiệu chuẩn Phần B) và cộng phần trôi vào inv_offset.
+Chưa có TF world hoặc không thấy đủ mặt ván thì dùng inv_offset như trước. Trạng thái: ~/status (JSON, 1 Hz):
+{"inv_offset" đang dùng, "drift" so với tham số, "drift_mm" tại mặt ván, "share" phần ván thấy được, "ok"}.
+TIẾT KIỆM CPU: skip_idle = không ai nhận ảnh ra thì chỉ xử lý 1 khung/giây (để theo dõi trôi); max_hz = trần tần số.
+
 Thông số trong config/depth_filter.yaml (đổi được lúc chạy bằng ros2 param set). Cứ 10 s node in thời gian
 xử lý trung bình của từng bước.
 """
+import json
 import threading
 import time
 
@@ -28,7 +35,9 @@ from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
+from std_msgs.msg import String
 
+from .board_ref import OffsetEstimator, board_reference, offset_to_mm
 from .preprocess import BandedDepthFilter, DepthFilterParams, DepthRegistrarFast, load_depth_bias
 
 # Chỉ giữ khung mới nhất: nếu xử lý chậm hơn camera thì bỏ khung cũ thay vì xếp hàng (tránh trễ dồn tới 300 ms)
@@ -59,6 +68,24 @@ class DepthFilterNode(Node):
         self.declare_parameter("depth_bias_file", "")     # trống = ~/.ros/robot7dof_vision/depth_bias_<w>x<h>.yaml
         for k, v in DepthFilterParams().__dict__.items():
             self.declare_parameter(k, v)
+        self.declare_parameter("auto_offset", True)
+        self.declare_parameter("auto_offset_period_s", 1.0)
+        self.declare_parameter("auto_offset_max", 0.04)          # 1/m, tối đa so với inv_offset (~20 mm ở 0.7 m)
+        self.declare_parameter("world_frame", "world")
+        self.declare_parameter("board_rect_mm", [0.0, 0.0, 600.0, 500.0])   # mặt ván trong world: x0 y0 x1 y1
+        self.declare_parameter("board_z_mm", 0.0)
+        self.declare_parameter("board_exclude_mm", [70.0, 250.0, 120.0])    # các hình tròn x y r bỏ qua (đế robot)
+        self.declare_parameter("skip_idle", True)
+        self.declare_parameter("max_hz", 0.0)                    # 0 = theo camera
+        g = lambda k: self.get_parameter(k).value  # noqa: E731
+        self.auto_offset = bool(g("auto_offset"))
+        self.skip_idle, self.max_hz = bool(g("skip_idle")), float(g("max_hz"))
+        self.base_offset = float(g("inv_offset"))
+        self.drift = None                # OffsetEstimator khi đã có TF world và ảnh
+        self._t_drift = self._t_drift_try = 0.0
+        self._drift_warned = False
+        self._t_in = self._t_idle = 0.0
+        self._t_last_out = 0.0
         self.filt = BandedDepthFilter(self._params(), int(self.get_parameter("threads").value))
         self.add_on_set_parameters_callback(self._on_set)
         self.register = bool(self.get_parameter("register").value)
@@ -73,10 +100,13 @@ class DepthFilterNode(Node):
                                  qos_profile_sensor_data)
         self.create_subscription(CameraInfo, self.get_parameter("color_info").value, self.on_color_info,
                                  qos_profile_sensor_data)
-        if self.register:
+        self.pub_status = self.create_publisher(String, "~/status", 5)
+        self.pub_aligned = None
+        if self.register or self.auto_offset:
             import tf2_ros
             self.tf_buffer = tf2_ros.Buffer()
             self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+        if self.register:
             self.pub_aligned = self.create_publisher(Image, self.get_parameter("aligned_output").value,
                                                      qos_profile_sensor_data)
         self.times = {"căn ảnh": [], "lọc": [], "tổng": []}
@@ -96,6 +126,8 @@ class DepthFilterNode(Node):
         p = DepthFilterParams()
         for k in p.__dict__:
             setattr(p, k, type(getattr(p, k))(self.get_parameter(k).value))
+        if bool(self.get_parameter("register").value):
+            p.inv_offset = 0.0           # đã bù ngay trong phép chiếu (DepthRegistrarFast.set_offset)
         return p
 
     def _on_set(self, params):
@@ -103,11 +135,102 @@ class DepthFilterNode(Node):
         for prm in params:
             if prm.name == "median_ksize" and prm.value not in (3, 5):
                 return SetParametersResult(successful=False, reason="median_ksize chỉ nhận 3 hoặc 5")
-            if prm.name in names:
+            if prm.name == "inv_offset":
+                self.base_offset = float(prm.value)
+                self.drift = None                      # đo lại từ đầu với mốc mới
+            elif prm.name in names:
                 cur = getattr(self.filt.p, prm.name)
                 setattr(self.filt.p, prm.name, type(cur)(prm.value))
+            elif prm.name == "auto_offset":
+                if bool(prm.value) and not hasattr(self, "tf_buffer"):
+                    return SetParametersResult(successful=False, reason="bật auto_offset lúc khởi động node (cần TF)")
+                self.auto_offset, self.drift = bool(prm.value), None
+            elif prm.name == "skip_idle":
+                self.skip_idle = bool(prm.value)
+            elif prm.name == "max_hz":
+                self.max_hz = float(prm.value)
+        self._apply_offset()
         self.filt.sync_params()
         return SetParametersResult(successful=True)
+
+    # ------------------------------------------------------------------ bù lệch độ sâu
+    def total_offset(self):
+        """inv_offset đang dùng = tham số + phần trôi đo được."""
+        d = self.drift
+        return d.value if (self.auto_offset and d is not None and d.value is not None) else self.base_offset
+
+    def _apply_offset(self):
+        o = self.total_offset()
+        if self.register:
+            if self.reg is not None and abs(o - self.reg.offset) > 2e-4:       # < 0.1 mm: khỏi dựng lại bảng
+                self.reg.set_offset(o)
+        elif abs(o - self.filt.p.inv_offset) > 2e-4:
+            self.filt.p.inv_offset = o
+
+    def _drift_ready(self, shape):
+        """Dựng chuẩn mặt ván khi có TF world <- ảnh màu và camera_info. Thử lại mỗi 1 s."""
+        if self.drift is not None and self.drift.ref.shape == shape:
+            return True
+        now = time.monotonic()
+        if now - self._t_drift_try < 1.0 or self.color_info is None:
+            return False
+        self._t_drift_try = now
+        from rclpy.time import Time
+        from .geometry import tf_msg_to_T
+        frame = self.color_info.header.frame_id or "camera_color_optical_frame"
+        world = str(self.get_parameter("world_frame").value).lstrip("/")
+        try:
+            T = tf_msg_to_T(self.tf_buffer.lookup_transform(world, frame, Time()).transform)
+        except Exception:  # noqa: BLE001 - chưa hiệu chuẩn hoặc TF chưa tới
+            if not self._drift_warned:
+                self._drift_warned = True
+                self.get_logger().info(f"chưa có TF {world} <- {frame}: chưa tự bù trôi, dùng inv_offset = {self.base_offset:.4f}")
+            return False
+        info = self.color_info_fixed
+        if (info.height, info.width) != shape:
+            return False
+        K, D = camera_info_KD(info)
+        ex = [float(v) for v in self.get_parameter("board_exclude_mm").value]
+        ref = board_reference(shape, K, D, T, [float(v) for v in self.get_parameter("board_rect_mm").value],
+                              float(self.get_parameter("board_z_mm").value),
+                              exclude_mm=[tuple(ex[i:i + 3]) for i in range(0, len(ex) - 2, 3)])
+        if ref is None:
+            if not self._drift_warned:
+                self._drift_warned = True
+                self.get_logger().warning("mặt ván (board_rect_mm) nằm ngoài khung hình: không tự bù trôi. Kiểm tra camera_world.yaml")
+            return False
+        self._z_board = float(np.median(1000.0 / ref.inv_ref))
+        self.drift = OffsetEstimator(ref, max_abs=float(self.get_parameter("auto_offset_max").value))
+        self.get_logger().info(f"tự bù trôi: mặt ván theo hiệu chuẩn cách camera {self._z_board:.1f} mm, {ref.n} điểm chuẩn")
+        return True
+
+    def _track_drift(self, d, applied):
+        """d: ảnh cùng hệ ảnh màu, applied: phần bù đã có trong d. Đo tối đa mỗi auto_offset_period_s."""
+        now = time.monotonic()
+        if not self.auto_offset or not self._drift_ready(d.shape):
+            return
+        if self.drift.value is not None and now - self._t_drift < float(self.get_parameter("auto_offset_period_s").value):
+            return
+        self._t_drift = now
+        first = self.drift.value is None
+        # ngoài khoảng cho phép so với THAM SỐ (không phải so với giá trị đang dùng) thì coi là sai cảnh / sai hiệu chuẩn
+        v = self.drift.update(d, applied)
+        if v is not None and abs(v - self.base_offset) > self.drift.max_abs:
+            self.drift.value = float(np.clip(v, self.base_offset - self.drift.max_abs, self.base_offset + self.drift.max_abs))
+        self._apply_offset()
+        if first and self.drift.value is not None:
+            self.get_logger().info(f"độ trôi đo được {self.drift.value - self.base_offset:+.4f} 1/m "
+                                   f"({self._drift_mm():+.1f} mm tại mặt ván) -> inv_offset = {self.drift.value:.4f}")
+        if self.drift.n_bad == 10:
+            self.get_logger().warning("10 lần liền không đo được mặt ván (bị che hoặc lệch quá xa): giữ mức bù hiện tại")
+        self.pub_status.publish(String(data=json.dumps({
+            "inv_offset": round(self.total_offset(), 5), "drift": round(self.total_offset() - self.base_offset, 5),
+            "drift_mm": round(self._drift_mm(), 2), "share": round(self.drift.share, 3),
+            "ok": self.drift.value is not None and self.drift.n_bad == 0})))
+
+    def _drift_mm(self):
+        """Nếu chỉ dùng tham số inv_offset thì mặt ván bị đo xa (+) / gần (−) hơn thật bao nhiêu mm."""
+        return -offset_to_mm(self.total_offset() - self.base_offset, self._z_board)
 
     # ------------------------------------------------------------------ camera_info
     def on_depth_info(self, msg):
@@ -158,6 +281,7 @@ class DepthFilterNode(Node):
                     self.get_logger().info(f"hiệu chỉnh độ sâu theo vị trí: {b[1]}")
                 else:
                     self.get_logger().info("chưa có bản đồ hiệu chỉnh độ sâu theo vị trí (depth_flatfield)")
+            reg.set_offset(self.total_offset())
             return reg
         except ValueError as e:
             self.get_logger().error(f"không căn được ảnh độ sâu: {e}. Kiểm tra /camera/depth/camera_info")
@@ -167,6 +291,17 @@ class DepthFilterNode(Node):
     # ------------------------------------------------------------------ xử lý
     def on_depth(self, msg):
         t0 = time.perf_counter()
+        now = time.monotonic()
+        if self.max_hz > 0.0 and now - self._t_in < 0.85 / self.max_hz:
+            return
+        busy = self.pub.get_subscription_count() > 0 or (
+            self.pub_aligned is not None and self.pub_aligned.get_subscription_count() > 0)
+        idle = self.skip_idle and not busy
+        if idle:                                       # không ai nhận ảnh: 1 khung/giây để theo dõi trôi
+            if not self.auto_offset or now - self._t_idle < 1.0:
+                return
+            self._t_idle = now
+        self._t_in = now
         d = depth16_view(msg)
         if self.k > 1:
             d = decimate_min(d, self.k)
@@ -183,7 +318,9 @@ class DepthFilterNode(Node):
                                         f"{self.reg.size_d}: tạo lại phép căn")
                 self.reg = None
                 return
+            applied = self.reg.offset
             d = self.reg.apply(d)
+            self._track_drift(d, applied)
             header.frame_id = self.color_info.header.frame_id
             self.times["căn ảnh"].append((time.perf_counter() - t0) * 1000)
             self.n_in += 1
@@ -194,7 +331,12 @@ class DepthFilterNode(Node):
                     + ("" if fill > 30 else " (quá ít: thông số nội hoặc TF giữa hai camera sai?)"))
             if self.pub_aligned.get_subscription_count():
                 self.pub_aligned.publish(array_to_msg(d, "16UC1", header))
-        elif (not self.warned and self.color_info is not None
+        else:
+            if self.color_info is not None and d.shape == (self.color_info_fixed.height, self.color_info_fixed.width):
+                self._track_drift(d, 0.0)              # driver đã căn sẵn: d là độ sâu gốc, phần bù nằm trong bảng tra của bộ lọc
+        if idle:
+            return
+        if (not self.register and not self.warned and self.color_info is not None
               and (msg.width // self.k, msg.height // self.k) != (self.color_info_fixed.width,
                                                                    self.color_info_fixed.height)):
             self.get_logger().warning(
@@ -215,6 +357,9 @@ class DepthFilterNode(Node):
                 d, header, t0 = self.slot
                 self.slot = None
             t1 = time.perf_counter()
+            if t1 - self._t_last_out > 0.5:            # vừa nghỉ: trạng thái lọc thời gian đã cũ
+                self.filt.reset()
+            self._t_last_out = t1
             out = self.filt.apply_mm(d)
             t2 = time.perf_counter()
             self.pub.publish(array_to_msg(out, "16UC1", header))
@@ -227,7 +372,9 @@ class DepthFilterNode(Node):
             st = self.filt.last_stats
             parts = ", ".join(f"{k} {np.mean(v):.1f}" for k, v in self.times.items() if v)
             self.get_logger().info(f"{len(tot)} khung ra / 10 s; ms TB: {parts}; lớn nhất {max(tot):.1f} ms; "
-                                   f"khung cuối: bỏ {st.get('flying', 0)} điểm bay, lấp {st.get('filled', 0)} điểm")
+                                   f"khung cuối: bỏ {st.get('flying', 0)} điểm bay, lấp {st.get('filled', 0)} điểm"
+                                   + (f"; bù trôi {self._drift_mm():+.1f} mm (thấy {100 * self.drift.share:.0f} % ván)"
+                                      if self.auto_offset and self.drift is not None and self.drift.value is not None else ""))
         for v in self.times.values():
             v.clear()
 

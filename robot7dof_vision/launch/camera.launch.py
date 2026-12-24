@@ -23,6 +23,10 @@ Phát hiện vật cản (cần ảnh nền từ capture_background): obstacles:
 depth_filter_fast giảm mẫu ảnh độ sâu gốc fast_decimate lần (mặc định 2: HD 1280x800 -> 640x400, ~1.5 mm/px ở 70 cm)
 rồi căn + lọc -> /camera/depth_fast/image_raw; obstacle_detector đọc luồng này ở 30 Hz (ảnh nền HD tự suy ra).
 Luồng HD (/camera/depth_filtered) vẫn phục vụ YOLO / đo vật gắp. fast_decimate:=1 = cách cũ (vật cản đọc luồng HD).
+Tiết kiệm CPU (v0.3.1): luồng HD tự nghỉ khi không node nào nhận nó, và khi đã có làn nhanh thì chạy tối đa hd_rate khung/giây
+(mặc định 15, bằng nhịp YOLO; 0 = theo camera). camera_view xem ảnh độ sâu của làn nhanh, để riêng việc xem không kéo luồng HD
+chạy; cần xem / chụp độ sâu HD thì view_hd:=true.
+Tự bù trôi độ sâu theo mặt ván: auto_offset:=true (mặc định), xem depth_filter.
 Nhận dạng vật gắp bằng YOLO-seg: yolo:=true (yolo_model:=<đường dẫn>; trống = ~/.ros/robot7dof_vision/yolo/
 best.engine hoặc best.pt). Chạy cùng obstacles:=true thì vật gắp không bị coi là vật cản.
 Mọi tham số trong PASS (độ phân giải, phơi sáng...) vẫn đổi được từ dòng lệnh và thắng profile.
@@ -89,6 +93,9 @@ def setup(context):
     if align not in ("hw", "sw"):
         raise RuntimeError(f"align phải là hw hoặc sw, nhận '{align}'")
 
+    k_fast = int(lc("fast_decimate") or "2")
+    fast = lc("obstacles") == "true" and k_fast > 1          # có làn nhanh cho vật cản
+
     # ---- driver Orbbec
     path = os.path.join(get_package_share_directory("orbbec_camera"), "launch", lc("orbbec_launch"))
     args = {
@@ -116,7 +123,9 @@ def setup(context):
     # ---- lọc độ sâu (+ căn bằng phần mềm khi align:=sw)
     if lc("filter") == "true":
         over = {"register": align == "sw",
-                "inv_offset": float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile]}
+                "inv_offset": float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
+                "auto_offset": lc("auto_offset") == "true",
+                "max_hz": float(lc("hd_rate")) if fast else 0.0}
         actions.append(Node(package="robot7dof_vision", executable="depth_filter", name="depth_filter",
                             parameters=[lc("filter_params"), over]))
 
@@ -128,11 +137,12 @@ def setup(context):
 
     # ---- phát hiện vật cản (cần ảnh nền: capture_background)
     if lc("obstacles") == "true":
-        k = int(lc("fast_decimate") or "2")
+        k = k_fast
         od = {}
         if k > 1:
             over = {"register": align == "sw", "decimate": k, "threads": 2,
                     "inv_offset": float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
+                    "auto_offset": lc("auto_offset") == "true",
                     "output": "/camera/depth_fast/image_raw", "output_info": "/camera/depth_fast/camera_info",
                     "aligned_output": "/camera/depth_fast_aligned/image_raw"}
             actions.append(Node(package="robot7dof_vision", executable="depth_filter", name="depth_filter_fast",
@@ -144,12 +154,15 @@ def setup(context):
     # ---- nhận dạng vật gắp (YOLO-seg + độ sâu)
     if lc("yolo") == "true":
         yp = {"model": lc("yolo_model")} if lc("yolo_model") else {}
+        if lc("enhance") != "true":                              # không có ảnh đã chuẩn hóa thì nhận dạng trên ảnh gốc
+            yp["color_topic"] = "/camera/color/image_raw"
         actions.append(Node(package="robot7dof_vision", executable="yolo_detector", name="yolo_detector",
-                            parameters=[yp]))
+                            parameters=([lc("yolo_params")] if lc("yolo_params") else []) + [yp]))
 
     # ---- giao diện xem
     if lc("view") == "true":
-        actions.append(Node(package="robot7dof_vision", executable="camera_view", name="camera_view"))
+        vp = {"filtered_topic": "/camera/depth_fast/image_raw"} if fast and lc("view_hd") != "true" else {}
+        actions.append(Node(package="robot7dof_vision", executable="camera_view", name="camera_view", parameters=[vp]))
     return actions
 
 
@@ -170,6 +183,13 @@ def generate_launch_description():
                                description="làn nhanh cho vật cản: giảm mẫu độ sâu k lần (1 = đọc luồng HD như cũ)"),
          DeclareLaunchArgument("yolo", default_value="false"),
          DeclareLaunchArgument("yolo_model", default_value="", description="trống = yolo/best.engine|best.pt"),
+         DeclareLaunchArgument("yolo_params", default_value="",
+                               description="file yaml tham số yolo_detector (conf, round_circ, min_grip_mm ...)"),
+         DeclareLaunchArgument("auto_offset", default_value="true", description="tự bù trôi độ sâu theo mặt ván"),
+         DeclareLaunchArgument("hd_rate", default_value="15",
+                               description="trần khung/giây của luồng độ sâu HD khi đã có làn nhanh (0 = theo camera)"),
+         DeclareLaunchArgument("view_hd", default_value="false",
+                               description="camera_view xem độ sâu HD thay cho làn nhanh"),
          DeclareLaunchArgument("inv_offset", default_value="",
                                description="ghi đè inv_offset theo profile (INV_OFFSET)"),
          DeclareLaunchArgument("enhance_params", default_value="",

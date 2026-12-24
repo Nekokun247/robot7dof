@@ -18,6 +18,14 @@ k lần của depth_filter_fast (30 khung/s thay cho ~10 của luồng HD). Khi 
     robot_dilate_px; diện tích top_min_px, edge_min_hole_px) vẫn nhập theo pixel HD và được tự chia k (k² với diện tích);
   - đa giác vật gắp (/targets/json, pixel HD) được co k lần; JSON ra có "px_scale": k — pixel trong poly_px / foot_px /
     robot_polys_px nhân px_scale để vẽ lên ảnh màu HD.
+
+Ảnh nền tự theo camera (v0.3.1): track_bg:=true -> mỗi giây so mặt ván đang thấy với ảnh nền rồi dịch ảnh nền theo độ trôi độ sâu;
+vùng lúc chụp nền bị robot che được vá dần khi robot rời đi và ở đó thấy đúng mặt ván trống (~3 s). Chưa vá thì ở đó KHÔNG phát
+hiện được vật cản: log in "vùng mù x %". Chụp gộp hai tư thế robot để hết hẳn: capture_background -p merge:=true.
+
+Vật gắp (v0.3.1): chỉ bỏ qua vật YOLO mà chương trình gắp ĐÃ có trong Planning Scene (vật đang gắp, vật đã thả) hoặc đang cầm, theo
+"known" / "held" trong /task/state của pick_place. Vật gắp khác trên ván vẫn là vật cản như mọi vật. Trước đây mọi vật YOLO thấy đều
+bị bỏ qua, nên robot không biết để tránh những vật chưa tới lượt gắp. exclude_all_targets:=true = cách cũ.
 """
 import json
 import math
@@ -36,10 +44,11 @@ from sensor_msgs.msg import Image
 from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 
+from .board_ref import offset_to_mm
 from .geometry import R_to_quat, R_to_rpy_deg, tf_msg_to_T
 from .obstacles import Background, DetectParams, ObstacleDetector, Tracker, background_decimated, scale_px
 from .robot_mask import DEFAULT_SKIP_LINKS, RobotMasker
-from .ros_utils import DATA_DIR, array_to_msg, depth16_view
+from .ros_utils import DATA_DIR, array_to_msg, depth16_view, depth_bias_signature
 from .targets import exclusion_mask
 
 LATEST_ONLY = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -69,6 +78,9 @@ _TRACKER_MAP = {
     "resid_frac": ("resid_frac", float),
     "occ_hold_frac": ("occ_hold_frac", float),
     "contam_frac": ("contam_frac", float),
+    "hold_s": ("hold_s", float),
+    "free_s": ("free_s", float),
+    "empty_frac": ("empty_frac", float),
 }
 
 
@@ -105,6 +117,23 @@ def obstacle_in_world(obs, T_wo, predict_s=0.15):
         "quat_world_xyzw": [round(float(v), 5) for v in quat_w],
         "motion": motion,
     }
+
+
+def pick_excluded(targets, known, held, near_robot, match_mm=25.0, lift_mm=20.0):
+    """Đa giác các vật YOLO cần bỏ qua khi phát hiện vật cản.
+    targets: mục "targets" của /targets/json; known: [[x, y, dài, rộng, cao], ...] mm world, các vật đã có trong Planning Scene;
+    held: [dài, rộng, cao] của vật đang cầm hoặc None; near_robot(poly) -> bool: đa giác có dính vùng thân robot không."""
+    out = []
+    for t in targets:
+        poly = t.get("poly_px") or []
+        c, top = t.get("center_world_mm"), t.get("top_center_world_mm")
+        if len(poly) < 3 or not t.get("ok") or not c:
+            continue
+        if any(math.hypot(c[0] - k[0], c[1] - k[1]) <= match_mm for k in known):
+            out.append(poly)
+        elif held and top and top[2] > float(held[2]) + lift_mm and near_robot(poly):
+            out.append(poly)                     # cao hơn hẳn mặt ván và nằm ở tay robot: chính vật đang cầm
+    return out
 
 
 def _del_marker(header, ns, mid):
@@ -148,10 +177,18 @@ class ObstacleDetectorNode(Node):
         self.declare_parameter("resid_frac", 0.6)
         self.declare_parameter("occ_hold_frac", 0.5)
         self.declare_parameter("contam_frac", 0.02)
+        self.declare_parameter("hold_s", 0.3)
+        self.declare_parameter("free_s", 0.2)
+        self.declare_parameter("empty_frac", 0.15)
+        # Ảnh nền tự theo camera
+        self.declare_parameter("track_bg", True)
+        self.declare_parameter("heal_checks", 10)          # số lần (cách 0.33 s) thấy mặt ván trống thì vá vùng mù; 0 = tắt
         # Loại trừ vật gắp từ YOLO
         self.declare_parameter("exclude_targets", True)
         self.declare_parameter("targets_max_age_s", 0.5)
         self.declare_parameter("exclude_dilate_px", 6)
+        self.declare_parameter("exclude_all_targets", False)   # true = cách cũ: bỏ qua MỌI vật YOLO thấy
+        self.declare_parameter("known_max_age_s", 1.5)
         # Loại trừ thân cánh tay robot 7-DOF (bù trễ TF + tiên đoán cạnh dẫn + đệm gọn)
         self.declare_parameter("exclude_robot", True)
         self.declare_parameter("robot_description_topic", "/robot_description")
@@ -166,6 +203,8 @@ class ObstacleDetectorNode(Node):
         self.declare_parameter("robot_lead_s", 0.04)
         self.declare_parameter("robot_max_lead_mm", 35.0)
         self.declare_parameter("robot_tf_max_age_s", 2.0)
+        self.declare_parameter("robot_tf_hold_s", 0.3)     # khâu mất TF trong chốc lát: dùng tư thế gần nhất
+        self.declare_parameter("robot_tf_grace_s", 1.0)    # thiếu khâu ngắn hơn mức này thì KHÔNG hủy các xác nhận đã có
         self._det_defaults = DetectParams().__dict__
         for k, v in self._det_defaults.items():
             self.declare_parameter(k, v)
@@ -188,6 +227,12 @@ class ObstacleDetectorNode(Node):
         self.robot_lead_s = max(0.0, float(p("robot_lead_s")))
         self.robot_max_lead_m = max(0.0, float(p("robot_max_lead_mm")) / 1000.0)
         self.robot_tf_max_age_s = float(p("robot_tf_max_age_s"))
+        self.robot_tf_hold_s = max(0.0, float(p("robot_tf_hold_s")))
+        self.robot_tf_grace_s = max(0.0, float(p("robot_tf_grace_s")))
+        self.track_bg = bool(p("track_bg"))
+        self.heal_checks = int(p("heal_checks"))
+        self.exclude_all = bool(p("exclude_all_targets"))
+        self.known_max_age_s = float(p("known_max_age_s"))
         self.add_post_set_parameters_callback(self._after_set)
 
         self.pub_json = self.create_publisher(String, "/obstacles/json", 10)
@@ -201,6 +246,9 @@ class ObstacleDetectorNode(Node):
         self._robot_tf_ok = 0
         self._robot_complete = False   # TF đủ MỌI khâu có hình: mới dùng mặt nạ để xác nhận/giữ vật bị che
         self._robot_polys = []
+        self._tf_cache = {}            # khâu -> (T, mốc ảnh) lần tra được gần nhất
+        self._t_incomplete = None      # mốc ảnh bắt đầu thiếu khâu; -inf = chưa từng đủ
+        self._ever_complete = False
 
         self.tracker = Tracker(
             match_m=float(p("match_m")),
@@ -226,6 +274,9 @@ class ObstacleDetectorNode(Node):
             resid_frac=float(p("resid_frac")),
             occ_hold_frac=float(p("occ_hold_frac")),
             contam_frac=float(p("contam_frac")),
+            hold_s=float(p("hold_s")),
+            free_s=float(p("free_s")),
+            empty_frac=float(p("empty_frac")),
         )
         self.t_last = 0.0
         self._use_msg_stamp = None
@@ -249,13 +300,13 @@ class ObstacleDetectorNode(Node):
         except Exception:  # noqa: BLE001
             self.get_logger().warn("không nạp được tf2_ros: chỉ phát tọa độ trong hệ camera và tắt lọc robot")
 
-        self.target_polys, self.t_targets = [], 0.0
-        self._ex_key = None
-        self._ex_mask = None
+        self.targets, self.t_targets = [], 0.0
+        self.known, self.held, self.t_known = [], None, 0.0
 
         self.create_subscription(Image, str(p("depth_topic")), self.on_depth, LATEST_ONLY)
         if bool(p("exclude_targets")):
             self.create_subscription(String, "/targets/json", self.on_targets, 10)
+            self.create_subscription(String, "/task/state", self.on_task, 10)
         self.create_subscription(String, str(p("robot_description_topic")), self.on_robot_description, LATCHED)
         self.create_timer(10.0, self.report)
 
@@ -273,7 +324,18 @@ class ObstacleDetectorNode(Node):
                 self.targets_max_age_s = float(val)
             elif nm == "exclude_dilate_px":
                 self.exclude_dilate_px = int(val)
-                self._ex_key = None
+            elif nm == "exclude_all_targets":
+                self.exclude_all = bool(val)
+            elif nm == "known_max_age_s":
+                self.known_max_age_s = float(val)
+            elif nm == "track_bg":
+                self.track_bg = bool(val)
+            elif nm == "heal_checks":
+                self.heal_checks = int(val)
+            elif nm == "robot_tf_hold_s":
+                self.robot_tf_hold_s = max(0.0, float(val))
+            elif nm == "robot_tf_grace_s":
+                self.robot_tf_grace_s = max(0.0, float(val))
             elif nm == "world_frame":
                 self.world_frame = str(val).lstrip("/")
                 self._T_wo = None
@@ -426,6 +488,14 @@ class ObstacleDetectorNode(Node):
             out[link] = tf_msg_to_T(tf.transform)
             if link == probe_link and tf_stamp > 0.0:
                 tf_stamp_used = tf_stamp
+        # Khâu hụt TF trong chốc lát: dùng tư thế tra được gần nhất, để mặt nạ không thủng và không coi là "thiếu khâu"
+        for link, T in out.items():
+            self._tf_cache[link] = (T, msg_stamp)
+        if out and len(out) < len(links):
+            for link in links:
+                c = self._tf_cache.get(link)
+                if link not in out and c is not None and 0.0 <= msg_stamp - c[1] <= self.robot_tf_hold_s:
+                    out[link] = c[0]
         return out, tf_stamp_used
 
     def lookup_world_T(self, source_frame):
@@ -489,6 +559,9 @@ class ObstacleDetectorNode(Node):
         if len(roi) == 4 and roi[2] > roi[0] and roi[3] > roi[1]:
             ws = np.zeros((h, w), bool)
             ws[roi[1]:roi[3], roi[0]:roi[2]] = True
+        sig = bg.meta.get("depth_bias")
+        if sig is not None and sig != depth_bias_signature():
+            self.get_logger().warning("bản đồ hiệu chỉnh độ sâu (depth_flatfield) đã đổi sau khi chụp ảnh nền: hãy chụp lại nền")
         self.det = ObstacleDetector(bg, self.params(), ws)
         self.tracker.set_camera(bg.K, bg.D, (self.det.e1, self.det.e2, self.det.n))
         refit = " (khớp lại theo cách mới)" if bg.meta.get("plane_refit") else ""
@@ -505,35 +578,65 @@ class ObstacleDetectorNode(Node):
             d = json.loads(msg.data)
         except ValueError:
             return
-        self.target_polys = [t["poly_px"] for t in d.get("targets", []) if len(t.get("poly_px", [])) >= 3]
+        self.targets = [t for t in d.get("targets", []) if isinstance(t, dict)]
         self.t_targets = time.monotonic()
 
-    def exclude_targets_mask(self, shape):
-        if not self.target_polys or time.monotonic() - self.t_targets > self.targets_max_age_s:
-            self._ex_key = None
-            self._ex_mask = None
+    def on_task(self, msg):
+        """/task/state của pick_place: vật đã có trong Planning Scene và vật đang cầm."""
+        try:
+            d = json.loads(msg.data)
+            known = [[float(v) for v in k[:5]] for k in (d.get("known") or []) if len(k) >= 5]
+            held = d.get("held")
+            held = [float(v) for v in held[:3]] if held and len(held) >= 3 else None
+        except (ValueError, TypeError, AttributeError, KeyError):
+            return
+        if "known" in d or "held" in d:
+            self.known, self.held, self.t_known = known, held, time.monotonic()
+
+    def exclude_targets_mask(self, shape, robot_mask):
+        """Mặt nạ các vật gắp cần bỏ qua (xem đầu file), hoặc None."""
+        now = time.monotonic()
+        if not self.targets or now - self.t_targets > self.targets_max_age_s:
             return None
-        key = (self.t_targets, shape, self.exclude_dilate_px)
-        if self._ex_key != key:
-            k = self.k
-            polys = self.target_polys if k <= 1 else [[[u / k, v / k] for u, v in pl] for pl in self.target_polys]
-            dil = self.exclude_dilate_px if k <= 1 else max(1, int(round(self.exclude_dilate_px / k)))
-            self._ex_mask = exclusion_mask(polys, shape, dil)
-            self._ex_key = key
-        return self._ex_mask
+        k = self.k
+        if self.exclude_all:
+            polys = [t["poly_px"] for t in self.targets if len(t.get("poly_px") or []) >= 3]
+        else:
+            if now - self.t_known > self.known_max_age_s or not (self.known or self.held):
+                return None
+            near = [None]
+
+            def near_robot(poly):
+                if robot_mask is None:
+                    return False
+                if near[0] is None:
+                    r = max(1, int(round(25 / k)))
+                    near[0] = cv2.dilate(robot_mask.view(np.uint8), np.ones((2 * r + 1,) * 2, np.uint8))
+                q = np.rint(np.asarray(poly, np.float32) / k).astype(int)
+                q[:, 0] = np.clip(q[:, 0], 0, shape[1] - 1)
+                q[:, 1] = np.clip(q[:, 1], 0, shape[0] - 1)
+                return float(np.mean(near[0][q[:, 1], q[:, 0]] > 0)) >= 0.2
+
+            polys = pick_excluded(self.targets, self.known, self.held, near_robot)
+        if not polys:
+            return None
+        if k > 1:
+            polys = [[[u / k, v / k] for u, v in pl] for pl in polys]
+        dil = self.exclude_dilate_px if k <= 1 else max(1, int(round(self.exclude_dilate_px / k)))
+        return exclusion_mask(polys, shape, dil)
 
     def exclude_robot_mask(self, header, depth16, fallback_stamp):
         if not self.exclude_robot or self.robot_masker is None:
             self._robot_tf_ok = 0
             self._robot_polys = []
-            self._set_complete(False)
+            self._set_complete(False, fallback_stamp)
             return None
         tfs, tf_stamp = self._lookup_robot_transforms(header)
         self._robot_tf_ok = len(tfs)
         if not tfs:
             self.robot_masker.reset()
             self._robot_polys = []
-            self._set_complete(False)
+            self._set_complete(False, fallback_stamp)
             self.get_logger().info(
                 "chưa có TF các khâu robot (chạy robot.launch.py để kích hoạt tự động lọc thân robot)",
                 throttle_duration_sec=10.0,
@@ -542,18 +645,26 @@ class ObstacleDetectorNode(Node):
         stamp_use = tf_stamp if tf_stamp is not None else fallback_stamp
         mask, polys = self.robot_masker.mask(depth16.shape, tfs, depth16=depth16, stamp=stamp_use)
         self._robot_polys = polys
-        self._set_complete(len(tfs) >= len(self.robot_masker.link_names))
+        self._set_complete(len(tfs) >= len(self.robot_masker.link_names), fallback_stamp)
         return mask
 
-    def _set_complete(self, complete):
-        """Mặt nạ chỉ đủ tin để xác nhận/giữ vật bị che khi có TF của mọi khâu. Lúc chuyển thiếu -> đủ (thường là
-        khi MoveIt/robot_state_publisher có joint_states), hủy các xác nhận cũ đã làm với mặt nạ thiếu."""
-        if complete and not self._robot_complete:
-            self.tracker.reset_free()
-            self.get_logger().info("mặt nạ robot đủ khâu: bắt đầu giữ vật cản bị robot che (hủy xác nhận cũ)")
-        elif not complete and self._robot_complete:
-            self.get_logger().warn("mặt nạ robot thiếu khâu: tạm ngừng giữ vật cản bị robot che",
-                                   throttle_duration_sec=5.0)
+    def _set_complete(self, complete, t_now):
+        """Mặt nạ chỉ đủ tin để xác nhận/giữ vật bị che khi có TF của mọi khâu. Lần đầu đủ khâu, hoặc sau khi thiếu lâu
+        (> robot_tf_grace_s), hủy các xác nhận đã làm với mặt nạ thiếu. Thiếu ngắn thì giữ nguyên xác nhận: trước v0.3.1 chỉ cần
+        hụt TF một khung là mọi vật đang bị robot che bị xóa khỏi Planning Scene."""
+        if complete:
+            if not self._robot_complete:
+                gap = float("inf") if self._t_incomplete is None or not self._ever_complete else t_now - self._t_incomplete
+                if gap > self.robot_tf_grace_s or gap < 0.0:
+                    self.tracker.reset_free()
+                    self.get_logger().info("mặt nạ robot đủ khâu: bắt đầu giữ vật cản bị robot che (hủy xác nhận cũ)")
+            self._t_incomplete = None
+            self._ever_complete = True
+        elif self._robot_complete or self._t_incomplete is None:
+            self._t_incomplete = t_now
+            if self._robot_complete:
+                self.get_logger().warn("mặt nạ robot thiếu khâu: tạm ngừng giữ vật cản bị robot che",
+                                       throttle_duration_sec=5.0)
         self._robot_complete = complete
 
     def on_depth(self, msg):
@@ -582,8 +693,8 @@ class ObstacleDetectorNode(Node):
 
         t0 = time.perf_counter()
         d16 = depth16_view(msg)
-        ex_tgt = self.exclude_targets_mask((msg.height, msg.width))
         ex_rob = self.exclude_robot_mask(msg.header, d16, t_track)
+        ex_tgt = self.exclude_targets_mask((msg.height, msg.width), ex_rob)
         if self.pub_robot_mask.get_subscription_count():
             rm_u8 = (
                 ex_rob.view(np.uint8) * np.uint8(255)
@@ -596,9 +707,12 @@ class ObstacleDetectorNode(Node):
         else:
             ex = ex_rob if ex_rob is not None else ex_tgt
 
+        if self.track_bg and self.det.track_background(d16, t_track, ex, heal_n=self.heal_checks):
+            self.tracker.set_camera(self.det.bg.K, self.det.bg.D, (self.det.e1, self.det.e2, self.det.n))
         obs = self.det.detect(d16, ex, project=False)
         # mặt nạ thiếu khâu vẫn dùng để loại điểm, nhưng KHÔNG dùng để xác nhận/giữ vật bị che
-        tracked = self.tracker.update(obs, stamp=t_track, occlusion=ex_rob if self._robot_complete else None)
+        tracked = self.tracker.update(obs, stamp=t_track, occlusion=ex_rob if self._robot_complete else None,
+                                      empty_fn=lambda sl: self.det.empty_patch(d16, sl))
         self.times.append((time.perf_counter() - t0) * 1000.0)
         self.publish(msg.header, tracked)
         if self.pub_mask.get_subscription_count() and self.det.last_mask is not None:
@@ -707,9 +821,18 @@ class ObstacleDetectorNode(Node):
             mov = f", {self.n_mov} đang chuyển động" if self.n_mov else ""
             if self.n_occ:
                 mov += f", {self.n_occ} bị robot che (đang giữ)"
+            bg = ""
+            if self.track_bg and self.det is not None:
+                if self.det.shift:
+                    z = abs(self.det.d0) * 1000.0
+                    bg = f"; ảnh nền dịch {offset_to_mm(self.det.shift, z):+.1f} mm"
+                if self.det.workspace is not None:
+                    bp = self.det.blind_pct()
+                    if bp >= 0.5:
+                        bg += f"; vùng mù {bp:.1f} % (chưa thấy mặt ván ở đó lần nào)"
             self.get_logger().info(
                 f"{len(self.times)} lần / 10 s, {np.mean(self.times):.1f} ms TB; "
-                f"đang có {self.n_pub} vật cản{mov} ({tf_state}; {rob_state})"
+                f"đang có {self.n_pub} vật cản{mov} ({tf_state}; {rob_state}{bg})"
             )
             self.times.clear()
 

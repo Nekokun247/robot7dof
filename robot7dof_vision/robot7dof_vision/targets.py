@@ -16,6 +16,7 @@ import math
 import cv2
 import numpy as np
 
+from .board_ref import OffsetEstimator, background_reference, shift_depth, shift_plane
 from .obstacles import largest_blob, local_height, plane_basis, trim_edge
 
 
@@ -60,6 +61,8 @@ class TargetParams:
     ring_out_px: int = 30
     max_grip_mm: float = 50.0     # bề rộng chỗ kẹp tối đa (tay kẹp mở 60, chừa 10)
     min_grip_mm: float = 12.0     # tay kẹp khép tối thiểu 10, chừa 2
+    grow_px: int = 4              # nở mặt nạ YOLO trước khi lấy MẶT TRÊN: viền YOLO hụt 2 px làm đo thiếu ~4 mm; phần nở thừa
+                                  # rơi xuống mặt ván nên bị loại theo độ cao (vật bên cạnh thì trừ theo mặt nạ của nó)
 
 
 @dataclass
@@ -148,6 +151,32 @@ class TargetMeasurer:
         self._basis = plane_basis(self.plane) if self.plane is not None else None
         self.p = params or TargetParams()
         self._ker_cache = {}
+        if self.plane is not None and self.bg_depth is not None:
+            # chỗ robot / đồ vật che mặt ván lúc chụp nền: nền ở đó không phải mặt ván -> bỏ, đo theo mặt phẳng ván
+            n, d0 = self.plane[:3], float(self.plane[3])
+            zp = (-d0 * 1000.0) / (self.rx * n[0] + self.ry * n[1] + n[2])
+            self.bg_depth = np.where(self.bg_depth.astype(np.float32) < zp - 15.0, 0, self.bg_depth).astype(np.uint16)
+        self._base = (self.plane, self.bg_depth)      # nền lúc chụp, chưa dịch
+        self._align = None
+        self.shift = 0.0
+
+    def track_background(self, depth16):
+        """So mặt ván đang thấy với ảnh nền, dịch ảnh nền theo độ trôi độ sâu (gọi ~1 lần/giây). True nếu vừa đổi."""
+        if self._base[0] is None or self._base[1] is None:
+            return False
+        if self._align is None:
+            ref = background_reference(self._base[1], self._base[0], (self.rx, self.ry))
+            self._align = OffsetEstimator(ref, max_abs=0.025, max_step=0.01) if ref is not None else False
+        if not self._align:
+            return False
+        v = self._align.update(np.asarray(depth16, np.uint16))
+        if v is None or abs(v - self.shift) < 0.0008:
+            return False
+        self.shift = float(v)
+        self.plane = shift_plane(self._base[0], self.shift)
+        self.bg_depth = shift_depth(self._base[1], self.shift)
+        self._basis = plane_basis(self.plane)
+        return True
 
     def _get_ker(self, key, fn):
         k = self._ker_cache.get(key)
@@ -205,7 +234,7 @@ class TargetMeasurer:
             t.reason = "mặt nạ rỗng"
             return t
 
-        pad = (p.ring_out_px + 2) if self.plane is None else (p.erode_px + 4)
+        pad = (p.ring_out_px + 2) if self.plane is None else (max(p.erode_px, p.grow_px) + 4)
         x0 = max(int(math.floor(float(poly[:, 0].min()))) - pad, 0)
         y0 = max(int(math.floor(float(poly[:, 1].min()))) - pad, 0)
         x1 = min(int(math.ceil(float(poly[:, 0].max()))) + pad + 1, W)
@@ -255,7 +284,13 @@ class TargetMeasurer:
             return t
 
         tol = max(p.top_tol_mm, min(p.top_tol_rel * top, p.top_tol_max_mm))
-        Pf, okf = self._points(m, z, rx, ry)
+        mg = m
+        if p.grow_px > 0:
+            g = int(p.grow_px)
+            mg = cv2.dilate(m_u8, self._get_ker(("rect", g), lambda: np.ones((2 * g + 1,) * 2, np.uint8))) > 0
+            if other_masks is not None:
+                mg &= ~other_masks[sl] | m
+        Pf, okf = self._points(mg, z, rx, ry)
         hf = self._height(Pf, okf, z, bgz, n, d0)
         sel = largest_blob(okf, (hf > top - tol) & (hf < top + tol))
         pad_mm = 0.0

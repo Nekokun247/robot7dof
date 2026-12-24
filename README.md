@@ -2,6 +2,10 @@
 
 Vận hành robot, xử lý lỗi, thông số đã chốt: **`firmware/HUONG_DAN.md`**.
 
+## Thị giác
+
+Thay đổi và cách kiểm thử bản v0.3.1: `robot7dof_vision/CHANGES_v0.3.1.md`, `robot7dof_vision/TEST_v0.3.1.md`.
+
 ## Chạy lặp lại kịch bản gắp thả
 
 ```

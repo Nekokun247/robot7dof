@@ -151,15 +151,26 @@ def compose(frames, mode="height", grid=False, ref_roi=None, help_on=True, sizes
     return out, board
 
 
+def hd_size(sizes, key):
+    """Cỡ ảnh màu HD mà các đa giác trong /obstacles/json, /targets/json quy về. Ô "filtered" có thể đang xem làn nhanh
+    (/camera/depth_fast, nhỏ hơn k lần nhưng cùng tầm nhìn), nên không được lấy cỡ của chính ô đó."""
+    return sizes.get("enhanced") or sizes.get("color") or sizes.get(key)
+
+
+def same_view(a, b):
+    """Hai cỡ ảnh cùng tỉ lệ khung (ảnh độ sâu đã căn và thu nhỏ k lần vẫn cùng tầm nhìn với ảnh màu)."""
+    return a == b or abs(a[0] * b[1] - a[1] * b[0]) <= max(a[0], b[0])
+
+
 def draw_obstacles(img, data, sizes):
     """Vẽ vật cản và đường bao lõm mặt nạ thân robot (xanh lam), cắt gọn trong từng ô 640x480."""
     if not data:
         return
     rpolys = data.get("robot_polys_px") or []
     for key, (ox, oy) in (("color", (0, 0)), ("enhanced", (W, 0)), ("filtered", (W, H))):
-        sz = sizes.get(key)
-        if not sz:
+        if not sizes.get(key):
             continue
+        sz = hd_size(sizes, key)
         tile = img[oy:oy + H, ox:ox + W]
         k = float(data.get("px_scale", 1) or 1)       # làn nhanh: pixel của ảnh giảm mẫu k lần -> pixel HD
         sx, sy = k * W / sz[0], k * H / sz[1]
@@ -207,7 +218,7 @@ def draw_targets_view(img, data, sizes):
     from .yolo_detector import draw_targets
     tg = data.get("targets", []) if data else []
     for key, off in (("enhanced", (W, 0)), ("filtered", (W, H))):
-        sz = sizes.get(key)
+        sz = hd_size(sizes, key) if sizes.get(key) else None
         if sz and tg:
             draw_targets(img, tg, (W / sz[0], H / sz[1]), off)
 
@@ -259,7 +270,8 @@ def probe(frames, ut, vt, K, D, board_m, T_world_opt=None, sizes=None, getter=No
         ud, vd = src_px(sizes[key], ut, vt)
         x = val(key, ud, vd)
         z = float(x) / 1000.0 if np.asarray(x).dtype == np.uint16 else float(x)
-        aligned = not has("color") or sizes[key] == sizes["color"]
+        aligned = not has("color") or sizes[key] == sizes["color"] or (
+            key == "filtered" and same_view(sizes[key], sizes["color"]))
         lines.append((f"{name} {z * 1000:.0f} mm" if z > 0 else f"{name}: khong co") +
                      ("" if aligned else " (chua can theo anh mau)"))
         if z > 0 and aligned and (key == "filtered" or zf is None):

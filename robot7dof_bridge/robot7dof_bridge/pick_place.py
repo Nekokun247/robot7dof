@@ -194,6 +194,10 @@ class PickPlace:
         self.vision = VisionGate()
         self.timer = CycleTimer()
         self.run_i, self.run_n = 1, 1
+        # Vật gắp cho obstacle_detector (qua /task/state): chỉ các vật này được bỏ qua khi tìm vật cản
+        self.target_box = None             # [x, y, dài, rộng, cao] mm world: vật đang gắp / vừa thả
+        self.placed_boxes = []             # các vật đã thả ở những chu trình trước (vẫn nằm trong Planning Scene)
+        self.held_size = None              # [dài, rộng, cao] khi đang cầm
         self.env = "?"                     # real | sim | gz (từ /robot/info)
 
     def say(self, msg, stage=None):
@@ -244,6 +248,41 @@ class PickPlace:
                                   max_extra_mm=45.0) >= 0.7:
                 out.append(oid)
         return tuple(out)
+
+    def set_target(self, c_mm, size_mm):
+        """Vật này đã nằm trong Planning Scene ở c_mm: obstacle_detector khỏi báo nó thành vật cản lần nữa."""
+        self.held_size = None
+        self.target_box = [round(float(v), 1) for v in (c_mm[0], c_mm[1], *size_mm)]
+
+    def vision_state(self):
+        """Phần thêm vào /task/state cho obstacle_detector."""
+        k = list(self.placed_boxes) + ([self.target_box] if self.target_box is not None else [])
+        return {"known": k, "held": None if self.held_size is None else [round(v, 1) for v in self.held_size]}
+
+    def wait_target_released(self, c_mm, size_mm, yaw_deg, timeout=1.2):
+        """Chờ khối cam_obs_* của chính vật gắp biến khỏi Planning Scene sau khi vừa khóa vật. Khi vật nằm sát vật khác, camera thấy
+        hai vật thành một khối; phải đợi khối đó tách ra thì phần của vật bên cạnh mới đúng chỗ. Hết giờ thì đi tiếp (phần trùng
+        đáy vật vẫn được bỏ qua theo target_ghost_obstacles)."""
+        t_end = time.time() + timeout
+        while time.time() < t_end:
+            if not self._cam_boxes_over(c_mm, size_mm, yaw_deg):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def _cam_boxes_over(self, c_mm, size_mm, yaw_deg):
+        try:
+            world = self.sc.world_objects()
+        except Exception:  # noqa: BLE001
+            return []
+        out = []
+        for oid, co in world.items():
+            if oid.startswith("cam_obs_") and co.primitives and co.primitives[0].type == SolidPrimitive.BOX:
+                oc, oyaw = obj_pose_mm(co)
+                d = [x * 1000.0 for x in co.primitives[0].dimensions]
+                if not box_2d_clear(c_mm[:2], [0.6 * v for v in size_mm[:2]], yaw_deg, oc[:2], d[:2], oyaw, clear_mm=0.0):
+                    out.append(oid)
+        return out
 
     def is_place_blocked(
         self, px, py, size_mm, yaw_deg=0.0, clear_mm=10.0, ignore_ids=(), world=None
@@ -1091,6 +1130,7 @@ class PickPlace:
                 print(f"  (bỏ qua mảnh bóng mờ trùng vật gắp khi tiếp cận: {', '.join(ghosts)})")
             self._ghost_ids = ghosts
             self.excl = (obj_id,) + ghosts
+            self.set_target(c, size)
 
             ca, sa = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
             pick_axes = (
@@ -1129,6 +1169,7 @@ class PickPlace:
 
             self.say(f"gắn '{obj_id}' vào tay", "close")
             self.attach_held(obj_id, co, c, yaw)
+            self.held_size = [float(v) for v in size]
             place_excl = (f"{obj_id}:base_link",)
             world_now = self.sc.world_objects()
             lift_ghosts = self.target_ghost_obstacles(c, size, world=world_now, yaw_deg=yaw)
@@ -1201,6 +1242,7 @@ class PickPlace:
 
             place_center = np.array([px, py, self.floor_z_mm + sz / 2.0])
             self._ghost_anchor = (place_center, size, pyaw)
+            self.set_target(place_center, size)
             retreat_ghosts = self.target_ghost_obstacles(place_center, size, yaw_deg=pyaw)
             self._ghost_ids = retreat_ghosts
             self.excl = (obj_id,) + retreat_ghosts
@@ -1441,9 +1483,14 @@ def run_yolo_cycles(mp, sc, pp, yolo_cli, a, place, mode, rpy, place_rpy_list):
             f"cỡ {tgt.size_mm[0]:.0f}x{tgt.size_mm[1]:.0f}x{tgt.size_mm[2]:.0f} mm, yaw={tgt.yaw_deg:+.1f}° -> '{obj_id}'"
         )
 
+        pp.set_target(tgt.center_mm, tgt.size_mm)
+        if pp.vision.enabled:
+            pp.wait_target_released(tgt.center_mm, tgt.size_mm, tgt.yaw_deg)
+
         if a.hmi_confirm and not HmiConfirm(mp).ask(tgt):
             print(f"  người vận hành bỏ qua '{obj_id}' -> quét lại")
             remove_from_scene(sc, obj_id)
+            pp.target_box = None
             mp.scene_changed()
             ignore_zones.append((tgt.center_mm[0], tgt.center_mm[1], max(float(a.place_ignore_radius), 0.5 * max(tgt.size_mm[:2]) + 15.0)))
             slot_idx = prev_slot_idx
@@ -1458,12 +1505,16 @@ def run_yolo_cycles(mp, sc, pp, yolo_cli, a, place, mode, rpy, place_rpy_list):
                 raise
             print(f"  bỏ qua vật '{obj_id}' ({e}) -> gỡ khỏi Planning Scene và thử vật tiếp theo")
             remove_from_scene(sc, obj_id)
+            pp.target_box = None
             mp.scene_changed()
             ignore_zones.append((tgt.center_mm[0], tgt.center_mm[1], ign_r))
             slot_idx = prev_slot_idx
             continue
 
         picked_ids.append(obj_id)
+        if pp.target_box is not None:
+            pp.placed_boxes.append(pp.target_box)
+            pp.target_box = None
         ignore_zones.append((place_k[0], place_k[1], ign_r))
 
     if a.loop and picked_ids and len(picked_ids) < n_cycles:
@@ -1512,7 +1563,8 @@ class HmiConfirm:
 
 class TaskPublisher:
     """/task/state (std_msgs/String JSON, 5 Hz và ngay khi đổi bước): tiến trình + thời gian chu trình cho bản sao số Unity,
-    kèm "excl" = các vật mà bước hiện tại được phép chạm (hmi_monitor bỏ chúng khi tính khoảng cách an toàn)."""
+    kèm "excl" = các vật mà bước hiện tại được phép chạm (hmi_monitor bỏ chúng khi tính khoảng cách an toàn), và "known" / "held" =
+    vật gắp đã có trong Planning Scene / đang cầm (obstacle_detector khỏi báo chúng thành vật cản)."""
 
     def __init__(self, mp, pp):
         self.pp, self.t_err = pp, 0.0
@@ -1540,6 +1592,7 @@ class TaskPublisher:
             d = self.pp.timer.snapshot()
             if d is not None:
                 d["excl"] = list(self.pp.excl)
+                d.update(self.pp.vision_state())
                 self.pub.publish(String(data=json.dumps(d, ensure_ascii=False)))
         except Exception:  # noqa: BLE001 - chỉ để theo dõi
             pass
