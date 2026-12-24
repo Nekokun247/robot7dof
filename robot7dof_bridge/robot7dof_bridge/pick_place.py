@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import signal
 import sys
 import threading
 import time
@@ -29,6 +30,7 @@ import rclpy
 from geometry_msgs.msg import Pose
 from moveit_msgs.msg import MoveItErrorCodes
 from rclpy.duration import Duration as RclDuration
+from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from shape_msgs.msg import SolidPrimitive
 from std_msgs.msg import String
@@ -1592,7 +1594,10 @@ def main():
     if exit_code is not None:
         return exit_code
 
-    rclpy.init()
+    # Không để rclpy bắt Ctrl+C: nó đóng ROS trước, chương trình không còn gọi được lệnh dừng và robot chạy nốt quỹ đạo không ai giám sát
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    for s in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(s, signal.default_int_handler)
     mp, sc = MovePose(), SceneClient("pick_place_scene")
     yolo_cli = YoloTargetClient(mp, topic=a.targets_topic, max_age_s=a.target_max_age) if a.from_yolo else None
     ex = make_executor()
@@ -1686,7 +1691,11 @@ def main():
         print(f"\nlỗi: {e}")
         return 1
     except KeyboardInterrupt:
-        print("\nđã huỷ (robot dừng ở bước hiện tại)")
+        try:
+            ok = mp.halt()
+        except (RuntimeError, TimeoutError, KeyboardInterrupt):
+            ok = False
+        print("\nDỪNG: người dùng huỷ" + (", robot dừng tại chỗ" if ok else ". CẢNH BÁO: không gửi được lệnh dừng, robot có thể còn chạy"))
         return 1
     finally:
         if task_pub is not None:

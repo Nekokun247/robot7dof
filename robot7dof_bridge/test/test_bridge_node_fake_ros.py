@@ -111,7 +111,7 @@ def mod():
     fjt = type("FJT", (), {"Result": type("R", (Msg,), dict(SUCCESSFUL=0, INVALID_GOAL=-1, GOAL_TOLERANCE_VIOLATED=-5,
                                                             PATH_TOLERANCE_VIOLATED=-4)), "Feedback": Msg})
     for a, k in (("control_msgs", dict(FollowJointTrajectory=fjt)), ("sensor_msgs", dict(JointState=Msg)),
-                 ("std_msgs", dict(String=Msg, UInt16=Msg)), ("std_srvs", dict(Trigger=Msg))):
+                 ("std_msgs", dict(Bool=Msg, String=Msg, UInt16=Msg)), ("std_srvs", dict(Trigger=Msg))):
         m(a)
         m(a + (".action" if a == "control_msgs" else ".srv" if a == "std_srvs" else ".msg"), **k)
     sys.modules.update(names)
@@ -208,6 +208,24 @@ def test_online_acc_is_read_again_for_each_session(node, monkeypatch):
 
 def _call(node, name):
     return node.srv[name](None, Msg())
+
+
+def test_estop_topic_stops_and_holds_once(node):
+    """E-STOP từ Unity: topic, gửi lặp lại. Dừng thật giữa đường, tin lặp không đổi gì, false không phải là mở khoá."""
+    q0 = np.radians(node.br.state().position_deg)
+    h = goal(q0, q0 + np.radians([20, 0, 0, 0, 0, 0, 0]), 4.0)
+    assert node._goal(h.request) == 1
+    import threading
+    th = threading.Thread(target=node._execute, args=(h,))
+    th.start()
+    time.sleep(1.0)
+    node._estop_topic(Msg(data=True))
+    held = node.br.hold
+    for v in (True, True, False):
+        node._estop_topic(Msg(data=v))
+    th.join(3.0)
+    assert h.state == "abort" and held.startswith("ĐÃ NHẬN LỆNH STOP") and node.br.hold == held
+    node.br.resume()
 
 
 def test_user_stop_holds_until_resume(node):

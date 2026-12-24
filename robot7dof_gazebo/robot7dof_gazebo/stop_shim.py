@@ -7,7 +7,7 @@ import rclpy
 from builtin_interfaces.msg import Duration
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
@@ -25,6 +25,7 @@ class StopShim(Node):
         # Ở đây không chặn được bộ điều khiển của Gazebo nhận quỹ đạo mới, chỉ báo cho chương trình biết.
         self.held = ""
         self.create_timer(1.0, self.publish_info)
+        self.create_subscription(Bool, "/robot/estop", self.on_estop, 10)          # như bridge: E-STOP từ Unity
         self.create_service(Trigger, "/robot/halt", self.on_stop)
         self.create_service(Trigger, "/robot/stop", self.on_user_stop)
         self.create_service(Trigger, "/robot/resume", self.on_resume)
@@ -45,6 +46,10 @@ class StopShim(Node):
         self.held = "ĐÃ NHẬN LỆNH STOP (Gazebo): chạy lệnh mới, hoặc gọi /robot/resume"
         self.publish_info()                                      # màn hình biết ngay, không chờ nhịp 1 s
         return self.on_stop(req, res)
+
+    def on_estop(self, msg):
+        if msg.data and not self.held:
+            self.on_user_stop(None, Trigger.Response())
 
     def on_resume(self, req, res):
         res.success, res.message = True, "đã bỏ giữ sau STOP" if self.held else "robot không bị giữ"

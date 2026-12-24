@@ -13,6 +13,7 @@ Topic (std_msgs/String chứa JSON):
        FK (q) | IK (xyz, rpy của tool_link trong world) | HOME (về góc 0)      đường do OMPL + CBF-QP lập, có giám sát vật cản
        GRIP_OPEN | GRIP_CLOSE
        START | PAUSE | CONTINUE      chạy chương trình gắp thả (tham số cycle_args); tạm dừng ở hết đoạn chuyển động đang chạy
+       ABORT                         kết thúc chu trình đang chạy: robot dừng tại chỗ, không bị khoá như sau E-STOP
        RESET                         bỏ trạng thái giữ sau lệnh dừng; robot không chuyển động
        PICK_OK | PICK_SKIP (ref)     trả lời yêu cầu xác nhận gắp (pick_place --hmi-confirm)
   /hmi/reply    -> {"id", "cmd", "state": "ACCEPTED" | "DONE" | "REJECTED" | "FAILED", "code", "why", "detail", "quiet"}
@@ -21,7 +22,7 @@ Topic (std_msgs/String chứa JSON):
        vừa là nhịp sống, vừa để Unity lấy lại kết quả nếu câu trả lời bị mất lúc rớt mạng
   /hmi/pause    -> std_msgs/Bool (transient local): pick_place đọc để tạm dừng
 
-DỪNG KHẨN không đi qua đây: Unity gọi thẳng dịch vụ /robot/stop của bridge, nên node này treo hay chết thì nút dừng vẫn có tác dụng.
+DỪNG KHẨN không đi qua đây: Unity phát thẳng /robot/estop cho bridge, nên node này treo hay chết thì nút dừng vẫn có tác dụng.
 """
 from __future__ import annotations
 
@@ -48,7 +49,7 @@ from robot7dof_bridge.robot_const import GRIP_CLOSE_US, GRIP_MAX_US, GRIP_OPEN_U
 
 MANUAL_ONLY = ("FK", "IK", "GRIP_OPEN", "GRIP_CLOSE")
 JOBS = MANUAL_ONLY + ("HOME", "RESET")
-COMMANDS = JOBS + ("MODE_AUTO", "MODE_MANUAL", "START", "PAUSE", "CONTINUE", "PICK_OK", "PICK_SKIP")
+COMMANDS = JOBS + ("MODE_AUTO", "MODE_MANUAL", "START", "PAUSE", "CONTINUE", "ABORT", "PICK_OK", "PICK_SKIP")
 LIMIT_SLACK = math.radians(0.3)          # Unity làm tròn 0.1°: nhận giá trị nằm ngay trên mép giới hạn
 
 
@@ -82,7 +83,7 @@ def joint_target(q_deg):
 
 
 class Core:
-    """Luật nhận lệnh, không phụ thuộc ROS. `robot` làm việc thật: ready(), run(cmd, d), start(on_end), cycle_active(), set_pause(b),
+    """Luật nhận lệnh, không phụ thuộc ROS. `robot` làm việc thật: ready(), run(cmd, d), start(on_end), abort(), cycle_active(), set_pause(b),
     pick(ref, ok). `send(dict)` gửi câu trả lời."""
 
     def __init__(self, robot, send, spawn=None):
@@ -142,6 +143,12 @@ class Core:
             if cmd == "PAUSE" and not cyc:
                 raise Refuse("NO_CYCLE")
             self.set_pause(cmd == "PAUSE")
+            return self.reply(d, "DONE")
+        if cmd == "ABORT":
+            if not cyc:
+                raise Refuse("NO_CYCLE")
+            if not self.robot.abort():
+                raise Refuse("EXTERNAL", "chu trình chạy từ terminal: dừng bằng Ctrl+C ở đó")
             return self.reply(d, "DONE")
         if self.job:
             raise Refuse("BUSY", f"đang thực hiện {self.job}")
@@ -208,6 +215,7 @@ class Cycle:
 
     def __init__(self, args, log_dir, saw_fail):
         self.args, self.log_dir, self.saw_fail, self.p = args, Path(log_dir).expanduser(), saw_fail, None
+        self.aborted = False
 
     def running(self):
         return self.p is not None and self.p.poll() is None
@@ -219,10 +227,12 @@ class Cycle:
             raise Refuse("CONFIG", f"cycle_args sai: {e}") from None
         self.log_dir.mkdir(parents=True, exist_ok=True)
         path = self.log_dir / time.strftime("hmi_cycle_%Y%m%d_%H%M%S.txt")
-        t0 = time.monotonic()
+        t0, self.aborted = time.monotonic(), False
         with open(path, "wb") as f:
             self.p = subprocess.Popen([sys.executable, "-u", "-m", "robot7dof_bridge.pick_loop", *args], stdin=subprocess.DEVNULL,
-                                      stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+                                      stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
+                                      # launch chạy nền (&, systemd) thì SIGINT bị bỏ qua và di truyền: khi đó nút Kết thúc mất tác dụng
+                                      preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         threading.Thread(target=self._watch, args=(self.p, path, t0, on_end), daemon=True).start()
         return path
 
@@ -233,13 +243,22 @@ class Cycle:
             return on_end(True, "", "", False)
         hits = re.findall(r"^(?:DỪNG|lỗi): (.*)$", text, re.M)
         why = hits[-1] if hits else f"chương trình thoát với mã {rc}, xem {path}"
+        if self.aborted:
+            return on_end(False, "CANCELLED", why, True)
         code = "STOPPED" if rc in (130, STOP_EXIT) else ("CONFIG" if rc == 2 and not hits else code_of(why))
         on_end(False, code, why, self.saw_fail(t0))
 
+    def abort(self):
+        """Như Ctrl+C ở terminal: chương trình gắp thả tự dừng robot rồi thoát. False = chu trình không phải do ở đây chạy."""
+        if not self.running():
+            return False
+        self.aborted = True
+        os.killpg(self.p.pid, signal.SIGINT)
+        return True
+
     def close(self):
-        """Tắt node: Ctrl+C cho chương trình gắp thả để nó tự dừng robot."""
-        if self.running():
-            os.killpg(self.p.pid, signal.SIGINT)
+        """Tắt node: không để chương trình gắp thả chạy tiếp một mình."""
+        if self.abort():
             try:
                 self.p.wait(5.0)
             except subprocess.TimeoutExpired:
@@ -305,6 +324,9 @@ def main():
             if time.monotonic() - self.t_info > 2.0:
                 return "robot_bridge không gửi trạng thái robot"
             return self.mp.robot_problem()                       # đang bị giữ sau STOP: ném Stopped
+
+        def abort(self):
+            return self.cycle.abort()
 
         def set_pause(self, on):
             self.pub_pause.publish(Bool(data=bool(on)))

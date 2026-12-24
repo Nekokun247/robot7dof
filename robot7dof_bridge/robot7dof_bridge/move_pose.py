@@ -55,6 +55,7 @@ from rclpy.duration import Duration
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from robot7dof_scene_tools.srv import CheckStates, ComputeDistances
 from sensor_msgs.msg import JointState
@@ -1464,7 +1465,7 @@ def main():
     g.add_argument("vals", type=float, nargs="+", metavar="x y z [roll pitch yaw]")
     a = ap.parse_args(rclpy.utilities.remove_ros_args(sys.argv)[1:])
 
-    rclpy.init()
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)       # Ctrl+C: còn phải gọi được lệnh dừng (xem pick_place)
     node = MovePose()
     ex = make_executor()
     ex.add_node(node)
@@ -1557,6 +1558,10 @@ def main():
         return STOP_EXIT
     except (RuntimeError, TimeoutError) as e:
         print(f"lỗi: {e}")
+        return 1
+    except KeyboardInterrupt:
+        node.halt()
+        print("\nDỪNG: người dùng huỷ")
         return 1
     finally:
         ex.shutdown()

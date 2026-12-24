@@ -9,6 +9,8 @@ nên moveit_controllers.yaml giữ nguyên.
   /robot_bridge/desired_joint_states           (sensor_msgs/JointState, rad)      điểm quỹ đạo MCU đang phát
   /arm_controller/follow_joint_trajectory      (control_msgs/FollowJointTrajectory) joint1..7
   /gripper_controller/follow_joint_trajectory  (control_msgs/FollowJointTrajectory) right_joint (m) -> xung servo
+  /robot/estop                                 (std_msgs/Bool)   true = như dịch vụ /robot/stop. Dành cho Unity: ROS-TCP-Endpoint không
+                                               chuyển được yêu cầu Trigger (rỗng), và topic thì gửi lặp lại được tới khi thấy "held"
   /gripper_us                                  (std_msgs/UInt16, µs 1500..2300)    lệnh gripper trực tiếp
   /robot/home, /robot/park, /robot/stop        (std_srvs/Trigger)
   /robot/stop         v0.32.1: dừng và GIỮ: từ chối mọi lệnh chuyển động tới khi /robot/resume, /robot/home, /robot/park, hoặc
@@ -59,7 +61,7 @@ from rclpy.node import Node                                          # noqa: E40
 
 from control_msgs.action import FollowJointTrajectory               # noqa: E402
 from sensor_msgs.msg import JointState                               # noqa: E402
-from std_msgs.msg import String, UInt16                              # noqa: E402
+from std_msgs.msg import Bool, String, UInt16                              # noqa: E402
 from std_srvs.srv import Trigger                                     # noqa: E402
 
 from robot_bridge import PATIENCE_S, RobotBridge                     # noqa: E402
@@ -248,6 +250,7 @@ class RobotBridgeNode(Node):
         self.pub_des = self.create_publisher(JointState, "~/desired_joint_states", 10)   # quỹ đạo MCU đang phát
         self.create_timer(1.0 / float(p("rate_hz")), self._publish, callback_group=self.cb)
         self.create_subscription(UInt16, "gripper_us", self._grip_topic, 10, callback_group=self.cb)
+        self.create_subscription(Bool, "robot/estop", self._estop_topic, 10, callback_group=self.cb)
         self.create_service(Trigger, "robot/home", self._srv_home, callback_group=self.cb)
         self.create_service(Trigger, "robot/park", self._srv_park, callback_group=self.cb)
         self.create_service(Trigger, "robot/stop", self._srv_stop, callback_group=self.cb)       # người dùng: dừng và GIỮ
@@ -531,6 +534,12 @@ class RobotBridgeNode(Node):
                        else "MCU không xác nhận lệnh STOP: kiểm tra cáp UART (mọi lệnh chuyển động mới vẫn bị từ chối)")
         self.get_logger().warn(f"STOP: {res.message}")
         return res
+
+    def _estop_topic(self, msg):
+        """Unity gửi lặp lại tới khi thấy robot bị giữ: tin tới sau khi đã giữ thì bỏ qua."""
+        if msg.data and not self.br.hold:
+            ok = self.br.user_stop()
+            self.get_logger().warn("E-STOP từ màn hình vận hành" + ("" if ok else ": MCU không xác nhận, kiểm tra cáp UART"))
 
     def _srv_halt(self, _req, res):
         ok = self.br.cancel()

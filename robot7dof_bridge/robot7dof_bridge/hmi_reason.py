@@ -10,7 +10,7 @@ test_hmi_reason.py đọc mã nguồn và báo lỗi nếu có câu Fail mới c
 CODES = ("STOPPED", "CANCELLED", "PROCESS_LOST", "NO_TELEMETRY", "NO_DRIVER", "NOT_HOMED", "J7_OFFLINE", "POWER_LOST", "BUSY", "STOPPING",
          "VISION_LOST", "TARGET_MISSING", "TARGET_SHAPE", "TARGET_SIZE", "PLACE_TILT", "PLACE_BLOCKED", "NO_IK", "PATH_BLOCKED",
          "START_COLLISION", "GOAL_COLLISION", "PLAN_FAILED", "PLAN_TIMEOUT", "EXEC_FAILED", "JOINT_LIMIT", "SOFTWARE", "CONFIG",
-         "ESTOP", "CYCLE", "MODE", "NO_CYCLE", "UNSUPPORTED", "PICK_EXPIRED", "GRIP_FAILED",       # hmi_gateway
+         "ESTOP", "EXTERNAL", "CYCLE", "MODE", "NO_CYCLE", "UNSUPPORTED", "PICK_EXPIRED", "GRIP_FAILED",       # hmi_gateway
          "OTHER")
 
 # Cùng thứ tự với MOTION_REASON trong pc_tool.py (= MgReason của firmware)

@@ -17,6 +17,7 @@ from robot7dof_bridge.pick_safety import Stopped  # noqa: E402
 class Robot:
     def __init__(self):
         self.bad, self.err, self.cyc, self.ran, self.pauses, self.on_end, self.want = None, None, False, [], [], None, "7"
+        self.own = True
 
     def ready(self):
         if isinstance(self.bad, Exception):
@@ -33,6 +34,9 @@ class Robot:
 
     def cycle_active(self):
         return self.cyc
+
+    def abort(self):
+        return self.own
 
     def set_pause(self, b):
         self.pauses.append(b)
@@ -124,6 +128,15 @@ def test_cycle_pause_and_end(g):
     assert not c.status()["paused"] and r.pauses[-1] is False
 
 
+def test_abort_only_own_running_cycle(g):
+    c, r, out, jobs, do = g
+    assert do("ABORT") == [("REJECTED", "NO_CYCLE")]
+    r.cyc = True
+    assert do("ABORT") == [("DONE", "")]
+    r.own = False
+    assert do("ABORT") == [("REJECTED", "EXTERNAL")]
+
+
 def test_stale_pause_released_when_external_cycle_ends(g):
     c, r, out, jobs, do = g
     r.cyc = True
@@ -167,6 +180,23 @@ def test_cycle_process_result(tmp_path, monkeypatch, body, ok, code):
     assert r[0] is ok and not cy.running() and (code is None or r[1] == code)
     if not ok:
         assert r[2] and r[3] is True
+
+
+def test_cycle_process_abort(tmp_path, monkeypatch):
+    (tmp_path / "robot7dof_bridge").mkdir()
+    (tmp_path / "robot7dof_bridge" / "__init__.py").write_text("")
+    (tmp_path / "robot7dof_bridge" / "pick_loop.py").write_text("import time\nprint('x', flush=True)\ntime.sleep(30)")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    got, cy = [], hg.Cycle("", tmp_path / "log", lambda t0: False)
+    assert cy.abort() is False
+    cy.start(lambda *a: got.append(a))
+    time.sleep(1.0)
+    assert cy.abort() is True
+    t = time.time()
+    while not got and time.time() - t < 5:
+        time.sleep(0.02)
+    assert got[0][:2] == (False, "CANCELLED") and got[0][3] is True and not cy.running()
 
 
 def test_cycle_bad_args(tmp_path):
