@@ -89,7 +89,7 @@ class Prefetch:
     """Tính trước phương án tới điểm chờ trong luồng nền với bộ tham số bất biến (không race condition)."""
 
     def __init__(self, pp, cands, what, after_mm, q, joints=None, excl=None, grasp_axes=None, ghost_ids=()):
-        self.pp = pp
+        self.pp, self.what = pp, what
         self.excl = tuple(pp.excl if excl is None else excl)
         self.grasp_axes = None if grasp_axes is None else [np.array(v, float) for v in grasp_axes]
         self.ghost_ids = tuple(ghost_ids)
@@ -115,6 +115,7 @@ class Prefetch:
                 self.first = next(self.gen, None)
                 if self.first is not None:
                     self.pp.prepare_global(self.first[6], excl=self.excl, ghost_ids=self.ghost_ids)
+                    self.pp._note_plans(self.what, self.first, self.q)
         except BaseException as e:  # noqa: BLE001
             self.err = e
         finally:
@@ -155,7 +156,7 @@ class PlanFail(Fail):
 class PickPlace:
     def __init__(self, mp: MovePose, sc: SceneClient, cfg: dict, step: bool):
         self.mp, self.sc, self.step = mp, sc, step
-        self.scene_name = ""                   # tên kịch bản: lịch sử thời gian chỉ so với chính kịch bản đó
+        self.scene_name = ""                   # tên kịch bản, ghi vào cycles.jsonl
         self.p = {**DEF_PICK, **(cfg.get("pick") or {})}
         self.cfg = cfg
         self.n = 0
@@ -312,6 +313,7 @@ class PickPlace:
             try:
                 with self.mp.assume(q_end):
                     self.prepare_global(np.zeros(len(ARM_JOINTS)), excl=(), ghost_ids=())
+                self.timer.plan_ahead("home", self._far_s(q_end, np.zeros(len(ARM_JOINTS))))
             except Exception:  # noqa: BLE001
                 pass
             finally:
@@ -626,7 +628,7 @@ class PickPlace:
             self.approach_path, self.approach_info, self.approach_goal, self.after_ok_mm = path, r_up, goal, a_ok
             self.lift_path, self.lift_info = lift
             print(f"  chọn tư thế thứ {n} ({label}): đi thẳng tới {what} hợp lệ 100 %")
-            self._note_plans(what)
+            self._note_plans(what, opt, self.mp.arm_q())
             code = self.go_retry(q_up, speed)
             if code == MoveItErrorCodes.SUCCESS:
                 return Rc, np.asarray(p_up_mm, float), np.asarray(p_dn_mm, float), data
@@ -647,13 +649,24 @@ class PickPlace:
             raise Fail(f"có nghiệm IK tại {what} nhưng không suy ra được tư thế điểm chờ cùng nhánh")
         raise Fail(f"không có tư thế nào đi thẳng tới {what} mà không va chạm (đã thử {tried})")
 
-    def _note_plans(self, what):
-        """Đã có đường của các đoạn thẳng sắp tới -> dự tính thời gian chính xác hơn. Chỉ để hiển thị."""
+    def _far_s(self, q_from, q_to):
+        """Thời lượng (s) đoạn đi xa: đường đã lập trước nếu đúng đích này, chưa có thì đường khớp thẳng (ngắn nhất có thể)."""
+        p = self.mp._prepared
+        ok = p is not None and np.allclose(p["q"], q_to, atol=1e-6) and np.max(np.abs(np.asarray(p["q0"]) - q_from)) < 0.05
+        return self.mp.path_s(p["r"].qs if ok else np.array([q_from, q_to], float), self.p["speed"])
+
+    def _note_plans(self, what, opt, q_from):
+        """Đã chọn tư thế gắp / thả: báo đồng hồ thời lượng các đoạn sắp chạy. Chỉ để hiển thị, lỗi ở đây không được chặn robot."""
         try:
-            v = self.p["speed_slow"]
-            self.timer.plan_ahead("descend" if what == "vật" else "lower", self.mp.path_s(self.approach_path, v))
+            q_up, path, lift, v = opt[6], opt[7], opt[11][0], self.p["speed_slow"]
+            t = self.timer
+            t.plan_ahead("approach" if what == "vật" else "carry", self._far_s(q_from, q_up))
+            t.plan_ahead("descend" if what == "vật" else "lower", self.mp.path_s(path, v))
             if what == "vật":
-                self.timer.plan_ahead("lift", self.mp.path_s(self.lift_path, v))
+                t.plan_ahead("lift", self.mp.path_s(lift, v))
+            else:
+                t.plan_ahead("retreat", self.mp.path_s(path, v))       # rút ngược lại đúng đoạn vừa hạ
+                t.plan_ahead("home", self.mp.path_s(np.array([q_up, np.zeros(len(ARM_JOINTS))], float), self.p["speed"]))
         except Exception:  # noqa: BLE001
             pass
 
@@ -663,7 +676,7 @@ class PickPlace:
 
     def run(self, obj_id, *a, **k):
         """Một chu trình gắp thả, có đo thời gian dự tính / thực tế."""
-        self.timer.begin(obj_id, self.mode_key(), self.p["speed"], self.p["speed_slow"], self.run_i, self.run_n,
+        self.timer.begin(obj_id, self.mode_key(), self.run_i, self.run_n,
                          learn=not self.step, task=f"{self.scene_name}|{re.sub(r'_[0-9]+$', '', str(obj_id))}")
         try:
             out = self._run(obj_id, *a, **k)
@@ -676,8 +689,7 @@ class PickPlace:
         self.timer.end(True)
         d = self.timer.snapshot() or {}
         if d.get("est0", -1) > 0:
-            src = f"{d['hist_n']} lần chạy trước" if d["basis"] == "history" else "bảng mặc định, lần chạy đầu"
-            print(f"thời gian chu trình: dự tính {d['est0']:.1f} s (theo {src}), thực tế {d['elapsed']:.1f} s "
+            print(f"thời gian chu trình: dự tính {d['est0']:.1f} s (tính từ quỹ đạo lúc kẹp vật), thực tế {d['elapsed']:.1f} s "
                   f"({100 * (d['elapsed'] / d['est0'] - 1):+.0f} %)")
         return out
 

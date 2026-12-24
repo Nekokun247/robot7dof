@@ -16,26 +16,30 @@ class Clock:
         return self.t
 
 
-# thời gian thật giả định của từng bước: (phần ngoài chuyển động, thời lượng quỹ đạo, tỉ số thực tế / thời lượng)
-REAL = dict(open=(0.7, None, 0), approach=(1.0, 5.0, 1.2), descend=(0.3, 3.0, 1.2), close=(1.0, None, 0), lift=(0.2, 3.0, 1.2),
-            carry=(0.8, 4.0, 1.2), lower=(0.3, 3.0, 1.2), release=(0.9, None, 0), retreat=(0.2, 3.0, 1.2), home=(0.5, 4.0, 1.2))
-TOTAL = sum(o + (p or 0) * r for o, p, r in REAL.values())
+# hệ giả định: (trễ trước, thời lượng quỹ đạo, trễ sau); bước tay kẹp không có quỹ đạo
+REAL = dict(open=(0.7, None, 0), approach=(1.0, 5.0, 0.9), descend=(0.3, 3.0, 0.9), close=(1.0, None, 0), lift=(0.2, 3.0, 0.9),
+            carry=(0.8, 4.0, 0.9), lower=(0.3, 3.0, 0.9), release=(0.9, None, 0), retreat=(0.2, 3.0, 0.9), home=(0.5, 4.0, 0.9))
 
 
-def cycle(t, c, mode="sim|cbf", scale=1.0, fail_at=None, each=None, **kw):
+def total(scale=1.0):
+    return sum(a + (p or 0) * scale + b for a, p, b in REAL.values())
+
+
+def cycle(t, c, mode="sim|cbf|ompl+cbf|-|0.5|0.2", scale=1.0, fail_at=None, each=None, **kw):
+    """Như pick_place: đường gắp biết trước khi rời chỗ, đường thả chỉ biết lúc kẹp vật."""
     t.begin("cube", mode, **kw)
-    for k, (over, plan, ratio) in REAL.items():
+    for k, (pre, plan, post) in REAL.items():
         t.stage(k)
-        if k == "approach":
-            t.plan_ahead("descend", 3.0 * scale), t.plan_ahead("lift", 3.0 * scale)
-        c.t += over
+        for ahead in dict(approach=("approach", "descend", "lift"), close=("carry", "lower", "retreat", "home")).get(k, ()):
+            t.plan_ahead(ahead, REAL[ahead][1] * scale)
+        c.t += pre
         if k == fail_at:
             t.end(False, "va chạm")
             return
         if plan:
             t.motion_begin(plan * scale)
             for _ in range(10):
-                c.t += plan * scale * ratio / 10
+                c.t += (plan * scale + post) / 10
                 if each:
                     each(k)
             t.motion_end()
@@ -49,43 +53,66 @@ def tm(tmp_path):
     return ct.CycleTimer(tmp_path / "a" / "cycles.jsonl", c), c
 
 
-def test_first_run_uses_defaults_then_history(tm):
+def test_no_number_until_paths_known(tm):
+    """Chưa có đường tới chỗ thả thì không có dự tính cả chu trình; bước nào có đường thì có dự tính bước đó."""
     t, c = tm
-    cycle(t, c)
+    t.begin("cube", "m")
     d = t.snapshot()
-    assert d["state"] == "DONE" and d["basis"] == "default" and d["hist_n"] == 0 and d["avg"] == -1.0
-    assert d["elapsed"] == pytest.approx(TOTAL, abs=0.02) and d["est0"] == pytest.approx(sum(s[2] for s in ct.STAGES), abs=0.1)
-    assert [round(s["act"], 1) for s in d["stages"]] == [round(o + (p or 0) * r, 1) for o, p, r in REAL.values()]
-    t.begin("cube", "sim|cbf")
+    assert d["est0"] == -1.0 == d["remain"] and d["stages"][1]["est"] == -1.0
+    t.stage("approach")
+    for k in ("approach", "descend", "lift"):
+        t.plan_ahead(k, 3.0)
     d = t.snapshot()
-    assert d["basis"] == "history" and d["hist_n"] == 1 and d["est0"] == pytest.approx(TOTAL, abs=0.1) == d["remain"]
-    assert t.ratio == pytest.approx(1.2, abs=0.01)
+    assert d["est0"] == -1.0 == d["remain"] and d["stages"][2]["est"] > 3.0 and d["stages"][5]["est"] == -1.0
+    t.stage("close")
+    for k in ("carry", "lower", "retreat", "home"):
+        t.plan_ahead(k, 3.0)
+    d = t.snapshot()
+    assert d["est0"] > 0 and d["remain"] > 0 and all(s["est"] > 0 for s in d["stages"])
 
 
-def test_remaining_counts_down_exactly_when_model_fits(tm):
+def test_different_run_is_predicted_from_its_own_path(tm):
+    """Điểm chính: lần chạy trước ngắn, lần này quỹ đạo dài gấp đôi. Dự tính theo quỹ đạo lần này, không theo lần trước."""
+    t, c = tm
+    for sc in (1.0, 0.5, 1.0):
+        cycle(t, c, scale=sc, task="A|cube")
+    cycle(t, c, scale=2.0, task="B|chai")
+    d = t.snapshot()
+    assert d["elapsed"] == pytest.approx(total(2.0), abs=0.05) and d["est0"] == pytest.approx(d["elapsed"], abs=0.3)
+
+
+def test_remaining_counts_down(tm):
     t, c = tm
     cycle(t, c)
     start, err = c.t, []
-    cycle(t, c, each=lambda _k: err.append(t.snapshot()["remain"] - (TOTAL - (c.t - start))))
-    assert max(abs(e) for e in err) < 0.15
+
+    def each(k):
+        r = t.snapshot()["remain"]
+        if r >= 0:
+            err.append(r - (total(1.7) - (c.t - start)))
+    cycle(t, c, scale=1.7, each=each)
+    assert len(err) >= 50 and max(abs(e) for e in err) < 0.15
 
 
-def test_plan_known_early_corrects_estimate(tm):
-    """Vật xa hơn lần trước: quỹ đạo dài gấp đôi -> 'còn lại' phải tăng ngay khi có đường, est0 thì giữ nguyên."""
-    t, c = tm
-    cycle(t, c)
-    t.begin("cube", "sim|cbf")
-    t.stage("open")
-    e0, r0 = t.snapshot()["est0"], t.snapshot()["remain"]
-    t.plan_ahead("descend", 6.0)
-    d = t.snapshot()
-    assert d["est0"] == e0 and d["remain"] - r0 == pytest.approx(3.6, abs=0.11)
+def test_better_path_updates_step_until_it_moves(tm):
+    t, _ = tm
+    t.begin("cube", "m")
+    t.stage("approach")
+    t.plan_ahead("approach", 2.0)
+    a = t.snapshot()["stages"][1]["est"]
+    t.plan_ahead("approach", 5.0)
+    assert t.snapshot()["stages"][1]["est"] == pytest.approx(a + 3.0, abs=0.11)
+    t.motion_begin(4.0)
+    t.plan_ahead("approach", 50.0)
+    assert t.snapshot()["stages"][1]["est"] == pytest.approx(4.0 + 0.77, abs=0.06)       # đã chạy: bỏ phần chờ đoán trước
 
 
 def test_overrun_never_negative_and_retry_accumulates(tm):
     t, c = tm
     t.begin("cube", "m")
     t.stage("approach")
+    for k in ct.KEYS[2:]:
+        t.plan_ahead(k, 1.0)
     t.motion_begin(2.0)
     c.t += 50
     assert t.snapshot()["remain"] > 0
@@ -96,23 +123,35 @@ def test_overrun_never_negative_and_retry_accumulates(tm):
     assert t.actual["approach"] == 53 and t.plan_s["approach"] == 5.0 and t.move_s["approach"] == 53 and t.n_motion["approach"] == 2
 
 
-def test_failed_step_mode_and_other_mode_not_learned(tm):
+def test_lags_learned_across_tasks_not_from_failed_paused_or_other_robot(tm):
     t, c = tm
     cycle(t, c, fail_at="carry")
     assert t.snapshot()["state"] == "FAIL" and t.snapshot()["why"] == "va chạm" and t.snapshot()["stages"][-1]["act"] == -1.0
     cycle(t, c, learn=False)
-    cycle(t, c, mode="real|cbf")
-    t.begin("cube", "sim|cbf")
-    assert t.snapshot()["basis"] == "default"
-    assert len(t.path.read_text(encoding="utf-8").splitlines()) == 3
+    cycle(t, c, mode="real|cbf|ompl+cbf|-|0.5|0.2")
+    sim = "sim|cbf|ompl+cbf|-|0.3|0.1"
+    assert ct.load_lags(t.path, sim)["lift"] == []
+    cycle(t, c, task="A")
+    assert ct.load_lags(t.path, sim)["lift"] == [(pytest.approx(0.2, abs=.01), pytest.approx(0.9, abs=.01))]      # tốc độ khác vẫn dùng được
+    assert ct.cal_key("sim|cbf|x|tt0.3|1|1") != ct.cal_key(sim)
+    t.begin("cube", sim)
+    t.pause(True)
+    assert t.snapshot()["paused"] and t.snapshot()["interrupted"] and not t.learn
 
 
-def test_speed_scales_defaults(tm):
-    t, _ = tm
-    t.begin("cube", "m", speed=0.5, speed_slow=0.2)
-    a = t.snapshot()["est0"]
-    t.begin("cube", "m", speed=0.25, speed_slow=0.1)
-    assert t.snapshot()["est0"] > 1.6 * a
+def test_home_fine_adjust_still_calibrates(tm):
+    """Robot thật thường có thêm đoạn chỉnh cuối về 0 (chuyển động thứ hai): vẫn phải học được trễ của bước Về 0."""
+    t, c = tm
+    t.begin("cube", "real")
+    t.stage("home")
+    t.motion_begin(4.0)
+    c.t += 5.0
+    t.motion_end()
+    t.motion_begin(1.0)
+    c.t += 1.5
+    t.motion_end()
+    t.end(True)
+    assert ct.load_lags(t.path, "real")["home"] == [(0.0, 2.5)]
 
 
 def test_never_raises(tm, tmp_path):
@@ -129,7 +168,7 @@ def test_never_raises(tm, tmp_path):
     t.path = bad
     t.begin("x", "m")                                      # dòng thiếu trường: không được làm vỡ chu trình
     t.stage("open")
-    assert t.snapshot()["state"] == "RUN" and t.snapshot()["basis"] == "default"
+    assert t.snapshot()["state"] == "RUN" and t.pre["open"] == ct.STAGES[0][2]
 
 
 def test_json_has_no_null(tm):
@@ -139,22 +178,6 @@ def test_json_has_no_null(tm):
     c.t += 3
     d = t.snapshot()
     assert d["state"] == "DETECT" and d["elapsed"] == 3.0 and d["run"] == 2 and "null" not in json.dumps(d)
-    cycle(t, c, each=lambda _k: json.dumps(t.snapshot()).index("null") if "null" in json.dumps(t.snapshot()) else None)
-    assert "null" not in json.dumps(t.snapshot())
-
-
-def test_history_is_per_task_and_pause_not_learned(tm):
-    t, c = tm
-    cycle(t, c, task="D01|cube")
-    t.begin("cube", "sim|cbf", task="D02|cube")
-    assert t.snapshot()["basis"] == "default"                            # kịch bản khác: không lấy số của D01
-    t.end(False, "x")
-    t.begin("cube", "sim|cbf", task="D01|cube")
-    assert t.snapshot()["hist_n"] == 1
-    t.pause(True)
-    assert t.snapshot()["paused"] and t.snapshot()["interrupted"]
-    t.pause(False)
-    t.stage("open")
-    t.end(True)
-    t.begin("cube", "sim|cbf", task="D01|cube")
-    assert t.snapshot()["hist_n"] == 1 and not t.snapshot()["paused"]
+    seen = []
+    cycle(t, c, each=lambda _k: seen.append(json.dumps(t.snapshot())))
+    assert seen and not any("null" in x for x in seen + [json.dumps(t.snapshot())])
