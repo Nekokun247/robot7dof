@@ -155,8 +155,10 @@ def via_candidates(q0, q1, poses, dist_fn, d_safe, ok=None):
 
 
 # ------------------------------------------------------------------ tầng 3: CBF-RRT hai cây
-def steer(q, q_to, dist_fn, cbf: cbf_qp.CBFParams, prm: PlanParams, kmax=60):
+def steer(q, q_to, dist_fn, cbf: cbf_qp.CBFParams, prm: PlanParams, kmax=60, ok=None):
     """Một nhánh: CBF-QP lái từ q về q_to, trượt dọc biên an toàn khi gặp vật cản. Trả về (các điểm, đã tới q_to?).
+    ok(q): phép kiểm rẻ "cách mọi vật >= d_s". Có nó thì ở chỗ trống nhánh đi thẳng (không giải QP), chỉ khi bước thẳng bị chặn mới gọi CBF-QP
+    để trượt; nhanh hơn nhiều lần vì phần lớn nhánh nằm ở chỗ trống.
     Dừng khi khoảng cách tới q_to thôi giảm, hoặc khi mẫu vừa đi tới nằm dưới biên (kiểm lại vì bước lớn)."""
     floor = min(cbf.d_safe, _dmin(dist_fn, q)) - 1e-3
     Q, best, k_best, planes = [q.copy()], float(np.linalg.norm(q_to - q)), 0, []
@@ -165,6 +167,13 @@ def steer(q, q_to, dist_fn, cbf: cbf_qp.CBFParams, prm: PlanParams, kmax=60):
         n = float(np.linalg.norm(e))
         if n < 0.02:
             return Q, True
+        if ok is not None:
+            q_new = q + e * min(1.0, prm.v * prm.dt / n)
+            if ok(q_new):
+                q = q_new
+                Q.append(q.copy())
+                best, k_best, planes = min(best, float(np.linalg.norm(q_to - q))), k, []
+                continue
         F = kin.fk_frames(q)
         prox = dist_fn(q)
         planes = cbf_qp.update_planes(planes, prox, F, k, prm.dt, cbf)
@@ -191,7 +200,7 @@ def _branch(tree, i):
     return out
 
 
-def tree_search(q0, q1, dist_fn, cbf, poses, prm: PlanParams, rng, t_end):
+def tree_search(q0, q1, dist_fn, cbf, poses, prm: PlanParams, rng, t_end, ok=None):
     """Một lần tìm. Trả về (đường N×7 hoặc None, số mẫu)."""
     trees = [[(q0, -1, [q0])], [(q1, -1, [q1])]]
     a, n = 0, 0
@@ -210,12 +219,12 @@ def tree_search(q0, q1, dist_fn, cbf, poses, prm: PlanParams, rng, t_end):
         A, B, swapped = trees[a], trees[1 - a], a == 1
         a = 1 - a
         i = int(np.argmin([np.linalg.norm(x[0] - qs) for x in A]))
-        Q, _ = steer(A[i][0], qs, dist_fn, cbf, prm)
+        Q, _ = steer(A[i][0], qs, dist_fn, cbf, prm, ok=ok)
         if len(Q) < 3:
             continue
         A.append((Q[-1], i, Q))
         j = int(np.argmin([np.linalg.norm(x[0] - Q[-1]) for x in B]))
-        Q2, hit = steer(B[j][0], Q[-1], dist_fn, cbf, prm, kmax=150)
+        Q2, hit = steer(B[j][0], Q[-1], dist_fn, cbf, prm, kmax=150, ok=ok)
         B.append((Q2[-1], j, Q2))
         if hit:
             path = _branch(A, len(A) - 1) + _branch(B, len(B) - 1)[::-1]
@@ -305,33 +314,58 @@ def plan(q0, q1, dist_fn, cbf: cbf_qp.CBFParams, boxes=(), hang=0.0, ok=None, se
             out.shaped, out.cost = True, best[0]
             return done(_as_result(best[2], dist_fn, cbf, r1), 2, best[1])
 
-    t2 = time.perf_counter()
-    if not only_tree:
-        best = None
-        for L, name, qv in via_candidates(q0, q1, poses, dist_fn, cbf.d_safe, ok)[:prm.max_via]:
-            if best is not None or time.perf_counter() - t2 > prm.t_via:       # danh sách đã xếp theo chi phí: lấy cái đầu tiên đạt
-                break
-            out.n_via += 1
-            r = follow([q0, qv, q1], stuck_s=0.8)
-            if r.ok:
-                best = (r, name)
-        out.times["t2"] = time.perf_counter() - t2
-        if best is not None:
-            r = follow(shorten(best[0].qs, ok, rng, prm.n_short))
-            return done(r if r.ok else best[0], 2, best[1])
+    def by_via():
+        """Tầng 2: CBF-QP bám q0 -> q_v -> q1, lấy điểm vòng đầu tiên đi được (danh sách đã xếp theo chi phí)."""
+        t2 = time.perf_counter()
+        try:
+            for _, name, qv in via_candidates(q0, q1, poses, dist_fn, cbf.d_safe, ok)[:prm.max_via]:
+                if time.perf_counter() - t2 > prm.t_via:
+                    return None
+                out.n_via += 1
+                r = follow([q0, qv, q1], stuck_s=0.8)
+                if r.ok:
+                    r2 = follow(shorten(r.qs, ok, rng, prm.n_short))
+                    return (r2 if r2.ok else r), 2, name
+            return None
+        finally:
+            out.times["t2"] = time.perf_counter() - t2
 
-    t3 = time.perf_counter()
-    sols, t_end = [], t3 + prm.t_tree
-    while len(sols) < prm.n_sol and time.perf_counter() < t_end:
-        P, n = tree_search(q0, q1, dist_fn, cbf, poses, prm, rng, t_end)
-        out.n_sample += n
-        if P is None:
-            break
-        sols.append(shorten(P, ok, rng, prm.n_short))
-        t_end = min(t_end, max(time.perf_counter(), t3 + prm.t_more))
-    out.times["t3"] = time.perf_counter() - t3
-    for P in sorted(sols, key=smooth.path_len):
-        r = follow(P)
-        if r.ok:
-            return done(r, 3, f"{len(sols)} lời giải, {out.n_sample} mẫu")
+    def by_tree():
+        """Tầng 3: CBF-RRT, vài lời giải, lấy đường ngắn nhất đi được."""
+        t3, best_t = time.perf_counter(), None
+        sols, t_end = [], t3 + prm.t_tree
+        while len(sols) < (1 if shape is not None and shape.urgent else prm.n_sol) and time.perf_counter() < t_end:
+            P, n = tree_search(q0, q1, dist_fn, cbf, poses, prm, rng, t_end, ok)
+            out.n_sample += n
+            if P is None:
+                break
+            sols.append(shorten(P, ok, rng, prm.n_short))
+            t_end = min(t_end, max(time.perf_counter(), t3 + prm.t_more))
+        out.times["t3"] = time.perf_counter() - t3
+        how, sols = f"{len(sols)} lời giải, {out.n_sample} mẫu", sorted(sols, key=smooth.path_len)
+        if shape is not None:                                        # uốn thẳng từ lời giải của cây; bám đường (follow) dễ kẹt khi xuất phát sát vật
+            for P in sols:
+                q, inf = shape_opt.optimise(smooth.densify(P), dist_fn, cbf, shape.path_ok, shape.cost, valid=False, bound=bound)
+                if q is None and shape.path_ok(smooth.densify(P)):
+                    q = smooth.densify(P)
+                    inf["cost_out"] = shape.cost(q)
+                if q is not None and (best_t is None or inf["cost_out"] < best_t[0]):
+                    best_t = (inf["cost_out"], q)
+                if best_t is not None and shape.urgent:
+                    break
+            if best_t is not None:
+                out.shaped, out.cost = True, best_t[0]
+                return _as_result(best_t[1], dist_fn, cbf, r1), 3, how
+        for P in sols:
+            r = follow(P)
+            if r.ok:
+                return r, 3, how
+        return None
+
+    # có uốn đường thì cây đi trước: các điểm vòng vừa được thử ở bước uốn rồi, còn đường dài của cây sẽ được uốn lại
+    order = (by_tree,) if only_tree else (by_tree, by_via) if shape is not None else (by_via, by_tree)
+    for stage in order:
+        got = stage()
+        if got is not None:
+            return done(*got)
     return done(None, 0, "kẹt")

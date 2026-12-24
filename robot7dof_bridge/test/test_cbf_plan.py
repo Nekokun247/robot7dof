@@ -87,6 +87,27 @@ def test_tree_branches_join_without_jumps():
         assert np.max(np.linalg.norm(np.diff(P, axis=0), axis=1)) <= pp.v * pp.dt + 1e-9
 
 
+def test_lazy_steering_is_as_safe_and_calls_the_qp_less():
+    b, prm = wall(), cbf_qp.CBFParams()
+    fn, pp, n = field([b]), cp.PlanParams(), [0]
+
+    def counted(q):
+        n[0] += 1
+        return fn(q)
+
+    def ok(q):
+        return dmin([q], fn) >= prm.d_safe - 1e-4
+    cost = {}
+    for name, f in (("qp", None), ("lazy", ok)):
+        n[0], cost[name] = 0, 0
+        for seed in range(4):
+            P, _ = cp.tree_search(Q0, Q1, counted, prm, cp.via_poses(Q0, Q1, b, 0.03, pp), pp, np.random.default_rng(seed), float("inf"), f)
+            assert np.allclose(P[0], Q0) and np.allclose(P[-1], Q1) and dmin(P, fn) >= prm.d_safe - 1.2e-3
+            assert np.max(np.linalg.norm(np.diff(P, axis=0), axis=1)) <= pp.v * pp.dt + 1e-9
+        cost[name] = n[0]
+    assert cost["lazy"] < 0.7 * cost["qp"]
+
+
 def test_impossible_goal_gives_up_within_budget():
     b, prm = wall(h=0.18), cbf_qp.CBFParams()
     p1 = kin.fk(Q1)[:3, 3]
