@@ -35,6 +35,7 @@ static MgIn snapshot(void)
     in.traj    = Traj_Active();
     in.stopping = Robot_Stopping();
     in.estop   = HomeSeq_EStop();
+    in.unarmed = HomeSeq_Unarmed();
 #if TRAJ_REQUIRE_J7
     in.j7_ok   = Servo_Usable(SERVO_ID_J7);
 #else

@@ -60,6 +60,7 @@ typedef struct {
     bool    parking;
     bool    traj;        /* phiên quỹ đạo đang mở */
     bool    estop;       /* v0.35: nút E-STOP đang nhả */
+    bool    unarmed;     /* v0.35.1: từ lúc cấp nguồn chưa nhấn nút lần nào */
     bool    stopping;    /* v0.34: đang hãm sau STOP */
     bool    j7_ok;
     uint8_t online;      /* bit j: driver trả lời, vị trí còn mới, toạ độ đã kiểm sau lần mất liên lạc gần nhất */
@@ -85,6 +86,8 @@ static inline MgOut mg_check(const MgIn *in, MgAct act, uint8_t mask)
     const MgOut ok = { MG_R_NONE, 0, false };
     /* v0.35: E-STOP đứng trên mọi luật. Chỉ bật / nhả lực motor là còn được (cần để gỡ người hoặc vật bị kẹp) */
     if (in->estop && act != MG_A_NONE && act != MG_A_ENABLE) return mg_no(MG_R_ESTOP, 0);
+    /* v0.35.1: chưa nhấn START lần nào: được jog (chậm, vì chưa homing) để đưa tay về tư thế chờ, chưa được homing / chạy quỹ đạo */
+    if (in->unarmed && (act == MG_A_SEQ_HOME || act == MG_A_SEQ_PARK)) return mg_no(MG_R_ESTOP, 0);
     if (in->seq) return mg_no(MG_R_SEQ, 0);                     /* chuỗi đang chạy: không ai khác được ra lệnh */
 
     /* v0.34: đang hãm: không nhận chuyển động mới. Homing / về 0 thì được (tự dừng hẳn mọi motor trước), nhả lực cũng được. */
@@ -97,6 +100,7 @@ static inline MgOut mg_check(const MgIn *in, MgAct act, uint8_t mask)
         if ((bad = MG_STEPPERS & (uint8_t)~in->dir_known) != 0) return mg_no(MG_R_DIR, bad);
         if ((bad = MG_STEPPERS & (uint8_t)~in->homed) != 0)     return mg_no(MG_R_NOT_HOMED, bad);
         if (!in->j7_ok)                                         return mg_no(MG_R_J7, MG_J7);
+        if (in->unarmed)                                        return mg_no(MG_R_ESTOP, 0);
         return ok;
     case MG_A_MOVE: {
         if ((bad = m & (uint8_t)~in->dir_known) != 0) return mg_no(MG_R_DIR, bad);

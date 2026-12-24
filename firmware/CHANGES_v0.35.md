@@ -14,12 +14,27 @@ Nút trên robot là loại tự giữ, thường mở, nối PB12 xuống GND. 
 | | đã homing | chỉ mở khoá |
 | Đứt dây, tuột giắc nút | bất kỳ | như nhả nút |
 | Cấp nguồn | nút đang nhấn sẵn | không khoá, không tự chạy |
-| | nút đang nhả | khoá |
+| | nút đang nhả | **chờ**: jog được, chưa homing được từ PC (v0.35.1, xem dưới) |
 
 Dừng khẩn giữa lúc homing thì phải làm lại từ đầu: nhấn (mở khoá), nhả, nhấn lần nữa mới homing. Cố ý như vậy: nhấn lại nút sau một lần dừng
 khẩn không được làm robot chạy.
 
-Khi khoá, MCU từ chối mọi chuyển động (kể cả gripper và lệnh từ PC, Unity) với mã `ERR_ESTOP`. Còn được: STOP, bật / nhả lực motor.
+## Đưa tay về tư thế chờ homing (v0.35.1)
+
+v0.35.0 khoá luôn từ lúc cấp nguồn, nên không có lúc nào để jog trước khi homing. Đã sửa:
+
+1. Cấp nguồn với **nút đang nhả**. Jog bằng `homing_tool.py` hoặc `robot_gui.py` như trước. Lệnh khớp (GUI, `move`) bị giới hạn 15 % tốc độ
+   vì chưa homing; lệnh thô của `homing_tool` chạy theo tốc độ đặt trong công cụ.
+2. Tay đã ở tư thế chờ và **đứng yên**: nhấn nút, 3 giây sau homing.
+
+Ở giai đoạn này nút đang nhả nên không nhả ra để dừng được. Thay vào đó, **nhấn nút lúc tay đang jog là dừng ngay**, không homing.
+Từ lần nhấn đầu tiên trở đi, nhả nút luôn là E-STOP.
+
+Dừng khẩn giữa homing mà cần jog lại: nhấn (mở khoá), jog, đứng yên, nhả, nhấn lại để homing.
+
+## Khi khoá
+
+MCU từ chối mọi chuyển động (kể cả gripper và lệnh từ PC, Unity) với mã `ERR_ESTOP`. Còn được: STOP, bật / nhả lực motor.
 
 ## Thay đổi phải nhớ
 

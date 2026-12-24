@@ -38,6 +38,7 @@ run test_home_seq_sim  -Wno-unused-variable tests/test_home_seq_sim.c App/Src/ho
 # v0.29: nguyên lớp robot + quỹ đạo + homing + CAN cùng chạy. Tham số: hạt ngẫu nhiên, số lệnh (vd. 7 300)
 run test_motion_sim    -Wno-unused-variable -Wno-misleading-indentation -DSTART_BTN_Pin=8 -DSTART_BTN_GPIO_Port=GPIOA \
                        tests/test_motion_sim.c App/Src/motion.c App/Src/monitor.c App/Src/robot.c App/Src/traj.c App/Src/home_seq.c -pthread -lm
+"$OUT/test_motion_sim" 1 cho; "$OUT/test_motion_sim" 2 cho          # v0.35.1: cấp nguồn với nút đang nhả
 # v0.32: STM32 ảo cho robot7dof_bridge/test/test_lossy_link.py: ở đây chỉ kiểm là còn biên dịch được
 $CC $FLAGS -std=gnu11 -Wno-unused-variable -Wno-misleading-indentation -DSTART_BTN_Pin=8 -DSTART_BTN_GPIO_Port=GPIOA tests/sim_mcu.c \
     App/Src/pc_frame.c App/Src/motion.c App/Src/monitor.c App/Src/robot.c App/Src/traj.c App/Src/home_seq.c -pthread -lm -o "$OUT/sim_mcu"

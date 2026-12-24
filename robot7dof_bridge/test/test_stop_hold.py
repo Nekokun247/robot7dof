@@ -86,6 +86,7 @@ def rig(mods, robot):
     mp = object.__new__(move_pose.MovePose)
     mp.motion_cb = None
     mp.online = None
+    mp.paused = False
     mp.path_pub = types.SimpleNamespace(get_subscription_count=lambda: 0)      # không có Unity: không phát đường dự tính
     mp._execute = lambda *_a, **_k: mp._explain_control_failed(robot.move())
     mp.ready_cli = types.SimpleNamespace(wait_for_service=lambda timeout_sec: True, call_async=lambda _r: fut(

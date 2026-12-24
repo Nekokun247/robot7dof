@@ -45,17 +45,46 @@ static TickType_t    s_btn_t0;
 static volatile bool s_estop;           /* v0.35: khoá mọi chuyển động */
 static bool          s_was_emergency;   /* lần nhả gần nhất robot đang chạy: lần nhấn kế tiếp chỉ mở khoá */
 
+static volatile bool s_unarmed;         /* v0.35.1: nút nhả từ lúc cấp nguồn, chưa nhấn lần nào: cho jog */
+static bool          s_press_seen;      /* đang CHỜ mà nút vừa được nhấn, đã xử lý phần dừng */
+
+/* Có motor nào đang quay không, theo vị trí ĐỌC VỀ: gồm cả lệnh thô của homing_tool */
+static bool          s_moving;
+static void watch_motion(void)
+{
+    static TickType_t t0; static int32_t p0[NUM_STEPPERS];
+    TickType_t now = xTaskGetTickCount();
+    if ((TickType_t)(now - t0) < pdMS_TO_TICKS(100)) return;
+    bool mv = false;
+    for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
+        int32_t p = Zdt_State(g_joint_cfg[j].addr)->pos_raw, d = p - p0[j];
+        if (d > BTN_MOVE_CDEG * ZDT_POS_READ_SCALE / 100 || d < -BTN_MOVE_CDEG * ZDT_POS_READ_SCALE / 100) mv = true;
+        p0[j] = p;
+    }
+    s_moving = mv;
+    t0 = now;
+}
+
+/* Khoá rồi dừng tất cả. Trả về: lúc đó robot có đang chạy không */
+static bool lock_and_stop(void)
+{
+    bool moving = s_running || s_moving || Traj_Active();
+    s_estop = true;                     /* TRƯỚC khi dừng: lệnh nào tới sau đều bị từ chối, không lọt vào giữa */
+    Robot_Stop(0xFF);                   /* huỷ luôn homing / về 0 và các yêu cầu đang chờ */
+    moving = moving || Robot_Stopping();                    /* Stopping: vừa hãm một lệnh MOVE */
+    if (moving) Motion_NoteStop(MG_R_ESTOP, 0);
+    return moving;
+}
+
 static void on_button_edge(bool pressed)
 {
     if (!pressed) {
-        bool moving = s_running || Traj_Active();
-        s_estop = true;                 /* TRƯỚC khi dừng: lệnh nào tới sau đều bị từ chối, không lọt vào giữa */
-        Robot_Stop(0xFF);               /* huỷ luôn homing / về 0 và các yêu cầu đang chờ */
-        s_was_emergency = moving || Robot_Stopping();       /* Stopping: vừa hãm một lệnh MOVE */
-        if (s_was_emergency) Motion_NoteStop(MG_R_ESTOP, 0);
+        s_was_emergency = lock_and_stop();
     } else {
+        if (s_moving && !s_running) s_was_emergency = lock_and_stop();       /* ai đó vừa jog trong lúc nút đang được giữ */
         bool home = !s_was_emergency && !Motion_AllHomed();
         s_was_emergency = false;
+        s_unarmed = false;
         s_estop = false;
         if (home) s_start_req = true;
     }
@@ -66,12 +95,23 @@ static void scan_button(void)
 {
 #ifdef START_BTN_Pin
     bool raw = button_raw();
-    if (raw == s_btn_on) { s_btn_wait = false; return; }
+    if (raw == s_btn_on) {
+        s_btn_wait = false;
+        if (s_press_seen) { s_press_seen = false; s_was_emergency = false; s_estop = false; }     /* nhấn chưa đủ lâu: quay lại CHỜ */
+        return;
+    }
     TickType_t now = xTaskGetTickCount();
     if (!s_btn_wait) { s_btn_wait = true; s_btn_t0 = now; return; }
+    /* v0.35.1: đang CHỜ mà nhấn nút: đang jog thì dừng ngay và khoá tới khi biết đây là nhấn thật (START_HOLD_MS) */
+    if (raw && s_unarmed && !s_press_seen && (TickType_t)(now - s_btn_t0) >= pdMS_TO_TICKS(ESTOP_OPEN_MS)) {
+        s_press_seen = true;
+        s_was_emergency = lock_and_stop();
+        if (!s_was_emergency) s_estop = false;          /* đứng yên: là nhấn START bình thường, đừng để PC thấy một lần E-STOP giả */
+    }
     if ((TickType_t)(now - s_btn_t0) < pdMS_TO_TICKS(raw ? START_HOLD_MS : ESTOP_OPEN_MS)) return;
     s_btn_wait = false;
     s_btn_on   = raw;
+    s_press_seen = false;
     on_button_edge(raw);
 #endif
 }
@@ -81,6 +121,7 @@ static void tick(void)
 {
     App_Heartbeat(APP_HB_HOME);
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(HOME_TICK_MS));
+    watch_motion();
     scan_button();
 }
 
@@ -445,7 +486,8 @@ static void btn_sync(void)
 {
 #ifdef START_BTN_Pin
     s_btn_on = button_raw();
-    s_estop  = !s_btn_on;
+    s_unarmed = !s_btn_on;                             /* nhả sẵn: CHỜ, không khoá, để còn jog được */
+    s_estop   = false;
 #endif
 }
 
@@ -472,7 +514,7 @@ static void HomeTask(void *arg)
 /* ------------------------------ API ------------------------------------- */
 void HomeSeq_Init(void)
 {
-    btn_sync();                                        /* khoá đúng ngay từ đầu, không chờ task chạy */
+    btn_sync();
     TaskHandle_t h;
     configASSERT(xTaskCreate(HomeTask, "home", 384, NULL, TASK_PRIO_HOME, &h) == pdPASS);
     s_task = h;
@@ -507,6 +549,7 @@ void HomeSeq_Abort(void)
 
 bool         HomeSeq_IsRunning(void) { return s_running || s_start_req || s_park_req; }
 bool         HomeSeq_IsParking(void) { return s_parking || s_park_req; }
+bool         HomeSeq_Unarmed(void)   { return s_unarmed; }
 bool         HomeSeq_EStop(void)     { return s_estop; }
 HomeSeqState HomeSeq_State(void)     { return s_state; }
 uint8_t      HomeSeq_Joint(void)     { return s_joint; }

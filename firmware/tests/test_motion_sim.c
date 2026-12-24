@@ -91,7 +91,7 @@ static void servo_step(void)
 }
 
 /* ---------------- phần còn lại ---------------- */
-static int g_ev_state, g_ev_joint, g_ev_err, g_btn = 1;             /* v0.35: 1 = nút đang nhấn (mở khoá) */
+static int g_ev_state, g_ev_joint, g_ev_err, g_btn = 1, g_btn0;             /* v0.35: 1 = nút đang nhấn (mở khoá) */
 #ifndef SIM_MCU                                             /* sim_mcu.c dùng pc_link.c thật */
 bool PcLink_Post(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t n)
 { (void)seq; (void)n; if (cmd == PC_EVT_HOME_SEQ) { g_ev_state = p[0]; if (p[0] == HS_FAILED) { g_ev_joint = p[1]; g_ev_err = p[2]; } } return true; }
@@ -668,6 +668,36 @@ static void locked(void)                                    /* nút đang nhả:
     sim_run(900); CHECK(!any_moving()); CHECK(!HomeSeq_IsRunning()); CHECK_EQ(g_sv_moves[1], g);
     for (int a = 1; a <= 6; a++) h1 += D[a].n9a + D[a].nfd + D[a].nfc; CHECK_EQ(h1, h);
 }
+/* v0.35.1: cấp nguồn với nút NHẢ: jog về tư thế chờ, dừng jog bằng cách nhấn, rồi START */
+static void s_wait_pose(void)
+{
+    static const uint8_t raw[] = { 0xFD, 0, 0, 50, 0, 50, 2, 0, 0, 0, 0x4E, 0x20, 2, 0 };     /* homing_tool: motor +200°, tương đối */
+    int32_t q[7]; uint32_t T; double p;
+    sim_run(4000); CHECK(!any_moving()); CHECK(HomeSeq_Unarmed()); CHECK(!HomeSeq_EStop()); CHECK_EQ(status().block, MG_R_NOT_HOMED);
+    CHECK_EQ(traj_open(), RB_ERR_NOT_HOMED); CHECK_EQ((int)HomeSeq_Request(), RB_ERR_ESTOP); CHECK_EQ((int)HomeSeq_RequestPark(), RB_ERR_ESTOP);
+    /* jog bằng MOVE_SYNC (GUI) và lệnh thô (homing_tool), chậm; gripper, J7 */
+    for (int j = 0; j < 7; j++) q[j] = Robot_JointCdeg((uint8_t)j);
+    p = D[2].phys; q[1] += 400; memset(vmax_seen, 0, sizeof vmax_seen);
+    CHECK_EQ(Robot_MoveJointsSync(0x02, q, 100, 0, &T), RB_OK); run_ms(T + 300); CHECK(fabs(D[2].phys - p - 400.0 * 50) < 20); CHECK(vmax_seen[2] <= 6.1);
+    p = D[4].phys; CHECK_EQ(Robot_ZdtRaw(4, raw, sizeof raw), RB_OK); sim_run(4000); CHECK(fabs(D[4].phys - p) > 19000);
+    CHECK_EQ(Robot_ServoMove(SERVO_ID_J7, 1500, 500), RB_OK); CHECK_EQ(Robot_ServoMove(SERVO_ID_GRIPPER, 1800, 400), RB_OK); sim_run(600);
+    /* nhấn lúc đang jog (cả hai kiểu): dừng nhanh, KHÔNG homing; chạm rồi nhả: dừng, quay lại chờ, jog tiếp được */
+    for (int k = 0; k < 4; k++) {
+        for (int j = 0; j < 7; j++) q[j] = Robot_JointCdeg((uint8_t)j);
+        q[1] += (k & 1) ? -1500 : 1500; q[3] = Robot_JointCdeg(3);
+        if (k < 2) CHECK_EQ(Robot_MoveJointsSync(0x02, q, 100, 0, &T), RB_OK); else CHECK_EQ(Robot_ZdtRaw(4, raw, sizeof raw), RB_OK);
+        sim_run(k < 2 ? 900 : 300); CHECK(any_moving());
+        g_btn = 1; sim_run(60); CHECK(HomeSeq_EStop()); sim_run(640); CHECK(!any_moving()); CHECK_EQ(Robot_MoveJointsSync(0x02, q, 50, 0, &T), RB_ERR_ESTOP);
+        if (k != 3) { g_btn = 0; sim_run(60); CHECK(!HomeSeq_EStop()); CHECK(HomeSeq_Unarmed()); sim_run(1500); CHECK(!any_moving()); }
+    }
+    sim_run(3500); CHECK(!HomeSeq_Unarmed()); CHECK(!HomeSeq_EStop()); CHECK(!HomeSeq_IsRunning()); CHECK(!any_moving());     /* giữ luôn: mở khoá thôi */
+    for (int j = 0; j < 7; j++) q[j] = Robot_JointCdeg((uint8_t)j); q[1] += 300;                                               /* nút đang nhấn: vẫn jog được */
+    CHECK_EQ(Robot_MoveJointsSync(0x02, q, 100, 0, &T), RB_OK); sim_run(T + 300);
+    btn(0); locked(); btn(1); CHECK(HomeSeq_IsRunning()); home_wait(); sim_run(1200); CHECK_EQ(Motion_HomedMask(), 0x3F);
+    CHECK_EQ(traj_open(), RB_OK); traj_feed(800, 60, 0); CHECK_EQ(traj_state(), TRAJ_DONE);
+    btn(0); locked(); btn(1); CHECK_EQ(status().block, 0);
+    printf("  cấp nguồn với nút nhả: jog được, nhấn lúc đang jog là dừng, nhấn lúc đứng yên là homing\n");
+}
 static void s_estop(void)
 {
     /* đứng yên, đã homing: nhả = khoá; nhấn = mở khoá, KHÔNG homing lại */
@@ -814,9 +844,15 @@ int main(int argc, char **argv)
     for (int a = 1; a <= 6; a++) {
         g_sw[a] = 1000.0 * a; g_resp[a] = 1; D[a].dir = (a == 4 || a == 6) ? -1 : 1; D[a].of = 3; D[a].mf = 1; D[a].phys = D[a].org = g_sw[a] + 9000;
     }
+    if (argc > 2 && !strcmp(argv[2], "cho")) { g_btn = 0; g_btn0 = 1; }        /* nút nhả từ lúc cấp nguồn */
     Robot_Init(); Zdt_Init(); HomeSeq_Init(); Traj_Init();
     for (int i = 0; i < 2; i++) { CHECK(g_t[i].fn != NULL); sem_init(&g_t[i].go, 0, 0); pthread_create(&g_t[i].th, NULL, thread_main, (void *)(intptr_t)i); }
     g_us = 1000; g_next_poll = 2000; g_traj_from = g_traj_to = 0; g_ended = 1; g_ack_fc = 0;
+    if (g_btn0) {
+        if (seed & 1) s_wait_pose();
+        else { sim_run(3000); scatter(); g_btn = 1; for (int i = 0; i < START_HOLD_MS + 60; i++) { sim_run(1); CHECK(!HomeSeq_EStop()); } CHECK(HomeSeq_IsRunning()); home_wait(); sim_run(1200); CHECK_EQ(Motion_HomedMask(), 0x3F); }      /* quy trình thường ngày */
+        int rc = test_done("test_motion_sim (nút nhả lúc cấp nguồn)"); fflush(NULL); _Exit(rc);
+    }
     if (!seed) {
         s_boot(); s_jog_unhomed(); s_homing(); s_traj_normal(); s_during_traj();
         s_home_during_traj(); s_stop_vs_homing();

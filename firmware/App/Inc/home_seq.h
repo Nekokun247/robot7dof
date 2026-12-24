@@ -9,7 +9,9 @@
  *        chưa homing, lần nhả trước robot đang ĐỨNG YÊN  -> chạy chuỗi homing
  *        lần nhả trước là dừng khẩn (robot ĐANG CHẠY)    -> chỉ mở khoá. Muốn homing thì nhả rồi nhấn lại
  *        đã homing                                        -> chỉ mở khoá
- *  Nút đang NHẤN sẵn lúc cấp nguồn: không khoá, không tự chạy. Đang NHẢ sẵn: khoá.
+ *  Lúc cấp nguồn robot không bao giờ tự chạy. Nút đang NHẤN sẵn: không khoá. Đang NHẢ sẵn: CHỜ (v0.35.1), tới lần nhấn đầu tiên:
+ *    - được jog từ PC (15 % tốc độ vì chưa homing) để đưa tay về tư thế chờ homing; chưa được homing từ PC, chưa được chạy quỹ đạo
+ *    - nút đang nhả nên không nhả ra để dừng được: NHẤN lúc robot đang chạy là dừng (30 ms), không homing
  *  Máy tính cũng điều khiển được bằng lệnh HOME_SEQ (1 homing, 2 park, 0 huỷ) khi nút đang nhấn.
  *  Đây là dừng bằng phần mềm trên MCU: không cần PC, nhưng cần MCU và bus CAN còn sống. Không thay được cầu dao cắt nguồn.
  *
@@ -75,6 +77,7 @@ void HomeSeq_Abort(void);          /* huỷ (gọi từ Robot_Stop) */
 
 bool         HomeSeq_IsRunning(void);       /* đang chạy homing HOẶC park */
 bool         HomeSeq_IsParking(void);
+bool         HomeSeq_Unarmed(void);         /* v0.35.1: chưa nhấn nút lần nào từ lúc cấp nguồn */
 bool         HomeSeq_EStop(void);           /* v0.35: nút đang nhả, mọi chuyển động bị khoá */
 HomeSeqState HomeSeq_State(void);
 uint8_t      HomeSeq_Joint(void);          /* khớp đang xử lý: 1..6, 0 = không */

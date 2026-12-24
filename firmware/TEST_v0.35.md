@@ -19,7 +19,7 @@ P=~/ros2_ws/src/robot7dof/robot7dof_bridge/robot7dof_bridge
 python3 $P/pc_tool.py /dev/ttyACM0 motion | tee ~/v035_test/1_motion.txt
 ```
 
-**Đạt:** `Firmware 0.35.0`.
+**Đạt:** `Firmware 0.35.1`.
 
 ## 1b. Thử nút (launch vẫn tắt)
 
@@ -27,12 +27,18 @@ python3 $P/pc_tool.py /dev/ttyACM0 motion | tee ~/v035_test/1_motion.txt
 
 | # | Làm | Đạt khi |
 |---|---|---|
-| 1 | Nhả nút, chờ 5 s | robot đứng yên; `motion` báo `nút E-STOP đang nhả` |
-| 2 | Nhấn nút | khoảng 3 s sau bắt đầu homing |
-| 3 | **Nhả nút giữa lúc homing** | dừng ngay |
-| 4 | Nhấn nút, chờ 5 s | robot **không** chạy |
-| 5 | Nhả, rồi nhấn lại | homing từ đầu; để chạy tới xong, `motion` báo `sẵn sàng` |
-| 6 | Nhả nút, chờ 5 s, nhấn lại | không về 0, không homing lại; vẫn `sẵn sàng` |
+| 1 | Nhả nút, **tắt rồi bật lại nguồn STM32**, chờ 5 s | robot đứng yên; `motion` báo `CHƯA HOMING` |
+| 2 | Jog chậm một khớp bằng công cụ bạn vẫn dùng | jog được |
+| 3 | **Nhấn nút lúc khớp đó đang jog**, giữ nguyên 5 s | dừng ngay, **không** homing |
+| 4 | Jog tay về tư thế chờ homing (nút vẫn nhấn) | jog được |
+| 5 | Nhả nút | `motion` báo `nút E-STOP đang nhả`; jog bị từ chối |
+| 6 | Nhấn nút | khoảng 3 s sau homing |
+| 7 | **Nhả nút giữa lúc homing** | dừng ngay |
+| 8 | Nhấn nút, chờ 5 s | robot **không** chạy |
+| 9 | Jog về tư thế chờ nếu cần, nhả, rồi nhấn lại | homing từ đầu; chạy tới xong, `motion` báo `sẵn sàng` |
+| 10 | Nhả nút, chờ 5 s, nhấn lại | không về 0, không homing lại; vẫn `sẵn sàng` |
+
+Tắt công cụ jog trước khi chạy lệnh `motion` (hai chương trình không dùng chung cổng được).
 
 **Dòng nào sai thì dừng, báo tôi, đừng làm bước sau.**
 
@@ -42,7 +48,7 @@ python3 $P/pc_tool.py /dev/ttyACM0 motion | tee ~/v035_test/1_motion.txt
 ros2 launch robot7dof_bridge robot.launch.py port:=/dev/ttyACM0 2>&1 | tee -a ~/v035_test/2_launch.txt
 ```
 
-**Đạt:** có dòng `firmware MCU 0.35.0, bridge v0.35.0`.
+**Đạt:** có dòng `firmware MCU 0.35.1, bridge v0.35.1`.
 
 ## 3. STOP khi trực tuyến, 3 lần
 

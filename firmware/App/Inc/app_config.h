@@ -10,7 +10,7 @@
 
 #define FW_VERSION_MAJOR        0
 #define FW_VERSION_MINOR        35
-#define FW_VERSION_PATCH        0       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
+#define FW_VERSION_PATCH        1       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */
@@ -267,6 +267,7 @@
  * HOME_ZERO_DELAY_MS, đặt lại vị trí 0). Nút KHÔNG còn làm robot về 0: dùng /robot/park. */
 #define START_HOLD_MS           1000    /* công tắc phải đóng bao lâu mới tính là BẬT */
 #define ESTOP_OPEN_MS           30      /* mở liên tục chừng này là E-STOP: lọc dội tiếp điểm và nhiễu, đọc mỗi 10 ms */
+#define BTN_MOVE_CDEG           30      /* trục motor xoay hơn 0.3° trong 100 ms là đang chạy (jog bằng lệnh thô không để lại dấu vết nào khác) */
 #define HOME_ORDER              { 3, 5, 1, 0, 2, 4 }   /* thứ tự homing: J4, J6, J2 (trục ngang) rồi J1, J3, J5 */
 #define PARK_SPEED_PCT          30      /* tốc độ về 0: % của vmax / acc trong bảng khớp */
 #define PARK_ORDER              { 0, 1, 2, 3, 4, 5 }   /* thứ tự về 0: J1..J6 (chỉ số 0..5) */
