@@ -29,14 +29,20 @@ def run(folder, script, *args, timeout=60):
 
 
 def test_pc_tool_read_commands(mcu):
-    want = dict(ping="0.35", motion="", track="", linkdiag="Độ bền", state="OK", rtt="ms")
+    want = dict(ping="1.0", motion="", track="", linkdiag="Độ bền", state="OK", rtt="ms")
     for cmd, text in want.items():
         rc, out = run(BR, "pc_tool.py", mcu.port, cmd)
         assert rc == 0 and text in out, f"{cmd}: {out}"
     rc, out = run(BR, "pc_tool.py", mcu.port, "cpu", "--clear")
     assert rc == 0 and "Tải CPU" in out, out
     rc, out = run(BR, "pc_tool.py", mcu.port, "linkdiag")
-    assert "CẢNH BÁO: driver" not in out and "firmware 0.35" in out
+    assert "CẢNH BÁO: driver" not in out and "firmware 1.0.0" in out
+
+
+def test_drvcfg_reads_every_driver(mcu):
+    rc, out = run(BR, "pc_tool.py", mcu.port, "drvcfg")
+    assert rc == 0 and out.count("NHẢ TRỤC") == 6 and "J6: dòng tối đa 2944 mA, tốc độ tối đa 3000 rpm, Response Receive" in out, out
+    assert "trên 2200 mA trong 2000 ms" in out and "J1, J2, J3, J4, J5, J6 sẽ nhả trục" in out
 
 
 @pytest.mark.parametrize("args", [("--joints", "4,5,6", "--lead", "100", "--acc-dps2", "120"), ("--joints", "1,2,3,4,5,6", "--acc", "1.5")])

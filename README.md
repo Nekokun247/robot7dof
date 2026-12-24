@@ -1,5 +1,7 @@
 # robot7dof
 
+Vận hành robot, xử lý lỗi, thông số đã chốt: **`firmware/HUONG_DAN.md`**.
+
 ## Chạy lặp lại kịch bản gắp thả
 
 ```
@@ -26,7 +28,7 @@ ros2 service call /robot/resume std_srvs/srv/Trigger    # bỏ giữ (không là
 
 Chạy lại `pick_place`, `move_pose`, `/robot/home` hay `/robot/park` cũng tự bỏ giữ. Đây là dừng bằng phần mềm, không thay được công tắc
 nguồn: nó cần bridge, cáp UART và MCU còn hoạt động. Phần mềm tự dừng để lập lại đường thì gọi `/robot/halt`, đừng gọi `/robot/stop`.
-Từ firmware v0.34, STOP hãm êm trong 0.15 - 0.5 s thay vì khựng tức thì (robot nhựa PETG); mức hãm: `ROBOT_STOP_DPS2`, xem `firmware/CHANGES_v0.34.md`.
+Từ firmware v0.34, STOP hãm êm trong 0.15 - 0.5 s thay vì khựng tức thì (robot nhựa PETG); mức hãm: `ROBOT_STOP_DPS2`, xem `firmware/history/CHANGES_v0.34.md`.
 Từ firmware v0.35, **nhả nút trên robot là E-STOP** (dừng và khoá, không cần PC); nhấn lại để mở khoá. Nhả nút không còn đưa robot về 0: dùng
-`/robot/park` trước. Bảng đầy đủ: `firmware/CHANGES_v0.35.md`.
+`/robot/park` trước. Bảng đầy đủ: `firmware/history/CHANGES_v0.35.md`.
 Thử STOP lúc đang chạy trực tuyến: `ros2 run robot7dof_bridge stop_online` (tự canh lúc bấm và chấm điểm).

@@ -1,4 +1,4 @@
-# firmware — STM32G474VET6 (FreeRTOS, CubeMX + CMake)
+# firmware v1.0 — STM32G474VET6 (FreeRTOS, CubeMX + CMake)
 
 Thư mục này là **project CubeMX đầy đủ** của firmware đang chạy trên robot (`Control_My_Robot`).
 Firmware CANopen (nhánh `gpt/main`, thư mục `firmware/CANopen`) là một firmware khác, phát triển riêng; không dùng chung mã.
@@ -10,7 +10,9 @@ Firmware CANopen (nhánh `gpt/main`, thư mục `firmware/CANopen`) là một fi
 | `Drivers/`, `Middlewares/` | HAL, CMSIS, FreeRTOS. Chỉ gồm các file CubeMX đã chép (liệt kê trong `.mxproject`); bỏ CMSIS DSP/NN/docs. |
 | `tests/` | Test chạy trên máy tính cho các phần mã thuần (không cần board). |
 | `tools/` | `robot_gui.py`, `homing_tool.py`, `flash_uart.py` (xem `tools/README.md`). |
-| `CHANGES_v0.xx.md` | Nhật ký thay đổi từng phiên bản. |
+| **`HUONG_DAN.md`** | Vận hành, xử lý lỗi, thông số đã chốt, hạn chế đã biết. **Đọc file này trước.** |
+| `CHANGES_v1.0.md`, `TEST_v1.0.md` | Bản hiện tại: thay đổi, bài nghiệm thu. |
+| `history/` | Nhật ký thay đổi và bài thử của các bản v0.xx. |
 
 ## Build
 
@@ -25,7 +27,7 @@ Kết quả: `build/Debug/Control_My_Robot.elf`. Nạp bằng STM32CubeProgramme
 
 ```
 bash tests/run.sh             # gcc + AddressSanitizer + UndefinedBehaviorSanitizer, cảnh báo là lỗi
-bash tests/compare_can.sh     # chuỗi lệnh gửi driver có trùng v0.32 không (hoặc: compare_can.sh <commit>)
+bash tests/compare_can.sh     # chuỗi lệnh gửi driver có trùng một bản cũ không: STOP=1 bash tests/compare_can.sh <commit>
 ```
 
 ## Một nguồn cấu hình (từ v0.33)
@@ -59,7 +61,7 @@ Thêm lệnh PC mới có thể làm robot chạy: thêm vào `MgAct` và gọi 
 python3 robot7dof_bridge/robot7dof_bridge/pc_tool.py /dev/ttyACM0 motion   # đang ở trạng thái nào, vì sao chưa chạy được
 ```
 
-Chi tiết và quy trình kiểm tra trên robot: `CHANGES_v0.29.md`.
+Chi tiết và quy trình kiểm tra trên robot: `history/CHANGES_v0.29.md`.
 
 ## Đo và ghi (từ v0.30)
 
@@ -71,7 +73,7 @@ ros2 run robot7dof_bridge track_report          # sai số bám nhiều lượt,
 python3 robot7dof_bridge/robot7dof_bridge/pc_tool.py /dev/ttyACM0 rec       # tải hộp đen sau sự cố
 ```
 
-Chi tiết: `CHANGES_v0.30.md`; bản vá hụt điểm: `CHANGES_v0.30.1.md`.
+Chi tiết: `history/CHANGES_v0.30.md`; bản vá hụt điểm: `history/CHANGES_v0.30.1.md`.
 
 ## Mất gói, STOP (từ v0.32)
 
@@ -81,19 +83,19 @@ lệnh làm motor chạy phải có trong `mg_raw_class()` để STOP bỏ đư�
 
 **STOP hãm êm (từ v0.34):** khi robot đang chạy quỹ đạo hoặc lệnh MOVE, STOP cho cả tay hãm trong 0.15 - 0.5 s rồi mới gửi FE để chốt.
 Mức hãm: `ROBOT_STOP_DPS2` trong `app_config.h` (0 = dừng tức thì như cũ). Vẫn dừng tức thì: driver mất nguồn, STOP giữa homing / về 0, STOP từng
-khớp. Trong lúc hãm, lệnh chuyển động mới bị từ chối `ERR_BUSY`. Chi tiết: `CHANGES_v0.34.md`.
+khớp. Trong lúc hãm, lệnh chuyển động mới bị từ chối `ERR_BUSY`. Chi tiết: `history/CHANGES_v0.34.md`.
 
 `tests/sim_mcu.c`: STM32 ảo chạy nguyên mã này qua cổng nối tiếp ảo, dùng cho `robot7dof_bridge/test/test_lossy_link.py`.
-Chi tiết: `CHANGES_v0.32.md`.
+Chi tiết: `history/CHANGES_v0.32.md`.
 
 ## Bus servo J7 + gripper (từ v0.28.1)
 
-v0.28.2: bus im lặng khi gripper chạy (`CHANGES_v0.28.2.md`).
+v0.28.2: bus im lặng khi gripper chạy (`history/CHANGES_v0.28.2.md`).
 
 Bus 1 dây, **mạch hiện tại không có echo**. MCU chờ bus yên ≥ 3 ms trước mọi khung, đọc vị trí ≥ 20 ms sau lệnh di chuyển, và gửi lại
 lệnh nếu servo không nhúc nhích. J7 đã chết thì quỹ đạo mới bị từ chối. Servo treo: **đừng tắt nguồn vội**, chạy `linkdiag` (mục "Bus
 servo"), `servo-log` và đo điện áp tại chân servo. Tìm điều kiện gây treo: `robot7dof_bridge/test/servo_stress.py`.
-Chi tiết: `CHANGES_v0.28.1.md`, `CHANGES_v0.28.md`.
+Chi tiết: `history/CHANGES_v0.28.1.md`, `history/CHANGES_v0.28.md`.
 
 ## Bus CAN (từ v0.26)
 
@@ -110,7 +112,7 @@ py robot7dof_bridge\robot7dof_bridge\pc_tool.py COM5 linkdiag   # trang 2: lô l
 ```
 
 **Từ v0.27: đặt `Response = Receive` trên cả 6 driver.** `Both` / `Reached` làm driver tự gửi khung `9F` khi tới đích,
-va chạm với lệnh quỹ đạo. Homing và về 0 không cần 9F nữa. Làm theo quy trình ở `CHANGES_v0.27.md` mục 3; `linkdiag`
+va chạm với lệnh quỹ đạo. Homing và về 0 không cần 9F nữa. Làm theo quy trình ở `history/CHANGES_v0.27.md` mục 3; `linkdiag`
 in Response của từng driver và cho biết đã đổi được chưa.
 
-Chi tiết: `CHANGES_v0.25.md`, `CHANGES_v0.25.1.md`, `CHANGES_v0.26.md`, `CHANGES_v0.26.1.md`, `CHANGES_v0.27.md`.
+Chi tiết: `history/CHANGES_v0.25.md`, `history/CHANGES_v0.25.1.md`, `history/CHANGES_v0.26.md`, `history/CHANGES_v0.26.1.md`, `history/CHANGES_v0.27.md`.

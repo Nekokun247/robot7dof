@@ -153,7 +153,7 @@ uint8_t Motion_BuildStatus(uint8_t *out)
     }
     uint8_t *p = out;
     *p++ = 1;
-    *p++ = FW_VERSION_MINOR; *p++ = FW_VERSION_PATCH;
+    *p++ = FW_VERSION_WIRE; *p++ = FW_VERSION_PATCH;
     p = p32(p, now_ms());
     *p++ = (uint8_t)mg_state(&in);
     *p++ = in.homed; *p++ = in.online; *p++ = armed; *p++ = unsup;

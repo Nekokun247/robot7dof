@@ -207,7 +207,7 @@ static uint8_t build_link_diag(uint8_t page, bool clear, uint8_t *o)
     } else if (page == 7) {
         ZdtStopStats ss;
         Zdt_GetStopStats(&ss);
-        *q++ = FW_VERSION_MINOR; *q++ = FW_VERSION_PATCH;
+        *q++ = FW_VERSION_WIRE; *q++ = FW_VERSION_PATCH;
         q = wr32(q, s_replayed - s_replayed0);
         q = wr32(q, ss.n); q = wr32(q, ss.last_us); q = wr32(q, ss.max_us); q = wr32(q, ss.dropped); q = wr32(q, ss.retry);
         if (clear) { Zdt_ClearStopStats(); s_replayed0 = s_replayed; }

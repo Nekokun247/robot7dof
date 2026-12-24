@@ -130,6 +130,11 @@ def parse_telemetry(p: bytes) -> dict:
     return d
 
 
+def fw_text(mn: int, pt: int) -> str:
+    """Byte phiên bản trong MOTION_STATUS / LINK_DIAG: 2 bit cao = major, 6 bit thấp = minor (FW_VERSION_WIRE trong app_config.h)."""
+    return f"{mn >> 6}.{mn & 63}.{pt}"
+
+
 def joints_text(mask: int) -> str:
     """bit 0..6 = J1..J7"""
     return ", ".join(f"J{j + 1}" for j in range(7) if mask >> j & 1)
@@ -153,7 +158,7 @@ def parse_motion_status(p: bytes) -> dict:
         raise ProtocolMismatchError(f"MOTION_STATUS: {len(p)} byte, bố cục {p[0] if p else '-'}")
     (_, mn, pt, up, st, homed, online, armed, unsup, br, bj, rn, ra, rr, rj, rt, sn, sr, sj, stt) = \
         struct.unpack(MOTION_STATUS_FMT, p)
-    return dict(fw=f"0.{mn}.{pt}", uptime_ms=up, state=st, homed=homed, online=online, mark_armed=armed, mark_unsup=unsup,
+    return dict(fw=fw_text(mn, pt), uptime_ms=up, state=st, homed=homed, online=online, mark_armed=armed, mark_unsup=unsup,
                 block=br, block_joints=bj,
                 reject=dict(n=rn, act=ra, reason=rr, joints=rj, age_ms=(up - rt) & 0xFFFFFFFF),
                 stop=dict(n=sn, reason=sr, joints=sj, age_ms=(up - stt) & 0xFFFFFFFF))
@@ -377,7 +382,7 @@ def parse_link_diag(p: bytes) -> dict:
         if len(p) != 32:
             raise ProtocolMismatchError(f"LINK_DIAG trang 7: {len(p)} byte, cần 32")
         mn, pt, rep, n, last, mx, drop, retry = struct.unpack_from("<BB6I", p, 6)
-        d.update(fw=f"0.{mn}.{pt}", replayed=rep, stop=dict(n=n, last_us=last, max_us=mx, dropped=drop, retry=retry))
+        d.update(fw=fw_text(mn, pt), replayed=rep, stop=dict(n=n, last_us=last, max_us=mx, dropped=drop, retry=retry))
     elif page == 6:
         if len(p) not in (72, 80):
             raise ProtocolMismatchError(f"LINK_DIAG trang 6: {len(p)} byte, cần 80")
@@ -1024,6 +1029,72 @@ def print_track(link):
               f"{x['lag_ms']:6} ms | {x['gap_ms']:11} ms | {x['n']}")
 
 
+STALL_MODE = ["tắt", "NHẢ TRỤC khi kẹt", "về 0 tại chỗ và giữ trục khi kẹt"]
+RESPONSE = ["None", "Receive", "Reached", "Both", "Other"]
+
+
+def parse_drvcfg(d: bytes) -> dict:
+    """Trả lời lệnh 0x42, X firmware (manual ZDT V1.1.0 mục 5.8.3 / 5.8.4). d[0] = 0x42, không có byte địa chỉ."""
+    if len(d) != 36 or d[:3] != b"\x42\x25\x18" or d[35] != 0x6B:
+        raise ProtocolMismatchError(f"0x42: {len(d)} byte, không phải bố cục X firmware: {d[:4].hex(' ')}")
+    u16 = lambda i: d[i] << 8 | d[i + 1]                                      # noqa: E731
+    return dict(closed_loop=d[4], dir_ccw=d[8], ma_limit=u16(15), rpm_limit=u16(17), can=d[22], response=d[24], fine=d[25],
+                stall=d[26], stall_rpm=u16(27), stall_ma=u16(29), stall_ms=u16(31), window=u16(33) / 10.0)
+
+
+def read_driver(link, addr: int, data: bytes, timeout: float = 0.4):
+    """Gửi một lệnh ĐỌC tới driver, trả về phần dữ liệu trả lời, hoặc None. Trả lời của lần đọc định kỳ (mã khác) bị bỏ qua."""
+    got, ev, old = [], threading.Event(), link.on_event
+
+    def on(cmd, p):
+        if cmd == EVT_ZDT_RESP and p[0] == addr and p[1] == data[0]:
+            got.append(bytes(p[1:]))
+            ev.set()
+    link.on_event = on
+    try:
+        for _ in range(3):
+            if link.zdt_raw(addr, data)[0] == "OK" and ev.wait(timeout):
+                return got[0]
+        return None
+    finally:
+        link.on_event = old
+
+
+def print_drvcfg(link) -> bool:
+    """Bảng cấu hình 6 driver. Trả về True nếu cả 6 trả lời và giống điều firmware cần."""
+    ok, drop = True, []
+    link.forward(1)
+    try:
+        for j in range(6):
+            r = read_driver(link, j + 1, b"\x42\x6c")
+            if r is None:
+                print(f"J{j + 1}: KHÔNG trả lời")
+                ok = False
+                continue
+            try:
+                c = parse_drvcfg(r)
+            except ProtocolMismatchError as e:
+                print(f"J{j + 1}: {e}")
+                ok = False
+                continue
+            t = read_driver(link, j + 1, b"\x39", 0.2)
+            bad = [s for s, b in (("không phải vòng kín", c["closed_loop"] != 1), ("Response phải là Receive", c["response"] != 1),
+                                  ("S_PosTDP phải bật", c["fine"] != 1), ("CAN không phải 500k", c["can"] != 7)) if b]
+            ok = ok and not bad
+            if c["stall"] == 1:
+                drop.append(f"J{j + 1}")
+            print(f"J{j + 1}: dòng tối đa {c['ma_limit']} mA, tốc độ tối đa {c['rpm_limit']} rpm, Response {RESPONSE[c['response']] if c['response'] < 5 else c['response']}, "
+                  f"cửa sổ đích {c['window']:.1f}°, nhiệt độ {f'{t[2]} °C' if t and len(t) >= 4 else '?'}\n"
+                  f"    bảo vệ kẹt: {STALL_MODE[c['stall']] if c['stall'] < 3 else c['stall']} (dưới {c['stall_rpm']} rpm và trên {c['stall_ma']} mA trong {c['stall_ms']} ms)"
+                  + ("\n    SAI: " + "; ".join(bad) if bad else ""))
+    finally:
+        link.forward(0)
+    if drop:
+        print(f"Lưu ý: {', '.join(drop)} sẽ nhả trục khi bị kẹt lâu, tay có thể rơi.")
+    print("ĐẠT: cả 6 driver đúng cấu hình firmware cần" if ok else "KHÔNG ĐẠT: xem các dòng trên")
+    return ok
+
+
 def rec_command(link, out=None, freeze=False, clear=False):
     st, i = link.rec_info(3 if freeze else 0)
     if i is None:
@@ -1091,6 +1162,7 @@ def main():
     s = sub.add_parser("rtt", help="đo thời gian hỏi - đáp với MCU khi telemetry đang chạy (robot đứng yên)")
     s.add_argument("--n", type=int, default=300)
     s = sub.add_parser("linkdiag"); s.add_argument("--clear", action="store_true", help="xoá bộ đếm sau khi đọc")
+    sub.add_parser("drvcfg", help="v1.0: đọc cấu hình và nhiệt độ 6 driver ZDT (chỉ đọc, không đổi gì)")
     s = sub.add_parser("cpu", help="v0.33: tải CPU của MCU: toàn bộ, lúc chạy quỹ đạo nạp trước, lúc chạy trực tuyến")
     s.add_argument("--clear", action="store_true", help="đọc xong thì đo lại từ đầu")
     sub.add_parser("state")
@@ -1132,7 +1204,7 @@ def main():
     link = RobotLink(a.port, a.baud)
     # linkdiag/diag/ping chỉ in kết quả; telemetry (nếu MCU vẫn đang gửi) không in đè lên
     watch = a.cmd in ("monitor", "move", "movesync", "home", "homeseq")
-    link.on_event = None if a.cmd in ("linkdiag", "rtt", "diag", "ping", "cpu", "motion", "track", "rec") else print_event if watch else print_reply_event
+    link.on_event = None if a.cmd in ("linkdiag", "rtt", "diag", "ping", "cpu", "motion", "track", "rec", "drvcfg") else print_event if watch else print_reply_event
     time.sleep(0.1)
 
     if a.cmd == "ping":       print(link.ping())
@@ -1142,6 +1214,7 @@ def main():
     elif a.cmd == "track":    print_track(link)
     elif a.cmd == "rec":      rec_command(link, a.out, a.freeze, a.clear)
     elif a.cmd == "cpu":      print_cpu(link, a.clear)
+    elif a.cmd == "drvcfg":   print_drvcfg(link)
     elif a.cmd == "diag":
         st, d = link.diag()
         if d is None:

@@ -43,6 +43,7 @@ run test_motion_sim    -Wno-unused-variable -Wno-misleading-indentation -DSTART_
 $CC $FLAGS -std=gnu11 -Wno-unused-variable -Wno-misleading-indentation -DSTART_BTN_Pin=8 -DSTART_BTN_GPIO_Port=GPIOA tests/sim_mcu.c \
     App/Src/pc_frame.c App/Src/motion.c App/Src/monitor.c App/Src/robot.c App/Src/traj.c App/Src/home_seq.c -pthread -lm -o "$OUT/sim_mcu"
 # v0.33: chuỗi lệnh gửi xuống robot phải trùng từng byte với bản đã chạy tốt trên robot (cần lịch sử git)
-if git cat-file -e d3894c3 2>/dev/null; then bash tests/compare_can.sh d3894c3; fi
+# v1.0: mốc = v0.35.1 (robot đạt 24/12/2026), so cả các đoạn STOP; và v0.32 cho phần còn lại
+if git cat-file -e f84d57f 2>/dev/null; then STOP=1 bash tests/compare_can.sh f84d57f; bash tests/compare_can.sh d3894c3; fi
 python3 tests/check_config_sync.py
 echo "TẤT CẢ TEST ĐẠT"

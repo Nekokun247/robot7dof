@@ -202,7 +202,7 @@ static St status(void)
 {
     uint8_t b[MOTION_STATUS_LEN + 1]; memset(b, 0xA5, sizeof b);
     CHECK_EQ(Motion_BuildStatus(b), MOTION_STATUS_LEN); CHECK_EQ(b[MOTION_STATUS_LEN], 0xA5);
-    CHECK_EQ(b[0], 1); CHECK_EQ(b[1], FW_VERSION_MINOR); CHECK_EQ(b[2], FW_VERSION_PATCH);
+    CHECK_EQ(b[0], 1); CHECK_EQ(b[1], FW_VERSION_WIRE); CHECK_EQ(b[2], FW_VERSION_PATCH);
     St s = { b[7], b[8], b[9], b[10], b[11], b[12], b[13], (uint16_t)(b[14] | b[15] << 8), b[16], b[17], b[18],
              (uint16_t)(b[23] | b[24] << 8), b[25], b[26] };
     CHECK_EQ(Motion_TlmByte(), s.state | s.block << 4);

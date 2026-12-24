@@ -1,6 +1,6 @@
 """SINH TỰ ĐỘNG bởi firmware/tools/gen_config.py từ robot.c, app_config.h, pc_link.h. KHÔNG sửa tay:
 sửa trong firmware rồi chạy lại  python3 firmware/tools/gen_config.py"""
-FW_VERSION = "0.35.1"  # phiên bản firmware của mã nguồn này
+FW_VERSION = "1.0.0"  # phiên bản firmware của mã nguồn này
 GEAR = [50, 50, 50, 30, 15, 15]  # J1..J6: tỉ số truyền
 DIR = [1, 1, 1, 1, 1, 1]  # J1..J6: chiều khớp so với chiều dương của motor
 QMIN_DEG = [-90, -20, -40, -120, -120, -180, -125]  # J1..J7: giới hạn khớp (°)
