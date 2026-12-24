@@ -1,9 +1,11 @@
 """Kiểm chứng hiệu chuẩn camera -> world bằng các marker rời (mặc định id 40–43, 40 mm).
 
-    ros2 run robot7dof_vision verify_calib --ros-args -p mode:=camera|ruler|align|measure
+    ros2 run robot7dof_vision verify_calib --ros-args -p mode:=camera|ruler|grip|align|measure
 
   camera  : chỉ in tọa độ tâm marker trong world theo 2 cách (PnP và ảnh độ sâu).
   ruler   : so với tọa độ đo bằng thước khai trong calib.yaml (verify.ruler_xy_mm).
+  grip    : đặt một vật đứng ngay tâm marker, nhập chiều cao; robot TỰ TỚI kẹp vật ở đúng chỗ camera báo, bạn đo vật bị đẩy
+            lệch bao nhiêu. Đo sai số camera - robot đúng như lúc gắp thật. Cần robot.launch.py đang chạy.
   align   : bạn đưa mũi nhọn ở đầu kẹp tới ngay trên tâm từng marker rồi Enter; công cụ đọc
             TF world -> tool (động học thuận của robot thật) và tính sai số.
   measure : công cụ in điểm đích; bạn cho robot tới đó bằng lệnh di chuyển của mình, đo lệch
@@ -23,6 +25,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import CameraInfo, Image
 from tf2_ros import Buffer, TransformListener
 
@@ -43,6 +46,7 @@ class VerifyCalib(Node):
         self.declare_parameter("mode", "camera")
         self.declare_parameter("tip_offset_mm", 0.0)
         self.declare_parameter("hover_mm", 10.0)
+        self.declare_parameter("object_width_mm", 30.0)       # mode grip: bề rộng vật (mặc định khi hỏi)
         cfg_path = self.get_parameter("config").value
         if not cfg_path:
             from ament_index_python.packages import get_package_share_directory
@@ -70,6 +74,11 @@ class VerifyCalib(Node):
                                  self.on_depth, qos_profile_sensor_data)
         self.create_subscription(Image, tp.get("color", "/camera/color/image_raw"),
                                  self.on_color, qos_profile_sensor_data)
+
+    def release_camera(self):
+        for s in list(self.subscriptions):
+            if s.topic_name.startswith("/camera"):
+                self.destroy_subscription(s)
 
     @staticmethod
     def _empty():
@@ -173,7 +182,8 @@ def summary(name, errs):
 
 
 def main(args=None):
-    rclpy.init(args=args)
+    # Không để rclpy bắt Ctrl+C: nó đóng ROS trước, mode grip không còn gửi được lệnh dừng robot
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = VerifyCalib()
     ex, th = spin_in_thread(node)
     mode = node.get_parameter("mode").value
@@ -217,6 +227,32 @@ def main(args=None):
             if not ref:
                 print("  chưa khai verify.ruler_xy_mm trong calib.yaml")
 
+        elif mode == "grip":
+            try:
+                from robot7dof_bridge import calib_grip
+            except ImportError as e:
+                print(f"mode grip cần gói robot7dof_bridge đã build và source ({e})")
+                return 1
+            stop_spin(ex, th)                                  # đo camera đã xong: thôi nhận ảnh, nhường CPU cho điều khiển robot
+            node.release_camera()
+            got = calib_grip.run({i: (float(r["cam"][0]), float(r["cam"][1])) for i, r in res.items()},
+                                 width=float(node.get_parameter("object_width_mm").value))
+            for g in got:
+                tcp = [round(g.tcp[k], 2) if k in g.tcp else "" for k in (0, 1)]
+                e = [round(float(v), 2) if math.isfinite(v) else "" for v in g.err]
+                full = np.all(np.isfinite(g.err))
+                rows.append([f"grip{g.id}", *tcp, *g.shift, *e, round(float(np.linalg.norm(g.err)), 2) if full else ""])
+            if got:
+                print("\nSai số robot − camera tại tâm marker (mm):")
+                for g in got:
+                    print(f"  id {g.id}: " + "  ".join(f"d{n} = {v:+.1f}" if math.isfinite(v) else f"d{n} = —"
+                                                       for n, v in zip("xy", g.err)))
+                summary("Sai số camera so với robot (XY)",
+                        [float(np.linalg.norm(g.err)) for g in got if np.all(np.isfinite(g.err))])
+                m, rest = calib_grip.common_offset([g.err for g in got])
+                if m is not None:
+                    print(f"  lệch chung: dx = {m[0]:+.1f}  dy = {m[1]:+.1f} mm; trừ lệch chung còn RMS {rest:.1f} mm")
+
         elif mode in ("align", "measure"):
             hover = float(node.get_parameter("hover_mm").value)
             tip = float(node.get_parameter("tip_offset_mm").value)
@@ -258,6 +294,9 @@ def main(args=None):
 
         print(f"\nđã ghi: {save_csv(rows, hdr)}")
         return 0
+    except (KeyboardInterrupt, EOFError):
+        print("\nđã huỷ")
+        return 1
     finally:
         stop_spin(ex, th)
         node.destroy_node()

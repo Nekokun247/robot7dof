@@ -148,6 +148,16 @@ class FakeCamera(Node):
             q = [((y - 250) / (706.6 - e) * KC[0, 0] + KC[0, 2], (x - 393) / (706.6 - e) * KC[1, 1] + KC[1, 2]) for x, y, e in P]
             hull = cv2.convexHull(np.rint(np.asarray(q, np.float32)).astype(np.int32))
             cv2.fillConvexPoly(img, hull, (200, 30, 30) if kind == "target" else (60, 90, 60))
+        for i, (x, y) in self.scene.get("markers", {}).items():          # marker DICT_4X4_50 cạnh 37.5 mm nằm trên ván, nền giấy trắng
+            d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+            m = np.full((180, 180), 255, np.uint8)
+            m[30:150, 30:150] = (cv2.aruco.generateImageMarker if hasattr(cv2.aruco, "generateImageMarker") else
+                                 cv2.aruco.drawMarker)(d, int(i), 120)
+            k = 37.5 / 120.0 / 706.6 * KC[0, 0]
+            u, v = (y - 250) / 706.6 * KC[0, 0] + KC[0, 2], (x - 393) / 706.6 * KC[1, 1] + KC[1, 2]
+            A = np.float32([[k, 0, u - 89.5 * k], [0, k, v - 89.5 * k]])
+            w = cv2.warpAffine(np.full_like(m, 255), A, (1280, 720)) > 127
+            img[w] = cv2.warpAffine(m, A, (1280, 720), flags=cv2.INTER_AREA)[w][:, None]
         return img
 
     def tick(self):
@@ -157,7 +167,7 @@ class FakeCamera(Node):
         self.last = t
         stamp = self.get_clock().now().to_msg()
         bx = self.boxes()
-        key = json.dumps([bx, self.scene["board_z"]])
+        key = json.dumps([bx, self.scene["board_z"], self.scene.get("markers")])
         if key != self.key:
             self.key, self.static = key, (self.render(bx), self.color(bx))
         z, img = self.static[0], self.static[1].copy()
