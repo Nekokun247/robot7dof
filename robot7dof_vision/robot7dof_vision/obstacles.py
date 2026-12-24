@@ -807,7 +807,7 @@ class Tracker:
                  h_median_win=3, h_deadband_mm=2.5, h_alpha=0.30,
                  occ_frac=0.03, occ_hold_s=60.0, occ_grow_mm=15.0, occ_absorb_mm=20.0,
                  free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5, contam_frac=0.02,
-                 hold_s=0.3, free_s=0.2, empty_frac=0.15):
+                 hold_s=0.3, free_s=0.2, empty_frac=0.15, e0_win_s=1.0, ring_px=6):
         self.match = float(match_m)
         # Che khuất bởi thân robot (cần mặt nạ robot):
         #  - Track chỉ được GIỮ khi bị che nếu đã "xác nhận tự do": từng được thấy với mặt nạ robot có mặt mà khối
@@ -842,7 +842,11 @@ class Tracker:
         # Bằng chứng trống: khối đang giữ mà phần KHÔNG bị robot che lại thấy rõ mặt nền trống nhiều hơn lúc xác nhận quá
         # empty_frac diện tích khối -> khối đó sai (vd. phình theo tay người lúc đặt vật) hoặc vật đã bị lấy đi -> thôi giữ.
         # So theo SỐ ĐIỂM so với lúc xác nhận, nên vật lõm / chữ L (khối bao vốn có chỗ trống) vẫn được giữ đúng.
+        # Mốc "lúc xác nhận" (e0) là GIÁ TRỊ NHỎ NHẤT trong e0_win_s giây thấy rõ gần nhất, không phải của một khung: đúng khung tay
+        # vừa rút ra thì khối còn phình mà bên trong đã trống, lấy khung đó làm mốc là khối kẹt tới occ_hold_s (thử máy 25/12).
         self.empty_frac = float(empty_frac)
+        self.e0_win_s = float(e0_win_s)
+        self.ring_px = int(ring_px)               # bề rộng viền mất độ sâu quanh vật (px ảnh đang chạy)
         self.confirm = int(confirm)
         self.confirm_moving = int(confirm_moving) if confirm_moving is not None else int(confirm)
         self.hold = int(hold)
@@ -900,14 +904,44 @@ class Tracker:
             return 0.0
         return int(np.count_nonzero(occ_mask[y0:y1, x0:x1] & (patch > 0))) / area
 
-    def empty_count(self, o, occ_mask, empty_fn):
-        """(số điểm thấy nền trống, tổng số điểm) trong khối bao, chỉ tính phần không bị robot che."""
+    def _hull_px(self, o):
+        """Bao lồi (px) của khối o chiếu lên ảnh, None nếu chưa có thông số camera."""
         poly, foot = o.poly_px, o.foot_px
         if poly is None or foot is None:
             if self.K is None or self.D is None:
-                return 0, 0
+                return None
             poly, foot = _project_box_px(o.center_cam, o.R_cam, o.size_mm, self.K, self.D)
-        hull = cv2.convexHull(np.asarray(list(poly) + list(foot), np.float32)).reshape(-1, 2)
+        return cv2.convexHull(np.asarray(list(poly) + list(foot), np.float32)).reshape(-1, 2)
+
+    def _seen_whole(self, held, raw, occ_mask, empty_fn, e0=0, min_empty=0.3):
+        """Phần khối đang giữ nằm NGOÀI phát hiện raw chủ yếu là ván trống, không phải bị robot che hay mất độ sâu: raw không bị cắt
+        cụt, khối đang giữ mới là sai. e0: chỗ trống vốn có của vật (chữ L) lúc xác nhận, không tính là bằng chứng."""
+        hh, hr = self._hull_px(held), self._hull_px(raw)
+        if hh is None or hr is None:
+            return False
+        h, w = occ_mask.shape
+        x0, y0 = np.maximum(np.floor(hh.min(0)).astype(int), 0)
+        x1, y1 = np.minimum(np.ceil(hh.max(0)).astype(int) + 1, (w, h))
+        if x1 <= x0 or y1 <= y0:
+            return False
+        rest = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        cv2.fillConvexPoly(rest, np.rint(hh - [x0, y0]).astype(np.int32), 1)
+        q = np.rint(hr - [x0, y0]).astype(np.int32)
+        cv2.fillConvexPoly(rest, q, 0)
+        cv2.polylines(rest, [q.reshape(-1, 1, 2)], True, 0, 2 * self.ring_px + 1)       # viền mất độ sâu quanh vật
+        n = int(cv2.countNonZero(rest))
+        if n < 30:
+            return False
+        sl = (slice(int(y0), int(y1)), slice(int(x0), int(x1)))
+        cov = int(np.count_nonzero((rest > 0) & occ_mask[sl]))
+        ne = int(np.count_nonzero((rest > 0) & ~occ_mask[sl] & empty_fn(sl))) - int(e0)
+        return ne >= min_empty * n and ne >= 1.5 * cov
+
+    def empty_count(self, o, occ_mask, empty_fn):
+        """(số điểm thấy nền trống, tổng số điểm) trong khối bao, chỉ tính phần không bị robot che."""
+        hull = self._hull_px(o)
+        if hull is None:
+            return 0, 0
         c = hull.mean(0)
         hull = c + (hull - c) * 0.92                      # bỏ viền: sai số khối bao và điểm lẫn ở mép
         h, w = occ_mask.shape
@@ -1034,12 +1068,15 @@ class Tracker:
                 cover[ti] = self.occluded_fraction(tr["obs"], occlusion)
                 if (self._verified(tr) and not tr["moving"] and cover[ti] >= self.occ_frac
                         and (t_now - tr.get("t_vis", tr["t"])) <= self.occ_hold_s):
-                    if empty_fn is not None:
+                    if empty_fn is not None and not tr.get("rel"):
                         ne, na = self.empty_count(tr["obs"], occlusion, empty_fn)
-                        if ne > tr.get("e0", 0) + self.empty_frac * na:
-                            tr["obs"].occluded = False           # phần thấy được là mặt nền trống: khối đang giữ sai
-                            continue
+                        tr["rel"] = ne > tr.get("e0", 0) + self.empty_frac * na
+                    if tr.get("rel"):                            # phần thấy được là mặt nền trống: khối đang giữ sai
+                        tr["obs"].occluded = False
+                        continue
                     occ.add(ti)
+                else:
+                    tr["rel"] = False
 
         # 1. Dự đoán vị trí tâm đáy của tất cả track tới thời điểm t_now
         preds = []
@@ -1086,8 +1123,15 @@ class Tracker:
                 grow = False
                 if ti in matched_tr:
                     oi = matched_tr[ti]
-                    grow = self._grows(obs[oi], tr["obs"]) and (
-                        near_frac is None or near_frac[oi] < self.contam_frac)
+                    clear = near_frac is None or near_frac[oi] < self.contam_frac
+                    grow = clear and self._grows(obs[oi], tr["obs"])
+                    if (not grow and empty_fn is not None and self._grows(tr["obs"], obs[oi])
+                            and self.occluded_fraction(obs[oi], occlusion) < self.free_frac
+                            and self._seen_whole(tr["obs"], obs[oi], occlusion, empty_fn, tr.get("e0", 0))):
+                        # vật thật nằm trọn ngoài robot và nhỏ hơn hẳn khối đang giữ: tin phát hiện
+                        tr["rel"] = grow = True
+                        tr["obs"].occluded = False
+                        occ.discard(ti)
                 if not grow:
                     self._freeze_occluded(tr, t_now)
                     continue
@@ -1281,6 +1325,9 @@ class Tracker:
             n_vec = R_new[:, 2]
             c_cam = p_new + n_vec * (h_new / 2000.0)
             t_cam = p_new + n_vec * (h_new / 1000.0)
+            if tr.get("rel") and max(abs(max(sz_new[:2]) - max(sz_raw[:2])), abs(min(sz_new[:2]) - min(sz_raw[:2])),
+                                     abs(sz_new[2] - sz_raw[2])) < 8.0:
+                tr["rel"] = False                # đã co về đúng cỡ phát hiện: được phép giữ lại khi bị che
             o_new = Obstacle(
                 c_cam, t_cam, sz_new, yaw_new, R_new, raw.area_px, raw.touches_edge,
                 None if (self.K is not None and self.D is not None) else raw.poly_px,
@@ -1309,7 +1356,11 @@ class Tracker:
                     tr["free"] = tr.get("free", 0) + 1
                     tr["t_vis"] = tr["t_free"] = t_now
                     if empty_fn is not None:
-                        tr["e0"] = self.empty_count(tr["obs"], occlusion, empty_fn)[0]
+                        eh = tr.setdefault("e_hist", deque())
+                        eh.append((t_now, self.empty_count(tr["obs"], occlusion, empty_fn)[0]))
+                        while eh[0][0] < t_now - self.e0_win_s:
+                            eh.popleft()
+                        tr["e0"] = min(q[1] for q in eh)
                     tr["obs"].occluded = False
 
         # 4. Tạo track mới cho phát hiện chưa khớp (trừ mảnh vụn của vật đang bị che: gộp vào vật đó)

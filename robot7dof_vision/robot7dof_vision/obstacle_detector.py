@@ -547,6 +547,7 @@ class ObstacleDetectorNode(Node):
             return
         self.k = k
         self.tracker.resid_px = self._px("resid_px", self.get_parameter("resid_px").value)
+        self.tracker.ring_px = max(1, int(round(12 / k)))             # viền mất độ sâu quanh vật: ~12 px ở ảnh HD
         if bg.depth.shape != (h, w):
             self.get_logger().error(f"ảnh nền {bg.depth.shape[1]}x{bg.depth.shape[0]} khác ảnh độ sâu {w}x{h}: "
                                     "chụp lại nền")

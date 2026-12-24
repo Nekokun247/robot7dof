@@ -35,7 +35,7 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, LogInfo, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node, SetParameter
@@ -81,6 +81,19 @@ def typed(v):
             return float(v)
         except ValueError:
             return v
+
+
+def dds_buffer_warning(need=8 * 1024 * 1024):
+    """Ảnh HD 2-2.8 MB/khung đi qua UDP: bộ đệm nhận mặc định của Linux (208 KB) làm rơi khung (đo 25/12: 30 Hz còn 9-17 Hz)."""
+    try:
+        with open("/proc/sys/net/core/rmem_max") as f:
+            v = int(f.read())
+    except (OSError, ValueError):
+        return []
+    if v >= need:
+        return []
+    return [LogInfo(msg=f"[camera] CẢNH BÁO: net.core.rmem_max = {v} byte quá nhỏ cho ảnh HD, sẽ rơi khung. Sửa một lần: "
+                        "echo net.core.rmem_max=33554432 | sudo tee /etc/sysctl.d/60-ros-camera.conf && sudo sysctl --system")]
 
 
 def setup(context):
@@ -163,7 +176,7 @@ def setup(context):
     if lc("view") == "true":
         vp = {"filtered_topic": "/camera/depth_fast/image_raw"} if fast and lc("view_hd") != "true" else {}
         actions.append(Node(package="robot7dof_vision", executable="camera_view", name="camera_view", parameters=[vp]))
-    return actions
+    return dds_buffer_warning() + actions
 
 
 def generate_launch_description():
