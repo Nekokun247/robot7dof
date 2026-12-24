@@ -10,6 +10,10 @@ nhau, robot đứng yên ở biên d_s (cực tiểu địa phương). Module n�
           toàn thay vì bị bỏ khi chạm vật cản, và mọi nút đã cách vật cản >= d_s ngay khi sinh ra. Nền tảng: Yang, Belta, Tron và
           cộng sự, "Sampling-based Motion Planning via Control Barrier Functions", 2019 (arXiv 1907.06722).
 
+Uốn đường (shape_opt, 25/12/2026, khi có `shape`): trước khi thử từng điểm vòng bằng CBF-QP, tối ưu thẳng một đường cong trơn xuất phát từ
+đoạn thẳng q0 -> q1 rồi từ các đường gấp khúc q0 -> q_v -> q1, lấy đường CHẠY NHANH NHẤT trong số đạt. Không đường nào đạt thì mới chạy tầng 2, 3
+như trên, và kết quả của chúng (cả tầng 1 khi đường bị trượt cong) cũng được uốn lại.
+
 Đường của tầng 2, 3 được cắt ngắn (shorten) rồi cho follow_path lọc lần cuối, cùng bộ ràng buộc với tầng 1.
 Hệ toạ độ: base_link (như kin). Không phụ thuộc ROS: khoảng cách qua dist_fn(q) -> [kin.Proximity], hợp lệ qua ok(q) -> bool."""
 from __future__ import annotations
@@ -20,7 +24,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from robot7dof_bridge import cbf_qp, kin, smooth
+from robot7dof_bridge import cbf_qp, kin, shape_opt, smooth
 
 
 @dataclass
@@ -49,6 +53,16 @@ class PlanParams:
     dt: float = 0.05                        # s: chu kỳ lái một nhánh
     v: float = 0.9                          # rad/s (chuẩn Euclid) khi lái
     n_short: int = 60                       # số lần cắt tắt ngẫu nhiên
+    t_shape: float = 1.5                    # s: ngân sách uốn đường từ các điểm vòng
+    max_shape: int = 5                      # số đường xuất phát tối đa
+
+
+@dataclass
+class Shape:
+    """Hàm do lớp gọi đưa vào để uốn đường: ok(đường dày) -> bool, cost(đường) -> thời gian chạy (s)."""
+    path_ok: object
+    cost: object
+    urgent: bool = False                    # robot đang đứng chờ (vật cản mới chắn đường): lấy đường đầu tiên đạt
 
 
 @dataclass
@@ -61,6 +75,9 @@ class Plan:
     n_sample: int = 0
     r1: kin.LineResult | None = None        # kết quả tầng 1 (vì sao kẹt)
     times: dict = field(default_factory=dict)
+    shaped: bool = False                    # đường cuối là đường cong của shape_opt (không cần làm mượt nữa)
+    cost: float = 0.0                       # thời gian chạy dự tính (s), chỉ khi có shape
+    n_shape: int = 0
 
 
 def _dmin(dist_fn, q):
@@ -227,10 +244,22 @@ def shorten(path, ok, rng, n_iter=60, step=math.radians(1.0)):
     return P
 
 
+def _as_result(qs, dist_fn, cbf, r1):
+    """Gói một đường của shape_opt thành LineResult như follow_path."""
+    d, pair, d_arm, p_arm = cbf_qp.path_clearance(qs, dist_fn)
+    m = np.array([kin.joint_margins_deg(q) for q in qs])
+    r = kin.LineResult(True, list(qs), 1.0, "", max_jump=float(np.max(np.abs(np.diff(qs, axis=0)))), min_margin_deg=float(m.min()),
+                       min_j7_margin_deg=float(m[:, 6].min()), min_clear=d_arm, min_clear_pair=p_arm)
+    r.info.update({**r1.info, "method": "shape", "d_min": d, "d_min_pair": pair, "h_min": None if d is None else d - cbf.d_safe,
+                   "dev_max_deg": 0.0, "progress": 1.0, "near_at_end": [], "err_end_deg": 0.0, "steps": len(qs) - 1, "n": len(qs) - 1})
+    return r
+
+
 # ------------------------------------------------------------------ ghép ba tầng
 def plan(q0, q1, dist_fn, cbf: cbf_qp.CBFParams, boxes=(), hang=0.0, ok=None, secondary=None, prm: PlanParams | None = None,
-         seed=0, only_tree=False):
+         seed=0, only_tree=False, shape: Shape | None = None):
     """Đường từ q0 tới q1 cách mọi vật cản >= d_s. ok(q): hợp lệ nhanh (khoảng cách >= d_s); None: suy từ dist_fn.
+    shape: có thì uốn đường (xem đầu file) và chọn theo thời gian chạy.
     only_tree: bỏ tầng 1, 2 (lần thử lại sau khi tầng dưới đã cho đường không dùng được)."""
     prm = prm or PlanParams()
     q0, q1 = np.asarray(q0, float), np.asarray(q1, float)
@@ -239,12 +268,18 @@ def plan(q0, q1, dist_fn, cbf: cbf_qp.CBFParams, boxes=(), hang=0.0, ok=None, se
     out = Plan(None)
 
     def done(r, tier, how):
+        if shape is not None and not out.shaped:                     # đường của ba tầng: uốn lại, chỉ nhận khi nhanh hơn
+            q, inf = shape_opt.optimise(r.qs, dist_fn, cbf, shape.path_ok, shape.cost, bound=bound) if r is not None else (None, {})
+            out.cost = inf.get("cost_out", 0.0)
+            if inf.get("used"):
+                r, out.shaped = _as_result(q, dist_fn, cbf, r1), True
         out.r, out.tier, out.how, out.t = r, tier, how, time.perf_counter() - t0
         return out
 
     def follow(P, **kw):
         return cbf_qp.follow_path(np.asarray(P), dist_fn, cbf, secondary=secondary, **kw)
 
+    bound = shape.cost(np.array([q0, q1])) if shape is not None else 0.0
     r1 = out.r1 = follow([q0, q1], stuck_s=0.8)
     out.times["t1"] = time.perf_counter() - t0
     if r1.ok and not only_tree:
@@ -254,6 +289,21 @@ def plan(q0, q1, dist_fn, cbf: cbf_qp.CBFParams, boxes=(), hang=0.0, ok=None, se
     if not poses:
         poses = via_poses(q0, q1, None, hang, prm)
     rng = np.random.default_rng(seed)
+
+    if shape is not None and not only_tree:
+        ts, best = time.perf_counter(), None
+        seeds = [("thẳng", [q0, q1])] + [(n, [q0, qv, q1]) for _, n, qv in via_candidates(q0, q1, poses, dist_fn, cbf.d_safe, ok)]
+        for name, P in seeds[:prm.max_shape]:
+            out.n_shape += 1
+            q, inf = shape_opt.optimise(smooth.densify(P), dist_fn, cbf, shape.path_ok, shape.cost, valid=False, bound=bound)
+            if q is not None and (best is None or inf["cost_out"] < best[0]):
+                best = (inf["cost_out"], name, q)
+            if best is not None and (shape.urgent or best[0] <= bound * 1.05) or time.perf_counter() - ts > prm.t_shape:
+                break
+        out.times["shape"] = time.perf_counter() - ts
+        if best is not None:
+            out.shaped, out.cost = True, best[0]
+            return done(_as_result(best[2], dist_fn, cbf, r1), 2, best[1])
 
     t2 = time.perf_counter()
     if not only_tree:

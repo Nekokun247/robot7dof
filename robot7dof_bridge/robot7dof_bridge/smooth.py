@@ -44,6 +44,25 @@ def path_ok(qs, ok, step=STEP):
     return all(ok(q) for q in qs) and all(segment_ok(a, b, ok, step) for a, b in zip(qs[:-1], qs[1:]))
 
 
+def path_ok_ends(qs, ok, d_need, d0, d1, clear_fn, step=STEP, w=0.15):
+    """Như path_ok, nhưng khi tư thế đầu / đích vốn đã gần vật hơn d_need (d0, d1) thì trong w đầu (cuối) chiều dài chỉ đòi mức tăng dần từ
+    d0 (d1) lên d_need, theo 4 bậc. clear_fn(d) -> ok(q) với ngưỡng d. Phần giữa vẫn kiểm bằng ok."""
+    qs = densify(qs, step)
+    s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(qs, axis=0), axis=1))]
+    s /= max(s[-1], 1e-9)
+    todo = np.ones(len(qs), bool)
+    for u, d in ((s, d0), (1.0 - s, d1)):
+        if d >= d_need:
+            continue
+        for k in range(4):
+            m = todo & (u >= w * k / 4) & (u < w * (k + 1) / 4)
+            f = clear_fn(d - 1e-3 + (d_need - d) * k / 4)
+            if not all(f(q) for q in qs[m]):
+                return False
+            todo &= ~m
+    return all(ok(q) for q in qs[todo])
+
+
 def shortcut(qs, ok, step=STEP):
     """Cắt tắt tham lam: các đỉnh của đường gấp khúc mới (luôn giữ điểm đầu, điểm cuối)."""
     qs = np.asarray(qs, float)

@@ -104,7 +104,7 @@ def main():
                 if row["ok"]:
                     P = np.asarray(one[0].qs)
                     d, coll = clear_of(mp, P, excl)
-                    row.update(ok=not coll, d_mm=d, len_deg=math.degrees(smooth.path_len(P)), T=pb.bridge_time(P)[0],
+                    row.update(ok=not coll, d_mm=d, len_deg=math.degrees(smooth.path_len(P)), T=pb.bridge_time(P)[1],
                                end=float(np.degrees(np.max(np.abs(P[-1] - q[1])))))
                     line += f"  {mode} {'xong' if not coll else 'VA CHẠM'}{' T%s' % row['tier'] if row['tier'] else ''} {t:.1f}s {row['len_deg']:.0f}° {d:.1f}mm |"
                 else:

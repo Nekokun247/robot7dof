@@ -31,6 +31,7 @@ import numpy as np
 
 import track_log
 from pick_safety import STOP_TAG
+import timing
 import trajectory as trj
 from mcu_time import JointAligner, McuClock
 from pc_tool import (DEFAULT_BAUD, EVT_TELEMETRY, GRIP_STATE, MR_ESTOP, MR_J7, MR_NOT_HOMED, MR_SEQ, parse_telemetry, rec_reason_text, reason_text,
@@ -42,13 +43,15 @@ NJ = 7
 START_TOL_DEG = 0.5          # điểm đầu quỹ đạo lệch vị trí hiện tại hơn mức này -> chèn đoạn nối
 V_CAP, A_CAP = np.asarray(trj.DEFAULT_VMAX, float), np.asarray(trj.DEFAULT_AMAX, float)      # °/s, °/s²: bảng khớp của firmware
 
+ACC_CAP = 0.85               # 25/12: mọi luật thời gian chỉ được đòi tới 85 % bảng gia tốc; quá nữa driver tụt lại (đo thật: J3 lệch 4.9°, đầu công cụ 25 mm)
+
 
 def _peak_limits(vel, acc):
     """Giới hạn để lập lại luật thời gian: đỉnh vận tốc / gia tốc của quỹ đạo gửi tới, nhưng KHÔNG BAO GIỜ quá bảng giới hạn khớp.
     Trước 24/12 thiếu phần chặn: một gai số trong quỹ đạo gửi tới (vài điểm sát nhau) nâng "giới hạn" lên hàng chục lần và đoạn
     3.55 s bị nén còn 0.4–1 s (S03, mô phỏng); MCU thường từ chối, nhưng có lần đã nhận và chạy."""
     v = np.clip(np.abs(vel).max(axis=0), 1e-3, V_CAP)
-    a = np.clip(np.abs(acc).max(axis=0), 1e-3, A_CAP) if acc is not None else v * 2.0
+    a = np.clip(np.abs(acc).max(axis=0), 1e-3, ACC_CAP * A_CAP) if acc is not None else v * 2.0
     return v, a
 
 
@@ -711,6 +714,7 @@ class RobotBridge:
             else:
                 _, qf = hermite_resample(t, p, v, self.dt)
             qf, w, dev = fir_smooth(qf, self.dt, self.fir_width_s, 2, self.fir_max_dev_deg)
+            qf, _ = timing.stretch_to_cap(qf, self.dt, ACC_CAP)      # luật này trước 25/12 không có trần gia tốc
             tf = np.arange(len(qf)) * self.dt
             cands.append((tf[-1], tf, qf, f"thời gian MoveIt + lọc FIR 2x{w * 1000:.0f} ms ({t[-1]:.2f} s -> "
                                           f"{tf[-1]:.2f} s, lệch đường {dev:.2f}°)"))
@@ -732,6 +736,7 @@ class RobotBridge:
             else:
                 ts, qs = hermite_resample(t, p, v, self.dt)
             qs, w, dev = fir_smooth(qs, self.dt, self.fir_width_s, 2, self.fir_max_dev_deg)
+            qs, _ = timing.stretch_to_cap(qs, self.dt, ACC_CAP)
             ts = np.arange(len(qs)) * self.dt
             self.interp = (f"thời gian MoveIt + lọc FIR 2x{w * 1000:.0f} ms ({t[-1]:.2f} s -> {ts[-1]:.2f} s, "
                            f"lệch đường {dev:.2f}°)")

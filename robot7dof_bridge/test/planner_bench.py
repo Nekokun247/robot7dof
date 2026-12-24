@@ -26,7 +26,7 @@ import rclpy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 from robot7dof_bridge import cbf_qp, kin, smooth                            # noqa: E402
-from robot7dof_bridge.move_pose import MovePose, make_executor, time_law      # noqa: E402
+from robot7dof_bridge.move_pose import MovePose, make_executor, run_law      # noqa: E402
 from robot7dof_bridge.scene import SceneClient, load_yaml, objects_from_yaml  # noqa: E402
 from moveit_msgs.msg import CollisionObject                                   # noqa: E402
 from shape_msgs.msg import SolidPrimitive                                     # noqa: E402
@@ -34,7 +34,8 @@ from geometry_msgs.msg import Pose                                            # 
 
 import robot7dof_bridge                                                       # noqa: E402
 sys.path.insert(0, os.path.dirname(robot7dof_bridge.__file__))               # robot_bridge dùng import phẳng
-from robot_bridge import fir_smooth, quintic_resample, retime_quintic, retime_scurve   # noqa: E402
+from timing import stretch_to_cap                                         # noqa: E402
+from robot_bridge import ACC_CAP, fir_smooth, quintic_resample, retime_quintic, retime_scurve   # noqa: E402
 
 SCN = os.path.join(HERE, "..", "config", "scenes")
 
@@ -49,12 +50,13 @@ def mat_quat(R):
 
 def bridge_time(qs, speed=0.5, dt=0.02, fir_w=0.2, fir_dev=0.5, ratio=1.5):
     """(T exec_joint_path, T bridge timing: scurve, T bridge timing: auto) cho đường qs (rad)."""
-    ts, v, a = time_law(qs, speed)
+    ts, v, a = run_law(qs, speed)
     p, vd, ad = np.degrees(qs), np.degrees(v), np.degrees(a)
     _, _, Ts = retime_scurve(ts, p, vd, ad, dt)
     _, _, Tq = retime_quintic(ts, p, vd, ad, dt)
     _, qf = quintic_resample(ts, p, vd, ad, dt)
     qf, _, _ = fir_smooth(qf, dt, fir_w, 2, fir_dev)
+    qf, _ = stretch_to_cap(qf, dt, ACC_CAP)
     Tf = (len(qf) - 1) * dt
     t_auto = Tq if Tq <= ratio * ts[-1] else Tf
     return float(ts[-1]), float(min(Ts, Tq, Tf)), float(t_auto)

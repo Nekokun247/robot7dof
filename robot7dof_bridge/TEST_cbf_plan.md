@@ -1,26 +1,27 @@
-# Thử bộ lập đường CBF-QP ba tầng, không OMPL (25/12/2026)
+# Thử bộ lập đường CBF-QP bản 2: uốn đường + hãm ở chỗ cong (25/12/2026)
 
-**Không nạp lại firmware.** Khoảng 25 phút. Mặc định vẫn là `ompl+cbf`; chế độ mới chỉ chạy khi có `--global cbf+plan`.
+**Không nạp lại firmware.** Khoảng 25 phút. Mặc định vẫn là `ompl+cbf`; bộ lập đường mới chỉ chạy khi có `--global cbf+plan`.
 
-| Tầng | Khi nào | Cách làm |
+Lần thử trước (S01, 5 + 5 lượt) đều đạt, nhưng log bám quỹ đạo cho thấy đường `ompl+cbf` có 4/15 đoạn đi xa làm đầu công cụ lệch 8–25 mm.
+
+| Thay đổi | Áp dụng cho | Mục đích |
 |---|---|---|
-| 1 | luôn thử trước | CBF-QP đi thẳng tới đích |
-| 2 | tầng 1 kẹt ở tường | CBF-QP đi qua một điểm vòng: qua trên, vòng bên hoặc thu tay |
-| 3 | tầng 2 cũng kẹt | cây tìm kiếm hai đầu, mỗi nhánh do CBF-QP lái |
+| Hãm lại ở chỗ cong để không vượt gia tốc driver | **cả hai chế độ** | hết lệch 8–25 mm |
+| Uốn cả đường thành một đường cong trơn, chọn đường chạy nhanh nhất | `cbf+plan` | ngắn hơn, xa vật cản hơn |
 
 Để trống quanh tay máy, tay ở gần nút E-STOP.
 
 ## 1. Cập nhật (launch đang tắt)
 
 ```bash
-mkdir -p ~/cbfplan_test
+mkdir -p ~/plan2_test
 cd ~/ros2_ws/src/robot7dof && git switch claude/main && git pull origin claude/main 2>&1 | tail -2
 cd ~/ros2_ws && colcon build --symlink-install 2>&1 | tail -2 && source install/setup.bash
 ```
 
 ✓ Không có dòng `Failed`.
 
-## 2. Robot ảo
+## 2. Robot ảo, xem đường mới
 
 ```bash
 ros2 launch robot7dof_bridge robot.launch.py sim:=true
@@ -29,49 +30,59 @@ ros2 launch robot7dof_bridge robot.launch.py sim:=true
 Terminal 2 (đã `source`):
 
 ```bash
-ros2 run robot7dof_bridge pick_place --scene S01_tuong_chan --global cbf+plan 2>&1 | tee ~/cbfplan_test/2_sim.txt
+ros2 run robot7dof_bridge pick_place --scene S01_tuong_chan --global cbf+plan 2>&1 | tee ~/plan2_test/2_sim_S01.txt
+ros2 run robot7dof_bridge pick_place --scene S02_tru_tron --global cbf+plan 2>&1 | tee ~/plan2_test/2_sim_S02.txt
 ```
 
-✓ Có dòng `lập đường CBF-QP, không OMPL: thẳng bị chặn -> tầng 2, ...` ở bước [7], và kết thúc bằng `XONG`.
-Xem đường đi trong RViz: tay phải vòng qua hẳn tường. Thấy lạ thì dừng ở đây, gửi log. Xong thì tắt launch.
+✓ Có dòng `uốn đường: dài ...`, cả hai kết thúc bằng `XONG`, đường trong RViz là một vòng cung liền. Xong thì tắt launch.
 
-## 3. Robot thật, CHƯA đặt tường
-
-Bàn trống, chỉ đặt khối 30x30x50 mm tại (470, 430). Tường chỉ có trong phần mềm.
+## 3. Robot thật, một lượt chậm (chưa dựng vật cản)
 
 ```bash
-ros2 launch robot7dof_bridge robot.launch.py port:=/dev/ttyACM0 2>&1 | tee ~/cbfplan_test/3_launch.txt
+ros2 launch robot7dof_bridge robot.launch.py port:=/dev/ttyACM0 2>&1 | tee ~/plan2_test/3_launch.txt
 ```
 
-Terminal 2, chạy chậm một lượt trước:
+Terminal 2. Đặt khối 30x30x50 mm tại (470, 430):
 
 ```bash
-ros2 run robot7dof_bridge pick_place --scene S01_tuong_chan --global cbf+plan --speed 0.3 2>&1 | tee ~/cbfplan_test/3_cham.txt
+ros2 run robot7dof_bridge pick_place --scene S01_tuong_chan --global cbf+plan --speed 0.3 2>&1 | tee ~/plan2_test/3_cham.txt
 ```
 
-✓ `XONG`, tay vòng qua chỗ tường ảo.
+✓ `XONG`.
 
 ## 4. So hai chế độ, mỗi chế độ 5 lượt
 
-Sau mỗi lượt, đặt khối về (470, 430) rồi Enter.
+Dùng `--speed 0.7` để so được với lần trước. Sau mỗi lượt đặt khối về chỗ cũ rồi Enter.
 
 ```bash
-ros2 run robot7dof_bridge pick_loop -n 5 --confirm --log-dir ~/cbfplan_test/moi --scene S01_tuong_chan --vision-gate off --global cbf+plan
-ros2 run robot7dof_bridge pick_loop -n 5 --confirm --log-dir ~/cbfplan_test/cu  --scene S01_tuong_chan --vision-gate off --global ompl+cbf
+ros2 run robot7dof_bridge pick_loop -n 5 --confirm --log-dir ~/plan2_test/moi --scene S01_tuong_chan --vision-gate off --speed 0.7 --global cbf+plan
+ros2 run robot7dof_bridge pick_loop -n 5 --confirm --log-dir ~/plan2_test/cu  --scene S01_tuong_chan --vision-gate off --speed 0.7 --global ompl+cbf
 ```
 
-✓ 5/5 ở cả hai. Trên robot ảo mỗi chu trình khoảng 30 s ở cả hai chế độ.
+✓ 5/5 ở cả hai, và lệnh dưới đây không in dòng nào có `đầu công cụ` từ 2 mm trở lên:
 
-## 5. Có tường thật (chỉ khi bước 4 đạt)
+```bash
+grep -oE "J[1-6] [0-9.]+° \(điểm [0-9]+\), đầu công cụ [0-9.]+ mm" ~/plan2_test/3_launch.txt | awk '{for(i=1;i<=NF;i++) if($i=="mm" && $(i-1)>=2) print}'
+```
 
-Dựng tường xốp 220 x 40 x 180 mm, tâm tại (450, 260). Chạy lại lệnh đầu của bước 4 với `--log-dir ~/cbfplan_test/tuong`, `-n 3`.
+## 5. Kịch bản khó hơn: trụ tròn, 3 lượt
 
-✓ 3/3, tay không chạm tường.
+Khối 30x30x50 mm tại (470, 420), xoay 30°. Trụ (chỉ trong phần mềm): bán kính 20, cao 200, tâm (420, 360).
+
+```bash
+ros2 run robot7dof_bridge pick_loop -n 3 --confirm --log-dir ~/plan2_test/S02 --scene S02_tru_tron --vision-gate off --speed 0.7 --global cbf+plan
+```
+
+✓ 3/3.
+
+## 6. Có tường xốp thật (chỉ khi bước 4 đạt)
+
+Dựng tường 220 x 40 x 180 mm, tâm tại (450, 260). Chạy lại lệnh đầu của bước 4 với `-n 3 --log-dir ~/plan2_test/tuong`.
+
+✓ 3/3, tay và khối không chạm tường.
 
 ## Gửi lại cho tôi
 
 ```bash
-cp ~/robot7dof_logs/track.jsonl ~/cbfplan_test/; cd ~ && tar czf cbfplan_test.tar.gz cbfplan_test
+cp ~/robot7dof_logs/track.jsonl ~/plan2_test/; cd ~ && tar czf plan2_test.tar.gz plan2_test
 ```
-
-Kèm một câu nhận xét: đường của chế độ mới có mượt và hợp lý bằng chế độ cũ không.

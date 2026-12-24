@@ -64,7 +64,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 from trajectory_msgs.msg import JointTrajectoryPoint
 
-from robot7dof_bridge import cbf_plan, cbf_qp, geom, kin, smooth
+from robot7dof_bridge import cbf_plan, cbf_qp, geom, kin, smooth, timing
 from robot7dof_bridge.pick_safety import STOP_EXIT, STOP_TAG, Stopped
 from robot7dof_bridge.trajectory import DEFAULT_VMAX
 
@@ -200,6 +200,20 @@ def time_law(qs, speed):
     a = np.gradient(v, ts, axis=0)
     a[0] = a[-1] = 0.0
     return ts, v, a
+
+
+def run_law(qs, speed):
+    """Luật thời gian thật sự gửi đi: hình thang của time_law, giãn ra ở chỗ cong để không khớp nào phải tăng tốc quá sức driver."""
+    qs = np.asarray(qs, float)
+    ts, v, a = time_law(qs, speed)
+    t2, _ = timing.slow_corners(ts, np.degrees(qs))
+    if t2[-1] <= ts[-1] * (1.0 + 1e-9):
+        return ts, v, a
+    v = np.gradient(qs, t2, axis=0)
+    v[0] = v[-1] = 0.0
+    a = np.gradient(v, t2, axis=0)
+    a[0] = a[-1] = 0.0
+    return t2, v, a
 
 
 def monitor_base(d_safe, d_plan, d_now):
@@ -633,7 +647,7 @@ class MovePose(Node):
         qs = np.asarray(qs, float)
         if len(qs) < 2:
             return MoveItErrorCodes.SUCCESS
-        ts, v, a = time_law(qs, speed)
+        ts, v, a = run_law(qs, speed)
         g = ExecuteTrajectory.Goal()
         jt = g.trajectory.joint_trajectory
         jt.joint_names = list(ARM_JOINTS)
@@ -831,7 +845,7 @@ class MovePose(Node):
         """Thời lượng dự tính của một đường khớp đã lập nhưng chưa chạy (exec_joint_path sẽ dùng đúng luật này)."""
         if qs is None or len(qs) < 2:
             return None
-        return self.online_s(qs) if self.online is not None and not self.online.auto else float(time_law(qs, speed)[0][-1])
+        return self.online_s(qs) if self.online is not None and not self.online.auto else float(run_law(qs, speed)[0][-1])
 
     def _execute(self, goal, duration, monitor=None):
         """Gửi ExecuteTrajectory, chờ kết quả (thời hạn = thời gian quỹ đạo + 60 s), rồi chờ góc đọc về tới đích.
@@ -1299,7 +1313,7 @@ class MovePose(Node):
         retry (cbf+plan): số lần đường lập trên CÙNG một bài toán đã bị bỏ, không tính các lần lập lại vì cảnh đổi."""
         q0 = self.arm_q()
         if mode == "cbf+plan":
-            return self._plan_cbf_tiers(q0, np.asarray(q, float), prm, fn, stat, log, exclude, retry)
+            return self._plan_cbf_tiers(q0, np.asarray(q, float), speed, prm, fn, stat, log, exclude, retry, k)
         if mode == "cbf":
             ref = np.array([q0, q])
         else:
@@ -1326,7 +1340,7 @@ class MovePose(Node):
             self._smooth_result(r, prm, stat, log, exclude=exclude)
         return r, ref
 
-    def _plan_cbf_tiers(self, q0, q, prm, fn, stat, log, exclude, retry):
+    def _plan_cbf_tiers(self, q0, q, speed, prm, fn, stat, log, exclude, retry, k=0):
         """Bộ lập đường tự viết (cbf_plan): không gọi OMPL ở bất kỳ tầng nào."""
         if self.geom_mode != "inproc":
             raise RuntimeError("--global cbf+plan cần geom trong tiến trình (coal); bỏ ROBOT7DOF_GEOM=service")
@@ -1334,22 +1348,36 @@ class MovePose(Node):
         boxes = [cbf_plan.Box(n, T[:3, :3] @ c + T[:3, 3], T[:3, :3] @ R, h)
                  for n, c, R, h in g.world_boxes() if n not in exclude]
         ok = self.mirror.clear_fn(prm.d_safe - 1e-4, prm.d_safe - 1e-4, exclude)
+        shape = None
+        if self.smooth_far:
+            m_min = min(0.5, kin.manip_rel(q0), kin.manip_rel(q)) - 0.02     # không sát điểm kỳ dị hơn hai đầu (và không cần hơn 0.5)
+            ds = prm.d_safe - 1e-4
+            d0, d1 = (min((x.d for x in fn(x_)), default=1.0) for x_ in (q0, q))
+            shape = cbf_plan.Shape(lambda p: bool(np.all(p >= kin.Q_MIN) and np.all(p <= kin.Q_MAX))
+                                   and all(kin.manip_rel(x) >= m_min for x in p[::4])
+                                   and smooth.path_ok_ends(p, ok, ds, d0, d1, lambda d: self.mirror.clear_fn(d, d, exclude)),
+                                   lambda p: float(run_law(p, speed)[0][-1]), urgent=k > retry)
         pl = cbf_plan.plan(q0, q, fn, prm, boxes, hang=g.hang_below(q0, kin.fk(q0)[:3, 3], T), ok=ok, secondary=self.far_secondary,
-                           seed=retry, only_tree=retry > 0)
+                           seed=retry, only_tree=retry > 0, shape=shape)
         r = pl.r if pl.r is not None else pl.r1
         ref = np.array([q0, q])
         stat.update({"t_filter_s": pl.t, "ok": pl.r is not None, "reason": "" if pl.r is not None else r.reason, "progress": r.fraction,
                      "clear_mm": None if r.min_clear is None else r.min_clear * 1000, "clear_pair": r.min_clear_pair,
                      "dev_max_deg": r.info["dev_max_deg"], "len_ref_rad": float(np.linalg.norm(q - q0)),
-                     "len_out_rad": smooth.path_len(r.qs), "tier": pl.tier, "tier_how": pl.how, "n_sample": pl.n_sample})
+                     "len_out_rad": smooth.path_len(r.qs), "tier": pl.tier, "tier_how": pl.how, "n_sample": pl.n_sample, "shaped": pl.shaped, "t_run_s": pl.cost})
         if pl.r is None:
             r.ok = False
             log(f"  CBF-QP (cbf+plan) không tìm được đường: thẳng dừng ở {100 * r.fraction:.0f} % ({r.reason}; "
                 f"{r.info['near_at_end'] or 'không cặp nào sát biên'}), {pl.n_via} điểm vòng, {pl.n_sample} mẫu CBF-RRT, {pl.t:.1f} s")
             return r, ref
-        log("  lập đường CBF-QP, không OMPL: " + {1: "tầng 1, đi thẳng được", 2: f"thẳng bị chặn -> tầng 2, điểm vòng '{pl.how}' "
-            f"(thử {pl.n_via})", 3: f"thẳng và điểm vòng bị chặn -> tầng 3, CBF-RRT ({pl.how})"}[pl.tier] + f", {pl.t:.2f} s")
-        if self.smooth_far:
+        how = {1: "tầng 1, đi thẳng được", 2: "thẳng bị chặn -> tầng 2, " + (f"uốn từ '{pl.how}' (so {pl.n_shape} đường)" if pl.n_via == 0
+               else f"điểm vòng '{pl.how}' (thử {pl.n_via})"), 3: f"thẳng và điểm vòng bị chặn -> tầng 3, CBF-RRT ({pl.how})"}[pl.tier]
+        log(f"  lập đường CBF-QP, không OMPL: {how}, {pl.t:.2f} s")
+        if pl.shaped:
+            d = r.info["d_min"]
+            log(f"  uốn đường: dài {np.degrees(smooth.path_len(r.qs)):.0f}°, tổng góc đổi hướng {smooth.turn_deg(r.qs):.0f}°, chạy dự tính {pl.cost:.2f} s, "
+                f"cách vật cản ≥ {1000 * d:.0f} mm" if d is not None else f"  uốn đường: chạy dự tính {pl.cost:.2f} s, không vật nào gần")
+        elif self.smooth_far:
             self._smooth_result(r, prm, stat, log, exclude=exclude)
         return r, ref
 
