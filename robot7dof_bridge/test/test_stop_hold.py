@@ -12,7 +12,7 @@ import pytest
 
 PKG = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(PKG), str(PKG / "robot7dof_bridge")]
-ROS = ("rclpy", "geometry_msgs", "moveit_msgs", "sensor_msgs", "std_msgs", "std_srvs", "shape_msgs", "tf2_ros", "trajectory_msgs",
+ROS = ("rclpy", "geometry_msgs", "moveit_msgs", "nav_msgs", "sensor_msgs", "std_msgs", "std_srvs", "shape_msgs", "tf2_ros", "trajectory_msgs",
        "builtin_interfaces", "visualization_msgs", "robot7dof_scene_tools")
 OK, FAILED = 1, -4
 
@@ -86,6 +86,7 @@ def rig(mods, robot):
     mp = object.__new__(move_pose.MovePose)
     mp.motion_cb = None
     mp.online = None
+    mp.path_pub = types.SimpleNamespace(get_subscription_count=lambda: 0)      # không có Unity: không phát đường dự tính
     mp._execute = lambda *_a, **_k: mp._explain_control_failed(robot.move())
     mp.ready_cli = types.SimpleNamespace(wait_for_service=lambda timeout_sec: True, call_async=lambda _r: fut(
         types.SimpleNamespace(success=not robot.held, message=robot.held or "sẵn sàng")))
@@ -114,10 +115,10 @@ def rig(mods, robot):
     pp.glob = "ompl"
 
     def access(*_a, **_k):
-        pp.check(mp.execute(None, 1.0), "đi xa")
+        pp.check(mp.execute(MagicMock(), 1.0), "đi xa")
         return np.eye(3), np.zeros(3), np.array([0, 0, -80.0]), 30.0
     pp.access = access
-    pp.straight = lambda *_a, **_k: pp.check(mp.execute(None, 1.0), "đi thẳng")
+    pp.straight = lambda *_a, **_k: pp.check(mp.execute(MagicMock(), 1.0), "đi thẳng")
     return pick_place, pp
 
 

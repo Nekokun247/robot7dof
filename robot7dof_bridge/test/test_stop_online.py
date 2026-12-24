@@ -44,3 +44,27 @@ def test_trigger_picks_the_requested_segment_once():
         tr = StopTrigger(seg, 0.5)
         hits = [k * 0.02 for k in range(int(t / 0.02)) if tr.feed(k * 0.02, any(a <= k * 0.02 < b for a, b in segs))]
         assert (hits == []) if start is None else (len(hits) == 1 and 0.48 < hits[0] - start < 0.55), (seg, hits)
+
+
+def brake(v, a, late=0.02):
+    """Khớp J1 đang chạy v °/s, lệnh tới sau late giây, hãm đều a °/s²; 50 mẫu/s."""
+    j, q0 = StopJudge(), 10.0
+    for k in range(-10, 0):
+        j.feed(k * 0.02, [q0 + v * k * 0.02] + [0.0] * 6)
+    j.stop(0.0, [q0] + [0.0] * 6)
+    for k in range(1, 300):
+        t = max(0.0, k * 0.02 - late)
+        tb = min(t, v / a)
+        j.feed(k * 0.02, [q0 + v * min(k * 0.02, late) + v * tb - 0.5 * a * tb * tb] + [0.0] * 6)
+    return j
+
+
+def test_reports_how_hard_the_robot_brakes():
+    """Robot 24/12: 22 °/s, đứng sau 20-40 ms, đi thêm 0.45° -> GẮT. Firmware v0.34 hãm 120 °/s² -> êm."""
+    j = brake(22, 1500)
+    a, k, v = j.decel()
+    assert k == 0 and abs(v - 22) < 0.5 and a > 400 and "GẮT" in j.verdict(5)[1]
+    j = brake(24, 120)
+    a, _, v = j.decel()
+    assert 90 < a < 125 and ": êm" in j.verdict(5)[1] and j.verdict(5)[0]
+    assert play(lambda t: 0.0)[2].decel() is None                             # không chạy: không có số

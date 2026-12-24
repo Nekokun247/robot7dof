@@ -50,7 +50,7 @@ def test_reason_text():
     assert pc.reason_text(pc.MR_NOT_HOMED, 0x3F) == "CHƯA HOMING: bật công tắc START hoặc gọi /robot/home"
     assert pc.reason_text(pc.MR_NOT_HOMED, 0x05, hint=False) == "CHƯA HOMING (J1, J3)"
     assert pc.reason_text(99) == "lý do 99"                       # firmware mới hơn PC: không hỏng
-    assert len(pc.MOTION_REASON) == pc.MR_POWER_LOST + 1
+    assert len(pc.MOTION_REASON) == pc.MR_STOPPING + 1
 
 
 def test_telemetry_byte():

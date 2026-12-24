@@ -623,7 +623,7 @@ static void dispatch(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len)
     case PC_CMD_BOOTLOADER:             /* "BOOT": chống gửi nhầm */
         if (len != 4 || memcmp(p, "BOOT", 4) != 0) { st = RB_ERR_PARAM; break; }
         HomeSeq_Abort();
-        Robot_Stop(0xFF);
+        Robot_StopNow(0xFF);
         App_RequestBootloader();        /* defaultTask nhảy sau khi gói trả lời đã gửi xong */
         break;
 

@@ -13,6 +13,7 @@ import time
 FAST_DPS = 3.0               # nhanh hơn mức này mới coi là đang chuyển động
 STILL_DEG = 0.15             # khớp xê dịch ít hơn mức này trong STILL_S thì coi là đã đứng
 STILL_S = 0.3
+SOFT_DPS2 = 250.0            # v0.34: hãm gắt hơn mức này là chưa êm (hãm êm của firmware: 120, J5-J6 180; dừng tức thì: > 500)
 DRIFT_DEG = 0.3              # sau khi đã đứng mà còn xê dịch hơn mức này: KHÔNG ĐẠT
 
 
@@ -39,18 +40,31 @@ class StopJudge:
     def __init__(self):
         self.q_stop = self.t_stop = self.t_still = self.q_still = None
         self.hist, self.travel, self.drift = [], 0.0, 0.0
+        self.pre, self.v0, self.trav = [], [0.0] * 6, [0.0] * 6
 
     def stop(self, t, q):
         self.t_stop, self.q_stop, self.hist = t, list(q[:6]), []
+        if len(self.pre) >= 2 and self.pre[-1][0] > self.pre[0][0]:
+            (t0, a), (t1, b) = self.pre[0], self.pre[-1]
+            self.v0 = [(y - x) / (t1 - t0) for x, y in zip(a, b)]
+
+    def decel(self):
+        """Gia tốc hãm tương đương v²/(2·quãng đi thêm) của khớp chạy nhanh nhất lúc STOP, °/s². Quãng đi thêm có cả phần robot đi trong
+        lúc lệnh trên đường tới (~20 ms) nên số này hơi thấp hơn thật. None: robot chạy quá chậm để tính."""
+        j = max(range(6), key=lambda k: abs(self.v0[k]))
+        v, s = abs(self.v0[j]), self.trav[j]
+        return None if v < 5.0 or s < 0.02 else (v * v / (2 * s), j, v)
 
     def feed(self, t, q):
         q = list(q[:6])
         if self.t_stop is None:
+            self.pre = [p for p in self.pre if t - p[0] <= 0.1] + [(t, q)]
             return
         if self.t_still is not None:
             self.drift = max(self.drift, max(abs(a - b) for a, b in zip(q, self.q_still)))
             return
-        self.travel = max(self.travel, max(abs(a - b) for a, b in zip(q, self.q_stop)))
+        self.trav = [max(s, abs(a - b)) for s, a, b in zip(self.trav, q, self.q_stop)]
+        self.travel = max(self.trav)
         self.hist = [h for h in self.hist if t - h[0] <= STILL_S] + [(t, q)]
         span = max(max(h[1][j] for h in self.hist) - min(h[1][j] for h in self.hist) for j in range(6))
         if t - self.t_stop > STILL_S and t - self.hist[0][0] > 0.8 * STILL_S and span < STILL_DEG:
@@ -60,6 +74,9 @@ class StopJudge:
         if self.t_still is None:
             return False, f"robot CHƯA dừng sau {watched_s:.0f} s"
         txt = f"dừng sau {max(0.0, self.t_still - self.t_stop):.2f} s, đi thêm {self.travel:.2f}°, xê dịch sau đó {self.drift:.2f}° trong {watched_s:.0f} s"
+        d = self.decel()
+        if d is not None:
+            txt += f"; hãm ~{d[0]:.0f} °/s² (J{d[1] + 1} đang {d[2]:.0f} °/s): {'êm' if d[0] <= SOFT_DPS2 else 'GẮT'}"
         return self.drift <= DRIFT_DEG, txt
 
 

@@ -25,6 +25,7 @@ run test_done_detect   tests/test_done_detect.c
 run test_motion_gate   tests/test_motion_gate.c
 run test_track         tests/test_track.c -lm
 run test_traj_shape    tests/test_traj_shape.c -lm
+run test_stop_plan     tests/test_stop_plan.c -lm
 # Chạy nguyên zdt_can.c với FreeRTOS / HAL giả và bus CAN mô phỏng. Không dùng -Wconversion/-Wpedantic (mã HAL);
 # -ftrivial-auto-var-init=pattern (gcc >= 12): biến chưa gán mang rác cố định -> lỗi quên gán trường lộ ra.
 FLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror -Wno-int-to-pointer-cast -Wno-unused-function \

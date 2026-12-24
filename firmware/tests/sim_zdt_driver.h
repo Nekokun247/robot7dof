@@ -12,6 +12,7 @@ typedef struct {
     /* v0.29 */
     int mark, no_mark;              /* cờ Oac_TF; no_mark: 1 = trả E2 cho lệnh 50, 2 = im lặng */
     double f1a, vel1;               /* v0.31: gia tốc F1 (0.01°/s²), tốc độ hiện tại khi g_trap = 1 */
+    int fd_pend; double acc, fd_tgt, fd_v, fd_a;    /* v0.34, chỉ khi g_trap = 1: gia tốc đang dùng; lệnh FD đang chờ FF */
     int f1, fc_pend; double f1v, fc_tgt;    /* F1 đã đặt; điểm FC đang chờ FF */
     int cable;                      /* 1: đứt CAN nhưng vẫn có điện (dead_until tính cả motor), motor chạy tiếp */
     unsigned n9a, nfc, nfd, n50;    /* số lệnh đã nhận */
@@ -36,11 +37,13 @@ static void drv_quiet(int a, uint32_t ms)
 static void drv_power_cut(int a, uint32_t ms)
 {
     Drv *d = &D[a];
-    d->moving = d->homing = d->mark = d->f1 = d->fc_pend = d->cable = 0;
+    d->moving = d->homing = d->mark = d->f1 = d->fc_pend = d->fd_pend = d->cable = 0; d->vel1 = 0;
     d->of = 3; d->mf = 1; d->org = d->phys;
     drv_quiet(a, ms);
 }
 static void drv_cable_cut(int a, uint32_t ms) { D[a].cable = 1; drv_quiet(a, ms); }     /* chỉ mất CAN, vẫn có điện */
+static void fd_go(Drv *d)
+{ d->fd_pend = 0; d->tgt = d->fd_tgt; d->v = d->fd_v; d->acc = d->fd_a; d->moving = 1; d->homing = 0; d->mf &= (uint8_t)~2; d->t_start = g_us; }
 static void cmd_done(int a)
 {
     Drv *d = &D[a]; const uint8_t *b = d->rx;
@@ -86,6 +89,12 @@ static void cmd_done(int a)
         d->nfd++;
         if (bad == F_FD_REJECT) { if (ack(a)) rep3(a, 0xFD, 0xE2); break; }
         double p = (double)(((uint32_t)b[8] << 24) | ((uint32_t)b[9] << 16) | ((uint32_t)b[10] << 8) | b[11]); if (b[1]) p = -p;
+        if (g_trap) {                                       /* v0.34: FD chạy hình thang với gia tốc của chính nó, chờ FF nếu có cờ */
+            d->fd_tgt = b[12] == 1 ? d->org + p : d->phys + p; d->fd_v = ((b[6] << 8) | b[7]) * 60.0; d->fd_a = ((b[4] << 8) | b[5]) * 600.0;
+            d->fd_pend = 1; if (!b[13]) fd_go(d);
+            if (ack(a)) rep3(a, 0xFD, 2);
+            break;
+        }
         d->tgt = b[12] == 1 ? d->org + p : d->phys + p; d->v = ((b[6] << 8) | b[7]) * 60.0;
         d->moving = 1; d->homing = 0; d->mf &= (uint8_t)~2; d->t_start = g_us + 3000u;
         if (ack(a)) rep3(a, 0xFD, 2);
@@ -107,8 +116,10 @@ static void drv_rx(const Fr *f)
         for (int i = 1; i <= 6; i++) {
             Drv *d = &D[i];
             if (g_us < d->dead_until) continue;
-            if (f->d[0] == 0xFE) { d->moving = 0; d->vel1 = 0; d->fc_pend = 0; if (ack(i)) rep3(i, 0xFE, 2); }
+            if (f->d[0] == 0xFE) { d->moving = 0; d->vel1 = 0; d->fc_pend = d->fd_pend = 0; if (ack(i)) rep3(i, 0xFE, 2); }
+            if (f->d[0] == 0xFF && d->fd_pend) fd_go(d);
             if (f->d[0] == 0xFF && d->fc_pend) {
+                d->acc = d->f1a;
                 d->fc_pend = 0; d->tgt = d->org + d->fc_tgt; d->v = d->f1v; d->moving = 1; d->homing = 0; d->mf &= (uint8_t)~2; d->t_start = g_us;
             }
         }
@@ -127,8 +138,8 @@ static void drv_motor_step(void)
             Drv *d = &D[a];
             int bad = (g_fault_ax == a) ? g_fault : F_NONE;
             if (!d->moving || g_us < d->t_start || (g_us < d->dead_until && !d->cable)) continue;
-            if (g_trap && d->f1 && !d->homing) {
-                double e1 = d->tgt - d->phys, vd = sqrt(2 * d->f1a * fabs(e1)), m = d->f1a * 1e-4;
+            if (g_trap && d->acc > 0 && !d->homing) {
+                double e1 = d->tgt - d->phys, vd = sqrt(2 * d->acc * fabs(e1)), m = d->acc * 1e-4;
                 if (vd > d->v) vd = d->v;
                 if (e1 < 0) vd = -vd;
                 double dv = vd - d->vel1; d->vel1 += dv > m ? m : dv < -m ? -m : dv;

@@ -197,6 +197,26 @@ def test_stop_on_bad_link(rig):
     assert a["stop_max_us"] < 10000
 
 
+def test_soft_stop_then_new_motion_at_once(rig):
+    """v0.34: STOP hãm êm. Bridge gửi STOP 2-3 lần cho một lần dừng; quỹ đạo gửi NGAY sau đó phải tự chờ robot hãm xong rồi chạy đúng."""
+    from pc_tool import MR_STOPPING
+    m, b = rig
+    b.execute([0, 2, 4], [np.zeros(7), STEP * 2, STEP * 4], [[0] * 7, list(STEP * 1.5), [0] * 7], wait=False)
+    time.sleep(1.5)
+    n0 = m.stat()["stop_n"] if "stop_n" in m.stat() else None
+    assert b.cancel()
+    st, mo = b.link.motion_status()
+    assert st == "OK" and mo["block"] == MR_STOPPING, mo
+    b.wait(3.0)
+    r = go(b, np.zeros(7), T=0.6)                             # trong lúc còn đang hãm
+    assert r[0], r
+    time.sleep(0.3)
+    assert b.link.motion_status()[1]["block"] == 0
+    r = go(b, STEP)
+    assert r[0], r
+    assert n0 is None or m.stat()["stop_n"] - n0 <= 1
+
+
 def test_point_packet_is_all_or_nothing(rig):
     _, b = rig
     L = b.link

@@ -33,6 +33,7 @@ static MgIn snapshot(void)
     in.seq     = HomeSeq_IsRunning();
     in.parking = HomeSeq_IsParking();
     in.traj    = Traj_Active();
+    in.stopping = Robot_Stopping();
 #if TRAJ_REQUIRE_J7
     in.j7_ok   = Servo_Usable(SERVO_ID_J7);
 #else
@@ -53,7 +54,8 @@ static RbStatus to_status(uint8_t reason)      /* mã trả lời đã có từ 
     switch (reason) {
     case MG_R_NONE:      return RB_OK;
     case MG_R_SEQ:       return RB_ERR_HOMING;
-    case MG_R_TRAJ:      return RB_ERR_BUSY;
+    case MG_R_TRAJ:
+    case MG_R_STOPPING:  return RB_ERR_BUSY;
     case MG_R_NOT_HOMED: return RB_ERR_NOT_HOMED;
     default:             return RB_ERR_OFFLINE;
     }
@@ -98,6 +100,7 @@ void Motion_NoteStop(MgReason why, uint8_t joints)
 
 void Motion_Service(void)
 {
+    Robot_StopService();                                           /* v0.34: hãm xong thì chốt bằng FE */
     uint8_t lost = 0;
     for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
         uint8_t addr = g_joint_cfg[j].addr, bit = (uint8_t)(1u << j);
@@ -111,8 +114,8 @@ void Motion_Service(void)
     Motion_ClearHomed(lost);
     Motion_NoteStop(MG_R_POWER_LOST, lost);
     /* Lệnh vị trí tuyệt đối tới driver vừa khởi động lại không còn nghĩa. Dừng cả robot, giữ mô-men (FE); gripper không bị
-     * đụng tới để khỏi rơi vật. Huỷ luôn chuỗi homing / park nếu đang chạy. */
-    Robot_Stop((uint8_t)(MG_STEPPERS | MG_J7));
+     * đụng tới để khỏi rơi vật. Huỷ luôn chuỗi homing / park nếu đang chạy. v0.34: dừng tức thì, không hãm êm. */
+    Robot_StopNow((uint8_t)(MG_STEPPERS | MG_J7));
 }
 
 /* ------------------------------ báo cho PC ------------------------------ */

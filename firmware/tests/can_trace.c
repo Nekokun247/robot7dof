@@ -86,8 +86,9 @@ static void traj(const char *name, Sc c)
     run(600); REQ(PC_CMD_TRAJ_STATUS); REQ(PC_CMD_GET_STATE);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    const bool with_stop = !(argc > 1 && !strcmp(argv[1], "khong-stop"));       /* v0.34 đổi cách dừng: so phần còn lại với bản cũ */
     static char obuf[1 << 16]; setvbuf(stdout, obuf, _IOFBF, sizeof obuf);
     sem_init(&g_back, 0, 0);
     for (int a = 1; a <= 6; a++) { g_sw[a] = 1000.0 * a; g_resp[a] = 1; D[a].dir = (a == 4 || a == 6) ? -1 : 1; D[a].of = 3; D[a].mf = 1; D[a].phys = D[a].org = g_sw[a] + 9000; }
@@ -114,7 +115,7 @@ int main(void)
     traj("nap truoc, TRIM + END", (Sc){ 20, 5, 10, 4, 100, 58, 200, .trim_at = 70 });
     traj("nap truoc, SCALE 0 roi 1000", (Sc){ 20, 5, 10, 4, 100, 58, 200, .scale_at = 70 });
     traj("tro ve", (Sc){ 20, 5, 10, 4, 100, 58, 100, .wd = 0 });
-    for (int ph = 0; ph < 24; ph++) { char t[40]; snprintf(t, sizeof t, "STOP pha %d", ph); traj(t, (Sc){ ph & 1 ? 10 : 20, 5, 10, 4, 100, 20, 120, .stop_at = 25 + (uint32_t)ph, .stop_ph = 7 * ph }); }
+    for (int ph = 0; with_stop && ph < 24; ph++) { char t[40]; snprintf(t, sizeof t, "STOP pha %d", ph); traj(t, (Sc){ ph & 1 ? 10 : 20, 5, 10, 4, 100, 20, 120, .stop_at = 25 + (uint32_t)ph, .stop_ph = 7 * ph }); }
     printf("# lenh roi\n");
     REQ(PC_CMD_ENABLE, 0x3F, 1); run(50); REQ(PC_CMD_GRIPPER, 1); run(900); REQ(PC_CMD_GRIPPER, 0, 0x90, 1); run(600); REQ(PC_CMD_CLEAR_PROTECT, 0x3F); run(50);
     REQ(PC_CMD_ZDT_RAW, 2, 0x36); run(20); REQ(PC_CMD_SERVO_MOVE, 0, 0xDC, 5, 0xF4, 1); run(700); REQ(PC_CMD_MOTION_STATUS); REQ(PC_CMD_TRAJ_REPORT);

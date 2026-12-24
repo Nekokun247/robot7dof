@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define FW_VERSION_MAJOR        0
-#define FW_VERSION_MINOR        33
+#define FW_VERSION_MINOR        34
 #define FW_VERSION_PATCH        0       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
 
 /* ============================== Số lượng ================================= */
@@ -79,6 +79,15 @@
 #define TRAJ_DT_MAX_MS          100
 #define TRAJ_J7_SETTLE_MS       100     /* v0.31.1: J7 về đúng điểm cuối trong ngần này ms */
 #define TRAJ_LEAD_MAX_PCT       120     /* v0.31: trần hệ số gửi đích trước (100 = đúng quãng hãm v²/2a) */
+/* v0.34: STOP êm. Trước đây STOP = FE: driver dừng tức thì (đo 24/12/2026: robot đứng sau 20..40 ms), quá gắt với khung nhựa PETG.
+ * Nay mọi khớp cùng hãm trong T = max(|v| / a), kẹp trong [MIN, MAX], rồi FE để chốt; a = số lớn hơn giữa mức dưới đây và gia tốc
+ * trong bảng khớp (J5, J6: 180). 120 °/s² = gia tốc F1 mà chế độ
+ * trực tuyến đang dùng hằng ngày trên robot này. Tăng = dừng nhanh hơn, gắt hơn. 0 = dừng tức thì như trước v0.34. */
+#define ROBOT_STOP_DPS2         120u    /* °/s² khớp */
+#define ROBOT_STOP_MIN_MS       150u
+#define ROBOT_STOP_MAX_MS       500u    /* nhanh tới mức cần lâu hơn (J1..J4 quá 60, J5..J6 quá 90 °/s) thì hãm gắt hơn */
+#define ROBOT_STOP_LEAD_MS      10u     /* đích hãm dư ra chừng này x tốc độ: đích quá gần thì driver vượt qua rồi quay đầu */
+#define ROBOT_STOP_LOCK_MS      100u    /* hết T thêm chừng này thì gửi FE */
 #define TRAJ_SHAPE_DEV_MAX      100     /* v0.31: điểm đã làm mượt không lệch điểm gốc quá 0.1° (0.001°) */
 #define TRAJ_VEL_CHECK_X100     150     /* từ chối điểm nhảy xa hơn 1.5 x vmax x dt so với điểm trước */
 #define TRAJ_START_TOL_CDEG     300     /* điểm đầu phải cách vị trí hiện tại <= 3° (bước) */

@@ -79,6 +79,10 @@ PC gửi lại nguyên khung khi không thấy trả lời; MCU không thực th
 có câu trả lời dài hơn `PCF_REPLY_MAX` thì phải là lệnh chỉ đọc (`dup_exempt` trong `pc_link.c`). STOP không đi qua hàng đợi CAN; mọi
 lệnh làm motor chạy phải có trong `mg_raw_class()` để STOP bỏ được nó khi còn đang chờ.
 
+**STOP hãm êm (từ v0.34):** khi robot đang chạy quỹ đạo hoặc lệnh MOVE, STOP cho cả tay hãm trong 0.15 - 0.5 s rồi mới gửi FE để chốt.
+Mức hãm: `ROBOT_STOP_DPS2` trong `app_config.h` (0 = dừng tức thì như cũ). Vẫn dừng tức thì: driver mất nguồn, STOP giữa homing / về 0, STOP từng
+khớp. Trong lúc hãm, lệnh chuyển động mới bị từ chối `ERR_BUSY`. Chi tiết: `CHANGES_v0.34.md`.
+
 `tests/sim_mcu.c`: STM32 ảo chạy nguyên mã này qua cổng nối tiếp ảo, dùng cho `robot7dof_bridge/test/test_lossy_link.py`.
 Chi tiết: `CHANGES_v0.32.md`.
 

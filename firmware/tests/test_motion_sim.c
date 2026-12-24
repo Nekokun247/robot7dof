@@ -281,7 +281,7 @@ static void s_during_traj(void)
     CHECK_EQ(Robot_ServoMove(SERVO_ID_J7, 1500, 500), RB_ERR_BUSY); CHECK_EQ(g_sv_moves[0], jm);
     CHECK_EQ(Robot_ServoMove(SERVO_ID_GRIPPER, 2000, 400), RB_OK); CHECK_EQ(g_sv_moves[1], gm + 1);
     CHECK(Traj_Active()); CHECK_EQ(Motion_HomedMask(), 0x3F);
-    CHECK_EQ(Robot_Stop(0xFF), RB_OK); sim_run(60); CHECK_EQ(traj_state(), TRAJ_ABORTED); CHECK(!any_moving());
+    CHECK_EQ(Robot_Stop(0xFF), RB_OK); CHECK_EQ(traj_state(), TRAJ_ABORTED); sim_run(650); CHECK(!any_moving());
     CHECK_EQ(Motion_HomedMask(), 0x3F);                     /* STOP không làm mất homing */
 }
 /* Homing (PC hoặc công tắc) khi quỹ đạo đang chạy: đúng tình huống lỗi của v0.28.2 */
@@ -549,6 +549,109 @@ static void s_shape_stop(void)
     CHECK(!bad); CHECK(v0 > 0.5); CHECK_EQ(traj_state(), TRAJ_DONE);             /* 0.01°/ms = 10 °/s: có chạy nhanh thật, lùi không quá 4.5 °/s */
     g_trap = 0;
 }
+/* v0.34: STOP êm. Driver mô phỏng chạy hình thang thật và KHÔNG trễ (khắt khe nhất: đích hãm dễ bị quá gần nhất). Đo trên motor thật
+ * mỗi ms: gia tốc lớn nhất (khoảng 10 ms), thời gian tới lúc đứng, quãng đi thêm, có quay đầu không, lệch khỏi đường đang đi. */
+typedef struct { double acc, ms, more, back; int moving; } Brk;
+static double g_v0[7];
+static Brk brake_watch(uint32_t ms, int resend)
+{
+    enum { W = 10 }; Brk r = { 0 }; double p0[7];
+    for (int a = 1; a <= 6; a++) p0[a] = q_true(a);
+    g_truth_n = 0; g_truth_on = true;                       /* ghi trong sim_step, đúng mỗi ms */
+    if (resend) for (int k = 0; k < 3; k++) { sim_run(k ? 40 : 2); CHECK_EQ(Robot_Stop(0xFF), RB_OK); }       /* bridge gửi STOP lặp lại */
+    while (g_truth_n < ms) sim_run(5);
+    g_truth_on = false; uint32_t n = ms;
+    for (int a = 1; a <= 6; a++) {
+        double dir = g_v0[a] < 0 ? -1 : 1, top = 0;
+        for (uint32_t i = 0; i + 2 * W < n; i++) {
+            double ac = fabs(g_truth[i + 2 * W][a - 1] - 2 * g_truth[i + W][a - 1] + g_truth[i][a - 1]) / (W * W) * 1e4;     /* 0.01°/ms² -> °/s² */
+            if (ac > r.acc) r.acc = ac;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            double m = (g_truth[i][a - 1] - p0[a]) * dir / 100.0;
+            if (m > top) top = m;
+            if (top - m > r.back && fabs(g_v0[a]) > 1.0) r.back = top - m;
+            if (m > r.more) r.more = m;
+            if (i && fabs(g_truth[i][a - 1] - g_truth[i - 1][a - 1]) > 0.02 && i > r.ms) r.ms = i;                   /* > 0.2 °/s */
+        }
+    }
+    r.moving = any_moving(); return r;
+}
+static void v_now(void) { double p[7]; for (int a = 1; a <= 6; a++) p[a] = q_true(a); uint32_t t0 = g_us; sim_run(4); for (int a = 1; a <= 6; a++) g_v0[a] = (q_true(a) - p[a]) / (g_us - t0) * 1e4; }
+static void s_soft_stop(uint16_t dt, uint32_t depth, uint16_t acc, int32_t amp, uint32_t n, uint8_t smooth, int trials)
+{
+    g_trap = 1; Brk w = { 0 }; double vm = 0; uint16_t ac[6]; for (int j = 0; j < 6; j++) ac[j] = acc;
+    { int32_t q[7] = { 0 }; uint32_t T; CHECK_EQ(Robot_MoveJointsSync(0x7F, q, 100, 0, &T), RB_OK); sim_run(T + 300); }
+    for (int k = 0; k < trials; k++) {
+        for (int j = 0; j < 7; j++) g_base[j] = Robot_JointCdeg((uint8_t)j);
+        CHECK_EQ(Robot_StreamSetup(kV, ac), RB_OK); sim_run(4); CHECK_EQ(Traj_Begin(dt, 2), RB_OK); if (smooth) CHECK_EQ(Traj_SetShape(smooth, 100), RB_OK);
+        uint32_t i = 0, stop = 60 + rnd_n(n * dt * 8 / 10), t0 = g_us / 1000u;
+        while (g_us / 1000u - t0 < stop) {
+            TrajStatus st; Traj_GetStatus(&st);
+            while (i < n && st.fill < depth) {
+                uint8_t b[TRAJ_PT_WIRE_BYTES] = { 0 }; double s = sin(3.14159265 * i / (n - 1)); s *= s;
+                for (int j = 0; j < 7; j++) { int32_t q = g_base[j] + (int32_t)lround(amp * s * (1.0 - 0.13 * j) * (j >= 3 ? -1 : 1)); memcpy(b + 4 * j, &q, 4); }
+                CHECK_EQ(Traj_Push(i++, b, 1), RB_OK); Traj_GetStatus(&st);
+            }
+            sim_run(1 + rnd_n(3));
+        }
+        v_now(); for (uint32_t us = rnd_n(20); us; us--) sim_run(0);
+        unsigned fe = 0; for (int a = 1; a <= 6; a++) if (fabs(g_v0[a]) > vm) vm = fabs(g_v0[a]);
+        ZdtStopStats s0, s1; Zdt_GetStopStats(&s0);
+        CHECK_EQ(Robot_Stop(0xFF), RB_OK); CHECK(!Traj_Active()); CHECK(Robot_Stopping()); unsigned c0 = fc_total();
+        CHECK_EQ(traj_open(), RB_ERR_BUSY); CHECK_EQ(status().block, MG_R_STOPPING); CHECK_EQ(Robot_ServoMove(SERVO_ID_J7, 1500, 500), RB_ERR_BUSY);
+        Zdt_GetStopStats(&s1); CHECK_EQ(s1.n, s0.n);                          /* chưa có FE nào */
+        Brk r = brake_watch(700, 1); (void)fe;
+        Zdt_GetStopStats(&s1); CHECK_EQ(s1.n, s0.n + 1); CHECK(!Robot_Stopping()); CHECK(!r.moving);
+        CHECK(fc_total() - c0 <= 6);                                          /* chỉ lô đang gửi dở */
+        if (r.acc > w.acc) w.acc = r.acc; if (r.ms > w.ms) w.ms = r.ms; if (r.more > w.more) w.more = r.more; if (r.back > w.back) w.back = r.back;
+        double p[7]; for (int a = 1; a <= 6; a++) p[a] = q_true(a); sim_run(400); for (int a = 1; a <= 6; a++) CHECK(q_true(a) == p[a]);
+        CHECK_EQ(Motion_HomedMask(), 0x3F); CHECK_EQ(status().block, 0);
+        int32_t q[7]; uint32_t T; for (int j = 0; j < 7; j++) q[j] = g_base[j]; CHECK_EQ(Robot_MoveJointsSync(0x7F, q, 100, 0, &T), RB_OK); sim_run(T + 200);
+    }
+    printf("  STOP êm dt %u ms, đệm %u, F1 %u °/s², tới %.0f °/s: hãm lớn nhất %.0f °/s², đứng sau %.0f ms, đi thêm %.2f°, quay đầu %.3f°\n", dt, depth, acc, vm, w.acc, w.ms, w.more, w.back);
+    CHECK(w.acc <= 170); CHECK(w.ms <= 480); CHECK(w.back <= (smooth ? 0.05 : 0.15));       /* không làm mượt: tốc độ ước lượng thô hơn; bridge không dùng */
+    g_trap = 0;
+}
+/* STOP giữa lệnh MOVE (jog, GUI), lúc hụt điểm, lúc hàng đợi CAN đầy, và các sự cố xảy ra TRONG lúc đang hãm */
+static void s_soft_other(void)
+{
+    g_trap = 1; Brk w = { 0 }; int soft = 0, n = 0; int32_t q[7]; uint32_t T;
+    for (int k = 0; k < 60; k++) {
+        for (int j = 0; j < 7; j++) q[j] = (k & 1) ? 0 : 1500 + 100 * j;
+        uint16_t v[7] = { 0 }, ac[6] = { 0 }; if (k % 4 >= 2) { CHECK_EQ(Robot_MoveJoints(0x7F, q, v, ac), RB_OK); T = 900; } else CHECK_EQ(Robot_MoveJointsSync(0x7F, q, 40 + (uint8_t)rnd_n(61), 0, &T), RB_OK);
+        sim_run(20 + rnd_n(T)); v_now(); CHECK_EQ(Robot_Stop(0x7F), RB_OK); n++; soft += Robot_Stopping();
+        Brk r = brake_watch(700, 1); CHECK(!r.moving); CHECK(!Robot_Stopping());
+        if (r.acc > w.acc) w.acc = r.acc; if (r.ms > w.ms) w.ms = r.ms; if (r.more > w.more) w.more = r.more; if (r.back > w.back) w.back = r.back;
+    }
+    printf("  STOP giữa lệnh MOVE: %d/%d lần hãm êm, hãm lớn nhất %.0f °/s², đứng sau %.0f ms, đi thêm %.2f°, quay đầu %.3f°\n", soft, n, w.acc, w.ms, w.more, w.back);
+    CHECK(soft >= n * 3 / 4); CHECK(w.acc <= 190); CHECK(w.ms <= 520); CHECK(w.back <= 0.05);
+    /* hai lệnh MOVE nối nhau khi đang chạy: không biết chắc tốc độ -> FE như cũ */
+    for (int j = 0; j < 7; j++) q[j] = 2000; CHECK_EQ(Robot_MoveJointsSync(0x3F, q, 100, 0, &T), RB_OK); sim_run(200);
+    for (int j = 0; j < 7; j++) q[j] = 2500; CHECK_EQ(Robot_MoveJointsSync(0x3F, q, 100, 0, &T), RB_OK); sim_run(200);
+    CHECK_EQ(Robot_Stop(0xFF), RB_OK); CHECK(!Robot_Stopping()); sim_run(30); CHECK(!any_moving());
+    /* hụt điểm: driver đang tự hãm về đích cuối, STOP không được đẩy nó đi thêm */
+    for (int gap = 30; gap <= 230; gap += 40) {
+        CHECK_EQ(traj_open(), RB_OK); CHECK_EQ(Traj_SetShape(4, 100), RB_OK); traj_feed(1500, 200, 700);
+        TrajTrim tt; CHECK_EQ(Traj_Trim(0, 0, &tt), RB_OK); sim_run((uint32_t)gap); v_now(); CHECK_EQ(Robot_Stop(0xFF), RB_OK); CHECK(!Traj_Active());
+        Brk r = brake_watch(700, 1); CHECK(!r.moving); CHECK(r.back <= 0.05); CHECK(r.more <= 3.5); if (gap > 60) CHECK(r.acc <= 130);
+    }
+    /* hàng đợi CAN đầy: không chờ được thì FE ngay, và không lệnh hãm dở dang nào còn sót lại */
+    CHECK_EQ(traj_open(), RB_OK); CHECK_EQ(Traj_SetShape(4, 100), RB_OK); traj_feed(1500, 200, 700);
+    { static const uint8_t rd[] = { 0x36 }; while (uxQueueMessagesWaiting(s_txq) < CAN_TXQ_LEN - 3) CHECK(Zdt_SendRaw(1, rd, 1, 0)); }
+    CHECK_EQ(Robot_Stop(0xFF), RB_OK); sim_run(700); CHECK(!any_moving()); CHECK(!Traj_Active()); CHECK(!Robot_Stopping());
+    /* driver mất nguồn trong lúc hãm: dừng tức thì, không chờ */
+    for (int k = 0; k < 2; k++) {
+        CHECK_EQ(traj_open(), RB_OK); CHECK_EQ(Traj_SetShape(4, 100), RB_OK); traj_feed(1500, 200, 900); CHECK_EQ(Robot_Stop(0xFF), RB_OK); CHECK(Robot_Stopping()); sim_run(10);
+        if (k == 0) { CHECK_EQ(Robot_StopNow(0xFF), RB_OK); CHECK(!Robot_Stopping()); sim_run(10); CHECK(!any_moving()); sim_run(100); }
+        else { drv_power_cut(2, 60); sim_run(700); CHECK(!any_moving()); CHECK(!Robot_Stopping()); CHECK_EQ(Motion_HomedMask(), 0x3D); }
+    }
+    g_trap = 0; for (int a = 1; a <= 6; a++) { D[a].vel1 = 0; D[a].acc = 0; }
+    scatter(); CHECK(home_ok());
+    /* homing gọi trong lúc hãm: chuỗi nhận quyền, tự dừng hẳn mọi motor trước */
+    CHECK_EQ(traj_open(), RB_OK); traj_feed(1500, 200, 900); CHECK_EQ(Robot_Stop(0xFF), RB_OK); sim_run(20); CHECK_EQ((int)HomeSeq_Request(), RB_OK);
+    sim_run(60); CHECK(!Robot_Stopping()); home_wait(); sim_run(1200); CHECK_EQ(Motion_HomedMask(), 0x3F);
+}
 static void s_recorder(void)
 {
     Mon_RecClear(); CHECK_EQ(rinfo().st, REC_ST_RUN); CHECK_EQ(Mon_RecRead(0, 2, (uint8_t *)g_rec, &(uint8_t){ 0 }), 0);       /* đang ghi: không cho đọc */
@@ -613,7 +716,7 @@ static void s_telemetry(void)
         for (int j = 0; j < 6; j++) CHECK_EQ(b[84 + j], g_us / 1000u - Zdt_State((uint8_t)(j + 1))->pos_tick);
         CHECK_EQ(b[90], 40); CHECK_EQ(b[91], 255);
     }
-    CHECK_EQ(traj_open(), RB_OK); traj_feed(1000, 100, 600); Robot_BuildState(b); CHECK(b[91] <= 20); Robot_Stop(0x7F); sim_run(50);
+    CHECK_EQ(traj_open(), RB_OK); traj_feed(1000, 100, 600); Robot_BuildState(b); CHECK(b[91] <= 20); Robot_Stop(0x7F); sim_run(650);
 }
 #endif
 /* PC gửi lệnh ngẫu nhiên, driver ngẫu nhiên mất nguồn: các bất biến phải giữ */
@@ -630,8 +733,9 @@ static void s_fuzz(int steps)
         case 0: case 1: case 2: case 3: if (traj_open() == RB_OK) { if (rnd_n(2)) CHECK_EQ(Traj_SetShape(4, 100), RB_OK); traj_feed(600, 100, rnd_n(3) ? 0 : 200 + rnd_n(1500)); if (traj_state() == TRAJ_DONE) done++; } break;
         case 4: case 5: HomeSeq_Request(); break;
         case 6: HomeSeq_RequestPark(); break;
-        case 7: g_ev_state = 0; Robot_Stop(rnd_n(2) ? 0xFF : 0x3F); sim_run(60);
-                CHECK(!any_moving()); CHECK(!Traj_Active());
+        case 7: g_ev_state = 0; Robot_Stop(rnd_n(2) ? 0xFF : 0x3F); CHECK(!Traj_Active());
+                sim_run(60); for (int i = 0; i < 60 && Robot_Stopping(); i++) sim_run(10);      /* v0.34: hãm êm, tối đa 0.6 s */
+                sim_run(20); CHECK(!Robot_Stopping()); CHECK(!any_moving() || HomeSeq_IsRunning()); CHECK(!Traj_Active());
                 CHECK(!HomeSeq_IsRunning() || g_ev_state == HS_DELAY || g_ev_state == HS_PARK_START);   /* công tắc vừa đổi SAU lệnh STOP */
                 break;
         case 8: Robot_MoveJointsSync((uint8_t)rnd_n(128), q, 1 + (uint8_t)rnd_n(100), 0, &T); break;
@@ -666,7 +770,7 @@ int main(int argc, char **argv)
         s_power_loss(3, 300); s_power_loss(1, 60); s_power_loss(6, 1800); s_cable(); s_no_mark(1); s_no_mark(2); s_coord_commands();
 #ifndef OLD_FW
         s_track(20, 1500, 150); s_track(10, 2000, 200); s_track(40, 1500, 90); s_underrun(10, 2, 0, 0, 1000); s_underrun(10, 2, 40, 60, 1000); s_underrun(20, 5, 100, 400, 1000); s_underrun(20, 5, 60, 200, 500);
-        s_shape(20, 1500, 200, 0, 1000); s_shape(10, 1500, 400, 0, 1000); s_shape(20, 1500, 200, 0, 500); s_shape(20, 1500, 200, 45, 1000); s_shape_stop(); s_j7_online(7); s_j7_online(3);
+        s_shape(20, 1500, 200, 0, 1000); s_shape(10, 1500, 400, 0, 1000); s_shape(20, 1500, 200, 0, 500); s_shape(20, 1500, 200, 45, 1000); s_shape_stop(); s_soft_stop(20, 58, 60, 2500, 200, 4, 25); s_soft_stop(20, 58, 180, 2500, 150, 4, 25); s_soft_stop(10, 8, 120, 2500, 300, 4, 25); s_soft_stop(20, 58, 120, 2500, 150, 0, 25); s_soft_other(); s_j7_online(7); s_j7_online(3);
         s_recorder(); s_telemetry(); s_setup_vs_poll();
 #endif
     } else { sim_run(3000); scatter(); CHECK(home_ok()); }

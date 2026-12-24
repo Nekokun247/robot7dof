@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # v0.33: chứng minh mã đang có trong thư mục này gửi CÙNG chuỗi lệnh với một bản cũ (mặc định: v0.32, commit d3894c3).
 #   bash tests/compare_can.sh [commit]        (~10 giây, cần git)
+# v0.34 cố ý đổi cách dừng (hãm êm), nên các đoạn có STOP không so với bản cũ nữa mà do test_motion_sim (s_soft_*) kiểm.
+# So cả STOP với một bản từ v0.34 trở đi: STOP=1 bash tests/compare_can.sh <commit>
 # So từng byte và từng µs: khung CAN mà MCU phát, lệnh servo, trạng thái. Câu trả lời TRAJ_STATUS được che 2 byte "nhìn trước" và "bù %"
 # (tham số của các chế độ phát đã bỏ ở v0.33, chưa bao giờ có tác dụng ở chế độ 3), và 2 byte phiên bản của MOTION_STATUS.
 set -euo pipefail
@@ -14,7 +16,8 @@ mask() { awk '$1=="R" && $3=="B7" {$27="xx"; $28="xx"} $1=="R" && $3=="AD" {$6="
 mkdir "$OUT/old"; git archive "$OLD" . | tar -x -C "$OUT/old"
 cp tests/can_trace.c "$OUT/old/tests/"
 build "$OUT/old" "$OUT/a.out"; build . "$OUT/b.out"
-(cd "$OUT"; ./a.out > a.txt & A=$!; ./b.out > b.txt & B=$!; wait $A; wait $B)
+ARG=khong-stop; [ -n "${STOP:-}" ] && ARG=co-stop
+(cd "$OUT"; ./a.out $ARG > a.txt & A=$!; ./b.out $ARG > b.txt & B=$!; wait $A; wait $B)
 [ -n "${KEEP:-}" ] && cp "$OUT/a.txt" "$OUT/b.txt" "$KEEP/"
 mask "$OUT/a.txt" > "$OUT/am.txt"; mask "$OUT/b.txt" > "$OUT/bm.txt"
 echo "khung CAN: $(grep -c '^C' "$OUT/a.txt") / $(grep -c '^C' "$OUT/b.txt"), lệnh servo: $(grep -c '^S' "$OUT/a.txt") / $(grep -c '^S' "$OUT/b.txt"), trả lời PC: $(grep -c '^R' "$OUT/a.txt") / $(grep -c '^R' "$OUT/b.txt")"

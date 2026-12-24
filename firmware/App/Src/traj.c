@@ -460,7 +460,7 @@ static void shape_at(uint32_t gen, uint32_t off, ShapePt o[NUM_STEPPERS])
 }
 
 /* Đích gửi driver cho điểm ra ở (s_cur, s_frac), 0.001° khớp */
-static void shape_targets(uint32_t gen, const TrajPt *pt)
+static void shape_targets(uint32_t gen, const TrajPt *pt, int32_t rx[NUM_STEPPERS], int32_t rv[NUM_STEPPERS])
 {
     ShapePt a[NUM_STEPPERS], b[NUM_STEPPERS];
     shape_at(gen, 0, a);
@@ -475,6 +475,8 @@ static void shape_targets(uint32_t gen, const TrajPt *pt)
         int32_t raw = pt->q[j] * 10;                      /* SLS vừa kéo điểm lại: đi theo điểm đã kéo */
         if (x - raw > TRAJ_SHAPE_DEV_MAX) x = raw + TRAJ_SHAPE_DEV_MAX;
         if (raw - x > TRAJ_SHAPE_DEV_MAX) x = raw - TRAJ_SHAPE_DEV_MAX;
+        rx[j] = x; rv[j] = v;
+        if (s_lead_pct < 100u) rx[j] -= shape_lead(v, Robot_StreamAccDps2(j), (uint8_t)(100u - s_lead_pct));
         int32_t t = x + shape_lead(v, Robot_StreamAccDps2(j), s_lead_pct);
         if (s_have_tgt) t = shape_guard(t, s_tgt[j], v, s_dt_ms);
         int32_t lo = g_joint_cfg[j].min_cdeg * 10, hi = g_joint_cfg[j].max_cdeg * 10;
@@ -482,6 +484,21 @@ static void shape_targets(uint32_t gen, const TrajPt *pt)
     }
     s_have_tgt = true;
     Robot_TrajSetTarget(s_tgt);
+}
+
+/* v0.34: điểm và tốc độ (0.001°, 0.001°/s) của nhịp sắp gửi, để STOP biết phải hãm từ đâu. Tốc độ theo các điểm đã phát; J1..J6
+ * được shape_targets() thay bằng số đã làm mượt khi có bật. */
+static void raw_ref(const TrajPt *pt, int32_t rx[NUM_JOINTS], int32_t rv[NUM_JOINTS])
+{
+    for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+        rx[j] = pt->q[j] * 10;
+        rv[j] = 0;
+        if (s_hist_n == 0) continue;
+        int32_t q0 = (j < NUM_STEPPERS) ? s_hist[s_hist_n - 1][j] : s_hist7[s_hist_n - 1];
+        int32_t v  = shape_div((int64_t)(s_cur.q[j] - q0) * 10000, (int64_t)s_hist_n * s_dt_ms);
+        rv[j] = (int32_t)(((int64_t)v * (int64_t)s_rate) >> 16);
+        if (j < NUM_STEPPERS) rx[j] -= shape_lead(rv[j], Robot_StreamAccDps2(j), 100);     /* không gửi trước: driver chạy SAU điểm đúng quãng hãm */
+    }
 }
 
 static void hist_push(void)
@@ -611,7 +628,12 @@ static void TrajTask(void *arg)
             if (s_state == TRAJ_STARVED) set_state_if(gen, TRAJ_RUN);
             sls_clamp(&pt);
             j7_ahead(gen, &pt);
-            if (s_smooth) shape_targets(gen, &pt);        /* v0.31 */
+            {
+                int32_t rx[NUM_JOINTS], rv[NUM_JOINTS];
+                raw_ref(&pt, rx, rv);
+                if (s_smooth) shape_targets(gen, &pt, rx, rv);      /* v0.31 */
+                Robot_TrajSetRef(rx, rv);
+            }
             if (!Robot_TrajSendPoint(pt.q, pt.grip, c_wake)) break;   /* bị huỷ */
             {
                 uint32_t work = AppTime_Cyc() - c_wake;

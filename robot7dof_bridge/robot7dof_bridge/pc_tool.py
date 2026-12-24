@@ -58,13 +58,14 @@ STATUS = {0: "OK", 1: "ERR_LEN", 2: "ERR_PARAM", 3: "ERR_LIMIT", 4: "ERR_BUSY",
 # (firmware/tests/check_config_sync.py đối chiếu số lượng).
 MOTION_STATE = ["?", "chưa đủ 6 driver", "CHƯA HOMING", "đang homing", "đang về 0", "sẵn sàng", "đang chạy quỹ đạo"]
 MOTION_REASON = ["", "đang chạy chuỗi homing / về 0", "đang chạy quỹ đạo", "driver không trả lời", "chưa đọc được chiều driver",
-                 "CHƯA HOMING", "servo J7 không trả lời", "driver đã mất nguồn, gốc toạ độ không còn đúng"]
+                 "CHƯA HOMING", "servo J7 không trả lời", "driver đã mất nguồn, gốc toạ độ không còn đúng", "đang hãm sau STOP"]
 MOTION_ACT = ["", "quỹ đạo", "di chuyển khớp", "homing", "về 0", "home từng driver", "đặt 0", "bật/tắt giữ trục",
               "lệnh thô driver", "servo J7"]
-MR_NONE, MR_SEQ, MR_TRAJ, MR_OFFLINE, MR_DIR, MR_NOT_HOMED, MR_J7, MR_POWER_LOST = range(8)
+MR_NONE, MR_SEQ, MR_TRAJ, MR_OFFLINE, MR_DIR, MR_NOT_HOMED, MR_J7, MR_POWER_LOST, MR_STOPPING = range(9)
 MOTION_HINT = {MR_NOT_HOMED: "bật công tắc START hoặc gọi /robot/home", MR_OFFLINE: "kiểm tra nguồn và dây CAN",
                MR_DIR: "kiểm tra nguồn và dây CAN", MR_J7: "kiểm tra dây servo, chạy pc_tool linkdiag",
-               MR_SEQ: "chờ chuỗi xong hoặc gửi STOP", MR_POWER_LOST: "kiểm tra nguồn driver rồi homing lại"}
+               MR_SEQ: "chờ chuỗi xong hoặc gửi STOP", MR_POWER_LOST: "kiểm tra nguồn driver rồi homing lại",
+               MR_STOPPING: "tự hết sau chưa tới 1 s"}
 
 
 # v0.30: hộp đen. Thứ tự = RecReason trong firmware/App/Inc/monitor.h (check_config_sync.py đối chiếu)

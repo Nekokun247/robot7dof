@@ -47,7 +47,10 @@ RbStatus Robot_StreamSetup(const uint16_t vel_x10dps[NUM_STEPPERS],
                            const uint16_t acc_dps2[NUM_STEPPERS]);
 
 RbStatus Robot_Enable(uint8_t mask, bool en);
-RbStatus Robot_Stop(uint8_t mask);
+RbStatus Robot_Stop(uint8_t mask);        /* v0.34: đang chạy thì hãm êm (<= ROBOT_STOP_MAX_MS) rồi chốt; gọi lại khi đang hãm: vô hại */
+RbStatus Robot_StopNow(uint8_t mask);     /* FE ngay: driver mất nguồn, sắp nhảy vào bootloader */
+bool     Robot_Stopping(void);
+void     Robot_StopService(void);         /* gọi đều (<= 20 ms) */
 RbStatus Robot_Home(uint8_t mask, uint8_t mode);
 RbStatus Robot_SetZero(uint8_t mask);
 RbStatus Robot_ClearProtect(uint8_t mask);
@@ -81,6 +84,7 @@ bool     Robot_TrajSendPoint(const int32_t q_cdeg[NUM_JOINTS], uint16_t grip_us,
 void     Robot_TrajFinish(void);
 /* v0.31: đích 6 khớp bước cho điểm kế tiếp (0.001°), gọi ngay trước Robot_TrajSendPoint */
 void     Robot_TrajSetTarget(const int32_t tgt_mdeg[NUM_STEPPERS]);
+void     Robot_TrajSetRef(const int32_t x_mdeg[NUM_JOINTS], const int32_t v_mdps[NUM_JOINTS]);   /* v0.34: điểm + tốc độ của nhịp sắp gửi, cho STOP êm */
 /* Chốt đúng điểm cuối, gọi khi phiên còn mở: J7 (nếu lệnh cuối là điểm kéo dài), và 6 khớp bước nếu đang gửi đích trước */
 void     Robot_TrajSettle(const int32_t q_cdeg[NUM_JOINTS], bool steppers);
 uint16_t Robot_StreamAccDps2(uint8_t j);   /* gia tốc F1 đang đặt trong driver, °/s² khớp */
