@@ -1,5 +1,5 @@
 """So bộ lập đường tự viết (--global cbf+plan) với OMPL + bộ lọc CBF-QP trên bài TƯỜNG CHẮN, không chạy robot.
-Mỗi ca: robot cầm khối 30x30x50 mm ở một bên tường, phải sang bên kia. Cảnh nền S01_tuong_chan, tường đổi cỡ / vị trí / góc xoay,
+Mỗi ca: robot cầm hộp 28x28x92 mm (vật thật) ở một bên tường, phải sang bên kia. Cảnh nền S01_tuong_chan, tường đổi cỡ / vị trí / góc xoay,
 điểm đầu và đích ngẫu nhiên. Chỉ giữ ca mà CBF-QP đi thẳng bị kẹt (--all: giữ hết). Cả hai cách đi qua đúng chuỗi bước của pick_place
 (MovePose._plan_cbf_once, gồm làm mượt). Khoảng cách đo lại độc lập trên đường cuối, mỗi 0.25 độ.
 Cần robot.launch.py sim:=true đang chạy.   python3 test/wall_bench.py -n 30 --seed 0 [--csv kq.csv]"""
@@ -23,13 +23,15 @@ from robot7dof_bridge.scene import SceneClient, load_yaml                     # 
 
 Q_A = np.array([0.61, 0.67, -0.28, -0.36, 0.08, -0.53, 0.37])                 # đang cầm vật, phía +y của tường (S01, bước [7])
 Q_B = np.array([-0.39, 0.38, -0.09, 0.14, -0.10, -0.76, 0.50])
-CUBE = {"id": "cube", "link": "tool_link", "type": 1, "dims": [0.03, 0.03, 0.05], "touch": ["tool_link", "left_link", "right_link"]}
+CUBE = {"id": "cube", "link": "tool_link", "type": 1, "dims": [0.028, 0.028, 0.092], "touch": ["tool_link", "left_link", "right_link"]}
 MODES = ("cbf+plan", "ompl+cbf")
 
 
 def attached(q):
-    """Khối nằm ngay đầu công cụ, đứng thẳng khi tay thẳng đứng (thấp hơn đầu công cụ 0 mm, như lúc gắp giữa vật)."""
-    return [dict(CUBE, T=np.eye(4).tolist())]
+    """Hộp cầm như lúc gắp từ trên, đầu ngón sâu 25 mm dưới mặt trên: tâm hộp ở phía trước đầu công cụ 92/2 - 25 = 21 mm."""
+    T = np.eye(4)
+    T[2, 3] = 0.092 / 2 - 0.025
+    return [dict(CUBE, T=T.tolist())]
 
 
 def scene_cfg(base, L, h, th, x, y, yaw):

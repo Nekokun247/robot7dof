@@ -19,7 +19,7 @@ ARGS="$ARGS $EXTRA"
 OUT=${OUT:-$HOME/demo_robot}; mkdir -p "$OUT"
 YML="$HERE/../config/scenes/$SCENE.yaml"
 OBJ=$(grep -A4 "^objects" "$YML" 2>/dev/null | grep position | sed 's/.*position: *//')
-echo "== $T ($SCENE), $M, $N lần. Vật cản: $WHAT. Vật: hộp 30×30×50 tâm $OBJ (hệ world, mm)"
+echo "== $T ($SCENE), $M, $N lần. Vật cản: $WHAT. Vật: hộp thật 28×28×92 dựng đứng, tâm $OBJ (hệ world, mm)"
 for i in $(seq 1 "$N"); do
   if [ "$AUTO" != 1 ]; then
     read -r -p "Lần $i: đặt hộp về chỗ gắp, dọn chỗ thả (390, 80), tay người ra khỏi ván, rồi Enter... " _

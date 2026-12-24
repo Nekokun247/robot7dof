@@ -1,4 +1,5 @@
-# S07_vat_tru_tron: Gắp vật hình trụ tròn, sau lưng là tường, bên cạnh là cột tròn.
+# S07_vat_tru_tron: Gắp vật có tường sau lưng, bên cạnh là cột tròn (tới 25/12/2026 vật là trụ Ø30x60, tên file giữ nguyên).
+# Vật gắp: hộp thật 28 x 28 x 92 mm, dựng đứng.
 # Đơn vị mm và độ, hệ WORLD (gốc ở góc ván; đế robot tại world (70, 250, 0)); position = tâm hình. Trụ: size = [cao, bán kính].
 # Chạy: ros2 run robot7dof_bridge pick_place --scene S07_vat_tru_tron --line cbf
 obstacles:
@@ -13,9 +14,10 @@ obstacles:
   position: [400, 210, 90]
 objects:
 - id: can
-  type: cylinder
-  size: [60, 15]
-  position: [460, 130, 30]
+  type: box
+  size: [28, 28, 92]
+  position: [460, 130, 46]
+  yaw: 0
 places:
   place_a: [390, 410, 0]
 pick: {approach: 80, grasp_depth: 25, lift: 80, squeeze: 4, open: 25, speed: 0.5,

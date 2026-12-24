@@ -1,4 +1,5 @@
-# S03_tru_vuong_xoay: Hai trụ vuông xoay 45° và 20° kẹp hai bên vật; vật chữ nhật xoay −30°.
+# S03_tru_vuong_xoay: Hai trụ vuông xoay 45° và 20° kẹp hai bên vật; vật xoay −30°.
+# Vật gắp: hộp thật 28 x 28 x 92 mm, dựng đứng.
 # Đơn vị mm và độ, hệ WORLD (gốc ở góc ván; đế robot tại world (70, 250, 0)); position = tâm hình. Trụ: size = [cao, bán kính].
 # Chạy: ros2 run robot7dof_bridge pick_place --scene S03_tru_vuong_xoay --line cbf
 obstacles:
@@ -15,8 +16,8 @@ obstacles:
 objects:
 - id: block
   type: box
-  size: [30, 40, 60]
-  position: [470, 295, 30]
+  size: [28, 28, 92]
+  position: [470, 295, 46]
   yaw: -30
 places:
   place_a: [370, 60, 0]

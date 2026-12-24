@@ -19,8 +19,8 @@ obstacles:                   # vật cản tĩnh / bán tĩnh: robot và vật �
 objects:                     # vật để gắp (cũng là vật cản cho tới khi được gắp)
   - id: cube
     type: box
-    size: [30, 30, 50]       # cạnh hẹp: ≤ 42 mm khi open = 25 (≤ 52 khi open = 30); ≥ 18 mm để đủ lực kẹp
-    position: [400, 275, 25]
+    size: [28, 28, 92]       # cạnh hẹp: ≤ 42 mm khi open = 25 (≤ 52 khi open = 30); ≥ 18 mm để đủ lực kẹp
+    position: [400, 275, 46]
     yaw: 0
 
 places:                      # chỗ thả: [x, y] tâm vật và yaw (độ); đáy vật đặt cách mặt bàn (pick.floor_z) 2 mm

@@ -42,7 +42,7 @@ ros2 run robot7dof_bridge pick_place --scene S02_tru_tron --global cbf+plan 2>&1
 ros2 launch robot7dof_bridge robot.launch.py port:=/dev/ttyACM0 2>&1 | tee ~/plan2_test/3_launch.txt
 ```
 
-Terminal 2. Đặt khối 30x30x50 mm tại (470, 430):
+Terminal 2. Dựng đứng vật thật (hộp 28x28x92 mm) tại (470, 430):
 
 ```bash
 ros2 run robot7dof_bridge pick_place --scene S01_tuong_chan --global cbf+plan --speed 0.3 2>&1 | tee ~/plan2_test/3_cham.txt
@@ -52,7 +52,7 @@ ros2 run robot7dof_bridge pick_place --scene S01_tuong_chan --global cbf+plan --
 
 ## 4. So hai chế độ, mỗi chế độ 5 lượt
 
-Dùng `--speed 0.7` để so được với lần trước. Sau mỗi lượt đặt khối về chỗ cũ rồi Enter.
+Dùng `--speed 0.7` để so được với lần trước. Sau mỗi lượt đặt vật về chỗ cũ rồi Enter.
 
 ```bash
 ros2 run robot7dof_bridge pick_loop -n 5 --confirm --log-dir ~/plan2_test/moi --scene S01_tuong_chan --vision-gate off --speed 0.7 --global cbf+plan
@@ -67,7 +67,7 @@ grep -oE "J[1-6] [0-9.]+° \(điểm [0-9]+\), đầu công cụ [0-9.]+ mm" ~/p
 
 ## 5. Kịch bản khó hơn: trụ tròn, 3 lượt
 
-Khối 30x30x50 mm tại (470, 420), xoay 30°. Trụ (chỉ trong phần mềm): bán kính 20, cao 200, tâm (420, 360).
+Vật thật dựng đứng tại (470, 420), xoay 30°. Trụ (chỉ trong phần mềm): bán kính 20, cao 200, tâm (420, 360).
 
 ```bash
 ros2 run robot7dof_bridge pick_loop -n 3 --confirm --log-dir ~/plan2_test/S02 --scene S02_tru_tron --vision-gate off --speed 0.7 --global cbf+plan
@@ -79,7 +79,7 @@ ros2 run robot7dof_bridge pick_loop -n 3 --confirm --log-dir ~/plan2_test/S02 --
 
 Dựng tường 220 x 40 x 180 mm, tâm tại (450, 260). Chạy lại lệnh đầu của bước 4 với `-n 3 --log-dir ~/plan2_test/tuong`.
 
-✓ 3/3, tay và khối không chạm tường.
+✓ 3/3, tay và vật không chạm tường.
 
 ## Gửi lại cho tôi
 
