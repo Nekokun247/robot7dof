@@ -49,6 +49,7 @@ from moveit_msgs.srv import (
     GetPlanningScene,
     GetPositionIK,
 )
+from nav_msgs.msg import Path
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.executors import SingleThreadedExecutor
@@ -269,6 +270,8 @@ class MovePose(Node):
         # luật lập đoạn đi thẳng: own = IK vi phân + null-space (giai đoạn 4); cbf = CBF-QP (giai đoạn 5, đề xuất);
         # paper = tầng cao bài báo ICMT2025 mở rộng 7 bậc (đối chứng)
         self.line_method = "own"
+        self.path_pub = self.create_publisher(Path, "/planned_tcp_path", 2)     # quỹ đạo dự tính cho bản sao số Unity
+        self._T_world = None                   # base_link -> world (đế cố định nên chỉ tra một lần)
         self.motion_cb = None                  # cycle_timer.CycleTimer: đo thời gian chuyển động (chỉ theo dõi)
         self.online = None                     # giai đoạn 3: online_exec.OnlineExec khi chạy pick_place --online
         self._quiet_override = None            # no_settle(): không chờ đứng yên giữa hai đoạn chuyển động liền nhau
@@ -732,6 +735,7 @@ class MovePose(Node):
 
     def execute(self, goal, duration, monitor=None):
         """_execute + báo bắt đầu / kết thúc chuyển động cho đồng hồ chu trình (motion_cb), nếu có."""
+        self._show_path(goal.trajectory.joint_trajectory)
         cb = self.motion_cb
         if cb is None:
             return self._unless_stopped(self._execute(goal, duration, monitor))
@@ -740,6 +744,28 @@ class MovePose(Node):
             return self._unless_stopped(self._execute(goal, duration, monitor))
         finally:
             cb.motion_end()
+
+    def _show_path(self, jt, n_max=60):
+        """Phát đường đầu công cụ (world, m) của quỹ đạo SẮP chạy. Chỉ để hiển thị: lỗi ở đây không được chặn robot."""
+        try:
+            if self.path_pub.get_subscription_count() == 0 or not jt.points:
+                return
+            if self._T_world is None:
+                self._T_world = np.linalg.inv(self.T_base("world"))
+            idx = [list(jt.joint_names).index(j) for j in ARM_JOINTS]
+            m = Path()
+            m.header.frame_id = "world"
+            m.header.stamp = self.get_clock().now().to_msg()
+            for k in np.unique(np.linspace(0, len(jt.points) - 1, min(n_max, len(jt.points))).round().astype(int)):
+                p = (self._T_world @ kin.fk(np.array([jt.points[k].positions[i] for i in idx])))[:3, 3]
+                ps = PoseStamped()
+                ps.header.frame_id = "world"
+                ps.pose.position.x, ps.pose.position.y, ps.pose.position.z = (float(v) for v in p)
+                ps.pose.orientation.w = 1.0
+                m.poses.append(ps)
+            self.path_pub.publish(m)
+        except Exception as e:  # noqa: BLE001
+            self.get_logger().warn(f"không phát được quỹ đạo dự tính: {e}", throttle_duration_sec=10.0)
 
     def _unless_stopped(self, code):
         """Chuyển động không thành công vì người dùng STOP: ném Stopped để không nhánh nào thử lại."""

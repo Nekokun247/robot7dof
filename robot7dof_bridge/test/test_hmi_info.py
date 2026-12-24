@@ -164,3 +164,15 @@ def test_moving_near_base_not_false_alarm():
     near = [70 - 170, 250, 60]                                           # sát trụ đế, phía sau
     a, b = hm.closest_moving(np.zeros(7), obst(near), 5.0, T, 0.3), hm.closest_moving(np.zeros(7), obst(near, motion="human"), 5.0, T, 0.3)
     assert b[1] == "link1" and (a is None or a[1] != "link1")
+
+
+def test_task_orphan():
+    """Chương trình gắp thả tắt giữa chừng: báo thay đúng một tin FAIL; còn chương trình đang phát thì không xen vào."""
+    t = hm.Task(1.0)
+    assert t.orphan(5.0, 0) is None
+    t.update(json.dumps(dict(state="RUN", elapsed=12.5, excl=["cube"], stages=[])), 10.0)
+    assert t.orphan(10.5, 0) is None and t.orphan(12.0, 1) is None
+    d = t.orphan(12.0, 0)
+    assert d["state"] == "FAIL" and d["elapsed"] == 12.5 and d["excl"] == [] and "giữa chừng" in d["why"]
+    t.update(json.dumps(d), 12.1)
+    assert t.orphan(20.0, 0) is None and not t.active(12.2)

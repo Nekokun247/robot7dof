@@ -15,6 +15,9 @@
 
 2. /twin/ping -> /twin/pong: trả nguyên chuỗi nhận được + "|<giờ máy ROS>", để Unity đo độ trễ khứ hồi và độ lệch đồng hồ.
 
+3. /task/state: chương trình gắp thả tắt giữa chừng (Ctrl+C, lỗi) thường không kịp gửi tin kết thúc. Khi topic không còn ai phát mà
+   trạng thái cuối vẫn là đang chạy, node này gửi thay một tin FAIL với các số đo cuối cùng.
+
 Chỉ để HIỂN THỊ. Tránh va chạm vẫn do MoveIt, CBF-QP và servo_guard; node này không ra lệnh cho robot.
 Khoảng cách chỉ tính khi có node đang nghe, nên không tốn CPU lúc không mở Unity.
 """
@@ -99,14 +102,21 @@ class Task:
 
     def __init__(self, stale_s: float = 1.0):
         self.stale_s, self.t, self.run, self.excl = stale_s, -1e9, False, ()
+        self.last = None
 
     def update(self, text, now):
         try:
             d = json.loads(text)
             excl = tuple(str(x) for x in d.get("excl", []))
-            self.t, self.run, self.excl = now, d.get("state") == "RUN", excl
+            self.t, self.run, self.excl, self.last = now, d.get("state") == "RUN", excl, d
         except (ValueError, AttributeError, TypeError):
             pass
+
+    def orphan(self, now, other_publishers: int):
+        """Tin FAIL thay cho chương trình đã tắt giữa chừng, hoặc None."""
+        if self.last is None or self.last.get("state") not in ("RUN", "DETECT") or other_publishers > 0 or now - self.t < self.stale_s:
+            return None
+        return {**self.last, "state": "FAIL", "why": "chương trình gắp thả đã kết thúc giữa chừng", "remain": 0.0, "excl": []}
 
     def active(self, now):
         return self.run and now - self.t < self.stale_s
@@ -157,6 +167,7 @@ def main():
             self.create_subscription(String, "/vision_scene_sync/status", lambda m: self.vision.update(m.data, time.monotonic()), 5)
             self.create_subscription(String, str(dp("obstacles_topic", "/obstacles/json").value), self.on_obs, 5)
             self.pub = self.create_publisher(String, "/robot/clearance", 2)
+            self.pub_task = self.create_publisher(String, "/task/state", 5)
             self.pub_pong = self.create_publisher(String, "/twin/pong", 5)
             self.create_subscription(String, "/twin/ping", self.on_ping, 5)
             self.cli = self.create_client(ComputeDistances, "/scene_tools/compute_distances")
@@ -187,6 +198,10 @@ def main():
 
         def tick(self):
             now = time.monotonic()
+            gone = self.task.orphan(now, self.count_publishers("/task/state") - 1)      # trừ chính node này
+            if gone is not None:
+                self.task.last = None
+                self.pub_task.publish(String(data=json.dumps(gone, ensure_ascii=False)))
             if self.fut is not None:
                 if now - self.t_call < 1.0:
                     return                                       # lần trước chưa xong: không xếp hàng thêm
