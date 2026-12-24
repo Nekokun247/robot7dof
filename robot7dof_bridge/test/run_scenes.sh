@@ -2,7 +2,7 @@
 # Chạy pick_place trên mọi kịch bản trong config/scenes, in bảng kết quả.
 #   bash test/run_scenes.sh                                   # mọi kịch bản, --line cbf, đoạn đi xa OMPL + lọc CBF-QP
 #   bash test/run_scenes.sh "own cbf" S02_tru_tron S07_vat_tru_tron
-#   GLOBAL=ompl bash test/run_scenes.sh cbf                   # đoạn đi xa: ompl+cbf (mặc định) | ompl | cbf
+#   GLOBAL=cbf+plan bash test/run_scenes.sh cbf               # đoạn đi xa: ompl+cbf (mặc định) | cbf+plan | ompl | cbf
 # RUN_DIR=<thư mục lib của gói> để gọi thẳng file chạy (không qua ros2 run), vd. khi ros2 CLI thiếu
 bin() { if [ -n "$RUN_DIR" ]; then echo "$RUN_DIR/$1"; else echo "ros2 run robot7dof_bridge $1"; fi; }
 GLOBAL=${GLOBAL:-ompl+cbf}

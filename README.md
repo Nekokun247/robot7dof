@@ -6,6 +6,8 @@ Vận hành robot, xử lý lỗi, thông số đã chốt: **`firmware/HUONG_DA
 
 Thay đổi và cách kiểm thử bản v0.3.1: `robot7dof_vision/CHANGES_v0.3.1.md`, `robot7dof_vision/TEST_v0.3.1.md`.
 
+Bộ lập đường CBF-QP ba tầng, không OMPL (`--global cbf+plan`, chưa phải mặc định): cách kiểm thử ở `robot7dof_bridge/TEST_cbf_plan.md`.
+
 ## Chạy lặp lại kịch bản gắp thả
 
 ```
