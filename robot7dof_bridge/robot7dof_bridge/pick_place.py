@@ -345,7 +345,8 @@ class PickPlace:
         return code
 
     def glob_name(self):
-        return {"ompl": "OMPL", "cbf": "CBF-QP một mình (không OMPL)", "ompl+cbf": "OMPL + bộ lọc CBF-QP"}[self.glob]
+        return {"ompl": "OMPL", "cbf": "CBF-QP một mình (không OMPL)", "ompl+cbf": "OMPL + bộ lọc CBF-QP",
+                "cbf+plan": "CBF-QP ba tầng, không OMPL"}[self.glob]
 
     @staticmethod
     def _global_excl(excl, ghost_ids=()):
@@ -354,13 +355,13 @@ class PickPlace:
         return tuple(x for x in excl if (":" in x) or (x in gs))
 
     def prepare_global(self, q, excl=None, ghost_ids=None):
-        if self.glob in ("cbf", "ompl+cbf"):
+        if self.glob in ("cbf", "ompl+cbf", "cbf+plan"):
             ex = self.excl if excl is None else excl
             gs = self._ghost_ids if ghost_ids is None else ghost_ids
             self.mp.prepare_joints_cbf(q, self.p["speed"], self.glob, exclude=self._global_excl(ex, gs))
 
     def prefetch_home(self, q_end):
-        if not self.use_prefetch or self.line == "moveit" or self.glob not in ("cbf", "ompl+cbf"):
+        if not self.use_prefetch or self.line == "moveit" or self.glob not in ("cbf", "ompl+cbf", "cbf+plan"):
             return
 
         def run():
@@ -1294,7 +1295,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--grasp", choices=["top", "side"], default=None, help="top | side")
     ap.add_argument("--rpy", type=float, nargs="+", metavar="roll pitch [yaw]", help="hướng gripper cố định khi gắp")
     ap.add_argument("--line", choices=["own", "cbf", "paper", "moveit"], default="cbf", help="luật đi thẳng")
-    ap.add_argument("--global", dest="glob", choices=["ompl", "cbf", "ompl+cbf"], default="ompl+cbf", help="luật đi xa")
+    ap.add_argument("--global", dest="glob", choices=["ompl", "cbf", "ompl+cbf", "cbf+plan"], default="ompl+cbf",
+                    help="luật đi xa; cbf+plan: bộ lập đường tự viết trên CBF-QP, không dùng OMPL")
     ap.add_argument("--alpha", type=float, default=None, help="CBF-QP: α (1/s)")
     ap.add_argument("--e-track", type=float, default=None, help="CBF-QP: sai số bám e_bám (mm)")
     ap.add_argument("--null", choices=["on", "off"], default="on", help="bật/tắt tối ưu null-space")

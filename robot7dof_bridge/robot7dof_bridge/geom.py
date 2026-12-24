@@ -552,6 +552,25 @@ class SceneGeom:
                 self.other.setdefault(n, float(v))
 
     @staticmethod
+    def _half(b):
+        """Nửa cạnh hộp bao của một thân, theo trục riêng (tâm hộp là b.c)."""
+        return (np.array(b.shape.aabb_local.max_, float) - np.array(b.shape.aabb_local.min_, float)) / 2
+
+    def world_boxes(self):
+        """[(tên, tâm, trục 3x3, nửa cạnh)] hộp bao theo trục riêng của từng vật cản, hệ gốc của robot_description."""
+        return [(b.name, b.T[:3, :3] @ b.c + b.T[:3, 3], b.T[:3, :3].copy(), self._half(b)) for b in self.world]
+
+    def hang_below(self, q, p_tool, T_base):
+        """Ở tư thế q, điểm thấp nhất của tay kẹp và vật đang cầm nằm dưới đầu công cụ p_tool (hệ base) bao nhiêu mét."""
+        st = self.place(q)
+        z = []
+        for i in range(st.n_moving):
+            if st.k[i] == len(self.robot.arm):
+                T, b = T_base @ st.T[i], st.bodies[i]
+                z.append(T[2, :3] @ b.c + T[2, 3] - np.abs(T[2, :3]) @ self._half(b))
+        return max(0.0, float(p_tool[2] - min(z))) if z else 0.0
+
+    @staticmethod
     def _signature(world, att, touch, acm):
         def body(b):
             return (b.name, b.owner, b.kind, tuple(np.round(b.T[:3, :], 5).ravel()), round(b.r, 5))

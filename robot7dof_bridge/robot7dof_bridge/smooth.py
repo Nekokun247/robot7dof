@@ -38,8 +38,10 @@ def segment_ok(a, b, ok, step=STEP):
 
 
 def path_ok(qs, ok, step=STEP):
+    """Mọi đỉnh VÀ mọi điểm giữa hai đỉnh. Tới 24/12/2026 chỉ xét điểm giữa (segment_ok bỏ hai đầu) nên cung bo góc, vốn dày
+    hơn `step`, gần như không được kiểm: đường đã lọc cách tường ≥ 10 mm còn 7 mm (có lượt 1 mm) sau khi làm mượt."""
     qs = np.asarray(qs, float)
-    return all(segment_ok(a, b, ok, step) for a, b in zip(qs[:-1], qs[1:])) and ok(qs[-1])
+    return all(ok(q) for q in qs) and all(segment_ok(a, b, ok, step) for a, b in zip(qs[:-1], qs[1:]))
 
 
 def shortcut(qs, ok, step=STEP):

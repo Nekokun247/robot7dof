@@ -1,12 +1,13 @@
 #!/bin/bash
 # Thử vật cản bán tĩnh XUẤT HIỆN trong lúc robot đang chạy (kịch bản nền D01_ban_tinh).
 # Tọa độ vật cản chen vào (ADD) theo hệ WORLD: đế robot tại world (70, 250, 0) mm.
-#   bash test/exp_semistatic.sh carry    [cbf|moveit]   # tường xuất hiện chắn đường mang vật (bước [7])
-#   bash test/exp_semistatic.sh lower    [cbf|moveit]   # hộp thấp bị đặt ĐÚNG chỗ thả lúc đang hạ vật (bước [8])
-#   bash test/exp_semistatic.sh approach [cbf|moveit]   # hộp xuất hiện cạnh vật lúc tay đang tới điểm chờ gắp (bước [2])
-#   bash test/exp_semistatic.sh elbow    [cbf|moveit]   # cột Ø30 cao 300 xuất hiện sát khuỷu tay lúc nhấc vật (bước [6]):
+#   bash test/exp_semistatic.sh carry    [cbf|cbfplan|moveit]   # tường xuất hiện chắn đường mang vật (bước [7])
+#   bash test/exp_semistatic.sh lower    [cbf|cbfplan|moveit]   # hộp thấp bị đặt ĐÚNG chỗ thả lúc đang hạ vật (bước [8])
+#   bash test/exp_semistatic.sh approach [cbf|cbfplan|moveit]   # hộp xuất hiện cạnh vật lúc tay đang tới điểm chờ gắp (bước [2])
+#   bash test/exp_semistatic.sh elbow    [cbf|cbfplan|moveit]   # cột Ø30 cao 300 xuất hiện sát khuỷu tay lúc nhấc vật (bước [6]):
 #                                                       # đường đi của đầu tay không bị chắn, chỉ khuỷu tay -> dùng bậc dư
 # cbf    = --line cbf --global ompl+cbf (đề xuất, có giám sát + dừng + lập lại)
+# cbfplan = --line cbf --global cbf+plan (bộ lập đường tự viết, không OMPL)
 # moveit = --line moveit --global ompl  (MoveIt thuần; đoạn xa có replan của move_action)
 # REC=1: ghi thêm quỹ đạo khớp ($OUT/<case>_<m>.csv) để vẽ bằng test/plot_traj.py --semi $OUT
 # EXTRA="--e-track 4 --alpha 2": thêm tham số cho pick_place (robot thật, lấy từ measure_tau)
@@ -22,7 +23,12 @@ case $CASE in
   *) echo "carry | lower | approach | elbow"; exit 2 ;;
 esac
 DELAY=${DLY:-$DELAY}
-if [ "$M" = cbf ]; then ARGS="--line cbf --global ompl+cbf"; else ARGS="--line moveit --global ompl"; fi
+case $M in
+  cbf)     ARGS="--line cbf --global ompl+cbf" ;;
+  cbfplan) ARGS="--line cbf --global cbf+plan" ;;
+  moveit)  ARGS="--line moveit --global ompl" ;;
+  *) echo "cbf | cbfplan | moveit"; exit 2 ;;
+esac
 ARGS="$ARGS $EXTRA"
 OUT=${OUT:-/tmp/semistatic}; mkdir -p "$OUT"; LOG="$OUT/${CASE}_${M}.log"
 $(bin scene) clear >/dev/null 2>&1
@@ -43,7 +49,7 @@ PID=$!
 for i in $(seq 1 3000); do grep -q "^$STEP" "$LOG" && break; sleep 0.1; done
 # chờ tới khi robot BẮT ĐẦU CHẠY đoạn của bước đó (dòng "có giám sát" / "đường thẳng" đầu tiên sau dòng bước)
 N0=$(grep -n "^$STEP" "$LOG" | head -1 | cut -d: -f1)
-if [ "$M" = cbf ]; then
+if [ "$M" != moveit ]; then
   for i in $(seq 1 3000); do tail -n +$N0 "$LOG" | grep -q "có giám sát" && break; sleep 0.05; done
 else
   sleep 1.0          # MoveIt thuần không in mốc bắt đầu chạy: lập kế hoạch mất cỡ 1 s

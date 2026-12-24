@@ -64,7 +64,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 from trajectory_msgs.msg import JointTrajectoryPoint
 
-from robot7dof_bridge import cbf_qp, geom, kin, smooth
+from robot7dof_bridge import cbf_plan, cbf_qp, geom, kin, smooth
 from robot7dof_bridge.pick_safety import STOP_EXIT, STOP_TAG, Stopped
 from robot7dof_bridge.trajectory import DEFAULT_VMAX
 
@@ -1204,6 +1204,7 @@ class MovePose(Node):
     def go_joints_cbf(self, q, speed, mode, exclude=(), params=None, tries=3, log=print):
         """Tới bộ góc q bằng đường đã qua CBF-QP (cbf_qp.follow_path), chạy bằng exec_joint_path.
         mode "cbf":      CBF-QP một mình bám đường thẳng trong không gian khớp q_hiện_tại -> q (KHÔNG dùng OMPL);
+        mode "cbf+plan": ba tầng của cbf_plan (CBF-QP thẳng -> điểm vòng -> CBF-RRT), KHÔNG dùng OMPL;
         mode "ompl+cbf": lập đường OMPL rồi dùng CBF-QP làm bộ lọc an toàn dọc đường đó (giữ ≥ d_s với vật cản).
         Bị chặn: "cbf" trả về lỗi; "ompl+cbf" lập OMPL lại (tối đa `tries`), vẫn chặn thì chạy đường OMPL thô kèm cảnh
         báo. Trả về (mã lỗi, dict số liệu)."""
@@ -1226,7 +1227,7 @@ class MovePose(Node):
         if os.environ.get("ROBOT7DOF_DUMP_FAR") and self._assumed() is None:
             self._dump_far(q, mode, exclude)
         last_raw = None
-        n_try, k = (tries if mode == "ompl+cbf" else 1), -1
+        n_try, k = {"ompl+cbf": tries, "cbf+plan": 2}.get(mode, 1), -1
         while k + 1 < n_try:
             k += 1
             q0 = self.arm_q()
@@ -1239,7 +1240,7 @@ class MovePose(Node):
                 stat.update(prep["stat"])
                 last_raw = ref if mode == "ompl+cbf" else last_raw
             else:
-                one = self._plan_cbf_once(q, speed, mode, prm, fn, stat, log, k, exclude=exclude)
+                one = self._plan_cbf_once(q, speed, mode, prm, fn, stat, log, k, exclude=exclude, retry=k - stat["replans"])
                 if one is None:
                     continue
                 r, ref = one
@@ -1292,10 +1293,13 @@ class MovePose(Node):
             f.write(json.dumps(rec) + "\n")
 
     # ------------------------------------------------ đoạn đi xa: lập một lần / lập trước
-    def _plan_cbf_once(self, q, speed, mode, prm, fn, stat, log, k=0, exclude=()):
+    def _plan_cbf_once(self, q, speed, mode, prm, fn, stat, log, k=0, exclude=(), retry=0):
         """Một lần lập đoạn đi xa từ arm_q() tới q: (OMPL nếu ompl+cbf) + bộ lọc CBF-QP. Trả về (r, ref) hoặc None
-        (OMPL không lập được). r.ok = False khi CBF-QP không đi hết đường (đã in lý do)."""
+        (OMPL không lập được). r.ok = False khi CBF-QP không đi hết đường (đã in lý do).
+        retry (cbf+plan): số lần đường lập trên CÙNG một bài toán đã bị bỏ, không tính các lần lập lại vì cảnh đổi."""
         q0 = self.arm_q()
+        if mode == "cbf+plan":
+            return self._plan_cbf_tiers(q0, np.asarray(q, float), prm, fn, stat, log, exclude, retry)
         if mode == "cbf":
             ref = np.array([q0, q])
         else:
@@ -1319,6 +1323,33 @@ class MovePose(Node):
             log(f"  CBF-QP ({mode}) dừng ở {100 * r.fraction:.0f} % đường: {r.reason}; "
                 f"cặp sát biên: {r.info['near_at_end'] or 'không'}, còn lệch đích {r.info['err_end_deg']:.2f}°")
         elif self.smooth_far:
+            self._smooth_result(r, prm, stat, log, exclude=exclude)
+        return r, ref
+
+    def _plan_cbf_tiers(self, q0, q, prm, fn, stat, log, exclude, retry):
+        """Bộ lập đường tự viết (cbf_plan): không gọi OMPL ở bất kỳ tầng nào."""
+        if self.geom_mode != "inproc":
+            raise RuntimeError("--global cbf+plan cần geom trong tiến trình (coal); bỏ ROBOT7DOF_GEOM=service")
+        g, T = self.mirror.geom, self.T_base(self.mirror.geom.robot.root)
+        boxes = [cbf_plan.Box(n, T[:3, :3] @ c + T[:3, 3], T[:3, :3] @ R, h)
+                 for n, c, R, h in g.world_boxes() if n not in exclude]
+        ok = self.mirror.clear_fn(prm.d_safe - 1e-4, prm.d_safe - 1e-4, exclude)
+        pl = cbf_plan.plan(q0, q, fn, prm, boxes, hang=g.hang_below(q0, kin.fk(q0)[:3, 3], T), ok=ok, secondary=self.far_secondary,
+                           seed=retry, only_tree=retry > 0)
+        r = pl.r if pl.r is not None else pl.r1
+        ref = np.array([q0, q])
+        stat.update({"t_filter_s": pl.t, "ok": pl.r is not None, "reason": "" if pl.r is not None else r.reason, "progress": r.fraction,
+                     "clear_mm": None if r.min_clear is None else r.min_clear * 1000, "clear_pair": r.min_clear_pair,
+                     "dev_max_deg": r.info["dev_max_deg"], "len_ref_rad": float(np.linalg.norm(q - q0)),
+                     "len_out_rad": smooth.path_len(r.qs), "tier": pl.tier, "tier_how": pl.how, "n_sample": pl.n_sample})
+        if pl.r is None:
+            r.ok = False
+            log(f"  CBF-QP (cbf+plan) không tìm được đường: thẳng dừng ở {100 * r.fraction:.0f} % ({r.reason}; "
+                f"{r.info['near_at_end'] or 'không cặp nào sát biên'}), {pl.n_via} điểm vòng, {pl.n_sample} mẫu CBF-RRT, {pl.t:.1f} s")
+            return r, ref
+        log("  lập đường CBF-QP, không OMPL: " + {1: "tầng 1, đi thẳng được", 2: f"thẳng bị chặn -> tầng 2, điểm vòng '{pl.how}' "
+            f"(thử {pl.n_via})", 3: f"thẳng và điểm vòng bị chặn -> tầng 3, CBF-RRT ({pl.how})"}[pl.tier] + f", {pl.t:.2f} s")
+        if self.smooth_far:
             self._smooth_result(r, prm, stat, log, exclude=exclude)
         return r, ref
 
@@ -1376,7 +1407,7 @@ class MovePose(Node):
         """Lập trước (KHÔNG chạy) đoạn đi xa tới q, xuất phát từ arm_q() của luồng gọi — thường là tư thế giả định
         (assume) = điểm cuối của bước robot đang chạy. go_joints_cbf dùng lại ở lần lập đầu tiên nếu đích, exclude,
         cảnh và tư thế đầu thật (lệch ≤ PREP_TOL) khớp; không thì tự lập lại như thường."""
-        if mode not in ("cbf", "ompl+cbf"):
+        if mode not in ("cbf", "ompl+cbf", "cbf+plan"):
             return
         prm = copy.copy(params or self.cbf_params)
         q = np.asarray(q, float)
