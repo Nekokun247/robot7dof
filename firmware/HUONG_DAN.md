@@ -56,7 +56,7 @@ python3 $P/pc_tool.py /dev/ttyACM0 rec         # hộp đen ~5 s quanh sự cố
 |---|---|
 | UART PC / CAN / bus servo | 460800 / 500k / 115200 |
 | Nhịp phát: nạp trước / trực tuyến | 20 ms / 10 ms |
-| Tốc độ nạp trước (`pick.speed` / `speed_slow` của scene, hoặc `--speed` / `--speed-slow`) | đi xa 0.7, đi thẳng 0.4; hai cảnh khe hẹp A01, A02 giữ 0.5 / 0.2 |
+| Tốc độ nạp trước (`pick.speed` / `speed_slow` của scene, hoặc `--speed` / `--speed-slow`) | đi xa 0.5, đi thẳng 0.4; hai cảnh khe hẹp A01, A02 giữ 0.5 / 0.2 |
 | Tốc độ trực tuyến (`--online-speed`) | 0.4 rad/s dọc đường |
 | Mất liên lạc PC: nạp trước / trực tuyến | chạy hết ~1.1 s điểm đã nhận / tự hãm sau 300 ms |
 | Hãm khi STOP | 120 °/s² (J5, J6: 180), 0.15 - 0.5 s |

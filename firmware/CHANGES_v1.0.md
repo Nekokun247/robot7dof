@@ -18,7 +18,7 @@
 | | Cũ | Mới | Lý do |
 |---|---|---|---|
 | Trực tuyến `v_path` | 0.5 | 0.4 | Ở 0.5, đoạn hạ xuống vật có một nấc lệnh J2 115 °/s²: ràng buộc ngón kẹp - đế của CBF tác động đột ngột |
-| Nạp trước đi xa / đi thẳng | 0.5 / 0.2 | 0.7 / 0.4 | Còn dư giới hạn. Mô phỏng: tốc độ khớp cao nhất 69 % giới hạn, gia tốc cao nhất 54 % bảng khớp (42 °/s²) |
+| Nạp trước đi xa / đi thẳng | 0.5 / 0.2 | 0.5 / 0.4 | Đoạn đi thẳng còn dư giới hạn: mô phỏng gia tốc cao nhất 54 % bảng khớp (42 °/s²). Đi xa từng đặt 0.7 ngày 24/12, người dùng trả về 0.5 ngày 25/12 |
 
 Firmware không đổi. A01, A02 (khe hẹp) giữ tốc độ cũ. Thêm `pick_place --speed`, `--speed-slow`. Bài thử: `TEST_v1.0_speed.md`.
 

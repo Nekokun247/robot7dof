@@ -5,7 +5,7 @@
 | | Cũ | Mới | Dự tính |
 |---|---|---|---|
 | Trực tuyến | 0.5 | **0.4** | 21.8 s -> ~24.4 s mỗi chu trình, hết `LỆNH GIẬT` |
-| Nạp trước, đi xa / đi thẳng | 0.5 / 0.2 | **0.7 / 0.4** | 36 s -> ~30 s mỗi chu trình |
+| Nạp trước, đi xa / đi thẳng | 0.5 / 0.2 | **0.5 / 0.4** | 36 s -> ~32 s mỗi chu trình |
 
 Để trống quanh tay máy, tay ở gần nút E-STOP.
 
@@ -24,7 +24,7 @@ ros2 launch robot7dof_bridge robot.launch.py port:=/dev/ttyACM0 2>&1 | tee ~/v10
 ros2 run robot7dof_bridge pick_loop -n 1 --log-dir ~/v100s_test/one --scene D01_ban_tinh --vision-gate off
 ```
 
-**Mã mới đang chạy khi thấy:** `tốc độ nạp trước: đi xa 0.7, đi thẳng 0.4`. Không thấy dòng này thì dừng, làm lại bước 1.
+**Mã mới đang chạy khi thấy:** `tốc độ nạp trước: đi xa 0.5, đi thẳng 0.4`. Không thấy dòng này thì dừng, làm lại bước 1.
 Nhìn và nghe đoạn hạ xuống vật và nhấc lên. Rung hoặc kêu to hơn hẳn trước đây: **dừng, báo tôi**.
 
 ## 3. Nạp trước, 10 lượt
@@ -33,7 +33,7 @@ Nhìn và nghe đoạn hạ xuống vật và nhấc lên. Rung hoặc kêu to h
 ros2 run robot7dof_bridge pick_loop -n 10 --log-dir ~/v100s_test/loop --scene D01_ban_tinh --vision-gate off
 ```
 
-**Đạt:** 10/10, khoảng 30 s mỗi chu trình.
+**Đạt:** 10/10, khoảng 32 s mỗi chu trình.
 
 ## 4. STOP ở tốc độ mới
 
@@ -62,4 +62,4 @@ cp ~/robot7dof_logs/track.jsonl ~/v100s_test/; cd ~ && tar czf v100s_test.tar.gz
 
 Kèm nhận xét: có rung, kêu to hơn không; STOP có gắt không.
 
-**Muốn chạy lại như cũ:** thêm `--speed 0.5 --speed-slow 0.2` (nạp trước) hoặc `--online-speed 0.5` (trực tuyến).
+**Muốn chạy lại như cũ:** thêm `--speed-slow 0.2` (nạp trước) hoặc `--online-speed 0.5` (trực tuyến).
