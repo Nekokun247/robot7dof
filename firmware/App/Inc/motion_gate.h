@@ -41,7 +41,8 @@ typedef enum {
     MG_R_NOT_HOMED,
     MG_R_J7,             /* servo J7 không trả lời */
     MG_R_POWER_LOST,     /* chỉ dùng làm lý do DỪNG: driver mất nguồn, gốc toạ độ không còn đúng */
-    MG_R_STOPPING        /* v0.34: đang hãm sau STOP (tối đa ~0.6 s), tự hết */
+    MG_R_STOPPING,       /* v0.34: đang hãm sau STOP (tối đa ~0.6 s), tự hết */
+    MG_R_ESTOP           /* v0.35: nút START / E-STOP đang nhả */
 } MgReason;
 
 typedef enum {
@@ -58,6 +59,7 @@ typedef struct {
     bool    seq;         /* chuỗi homing / park đang chạy hoặc đã được yêu cầu */
     bool    parking;
     bool    traj;        /* phiên quỹ đạo đang mở */
+    bool    estop;       /* v0.35: nút E-STOP đang nhả */
     bool    stopping;    /* v0.34: đang hãm sau STOP */
     bool    j7_ok;
     uint8_t online;      /* bit j: driver trả lời, vị trí còn mới, toạ độ đã kiểm sau lần mất liên lạc gần nhất */
@@ -81,6 +83,8 @@ static inline MgOut mg_no(uint8_t reason, uint8_t joints)
 static inline MgOut mg_check(const MgIn *in, MgAct act, uint8_t mask)
 {
     const MgOut ok = { MG_R_NONE, 0, false };
+    /* v0.35: E-STOP đứng trên mọi luật. Chỉ bật / nhả lực motor là còn được (cần để gỡ người hoặc vật bị kẹp) */
+    if (in->estop && act != MG_A_NONE && act != MG_A_ENABLE) return mg_no(MG_R_ESTOP, 0);
     if (in->seq) return mg_no(MG_R_SEQ, 0);                     /* chuỗi đang chạy: không ai khác được ra lệnh */
 
     /* v0.34: đang hãm: không nhận chuyển động mới. Homing / về 0 thì được (tự dừng hẳn mọi motor trước), nhả lực cũng được. */

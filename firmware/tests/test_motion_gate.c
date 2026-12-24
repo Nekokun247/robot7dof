@@ -7,12 +7,15 @@ static void gate_all(void)
 {
     static const uint8_t sets[] = { 0x3F, 0x3E, 0x1F, 0x2F, 0x04, 0x00 };
     for (int seq = 0; seq < 2; seq++) for (int park = 0; park < 2; park++) for (int tr = 0; tr < 2; tr++) for (int j7 = 0; j7 < 2; j7++)
-    for (int stp = 0; stp < 2; stp++)
+    for (int es = 0; es < 2; es++) for (int stp = 0; stp < 2; stp++)
     for (unsigned a = 0; a < 6; a++) for (unsigned d = 0; d < 6; d++) for (unsigned h = 0; h < 6; h++) {
-        const MgIn in = { seq, park, tr, stp, j7, sets[a], sets[d], sets[h] };
+        const MgIn in = { seq, park, tr, es, stp, j7, sets[a], sets[d], sets[h] };
         for (int act = MG_A_TRAJ; act <= MG_A_SERVO_J7; act++)
             for (unsigned mask = 0; mask < 128; mask += (act == MG_A_MOVE) ? 1 : 127) {
                 MgOut o = mg_check(&in, (MgAct)act, (uint8_t)mask);
+                /* 0. v0.35: E-STOP đứng trên mọi luật, chỉ còn bật / nhả lực */
+                CHECK_EQ(o.reason == MG_R_ESTOP, es && act != MG_A_ENABLE);
+                if (es && act != MG_A_ENABLE) continue;
                 /* 1. chuỗi homing / park đang giữ quyền: không ai khác được gì */
                 if (seq) { CHECK_EQ(o.reason, MG_R_SEQ); continue; }
                 CHECK(o.reason != MG_R_SEQ);
@@ -43,7 +46,7 @@ static void gate_all(void)
         MgState st = mg_state(&in);
         CHECK(st >= MG_S_NO_DRIVER && st <= MG_S_RUN);
         CHECK_EQ(st == MG_S_HOMING || st == MG_S_PARKING, seq);
-        if (st == MG_S_READY && !stp && sets[d] == 0x3F && j7) CHECK_EQ(mg_check(&in, MG_A_TRAJ, 0x7F).reason, MG_R_NONE);
+        if (st == MG_S_READY && !stp && !es && sets[d] == 0x3F && j7) CHECK_EQ(mg_check(&in, MG_A_TRAJ, 0x7F).reason, MG_R_NONE);
         if (st == MG_S_UNHOMED || st == MG_S_NO_DRIVER) CHECK(mg_check(&in, MG_A_TRAJ, 0x7F).reason != MG_R_NONE);
     }
 }

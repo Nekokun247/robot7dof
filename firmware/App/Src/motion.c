@@ -34,6 +34,7 @@ static MgIn snapshot(void)
     in.parking = HomeSeq_IsParking();
     in.traj    = Traj_Active();
     in.stopping = Robot_Stopping();
+    in.estop   = HomeSeq_EStop();
 #if TRAJ_REQUIRE_J7
     in.j7_ok   = Servo_Usable(SERVO_ID_J7);
 #else
@@ -57,6 +58,7 @@ static RbStatus to_status(uint8_t reason)      /* mã trả lời đã có từ 
     case MG_R_TRAJ:
     case MG_R_STOPPING:  return RB_ERR_BUSY;
     case MG_R_NOT_HOMED: return RB_ERR_NOT_HOMED;
+    case MG_R_ESTOP:     return RB_ERR_ESTOP;
     default:             return RB_ERR_OFFLINE;
     }
 }
@@ -95,7 +97,7 @@ bool    Motion_AllHomed(void)  { return s_homed == MG_STEPPERS; }
 void Motion_NoteStop(MgReason why, uint8_t joints)
 {
     note(&s_stop, 0, (uint8_t)why, joints);
-    Mon_Trigger(why == MG_R_POWER_LOST ? REC_POWER_LOST : REC_SEQ, joints);     /* v0.30: hộp đen */
+    Mon_Trigger(why == MG_R_POWER_LOST ? REC_POWER_LOST : why == MG_R_ESTOP ? REC_STOP : REC_SEQ, joints);     /* v0.30: hộp đen */
 }
 
 void Motion_Service(void)

@@ -29,7 +29,8 @@ typedef enum {
     RB_ERR_UNKNOWN,
     RB_ERR_OFFLINE,
     RB_ERR_HOMING,      /* đang chạy chuỗi homing/park: chỉ nhận STOP, CLEAR_PROTECT, lệnh servo */
-    RB_ERR_NOT_HOMED    /* chưa homing thành công: không nhận quỹ đạo (v0.29) và lệnh về 0 */
+    RB_ERR_NOT_HOMED,   /* chưa homing thành công: không nhận quỹ đạo (v0.29) và lệnh về 0 */
+    RB_ERR_ESTOP        /* v0.35: nút E-STOP đang nhả */
 } RbStatus;
 
 void     Robot_Init(void);

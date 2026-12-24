@@ -12,11 +12,11 @@ CODES = ("STOPPED", "CANCELLED", "PROCESS_LOST", "NO_TELEMETRY", "NO_DRIVER", "N
          "START_COLLISION", "GOAL_COLLISION", "PLAN_FAILED", "PLAN_TIMEOUT", "EXEC_FAILED", "JOINT_LIMIT", "SOFTWARE", "CONFIG", "OTHER")
 
 # Cùng thứ tự với MOTION_REASON trong pc_tool.py (= MgReason của firmware)
-BLOCK_CODES = ("", "BUSY", "BUSY", "NO_DRIVER", "NO_DRIVER", "NOT_HOMED", "J7_OFFLINE", "POWER_LOST", "STOPPING")
+BLOCK_CODES = ("", "BUSY", "BUSY", "NO_DRIVER", "NO_DRIVER", "NOT_HOMED", "J7_OFFLINE", "POWER_LOST", "STOPPING", "STOPPED")
 
 # Xét từ trên xuống, khớp cụm đầu tiên thì dừng: cụm cụ thể đứng trước cụm chung.
 _RULES = (
-    ("STOPPED", ("đã nhận lệnh stop",)),
+    ("STOPPED", ("đã nhận lệnh stop", "nút e-stop")),
     ("CANCELLED", ("người dùng huỷ",)),
     ("PROCESS_LOST", ("kết thúc giữa chừng",)),
     ("NO_TELEMETRY", ("telemetry",)),

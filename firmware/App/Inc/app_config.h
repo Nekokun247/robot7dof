@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define FW_VERSION_MAJOR        0
-#define FW_VERSION_MINOR        34
+#define FW_VERSION_MINOR        35
 #define FW_VERSION_PATCH        0       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
 
 /* ============================== Số lượng ================================= */
@@ -261,12 +261,12 @@
 #define APP_HB_TIMEOUT_MS       1000
 
 /* ============================== Công tắc Start + homing + park ============ */
-/* Công tắc tự giữ NO, tiếp điểm khô, nối giữa chân START_BTN và GND.
- * BẬT liên tục START_HOLD_MS -> chờ HOME_START_DELAY_MS -> homing lần lượt theo HOME_ORDER
- *   (mỗi khớp: về home, chờ HOME_SETTLE_MS, chạy bù lệch, chờ HOME_ZERO_DELAY_MS, đặt lại vị trí 0).
- * TẮT liên tục START_RELEASE_MS -> các khớp lần lượt về góc 0 (park).          */
+/* Nút tự giữ NO, tiếp điểm khô, nối giữa chân START_BTN và GND. v0.35: vừa là START vừa là E-STOP (bảng ở home_seq.h).
+ * Nhả ra (hoặc đứt dây) liên tục ESTOP_OPEN_MS -> dừng và khoá mọi chuyển động. Nhấn vào liên tục START_HOLD_MS -> mở khoá; chưa homing
+ * thì chờ HOME_START_DELAY_MS rồi homing lần lượt theo HOME_ORDER (mỗi khớp: về home, chờ HOME_SETTLE_MS, chạy bù lệch, chờ
+ * HOME_ZERO_DELAY_MS, đặt lại vị trí 0). Nút KHÔNG còn làm robot về 0: dùng /robot/park. */
 #define START_HOLD_MS           1000    /* công tắc phải đóng bao lâu mới tính là BẬT */
-#define START_RELEASE_MS        500     /* công tắc phải mở bao lâu mới tính là TẮT */
+#define ESTOP_OPEN_MS           30      /* mở liên tục chừng này là E-STOP: lọc dội tiếp điểm và nhiễu, đọc mỗi 10 ms */
 #define HOME_ORDER              { 3, 5, 1, 0, 2, 4 }   /* thứ tự homing: J4, J6, J2 (trục ngang) rồi J1, J3, J5 */
 #define PARK_SPEED_PCT          30      /* tốc độ về 0: % của vmax / acc trong bảng khớp */
 #define PARK_ORDER              { 0, 1, 2, 3, 4, 5 }   /* thứ tự về 0: J1..J6 (chỉ số 0..5) */

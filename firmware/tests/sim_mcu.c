@@ -112,6 +112,7 @@ int main(int argc, char **argv)
                 else if (sscanf(l, "cut %u", &ms) == 1) cut_rx = cut_tx = g_us + ms * 1000u;
                 else if (sscanf(l, "cutrx %u", &ms) == 1) cut_rx = g_us + ms * 1000u;
                 else if (sscanf(l, "cuttx %u", &ms) == 1) cut_tx = g_us + ms * 1000u;
+                else if (sscanf(l, "btn %u", &ms) == 1) g_btn = (int)ms;        /* v0.35: 1 = nút đang nhấn, 0 = E-STOP */
                 else if (sscanf(l, "j7 %u", &ms) == 1) j7_until = g_us + ms * 1000u;
                 else if (sscanf(l, "can %u", &ms) == 1) can_until = g_us + ms * 1000u;
                 else if (!strncmp(l, "stat", 4)) {

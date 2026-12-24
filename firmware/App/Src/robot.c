@@ -766,8 +766,10 @@ RbStatus Robot_Home(uint8_t mask, uint8_t mode)
 {
     Robot_Lock();
     RbStatus st = Motion_Check(MG_A_HOME_ONE, mask, NULL);
-    if (st == RB_OK) st = Robot_Home_impl(mask, mode);
-    if (st != RB_ERR_HOMING && st != RB_ERR_PARAM) Motion_ClearHomed(mask & STEPPER_MASK);   /* 9A đặt lại gốc của driver, chưa có bù lệch */
+    if (st == RB_OK) {                                 /* v0.35: bị từ chối thì chưa có lệnh nào ra, gốc toạ độ còn nguyên */
+        st = Robot_Home_impl(mask, mode);
+        if (st != RB_ERR_PARAM) Motion_ClearHomed(mask & STEPPER_MASK);      /* 9A đặt lại gốc của driver, chưa có bù lệch */
+    }
     Robot_Unlock();
     return st;
 }
@@ -817,11 +819,11 @@ RbStatus Robot_Gripper(uint8_t state, uint16_t time_ms)
     return Robot_ServoMove(SERVO_ID_GRIPPER, us[state], time_ms ? time_ms : GRIPPER_MOVE_MS);
 }
 
-/* Gripper: luôn được (kể cả khi quỹ đạo / homing chạy). J7 là một khớp: chỉ khi không ai khác đang điều khiển nó. */
+/* Gripper: luôn được (kể cả khi quỹ đạo / homing chạy), trừ khi E-STOP. J7 là một khớp: chỉ khi không ai khác đang điều khiển nó. */
 RbStatus Robot_ServoMove(uint8_t id, uint16_t pwm_us, uint16_t time_ms)
 {
     Robot_Lock();
-    RbStatus st = (id == SERVO_ID_J7) ? Motion_Check(MG_A_SERVO_J7, J7_BIT, NULL) : RB_OK;
+    RbStatus st = (id == SERVO_ID_J7) ? Motion_Check(MG_A_SERVO_J7, J7_BIT, NULL) : HomeSeq_EStop() ? RB_ERR_ESTOP : RB_OK;
     if (st == RB_OK) st = Robot_ServoMove_impl(id, pwm_us, time_ms);
     Robot_Unlock();
     return st;

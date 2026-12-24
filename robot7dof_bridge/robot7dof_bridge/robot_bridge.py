@@ -33,7 +33,7 @@ import track_log
 from pick_safety import STOP_TAG
 import trajectory as trj
 from mcu_time import JointAligner, McuClock
-from pc_tool import (DEFAULT_BAUD, EVT_TELEMETRY, GRIP_STATE, MR_J7, MR_NOT_HOMED, MR_SEQ, parse_telemetry, rec_reason_text, reason_text,
+from pc_tool import (DEFAULT_BAUD, EVT_TELEMETRY, GRIP_STATE, MR_ESTOP, MR_J7, MR_NOT_HOMED, MR_SEQ, parse_telemetry, rec_reason_text, reason_text,
                      write_rec_csv)
 from traj_runner import PATIENCE_S, OnlineRunner, StreamRunner, safe_stop
 from trajectory import JointLimits
@@ -294,6 +294,7 @@ class RobotBridge:
         self._runner: Optional[StreamRunner] = None
         self.last_track: Optional[dict] = None          # v0.30: báo cáo bám của quỹ đạo gần nhất
         self._online: Optional[OnlineRunner] = None     # giai đoạn 3: phiên điểm đặt trực tuyến (servo_push)
+        self._estop: Optional[bool] = None              # v0.35: nút E-STOP trên robot đang nhả (None: chưa có telemetry)
         self.hold = ""                                  # khác rỗng: đã STOP, từ chối mọi lệnh chuyển động (lý do)
         self._adopt: Optional[dict] = None              # v0.22: phiên TRAJ được chuyển giao, chờ điểm trực tuyến đầu
         self._done = threading.Event()
@@ -331,6 +332,20 @@ class RobotBridge:
         self.hold = f"{STOP_TAG} lúc {time.strftime('%H:%M:%S')}: robot đang được giữ. Cho chạy lại: chạy lệnh mới, hoặc gọi /robot/resume"
         return self.cancel()                                  # đặt cờ TRƯỚC khi dừng: lệnh tới sau đều bị từ chối
 
+    def _watch_estop(self, block: int):
+        """v0.35: nút E-STOP vừa được nhả. MCU đã tự dừng và khoá; ở đây GIỮ như /robot/stop, để chương trình đang chạy (pick_place)
+        kết thúc thay vì coi là lỗi rồi thử lại và chạy tiếp khi nút được nhấn trở lại. Nút đang nhả sẵn lúc mở bridge: không giữ.
+        Chạy trong luồng nhận telemetry nên không được gọi lệnh nào cần chờ MCU trả lời."""
+        now, was = block == MR_ESTOP, self._estop
+        self._estop = now
+        if not now or was is not False:
+            return
+        self.hold = f"{STOP_TAG} từ nút E-STOP lúc {time.strftime('%H:%M:%S')}: nhấn nút để mở khoá, rồi chạy lệnh mới hoặc gọi /robot/resume"
+        for r in (self._runner, self._online):
+            if r is not None:
+                r.stop()
+        self.on_log("nút E-STOP: robot đã dừng và bị khoá", True)
+
     def resume(self) -> bool:
         """Bỏ giữ. Không làm robot chuyển động. Trả về True nếu trước đó đang giữ."""
         was, self.hold = bool(self.hold), ""
@@ -343,6 +358,7 @@ class RobotBridge:
             t = parse_telemetry(bytes(p))
         except Exception:                                    # noqa: BLE001
             return
+        self._watch_estop(t.get("motion_block", 0) if t.get("motion_state", 0) else 0)
         now = time.time()
         q = [j["deg"] for j in t["joints"]] + [t["j7"]]
         js = JointState(stamp=now, mcu_ms=t["tick"], position_deg=q, gripper_us=t["pwm"][1],
@@ -509,7 +525,7 @@ class RobotBridge:
                         joints = m["block_joints"]
                 except Exception:                            # noqa: BLE001 - chỉ thiếu tên khớp
                     pass
-            return "robot chưa sẵn sàng, " + reason_text(block, joints), block not in (MR_NOT_HOMED, MR_SEQ)
+            return "robot chưa sẵn sàng, " + reason_text(block, joints), block not in (MR_NOT_HOMED, MR_SEQ, MR_ESTOP)
         return self.servo_problem("j7", 0.0), True
 
     def gripper_result(self, timeout_s: float = 3.0) -> tuple[bool, str]:

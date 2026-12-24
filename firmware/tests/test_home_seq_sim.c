@@ -62,6 +62,10 @@ void Motion_SetHomed(uint8_t j) { g_homed |= (uint8_t)(1u << j); }
 void Motion_ClearHomed(uint8_t m) { g_homed &= (uint8_t)~m; }
 bool Motion_AllHomed(void) { return g_homed == 0x3F; }
 bool Servo_Usable(uint8_t id) { (void)id; return true; }
+bool Traj_Active(void) { return false; }
+bool Robot_Stopping(void) { return false; }
+RbStatus Robot_Stop(uint8_t m) { (void)m; HomeSeq_Abort(); return RB_OK; }
+void Motion_NoteStop(MgReason why, uint8_t j) { (void)why; (void)j; }
 bool Servo_Stop(uint8_t id) { (void)id; return true; }
 uint16_t Robot_JointAccToMotor(uint8_t j, uint16_t a) { return (uint16_t)(a * g_joint_cfg[j].gear / 6u); }
 uint16_t Robot_JointVelToMotor(uint8_t j, uint16_t v) { return (uint16_t)((uint32_t)v * g_joint_cfg[j].gear / 6u); }

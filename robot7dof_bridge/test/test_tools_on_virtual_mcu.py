@@ -29,14 +29,14 @@ def run(folder, script, *args, timeout=60):
 
 
 def test_pc_tool_read_commands(mcu):
-    want = dict(ping="0.34", motion="", track="", linkdiag="Độ bền", state="OK", rtt="ms")
+    want = dict(ping="0.35", motion="", track="", linkdiag="Độ bền", state="OK", rtt="ms")
     for cmd, text in want.items():
         rc, out = run(BR, "pc_tool.py", mcu.port, cmd)
         assert rc == 0 and text in out, f"{cmd}: {out}"
     rc, out = run(BR, "pc_tool.py", mcu.port, "cpu", "--clear")
     assert rc == 0 and "Tải CPU" in out, out
     rc, out = run(BR, "pc_tool.py", mcu.port, "linkdiag")
-    assert "CẢNH BÁO: driver" not in out and "firmware 0.34" in out
+    assert "CẢNH BÁO: driver" not in out and "firmware 0.35" in out
 
 
 @pytest.mark.parametrize("args", [("--joints", "4,5,6", "--lead", "100", "--acc-dps2", "120"), ("--joints", "1,2,3,4,5,6", "--acc", "1.5")])

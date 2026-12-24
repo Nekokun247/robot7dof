@@ -1,13 +1,17 @@
 /**
  * @file    home_seq.h
- * @brief   Công tắc Start (loại tự giữ) + chuỗi homing + chuỗi về 0 (park).
+ * @brief   Nút START / E-STOP (loại tự giữ) + chuỗi homing + chuỗi về 0 (park).
  *
- *  Công tắc NO nối chân START_BTN với GND:
- *    BẬT (đóng liên tục START_HOLD_MS)  -> chạy chuỗi homing (bên dưới).
- *    TẮT (mở liên tục START_RELEASE_MS) -> đang homing: huỷ và dừng;
- *                                          đã homing xong: về 0 lần lượt (park).
- *  Công tắc đang BẬT sẵn lúc cấp nguồn thì không tự chạy: phải tắt rồi bật lại.
- *  Máy tính cũng điều khiển được bằng lệnh HOME_SEQ (1 homing, 2 park, 0 huỷ).
+ *  Nút NO nối chân START_BTN với GND, nên nhả nút, đứt dây hay tuột giắc đều là E-STOP (v0.35):
+ *    NHẢ (mở liên tục ESTOP_OPEN_MS)   -> dừng mọi chuyển động (đang chạy: hãm êm; đang homing / về 0: dừng ngay), rồi KHOÁ: không ai
+ *                                         ra lệnh chuyển động được, kể cả PC. Motor vẫn giữ lực. Không bao giờ làm robot chạy.
+ *    NHẤN (đóng liên tục START_HOLD_MS) -> mở khoá, và:
+ *        chưa homing, lần nhả trước robot đang ĐỨNG YÊN  -> chạy chuỗi homing
+ *        lần nhả trước là dừng khẩn (robot ĐANG CHẠY)    -> chỉ mở khoá. Muốn homing thì nhả rồi nhấn lại
+ *        đã homing                                        -> chỉ mở khoá
+ *  Nút đang NHẤN sẵn lúc cấp nguồn: không khoá, không tự chạy. Đang NHẢ sẵn: khoá.
+ *  Máy tính cũng điều khiển được bằng lệnh HOME_SEQ (1 homing, 2 park, 0 huỷ) khi nút đang nhấn.
+ *  Đây là dừng bằng phần mềm trên MCU: không cần PC, nhưng cần MCU và bus CAN còn sống. Không thay được cầu dao cắt nguồn.
  *
  *  Park: dừng chuyển động đang dở, rồi lần lượt từng khớp theo PARK_ORDER chạy
  *  tuyệt đối về góc khớp 0 (tốc độ = PARK_SPEED_PCT % vmax/acc), chờ "FD + 9F",
@@ -71,6 +75,7 @@ void HomeSeq_Abort(void);          /* huỷ (gọi từ Robot_Stop) */
 
 bool         HomeSeq_IsRunning(void);       /* đang chạy homing HOẶC park */
 bool         HomeSeq_IsParking(void);
+bool         HomeSeq_EStop(void);           /* v0.35: nút đang nhả, mọi chuyển động bị khoá */
 HomeSeqState HomeSeq_State(void);
 uint8_t      HomeSeq_Joint(void);          /* khớp đang xử lý: 1..6, 0 = không */
 

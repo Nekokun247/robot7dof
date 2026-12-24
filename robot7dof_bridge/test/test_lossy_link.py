@@ -217,6 +217,59 @@ def test_soft_stop_then_new_motion_at_once(rig):
     assert n0 is None or m.stat()["stop_n"] - n0 <= 1
 
 
+def _until(f, s=3.0):
+    t = time.time()
+    while not f() and time.time() - t < s:
+        time.sleep(0.02)
+    return f()
+
+
+@pytest.mark.parametrize("kind", ["preloaded", "online"])
+def test_estop_button_ends_the_program_and_never_restarts_it(rig, kind):
+    """v0.35: nhả nút giữa đường. Bridge phải giữ như /robot/stop: nhấn nút lại KHÔNG được làm chương trình cũ chạy tiếp."""
+    from pick_safety import STOP_TAG
+    m, b = rig
+    if kind == "preloaded":
+        b.execute([0, 2, 4], [np.zeros(7), STEP * 2, STEP * 4], [[0] * 7, list(STEP * 1.5), [0] * 7], wait=False)
+        time.sleep(1.5)
+        m("btn 0")
+        r = b.wait(3.0)
+        assert r is not None and not r[0], r
+    else:
+        assert not online(b, 1.0)[1]
+        m("btn 0")
+        assert _until(lambda: not b.online_active())
+    assert _until(lambda: b.hold)
+    assert b.hold.startswith(STOP_TAG) and "E-STOP" in b.hold
+    time.sleep(0.8)
+    q = m.stat()["q"]
+    t = time.time()
+    assert b.ready_problem(wait_s=3.0) == b.hold and time.time() - t < 0.5              # báo ngay, không chờ thử lại
+    b.resume()                                                                          # bỏ giữ khi nút còn nhả: MCU vẫn khoá
+    t = time.time()
+    assert "nút E-STOP" in b.ready_problem(wait_s=3.0) and time.time() - t < 1.0
+    assert not go(b, STEP)[0] and b.link.home_seq("start")[0] == "ERR_ESTOP" and m.stat()["q"] == q
+    b.hold = "giữ"
+    m("btn 1")
+    time.sleep(1.6)
+    assert b.hold == "giữ" and m.stat()["q"] == q                                       # nhấn nút: không ai tự chạy, cờ giữ còn nguyên
+    b.resume()
+    assert b.ready_problem(wait_s=1.0) is None
+    r = go(b, STEP * 0.5)                                                               # vẫn còn homing, chạy tiếp được
+    assert r[0], r
+
+
+def test_bridge_started_with_button_released_is_not_held(rig):
+    m, b = rig
+    m("btn 0")
+    time.sleep(0.3)
+    b._estop, b.hold = None, ""                                                         # như bridge vừa mở
+    time.sleep(0.2)
+    assert b.hold == "" and "nút E-STOP" in b.ready_problem(wait_s=0.2)
+    m("btn 1")
+    assert _until(lambda: b.ready_problem(wait_s=0.0) is None)
+
+
 def test_point_packet_is_all_or_nothing(rig):
     _, b = rig
     L = b.link

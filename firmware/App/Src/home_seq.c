@@ -1,8 +1,9 @@
 /**
  * @file    home_seq.c
- * @brief   Công tắc Start (tự giữ) + chuỗi homing + chuỗi về 0 (park).
+ * @brief   Nút START / E-STOP (tự giữ) + chuỗi homing + chuỗi về 0 (park).
  */
 #include "home_seq.h"
+#include "traj.h"
 #include "motion_watch.h"
 #include "app_config.h"
 #include "app_main.h"
@@ -27,7 +28,7 @@ static volatile bool         s_start_req;     /* yêu cầu homing */
 static volatile bool         s_park_req;      /* yêu cầu park */
 static volatile bool         s_abort_req;
 
-/* ------------------------------ công tắc -------------------------------- */
+/* ------------------------------ nút --------------------------------------- */
 /* Chân START_BTN (User Label trong CubeMX), Input, Pull-up: đóng = mức 0 */
 static bool button_raw(void)
 {
@@ -38,37 +39,41 @@ static bool button_raw(void)
 #endif
 }
 
-static bool     s_btn_on;               /* trạng thái đã lọc nhiễu */
-static uint32_t s_btn_cnt;
+static bool          s_btn_on;          /* trạng thái đã lọc nhiễu: true = đang nhấn */
+static bool          s_btn_wait;        /* mức mới đang chờ đủ lâu */
+static TickType_t    s_btn_t0;
+static volatile bool s_estop;           /* v0.35: khoá mọi chuyển động */
+static bool          s_was_emergency;   /* lần nhả gần nhất robot đang chạy: lần nhấn kế tiếp chỉ mở khoá */
 
-/* Cạnh của công tắc (đã lọc):
- *  BẬT: bắt đầu homing (nếu đang park thì huỷ park rồi homing).
- *  TẮT: đang homing -> huỷ và dừng; đã homing xong -> về 0 lần lượt (park). */
-static void on_button_edge(bool on)
+static void on_button_edge(bool pressed)
 {
-    if (on) {
-        if (s_running) s_abort_req = true;
-        s_park_req  = false;
-        s_start_req = true;
+    if (!pressed) {
+        bool moving = s_running || Traj_Active();
+        s_estop = true;                 /* TRƯỚC khi dừng: lệnh nào tới sau đều bị từ chối, không lọt vào giữa */
+        Robot_Stop(0xFF);               /* huỷ luôn homing / về 0 và các yêu cầu đang chờ */
+        s_was_emergency = moving || Robot_Stopping();       /* Stopping: vừa hãm một lệnh MOVE */
+        if (s_was_emergency) Motion_NoteStop(MG_R_ESTOP, 0);
     } else {
-        s_start_req = false;
-        if (s_running && !s_parking) s_abort_req = true;
-        else if (!s_running && Motion_AllHomed()) s_park_req = true;
+        bool home = !s_was_emergency && !Motion_AllHomed();
+        s_was_emergency = false;
+        s_estop = false;
+        if (home) s_start_req = true;
     }
 }
 
-/* Gọi mỗi HOME_TICK_MS: đổi trạng thái khi mức mới giữ đủ lâu
- * (đóng START_HOLD_MS, mở START_RELEASE_MS) -> chống dội và chạm nhầm. */
+/* Đổi trạng thái khi mức mới giữ đủ lâu. Đo bằng đồng hồ, không đếm nhịp: task có thể bị đánh thức sớm. */
 static void scan_button(void)
 {
+#ifdef START_BTN_Pin
     bool raw = button_raw();
-    if (raw == s_btn_on) { s_btn_cnt = 0; return; }
-    s_btn_cnt += HOME_TICK_MS;
-    if (s_btn_cnt >= (raw ? START_HOLD_MS : START_RELEASE_MS)) {
-        s_btn_on  = raw;
-        s_btn_cnt = 0;
-        on_button_edge(raw);
-    }
+    if (raw == s_btn_on) { s_btn_wait = false; return; }
+    TickType_t now = xTaskGetTickCount();
+    if (!s_btn_wait) { s_btn_wait = true; s_btn_t0 = now; return; }
+    if ((TickType_t)(now - s_btn_t0) < pdMS_TO_TICKS(raw ? START_HOLD_MS : ESTOP_OPEN_MS)) return;
+    s_btn_wait = false;
+    s_btn_on   = raw;
+    on_button_edge(raw);
+#endif
 }
 
 /* Ngủ 1 nhịp và quét công tắc (dùng trong mọi vòng chờ) */
@@ -436,14 +441,21 @@ static bool take_request(volatile bool *req, bool parking)
     return got;
 }
 
+static void btn_sync(void)
+{
+#ifdef START_BTN_Pin
+    s_btn_on = button_raw();
+    s_estop  = !s_btn_on;
+#endif
+}
+
 static void HomeTask(void *arg)
 {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(ZDT_BOOT_DELAY_MS + 500));   /* chờ driver online */
 
-    /* Lấy trạng thái công tắc lúc khởi động làm mốc: công tắc đang BẬT sẵn khi
-     * cấp nguồn thì KHÔNG tự homing - phải tắt rồi bật lại (an toàn). */
-    s_btn_on = button_raw();
+    /* Lấy trạng thái nút lúc khởi động làm mốc: đang nhấn sẵn thì KHÔNG tự homing - phải nhả rồi nhấn lại. */
+    btn_sync();
 
     for (;;) {
         if (take_request(&s_start_req, false)) {
@@ -460,6 +472,7 @@ static void HomeTask(void *arg)
 /* ------------------------------ API ------------------------------------- */
 void HomeSeq_Init(void)
 {
+    btn_sync();                                        /* khoá đúng ngay từ đầu, không chờ task chạy */
     TaskHandle_t h;
     configASSERT(xTaskCreate(HomeTask, "home", 384, NULL, TASK_PRIO_HOME, &h) == pdPASS);
     s_task = h;
@@ -494,5 +507,6 @@ void HomeSeq_Abort(void)
 
 bool         HomeSeq_IsRunning(void) { return s_running || s_start_req || s_park_req; }
 bool         HomeSeq_IsParking(void) { return s_parking || s_park_req; }
+bool         HomeSeq_EStop(void)     { return s_estop; }
 HomeSeqState HomeSeq_State(void)     { return s_state; }
 uint8_t      HomeSeq_Joint(void)     { return s_joint; }
