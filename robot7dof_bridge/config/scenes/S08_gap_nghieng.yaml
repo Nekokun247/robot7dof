@@ -21,8 +21,8 @@ pick:
   lift: 80
   squeeze: 4
   open: 25
-  speed: 0.5
-  speed_slow: 0.2
+  speed: 0.7
+  speed_slow: 0.4
   max_tilt: 30
   min_lift: 30
   grasp_rpy: [180, -60]

@@ -14,5 +14,5 @@ objects:
   yaw: 30
 places:
   place_a: [350, 70, 45]
-pick: {approach: 80, grasp_depth: 25, lift: 80, squeeze: 4, open: 25, speed: 0.5,
-  speed_slow: 0.2, max_tilt: 30, min_lift: 30, grasp: top}
+pick: {approach: 80, grasp_depth: 25, lift: 80, squeeze: 4, open: 25, speed: 0.7,
+  speed_slow: 0.4, max_tilt: 30, min_lift: 30, grasp: top}

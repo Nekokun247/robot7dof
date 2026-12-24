@@ -53,7 +53,9 @@ class OnlineParams:
     rho_lin_static: float = 1e6           # né vật cản động không bao giờ được đổi lấy việc lấn vật cản tĩnh / tự va chạm
     w_tcp: float = 5.0                    # trọng số giữ vận tốc đầu công cụ (ưu tiên né bằng không gian rỗng)
     k_q: float = 4.0
-    v_path: float = 0.5                   # rad/s: tốc độ tiến dọc đường (chuẩn Euclid trong ℝ⁷)
+    # rad/s: tốc độ tiến dọc đường (chuẩn Euclid trong ℝ⁷). 24/12: 0.5 -> 0.4. Ở 0.5, đoạn hạ xuống vật đi vào vùng ràng buộc ngón
+    # kẹp - đế nhanh tới mức CBF phải kéo J2 lại trong một nhịp (115 °/s² = chạm trần a_max, 5/5 lượt); ở 0.4 ràng buộc không tác động.
+    v_path: float = 0.4
     e_lag: float = math.radians(3.0)
     e_max: float = math.radians(25.0)
     sigma_min: float = 0.2
@@ -200,7 +202,7 @@ def online_qp(q, qd_prev, v_ref, prox_static, prox_dyn, p: OnlineParams, planes=
 
 
 # In ra lúc khởi động và ở mỗi đoạn: biết chắc robot đang chạy mã nào. Đổi mỗi khi sửa cách sinh điểm.
-CONTROLLER_REV = "24/12-6"
+CONTROLLER_REV = "24/12-7"
 
 JOIN_TOL = np.radians([0.3] * 6 + [3.0])     # J7: servo đọc về nhiễu ±1°
 

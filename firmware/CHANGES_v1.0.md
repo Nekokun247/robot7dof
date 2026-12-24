@@ -13,6 +13,15 @@
 
 `pc_tool.py` cũ hơn v1.0 nói chuyện được với firmware này nhưng hiện sai phiên bản (`0.64.0`).
 
+## Tốc độ mặc định, chỉ phía máy tính (24/12, sau lần chạy v1.0.0 đầu tiên)
+
+| | Cũ | Mới | Lý do |
+|---|---|---|---|
+| Trực tuyến `v_path` | 0.5 | 0.4 | Ở 0.5, đoạn hạ xuống vật có một nấc lệnh J2 115 °/s²: ràng buộc ngón kẹp - đế của CBF tác động đột ngột |
+| Nạp trước đi xa / đi thẳng | 0.5 / 0.2 | 0.7 / 0.4 | Còn dư giới hạn. Mô phỏng: tốc độ khớp cao nhất 69 % giới hạn, gia tốc cao nhất 54 % bảng khớp (42 °/s²) |
+
+Firmware không đổi. A01, A02 (khe hẹp) giữ tốc độ cũ. Thêm `pick_place --speed`, `--speed-slow`. Bài thử: `TEST_v1.0_speed.md`.
+
 ## Sau v1.0
 
 Chỉ nhận bản vá lỗi (v1.0.x). Bản nào đổi cách robot chạy thì tăng số phiên bản và chạy lại `TEST_v1.0.md`.

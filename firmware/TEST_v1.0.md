@@ -2,6 +2,7 @@
 
 **Mục đích:** chạy lại mọi bài quan trọng trên đúng một bản, rồi đóng băng. Khoảng 2 giờ, trong đó 1 giờ robot tự chạy.
 Để trống quanh tay máy, tay ở gần công tắc nguồn. **Bài nào không đạt thì dừng, báo tôi.**
+Tốc độ mặc định đã đổi ngày 24/12: chạy `TEST_v1.0_speed.md` đạt trước, rồi mới chạy bài này.
 
 ## 1. Nạp và kiểm phiên bản (launch đang tắt)
 
@@ -63,13 +64,13 @@ ros2 run robot7dof_bridge pick_loop -n 5 --log-dir ~/v100_test/online --scene D0
 ## 5. Chạy liên tục 1 giờ
 
 ```bash
-ros2 run robot7dof_bridge pick_loop -n 90 --log-dir ~/v100_test/loop --scene D01_ban_tinh --vision-gate off
+ros2 run robot7dof_bridge pick_loop -n 110 --log-dir ~/v100_test/loop --scene D01_ban_tinh --vision-gate off
 ```
 
 Ở lại trông robot. Khoảng 15 phút một lần, nhìn và nghe; sờ thử vỏ nhựa quanh motor **khi tay đứng yên giữa hai lượt**: nóng rát tay hoặc nhựa mềm
 thì nhả nút, dừng bài.
 
-**Đạt: 90/90**, không tự dừng, vị trí thả không trôi dần.
+**Đạt: 110/110**, không tự dừng, vị trí thả không trôi dần.
 
 Xong thì tắt launch, **đừng tắt nguồn**:
 
@@ -99,5 +100,5 @@ cp ~/robot7dof_logs/track.jsonl ~/v100_test/; cd ~ && tar czf v100_test.tar.gz v
 | 1, 2: không tự chạy, vị trí 0 đúng | |
 | 3: ba lần dừng | |
 | 4: mấy lượt / 5 | |
-| 5: mấy lượt / 90, có nóng bất thường không | |
+| 5: mấy lượt / 110, có nóng bất thường không | |
 | 6.1 rút cáp, 6.2 mất nguồn driver | |

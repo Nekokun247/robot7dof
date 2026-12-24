@@ -155,6 +155,13 @@ class PlanFail(Fail):
     """Có tư thế hợp lệ nhưng bộ lập đường đi xa không lập được đường tới."""
 
 
+def pct_speed(s):
+    v = float(s)
+    if not 0.05 <= v <= 1.0:                                 # nan cũng rơi vào đây
+        raise argparse.ArgumentTypeError(f"{s}: tốc độ phải trong 0.05..1")
+    return v
+
+
 class PickPlace:
     def __init__(self, mp: MovePose, sc: SceneClient, cfg: dict, step: bool):
         self.mp, self.sc, self.step = mp, sc, step
@@ -272,6 +279,13 @@ class PickPlace:
             self.excl = self.excl + added
             self._ghost_ids = tuple(dict.fromkeys(self._ghost_ids + added))
         return added
+
+    def set_speed(self, far=None, slow=None):
+        """Ghi đè tốc độ nạp trước của scene; None = giữ nguyên."""
+        if far is not None:
+            self.p["speed"] = far
+        if slow is not None:
+            self.p["speed_slow"] = slow
 
     def go_retry(self, q, speed, tries=3):
         if self.glob != "ompl":
@@ -1278,7 +1292,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--online-always", action="store_true",
                     help="với --online: chạy MỌI đoạn bằng CBF-QP trực tuyến (mặc định: lai — chỉ khi có vật cản động ở gần)")
     ap.add_argument("--online-stop", type=float, default=None, help="thời gian hãm về đích khi trực tuyến (s, 0.3..3; mặc định 0.8)")
-    ap.add_argument("--online-speed", type=float, default=None, help="tốc độ tiến dọc đường khi trực tuyến (rad/s)")
+    ap.add_argument("--online-speed", type=float, default=None, help="tốc độ tiến dọc đường khi trực tuyến (rad/s; mặc định 0.4)")
+    ap.add_argument("--speed", type=pct_speed, default=None, metavar="0.05..1",
+                    help="nạp trước: tốc độ các đoạn đi xa (thay cho pick.speed của scene)")
+    ap.add_argument("--speed-slow", type=pct_speed, default=None, metavar="0.05..1",
+                    help="nạp trước: tốc độ các đoạn đi thẳng hạ / nhấc (thay cho pick.speed_slow của scene)")
     ap.add_argument("--obstacles-topic", default="/obstacles/json", help="nguồn vật cản động (camera / dyn_obstacle_sim)")
     return ap
 
@@ -1653,6 +1671,9 @@ def main():
         place_rpy_list = [float(v) for v in place_rpy] if place_rpy is not None else None
 
         pp = PickPlace(mp, sc, cfg, a.step)
+        pp.set_speed(a.speed, a.speed_slow)
+        if not (a.online and a.online_always):
+            print(f"tốc độ nạp trước: đi xa {pp.p['speed']:g}, đi thẳng {pp.p['speed_slow']:g} (× giới hạn khớp)")
         pp.scene_name = os.path.splitext(os.path.basename(str(a.file)))[0]
         configure_planner(mp, pp, a)
         pp.vision.setup(mp, a.vision_gate, a.vision_wait)
