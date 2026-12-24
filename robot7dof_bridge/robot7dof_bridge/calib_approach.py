@@ -1,9 +1,10 @@
-"""Kiểm hiệu chuẩn camera bằng chính động tác gắp: robot tới tâm marker (camera đo), kẹp vật đứng ở đó rồi nhả.
-Dùng qua  ros2 run robot7dof_vision verify_calib --ros-args -p mode:=grip
+"""Kiểm hiệu chuẩn camera bằng động tác tiếp cận: robot đưa kẹp MỞ xuống quanh vật đứng ở tâm marker (camera đo) rồi đứng yên, KHÔNG kẹp.
+Dùng qua  ros2 run robot7dof_vision verify_calib --ros-args -p mode:=approach
 
-Hai ngón song song chỉ đẩy vật về giữa theo HƯỚNG KẸP, nên kẹp hai lần vuông góc (kẹp dọc y rồi dọc x). Sau đó tâm vật = tâm kẹp
-(TCP) theo cả hai trục. Người dùng đặt vật đúng tâm marker trước khi kẹp, và đo vật bị đẩy lệch khỏi tâm bao nhiêu (d):
-    tâm marker trong hệ robot = TCP (động học thuận) − d;   sai số = tâm marker theo robot − tâm marker theo camera."""
+Người dùng đặt vật đúng tâm marker. Robot dừng với TCP ở tọa độ camera báo; hai ngón cách đều TCP, nên khe hở hai bên vật cho biết vật lệch
+khỏi TCP bao nhiêu theo hướng ngón mở:  vật − TCP = (khe phía số nhỏ − khe phía số lớn) / 2.
+Làm hai lần vuông góc (ngón mở dọc y rồi dọc x). Khi đó
+    tâm marker theo robot = TCP (động học thuận) + (vật − TCP);   sai số = tâm marker theo robot − tâm marker theo camera."""
 import math
 import signal
 import threading
@@ -12,14 +13,16 @@ from types import SimpleNamespace
 import numpy as np
 
 OBJ = "calib_box"
-AXES = ((0.0, 1, "y"), (90.0, 0, "x"))      # (yaw kẹp °, trục world mà hai ngón đóng dọc theo, tên)
+AXES = ((0.0, 1, "y"), (90.0, 0, "x"))      # (yaw tay °, trục world mà hai ngón mở dọc theo, tên)
 H_MIN, H_MAX, W_MIN, W_MAX = 20.0, 200.0, 18.0, 36.0
-FINGER_V = 0.02                              # m/s: tốc độ đỉnh mỗi ngón khi gửi thẳng quỹ đạo kẹp
+GAP_OPEN = 50.0                              # mm: khe giữa hai ngón khi mở (pick.open 25 mm mỗi ngón)
+LOOK_MM = 10.0                               # mm: điểm dừng cho người nhìn, đầu ngón cao hơn mặt trên vật chừng này
+TOUCH = 0.5                                  # mm: khe nhỏ hơn mức này coi như ngón đã chạm vật
 TIP_ABOVE_BOARD = 10.0                       # mm: đầu ngón luôn cách mặt ván ít nhất chừng này
 
 
 def check_object(h, w):
-    """None nếu gắp được, ngược lại là lý do."""
+    """None nếu dùng được, ngược lại là lý do."""
     if not (math.isfinite(h) and math.isfinite(w)):
         return "chiều cao và bề rộng phải là số"
     if not H_MIN <= h <= H_MAX:
@@ -30,14 +33,18 @@ def check_object(h, w):
 
 
 def grasp_z(h, depth=25.0):
-    """Độ cao TCP (đầu ngón) khi kẹp vật cao h đứng trên ván: sâu `depth` dưới mặt trên, không gần ván hơn TIP_ABOVE_BOARD."""
+    """Độ cao TCP (đầu ngón) khi dừng quanh vật cao h đứng trên ván: sâu `depth` dưới mặt trên, không gần ván hơn TIP_ABOVE_BOARD."""
     return h - min(depth, h - TIP_ABOVE_BOARD)
 
 
-def marker_error(tcp_by_axis, shift, cam_xy):
-    """Sai số (x, y) = tâm marker theo robot − theo camera (mm); trục chưa kẹp được là nan.
-    tcp_by_axis: {0: x của TCP ở lần kẹp dọc x, 1: y của TCP ở lần kẹp dọc y}; shift: vật bị đẩy khỏi tâm marker (dx, dy)."""
-    return np.array([tcp_by_axis[k] - shift[k] - cam_xy[k] if k in tcp_by_axis else math.nan for k in (0, 1)])
+def object_offset(gap_lo, gap_hi):
+    """Vật lệch khỏi TCP (mm, dọc hướng ngón mở) từ khe ngón - vật phía số nhỏ và phía số lớn."""
+    return (gap_lo - gap_hi) / 2.0
+
+
+def marker_error(tcp, offset, cam_xy):
+    """Sai số (x, y) = tâm marker theo robot − theo camera (mm). tcp, offset: {trục: mm}; trục chưa đo được là nan."""
+    return np.array([tcp[k] + offset[k] - cam_xy[k] if k in tcp and k in offset else math.nan for k in (0, 1)])
 
 
 def common_offset(errs):
@@ -49,8 +56,8 @@ def common_offset(errs):
     return m, float(math.sqrt(np.nanmean((E - m) ** 2) * 2.0))
 
 
-class GripSession:
-    """Mở MoveIt + kẹp dùng lại nguyên các bước của pick_place (kiểm va chạm, CBF-QP, gắn vật vào tay, giám sát vật cản camera)."""
+class ApproachSession:
+    """Dùng lại các bước tiếp cận của pick_place (kiểm va chạm, CBF-QP, giám sát vật cản camera), không có bước kẹp."""
 
     def __init__(self, speed=0.3, speed_slow=0.1):
         import os
@@ -58,7 +65,7 @@ class GripSession:
         from .move_pose import MovePose, make_executor
         from .pick_place import DEF_PICK, PickPlace, TaskPublisher, build_parser, configure_planner
         from .scene import SceneClient
-        self.mp, self.sc = MovePose("verify_grip"), SceneClient("verify_grip_scene")
+        self.mp, self.sc = MovePose("verify_approach"), SceneClient("verify_approach_scene")
         self.ex = make_executor()
         self.ex.add_node(self.mp)
         self.ex.add_node(self.sc)
@@ -69,7 +76,6 @@ class GripSession:
         configure_planner(self.mp, self.pp, build_parser().parse_args(["--no-prefetch"]))
         # /task/state: báo obstacle_detector rằng vật thử đã có trong Planning Scene, khỏi dựng khối vật cản đè lên nó
         self.task_pub = TaskPublisher(self.mp, self.pp)
-        self.held = False
 
     def _spin(self):
         import rclpy
@@ -96,44 +102,17 @@ class GripSession:
         return co
 
     def clear(self):
-        """Gỡ vật thử khỏi Planning Scene (kể cả khi đang gắn ở tay) và thôi báo nó là vật đã biết."""
+        """Gỡ vật thử khỏi Planning Scene và thôi báo nó là vật đã biết."""
         from .target_vision import remove_from_scene
-        self.pp.target_box = self.pp.held_size = None
+        self.pp.target_box = None
         self.pp._ghost_anchor, self.pp._ghost_ids, self.pp.excl = None, (), ()
-        if OBJ in self.sc.attached_objects():
-            self.sc.detach(OBJ)
         remove_from_scene(self.sc, OBJ)
         self.mp.scene_changed()
 
-    def _only(self, base, c, size):
-        """Vật được phép chạm: `base` + mảnh cam_obs_* là bóng của chính vật thử."""
+    def _allow_object(self, c, size):
+        """Vật được phép tới sát: vật thử + mảnh cam_obs_* là bóng của chính nó."""
         self.pp._ghost_ids = self.pp.target_ghost_obstacles(c, size)
-        self.pp.excl = (base,) + self.pp._ghost_ids
-
-    def _gripper(self, mm):
-        """Đóng / mở kẹp. Khi không dùng YOLO, camera dựng một khối cam_obs_* đúng chỗ vật thử (kiểm bằng target_ghost_obstacles);
-        MoveIt coi ngón kẹp đang ở trong khối đó là va chạm nên từ chối cả đóng lẫn mở. Lúc này tay đứng yên, chỉ hai ngón trượt
-        quanh vật, nên gửi thẳng quỹ đạo của kẹp."""
-        from .pick_place import FINGER, FINGER_MAX_MM, FINGER_MIN_MM
-        if not self.pp._refresh_excl_with_ghosts() and not self.pp._ghost_ids:
-            self.pp.gripper(mm)
-            return
-        from moveit_msgs.action import ExecuteTrajectory
-        from rclpy.duration import Duration
-        from trajectory_msgs.msg import JointTrajectoryPoint
-        q0 = float(self.mp.joint_values()[FINGER])
-        q1 = max(FINGER_MIN_MM, min(mm, FINGER_MAX_MM)) / 1000.0
-        T = max(0.6, 1.875 * abs(q1 - q0) / FINGER_V)
-        g = ExecuteTrajectory.Goal()
-        jt = g.trajectory.joint_trajectory
-        jt.joint_names = [FINGER]
-        for u in np.linspace(0.0, 1.0, 16):
-            pt = JointTrajectoryPoint()
-            pt.positions = [float(q0 + (q1 - q0) * (10 * u**3 - 15 * u**4 + 6 * u**5))]
-            pt.velocities = [float((q1 - q0) * (30 * u**2 - 60 * u**3 + 30 * u**4) / T)]
-            pt.time_from_start = Duration(seconds=float(u * T)).to_msg()
-            jt.points.append(pt)
-        self.pp.check(self.mp.execute(g, T), f"gripper {mm:.1f} mm")
+        self.pp.excl = (OBJ,) + self.pp._ghost_ids
 
     def blockers(self, xy, h, w, wait_s=4.0):
         """Khối vật cản camera nằm đè chỗ vật thử mà KHÔNG phải bóng của chính nó (tay người, vật khác sát cạnh). Chờ tối đa wait_s."""
@@ -146,22 +125,26 @@ class GripSession:
                 return sorted(bad)
             time.sleep(0.2)
 
-    def _open_and_leave(self, c, size, w):
-        from .pick_place import RELEASE_MM
+    def _leave(self, c, size, ask):
+        """Rút thẳng lên. Vừa có tay người đo ở đó nên khối vật cản của tay có thể chưa tan: bị chặn thì hỏi rồi thử lại."""
+        from .pick_safety import Fail, Stopped
         pp, P = self.pp, self.pp.p
-        pp.say("nhả vật", "release")
-        self._gripper(min(P["open"], w / 2.0 + RELEASE_MM))
-        if self.held:
-            self.sc.detach(OBJ)
-            self.held = False
-            self.mp.scene_changed()
-        pp.set_target(c, size)
-        self._only(OBJ, c, size)
-        pp.say(f"rút thẳng lên {P['approach']} mm", "retreat")
-        pp.straight([0.0, 0.0, P["approach"]], P["speed_slow"], min_mm=P["min_lift"])
+        while True:
+            self.blockers(c[:2], size[2], size[0])                       # chờ camera thấy tay đã rút ra
+            self._allow_object(c, size)
+            try:
+                pp.say(f"rút thẳng lên {P['approach']} mm", "retreat")
+                pp.straight([0.0, 0.0, P["approach"]], P["speed_slow"], min_mm=P["min_lift"])
+                return
+            except Stopped:
+                raise
+            except Fail as e:
+                print(f"    chưa rút lên được: {e}")
+                if ask("    rút tay và dụng cụ đo ra xa rồi Enter để thử lại, 's' = dừng: ").strip().lower() == "s":
+                    raise
 
-    def _grip_once(self, co, xy, h, w, yaw):
-        """Tới, hạ, kẹp, đọc TCP, nhả, rút lên. Trả về TCP (mm, world) lúc đang kẹp."""
+    def _approach_once(self, xy, h, w, yaw, measure, ask):
+        """Mở kẹp, tới phía trên, hạ xuống quanh vật, đứng yên chờ measure() rồi rút lên. Trả về (TCP mm world lúc dừng, kết quả đo)."""
         from .move_pose import rpy_to_mat
         from .pick_place import FRAME
         from .pick_safety import Fail, Stopped
@@ -172,54 +155,63 @@ class GripSession:
         cands = [(f"tay thẳng đứng, yaw {yaw + f:.0f}°", rpy_to_mat(math.pi, 0.0, math.radians(yaw + f)), up, dn, w)
                  for f in (0.0, 180.0)]
         pp._ghost_anchor = (c, size, 0.0)
-        self._only(OBJ, c, size)
+        self._allow_object(c, size)
         pp.say("mở gripper, tới phía trên vật", "approach")
         pp.gripper(P["open"])
         _, p_up, p_dn, _ = pp.access(cands, P["speed"], "vật")
         pp._refresh_excl_with_ghosts()
-        pp.say("hạ thẳng xuống vật", "descend")
+        look = np.array([xy[0], xy[1], h + LOOK_MM])
+        # access() đã lập sẵn đường hạ LIỀN tới đáy; bỏ đi, nếu không straight() sẽ chạy hết đường đó thay vì dừng ở điểm nhìn
+        pp.approach_path = pp.approach_info = pp.approach_goal = None
+        pp.say(f"hạ tới điểm dừng, đầu ngón cao hơn mặt trên vật {LOOK_MM:.0f} mm", "descend")
         try:
-            pp.straight(p_dn - p_up, P["speed_slow"])
-            pp.attach_held(OBJ, co, c, 0.0)
-            self.held, pp.held_size = True, [float(v) for v in size]
-            self._only(f"{OBJ}:base_link", c, size)
-            pp.say("đóng gripper", "close")
-            self._gripper(max(5.0, w / 2.0 - P["squeeze"]))
+            pp.straight(look - p_up, P["speed_slow"])
             self.mp.wait_reached(None, timeout=2.0)
-            p, _ = self.mp.pose(FRAME)
+            if ask("    robot ĐỨNG YÊN phía trên vật. Nhìn từ hai phía: hai ngón có nằm HẲN ra ngoài hai bên vật không? "
+                   "Có = Enter (hạ tiếp, không kẹp), không = 's' (rút lên): ").strip().lower() == "s":
+                print("    không hạ xuống. Camera và robot có thể đang lệch nhiều, hoặc vật chưa đúng tâm marker")
+                self._leave(c, size, ask)
+                return look, None
+            pp._refresh_excl_with_ghosts()
+            pp.say("hạ thẳng xuống quanh vật, không kẹp", "descend")
+            pp.straight(p_dn - look, P["speed_slow"])
         except Stopped:
             raise
         except Fail as e:
-            print(f"    {e}\n    -> mở kẹp và rút tay lên")
-            self._open_and_leave(c, size, w)
+            print(f"    {e}")
+            if self.low(h):
+                self._leave(c, size, ask)
             raise
-        self._open_and_leave(c, size, w)
-        return np.asarray(p, float) * 1000.0
+        self.mp.wait_reached(None, timeout=2.0)
+        p = np.asarray(self.mp.pose(FRAME)[0], float) * 1000.0
+        print(f"    TCP đang đứng ở ({p[0]:.1f}, {p[1]:.1f}, {p[2]:.1f}) mm")
+        got = measure()
+        self._leave(c, size, ask)
+        return p, got
 
-    def grip_marker(self, xy, h, w, log=print):
-        """Kẹp vật ở xy hai lần vuông góc. Trả về {trục: tọa độ TCP lúc kẹp}; trục không tới được thì thiếu.
+    def approach_marker(self, xy, h, w, measure, ask=input, log=print):
+        """Tiếp cận vật ở xy hai lần vuông góc; measure(trục, tên) được gọi khi robot đã đứng yên. Trả về ({trục: TCP}, {trục: kết quả đo}).
         Bị ngắt (Ctrl+C, Stopped) thì KHÔNG dọn dẹp ở đây: phải dừng robot trước, run() lo."""
         from .pick_safety import Fail, Stopped
-        out = {}
-        c, size = np.array([xy[0], xy[1], h / 2.0]), (w, w, h)
+        tcp, off = {}, {}
         self.pp.timer.begin(OBJ, self.pp.mode_key(), learn=False, task="verify_calib")
-        self.pp.set_target(c, size)
-        co = self._put_object(xy, h, w)
+        self.pp.set_target(np.array([xy[0], xy[1], h / 2.0]), (w, w, h))
+        self._put_object(xy, h, w)
         for yaw, k, name in AXES:
-            log(f"\n    == kẹp dọc trục {name}")
+            log(f"\n    == hai ngón nằm dọc trục {name}")
             try:
-                p = self._grip_once(co, xy, h, w, yaw)
+                p, d = self._approach_once(xy, h, w, yaw, lambda: measure(k, name), ask)
             except Stopped:
                 raise
             except Fail as e:
-                log(f"    không kẹp được dọc trục {name}: {e}")
+                log(f"    không tiếp cận được dọc trục {name}: {e}")
                 if self.low(h):                            # tay còn ở sát vật: không tự chạy tiếp
                     raise
                 continue
-            out[k] = float(p[k])
-            log(f"    TCP lúc kẹp: ({p[0]:.1f}, {p[1]:.1f}, {p[2]:.1f}) mm")
-        self.pp.timer.end(bool(out))
-        return out
+            if d is not None:
+                tcp[k], off[k] = float(p[k]), float(d)
+        self.pp.timer.end(True)
+        return tcp, off
 
     def low(self, h):
         """Đầu ngón còn thấp hơn mặt trên vật + 20 mm."""
@@ -264,11 +256,32 @@ def ask_numbers(prompt, n, default=None, ask=input):
         print(f"    cần {n} số, dùng dấu chấm cho phần thập phân (ví dụ: {' '.join(['1.5'] * n)})")
 
 
-def run(marks, width=30.0, session=None, ask=input):
-    """marks: {id: (x, y) tâm marker do camera đo, mm world}. Trả về [SimpleNamespace(id, cam, tcp, shift, err)]."""
+def ask_gaps(name, w, ask=input):
+    """Hỏi khe hở hai bên vật. Trả về độ lệch vật − TCP (mm) hoặc None nếu bỏ qua."""
+    while True:
+        g = ask_numbers(f"    robot đang ĐỨNG YÊN. Đo khe ngón - vật dọc trục {name}, nhập 'khe phía {name} nhỏ' 'khe phía {name} lớn' (mm), "
+                        "'s' = bỏ qua. Rút tay ra trước khi Enter, robot sẽ rút lên: ", 2, ask=ask)
+        if g is None:
+            return None
+        if min(g) < 0:
+            print("    khe hở không thể âm")
+            continue
+        if min(g) < TOUCH:
+            print("    ngón đã chạm vật nên vật có thể đã bị đẩy: không dùng được số đo trục này")
+            return None
+        total = sum(g) + w
+        if abs(total - GAP_OPEN) > 5.0 and ask(
+                f"    hai khe + bề rộng vật = {total:.1f} mm, đáng lẽ khoảng {GAP_OPEN:g} mm. Enter = đo và nhập lại, 'd' = vẫn dùng: "
+                ).strip().lower() != "d":
+            continue
+        return object_offset(*g)
+
+
+def run(marks, width=28.0, session=None, ask=input):
+    """marks: {id: (x, y) tâm marker do camera đo, mm world}. Trả về [SimpleNamespace(id, cam, tcp, shift, err)]; shift = vật − TCP."""
     from .pick_safety import Fail, Stopped
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    s = session or GripSession()
+    s = session or ApproachSession()
     out, touched = [], False
     try:
         bad = s.start()
@@ -286,7 +299,7 @@ def run(marks, width=30.0, session=None, ask=input):
             if why is None:
                 break
             print(f"  {why}")
-        print(f"  TCP sẽ kẹp ở z = {grasp_z(h):.0f} mm, sâu {h - grasp_z(h):.0f} mm dưới mặt trên vật.")
+        print(f"  TCP sẽ dừng ở z = {grasp_z(h):.0f} mm, sâu {h - grasp_z(h):.0f} mm dưới mặt trên vật, kẹp để mở.")
         for i, xy in sorted(marks.items()):
             print(f"\n--- marker id {i}: camera đo tâm ở ({xy[0]:.1f}, {xy[1]:.1f}) mm")
             if ask("    đặt vật ĐÚNG TÂM marker, cạnh vật song song mép ván, RÚT TAY RA rồi Enter (robot sẽ chạy), 's' = bỏ qua: "
@@ -302,7 +315,7 @@ def run(marks, width=30.0, session=None, ask=input):
                 continue
             touched = True
             try:
-                tcp = s.grip_marker(xy, h, w)
+                tcp, off = s.approach_marker(xy, h, w, lambda k, name: ask_gaps(name, w, ask), ask)
             except Stopped:
                 raise
             except Fail as e:
@@ -310,29 +323,21 @@ def run(marks, width=30.0, session=None, ask=input):
                 break
             stuck = ""
             try:
-                s.home()                                   # về home rồi mới mời người đo: không đưa tay xuống dưới cánh tay robot
+                s.home()                                   # về home rồi mới mời người dời vật sang marker sau
             except Stopped:
                 raise
             except Fail as e:
                 stuck = str(e)
-                print(f"    không về home được: {e}. Robot đứng yên phía trên vật, cẩn thận khi đưa tay vào đo.")
+                print(f"    không về home được: {e}. Robot đứng yên phía trên vật.")
             s.clear()
             touched = False
-            if not tcp:
-                print("    không kẹp được ở marker này (lý do ở trên; thường là ngoài tầm với khi tay thẳng đứng), bỏ qua")
-                if stuck:
-                    break
-                continue
-            d = ask_numbers("    vật bị đẩy lệch khỏi tâm marker bao nhiêu? nhập 'dx dy' (mm; +x, +y: chiều số trên "
-                            "thước tăng), Enter = 0 0, 's' = bỏ qua: ", 2, (0.0, 0.0), ask=ask)
-            if d is None:
-                if stuck:
-                    break
-                continue
-            e = marker_error(tcp, d, xy)
-            out.append(SimpleNamespace(id=i, cam=tuple(xy), tcp=tcp, shift=d, err=e))
-            print("    robot − camera: " + "  ".join(
-                f"d{n} = {v:+.1f} mm" if math.isfinite(v) else f"d{n}: không đo được" for n, v in zip("xy", e)))
+            if tcp:
+                e = marker_error(tcp, off, xy)
+                out.append(SimpleNamespace(id=i, cam=tuple(xy), tcp=tcp, shift=off, err=e))
+                print("    robot − camera: " + "  ".join(
+                    f"d{n} = {v:+.1f} mm" if math.isfinite(v) else f"d{n}: không đo được" for n, v in zip("xy", e)))
+            else:
+                print("    không có số đo ở marker này (lý do ở trên; nếu không tiếp cận được thì thường là ngoài tầm với)")
             if stuck:
                 break
         return out
@@ -354,8 +359,6 @@ def run(marks, width=30.0, session=None, ask=input):
     finally:
         try:
             if touched:                                    # chỉ tới đây khi bị ngắt giữa chừng, robot đã được lệnh dừng
-                if getattr(s, "held", False):
-                    print("  lưu ý: vật thử có thể còn đang bị kẹp, đỡ vật trước khi mở kẹp")
                 s.clear()
         except (Fail, RuntimeError, TimeoutError, KeyboardInterrupt) as e:
             print(f"  chưa gỡ được vật thử khỏi Planning Scene ({e}); chạy `ros2 run robot7dof_bridge scene clear`")

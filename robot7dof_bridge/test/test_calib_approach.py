@@ -1,19 +1,19 @@
-"""Kiểm hiệu chuẩn camera bằng động tác gắp (verify_calib mode:=grip): công thức sai số, độ sâu kẹp, luồng hỏi đáp. Không cần ROS."""
+"""Kiểm hiệu chuẩn camera bằng động tác tiếp cận (verify_calib mode:=approach): công thức sai số, độ cao dừng, luồng hỏi đáp. Không cần ROS."""
 import math
 
 import numpy as np
 import pytest
 
-from robot7dof_bridge import calib_grip as cg
+from robot7dof_bridge import calib_approach as cg
 
 
 class FakeSession:
-    """Thế giới giả: tọa độ marker theo robot = theo camera + bias. Robot tin camera nên đưa TCP tới tọa độ camera báo; vật đứng đúng tâm
-    marker thật bị hai ngón đẩy về tâm kẹp."""
+    """Thế giới giả: tọa độ marker theo robot = theo camera + bias. Robot tin camera nên dừng TCP ở tọa độ camera báo; vật đứng đúng tâm
+    marker thật; "người đo" đọc khe hở hai bên từ vị trí thật."""
 
     def __init__(self, bias, axes=(0, 1), blocked=0, home_fail=False):
         self.bias, self.axes, self.blocked, self.home_fail = np.asarray(bias, float), axes, blocked, home_fail
-        self.log, self.shift, self.halted = [], None, False
+        self.log, self.gaps, self.halted = [], None, False
 
     def start(self):
         return ""
@@ -22,11 +22,17 @@ class FakeSession:
         self.blocked -= 1
         return ["cam_obs_1"] if self.blocked >= 0 else []
 
-    def grip_marker(self, xy, h, w):
-        self.log.append(("grip", tuple(xy), h, w))
-        marker_robot = np.asarray(xy, float) + self.bias          # vị trí thật của marker, hệ robot
-        self.shift = np.asarray(xy, float) - marker_robot         # vật từ tâm marker tới tâm kẹp
-        return {k: float(xy[k]) for k in self.axes}
+    def approach_marker(self, xy, h, w, measure, ask):
+        self.log.append(("approach", tuple(xy), h, w))
+        tcp, off = {}, {}
+        for k in self.axes:
+            finger_lo, finger_hi = xy[k] - 25.0, xy[k] + 25.0
+            obj = xy[k] + self.bias[k]
+            self.gaps = (obj - w / 2 - finger_lo, finger_hi - (obj + w / 2))
+            d = measure(k, "xy"[k])
+            if d is not None:
+                tcp[k], off[k] = float(xy[k]), d
+        return tcp, off
 
     def home(self):
         self.log.append(("home",))
@@ -50,8 +56,8 @@ def asker(s, h="50", w="", stop_at=None):
             return h
         if "bề rộng" in prompt:
             return w
-        if "đẩy lệch" in prompt:
-            return f"{s.shift[0]:.1f} {s.shift[1]:.1f}"
+        if "Đo khe" in prompt:
+            return f"{s.gaps[0]:.1f} {s.gaps[1]:.1f}"
         return ""
     return ask
 
@@ -69,17 +75,26 @@ def test_recovers_camera_bias_with_right_sign():
     assert np.allclose(m, (2.5, -1.5)) and rest < 1e-6
 
 
-def test_home_and_clear_before_asking_to_measure():
+def test_goes_home_after_each_marker():
     s = FakeSession((0, 0))
-    seen = []
-    base = asker(s)
+    cg.run({40: MARKS[40], 42: MARKS[42]}, session=s, ask=asker(s))
+    assert [x[0] for x in s.log] == ["approach", "home", "clear"] * 2
 
-    def ask(p):
-        if "đẩy lệch" in p:
-            seen.append([x[0] for x in s.log[-3:]])
-        return base(p)
-    cg.run({40: MARKS[40]}, session=s, ask=ask)
-    assert seen == [["grip", "home", "clear"]]
+
+def test_object_offset_sign():
+    assert cg.object_offset(12.0, 8.0) == 2.0             # khe phía số nhỏ rộng hơn: vật nằm về phía số lớn
+
+
+def test_gap_answers():
+    def ans(*a):
+        it = iter(a)
+        return lambda p: next(it)
+    assert cg.ask_gaps("x", 30.0, ans("12 8")) == 2.0
+    assert cg.ask_gaps("x", 30.0, ans("s")) is None
+    assert cg.ask_gaps("x", 30.0, ans("0 20")) is None                       # ngón đã chạm vật
+    assert cg.ask_gaps("x", 30.0, ans("-1 5", "11 9")) == 1.0
+    assert cg.ask_gaps("x", 30.0, ans("22 8", "", "12 8")) == 2.0            # tổng không khớp: đo lại
+    assert cg.ask_gaps("x", 30.0, ans("22 8", "d")) == 7.0
 
 
 def test_one_axis_only():
@@ -92,7 +107,7 @@ def test_one_axis_only():
 def test_unreachable_marker_is_skipped():
     s = FakeSession((0, 0), axes=())
     assert cg.run(MARKS, session=s, ask=asker(s)) == []
-    assert sum(x[0] == "grip" for x in s.log) == 3
+    assert sum(x[0] == "approach" for x in s.log) == 3
 
 
 def test_waits_until_hand_is_gone():
@@ -116,7 +131,7 @@ def test_ctrl_c_while_moving_halts_before_cleaning():
 
     def boom(*a):
         raise KeyboardInterrupt
-    s.grip_marker = boom
+    s.approach_marker = boom
     order = []
     s.halt = lambda: order.append("halt") or True
     s.clear = lambda: order.append("clear")
