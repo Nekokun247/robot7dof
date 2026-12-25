@@ -3,7 +3,7 @@
 # Tọa độ vật cản chen vào (ADD) theo hệ WORLD: đế robot tại world (70, 250, 0) mm.
 #   bash test/exp_semistatic.sh carry    [cbf|cbfplan|moveit]   # tường xuất hiện chắn đường mang vật (bước [7])
 #   bash test/exp_semistatic.sh lower    [cbf|cbfplan|moveit]   # hộp thấp bị đặt ĐÚNG chỗ thả lúc đang hạ vật (bước [8])
-#   bash test/exp_semistatic.sh approach [cbf|cbfplan|moveit]   # hộp xuất hiện cạnh vật lúc tay đang tới điểm chờ gắp (bước [2])
+#   bash test/exp_semistatic.sh approach [cbf|cbfplan|moveit]   # hộp xuất hiện chắn ngang đường tới điểm chờ gắp (bước [2])
 #   bash test/exp_semistatic.sh elbow    [cbf|cbfplan|moveit]   # cột Ø30 cao 300 xuất hiện sát khuỷu tay lúc nhấc vật (bước [6]):
 #                                                       # đường đi của đầu tay không bị chắn, chỉ khuỷu tay -> dùng bậc dư
 # cbf    = --line cbf --global ompl+cbf (đề xuất, có giám sát + dừng + lập lại)
@@ -18,8 +18,8 @@ CASE=${1:-carry}; M=${2:-cbf}; DLY=$3      # $3: trễ (s) sau khi bước bắt
 case $CASE in
   carry)    STEP="\[7\]"; DELAY=0.6; ADD="box 150 30 250 460 210 125" ;;
   lower)    STEP="\[8\]"; DELAY=0.5; ADD="box 50 50 40 400 90 20" ;;
-  approach) STEP="\[2\]"; DELAY=0.8; ADD="box 50 50 150 380 310 75" ;;
-  elbow)    STEP="\[6\]"; DELAY=0.4; ADD="elbow 300 15 -14 78" ;;   # B3: cột cạnh KHUỶU TAY lúc nhấc vật (đặt theo khuỷu)
+  approach) STEP="\[2\]"; DELAY=0.3; ADD="ahead 40 40 30 0.6" ;;
+  elbow)    STEP="\[6\]"; DELAY=0.4; ADD="elbow 300 15 -14 73" ;;   # B3: cột cạnh KHUỶU TAY lúc nhấc vật (đặt theo khuỷu)
   *) echo "carry | lower | approach | elbow"; exit 2 ;;
 esac
 DELAY=${DLY:-$DELAY}

@@ -102,9 +102,9 @@ def main():
                 stat, t0 = {}, time.perf_counter()
                 one = mp._plan_cbf_once(q[1], 0.5, mode, prm, fn, stat, lambda *_: None, exclude=excl)
                 t = time.perf_counter() - t0
-                row = {"case": n, "mode": mode, "ok": bool(one and one[0].ok), "t": t, "tier": stat.get("tier", "")}
+                row = {"case": n, "mode": mode, "ok": bool(one is not None and one.ok), "t": t, "tier": stat.get("tier", "")}
                 if row["ok"]:
-                    P = np.asarray(one[0].qs)
+                    P = np.asarray(one.qs)
                     d, coll = clear_of(mp, P, excl)
                     row.update(ok=not coll, d_mm=d, len_deg=math.degrees(smooth.path_len(P)), T=pb.bridge_time(P)[1],
                                end=float(np.degrees(np.max(np.abs(P[-1] - q[1])))))

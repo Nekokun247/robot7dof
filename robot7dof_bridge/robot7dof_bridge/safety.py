@@ -56,9 +56,9 @@ class SSMProfile:
 
 @dataclass
 class SSMConfig:
-    T_r: float = 0.15           # s: thời gian phản ứng (camera + xử lý + chu kỳ điều khiển + bộ đệm MCU). ĐO lại!
+    T_r: float = 0.15           # s: thời gian phản ứng tối thiểu; lúc chạy lấy max với ObstacleStore.reaction_s() (đo từ luồng camera)
     t_s0: float = 0.02          # s: trễ trước khi robot bắt đầu giảm tốc
-    a_stop: float = 1.0         # m/s²: gia tốc dừng (Descartes) của điểm robot. ĐO bằng stop_test!
+    a_stop: float = 0.5         # m/s²: gia tốc dừng (Descartes) của điểm robot; suy từ driver 120 °/s² (trung vị 0.46-0.71). ĐO bằng stop_test!
     Z_d: float = 0.010          # m: bất định vị trí vật cản do cảm biến (ngân sách sai số camera)
     Z_r: float = 0.005          # m: bất định vị trí robot (sai số bám + độ rơ)
     v_robot_max: float = 0.50   # m/s: tốc độ lớn nhất của điểm robot (dùng khi giảm tốc theo vùng)

@@ -11,7 +11,7 @@ from test_cbf_plan import Q0, Q1, dmin, field, wall                             
 
 from robot7dof_bridge import cbf_plan as cp                                      # noqa: E402
 from robot7dof_bridge import cbf_qp, shape_opt, smooth, timing                   # noqa: E402
-from robot7dof_bridge.move_pose import run_law, time_law                         # noqa: E402
+from robot7dof_bridge.path_timing import run_law, time_law                         # noqa: E402
 
 SP = 0.7
 

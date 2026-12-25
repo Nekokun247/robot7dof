@@ -209,7 +209,7 @@ def test_thresholds_come_from_controller():
     from robot7dof_bridge.cbf_qp import CBFParams
     from robot7dof_bridge.safety import SSMConfig
     s, m = hm.message(None, .3, "world"), hm.message((.02, "link5", "vat", (0, 0, 0), (0, 0, 0)), .3, "world", moving=True)
-    assert (s["warn_mm"], s["danger_mm"]) == (25, 10) and (m["warn_mm"], m["danger_mm"]) == (89, 51)
+    assert (s["warn_mm"], s["danger_mm"]) == (25, 10) and (m["warn_mm"], m["danger_mm"]) == (120, 82)
     a = hm.thresholds(CBFParams(d0=0.02), SSMConfig(Z_d=0.02))
     assert abs(a[False][1] - 0.022) < 1e-9 and abs(a[False][0] - 0.047) < 1e-9 and a[True][0] > a[True][1] > 0.051
 

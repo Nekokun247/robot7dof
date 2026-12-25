@@ -71,6 +71,7 @@ _TRACKER_MAP = {
     "h_alpha": ("h_alpha", lambda v: float(min(max(float(v), 0.05), 1.0))),
     "occ_frac": ("occ_frac", float),
     "occ_hold_s": ("occ_hold_s", float),
+    "occ_hold_moving_s": ("occ_hold_moving_s", float),
     "occ_grow_mm": ("occ_grow_mm", float),
     "occ_absorb_mm": ("occ_absorb_mm", float),
     "free_frac": ("free_frac", float),
@@ -170,6 +171,7 @@ class ObstacleDetectorNode(Node):
         # Vật cản bị thân robot che: giữ lại (không coi là đã biến mất)
         self.declare_parameter("occ_frac", 0.03)
         self.declare_parameter("occ_hold_s", 60.0)
+        self.declare_parameter("occ_hold_moving_s", 5.0)      # vật đang chạy chui dưới tay robot
         self.declare_parameter("occ_grow_mm", 15.0)
         self.declare_parameter("occ_absorb_mm", 20.0)
         self.declare_parameter("free_frac", 0.01)
@@ -267,6 +269,7 @@ class ObstacleDetectorNode(Node):
             h_alpha=float(p("h_alpha")),
             occ_frac=float(p("occ_frac")),
             occ_hold_s=float(p("occ_hold_s")),
+            occ_hold_moving_s=float(p("occ_hold_moving_s")),
             occ_grow_mm=float(p("occ_grow_mm")),
             occ_absorb_mm=float(p("occ_absorb_mm")),
             free_frac=float(p("free_frac")),

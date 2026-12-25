@@ -81,8 +81,8 @@ robot_bridge:
     # Camera / PC / firmware KHÔNG phải thiết bị an toàn được chứng nhận: đây là kiểm chứng thuật toán, không thay
     # nút dừng khẩn cứng và đánh giá rủi ro theo ISO 12100 khi có người làm việc cạnh robot.
     ssm_enable: true
-    ssm_T_r: 0.15            # s: camera (~33 ms) + phát hiện + chu kỳ 10 ms + bộ đệm MCU 40 ms + driver. ĐO LẠI.
-    ssm_a_stop: 1.0          # m/s²: gia tốc dừng Descartes (stop_test). ĐO LẠI.
+    ssm_T_r: 0.15            # s: mức SÀN. Lúc chạy lấy max với số đo từ luồng camera: chu kỳ + tuổi của tin + 0.10 s chấp hành (9.4 Hz -> ~0.3 s)
+    ssm_a_stop: 0.5          # m/s²: gia tốc dừng Descartes; suy từ trần driver 120 °/s² (trung vị 0.46-0.71 tuỳ tư thế). ĐO bằng stop_test.
     ssm_t_s0: 0.02
     ssm_Z_d: 0.010           # m: bất định vị trí vật cản (ngân sách sai số camera)
     ssm_Z_r: 0.005           # m: bất định vị trí robot (sai số bám + độ rơ)
@@ -90,7 +90,7 @@ robot_bridge:
     ssm_resume_s: 0.5        # s: khoảng cách đủ lớn liên tục bao lâu mới tự chạy lại sau dừng bảo vệ
     ssm_entering_is_human: true   # vật đi vào từ mép ảnh: hồ sơ NGƯỜI (K = 2.0 m/s, ISO 13855:2024)
     ssm_human_speed: 2.0
-    ssm_a_brake: 4.0         # rad/s²: giảm tốc khớp khi dừng bảo vệ loại 2
+    ssm_a_brake: 4.0         # rad/s²: giảm tốc khớp khi dừng bảo vệ loại 2; bridge tự hạ xuống trần driver online_f1_acc_dps2 (120 °/s² = 2.09)
     obstacles_topic: /obstacles/json
     obstacles_stale_s: 0.5
     base_xyz_m: [0.07, 0.25, 0.0]

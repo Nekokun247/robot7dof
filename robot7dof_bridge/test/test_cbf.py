@@ -5,6 +5,7 @@ import itertools
 import math
 
 import numpy as np
+import pytest
 
 from robot7dof_bridge import cbf_qp as c
 from robot7dof_bridge import kin as k
@@ -326,3 +327,34 @@ def test_line_finishes_near_stretched_arm():
         if n == 8:
             return
     raise AssertionError(f"chỉ tìm được {n} tư thế đầu")
+
+
+def _two_planes(q0, d_a, d_b):
+    """Vật A sát khâu 4 (phía +y), vật B chắn trước đầu công cụ (phía +x). Trả về (dist_fn, hàng vận tốc tiến về B)."""
+    F0 = k.fk_frames(q0)
+    F7, p4, tip = F0[7], F0[4][:3, 3], F0[-1][:3, 3]
+    n_a, n_b = np.array([0.0, 1.0, 0.0]), np.array([-1.0, 0.0, 0.0])
+    tip7 = F7[:3, :3].T @ (tip - F7[:3, 3])
+
+    def fn(q):
+        F = k.fk_frames(q)
+        out = []
+        for kk, loc, n, p_o, name in ((4, np.zeros(3), n_a, p4 - d_a * n_a, "A"), (7, tip7, n_b, tip - d_b * n_b, "B")):
+            p = F[kk][:3, :3] @ loc + F[kk][:3, 3]
+            out.append(k.Proximity(float(n @ (p - p_o)), kk, p, n, -1, p_o, "x", name))
+        return out
+    return fn
+
+
+@pytest.mark.parametrize("d_a", [0.040, 0.018])
+def test_pair_in_plane_memory_does_not_hide_other_pairs(d_a):
+    """A cách 18 mm (vào bộ nhớ mặt phẳng) không được làm mất ràng buộc của B cách 45 mm. Trước 25/12/2026: tiến về B 221 mm/s, trần là 70."""
+    q = np.radians([10, 30, 0, -60, 0, 40, 0])
+    p, F = c.CBFParams(), k.fk_frames(q)
+    prox = _two_planes(q, d_a, 0.045)(q)
+    planes = c.update_planes([], prox, F, 0, 0.02, p)
+    qd, info = c.cbf_step(q, F, np.zeros(6), np.array([0.3, 0, 0, 0, 0, 0]), prox, 0.02, p, None, planes)
+    assert info["n_cbf"] == 2
+    assert (k.jacobian(F) @ qd)[0] <= p.alpha * (0.045 - p.d_safe) + 1e-9
+    qd, info = c.joint_step(q, F, np.linalg.pinv(k.jacobian(F)) @ [0.3, 0, 0, 0, 0, 0], prox, 0.02, p, planes)
+    assert info["n_cbf"] == 2 and (k.jacobian(F) @ qd)[0] <= p.alpha * (0.045 - p.d_safe) + 1e-9

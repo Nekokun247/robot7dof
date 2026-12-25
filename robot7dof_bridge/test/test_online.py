@@ -2,13 +2,15 @@
 Chạy không cần ROS / coal (vật cản động đo bằng mô hình cầu của safety.robot_spheres)."""
 import math
 import os
+import time
+import types
 
 import numpy as np
 import pytest
 
 from robot7dof_bridge import kin
 from robot7dof_bridge import safety as sf
-from robot7dof_bridge.dyn_obstacles import DynObstacle, parse_obstacles_json, sphere_proximities
+from robot7dof_bridge.dyn_obstacles import DynObstacle, ObstacleStore, parse_obstacles_json, sphere_proximities
 from robot7dof_bridge.online_cbf import OnlineParams, OnlineTracker, online_qp, simulate
 
 Q_A = np.radians([-40, 30, 0, -60, 0, 30, 0])
@@ -77,14 +79,14 @@ def test_box_distance_matches_brute_force():
             assert np.allclose(R @ (loc - cl) / np.linalg.norm(loc - cl), ni)
 
 
-def test_parse_obstacles_json_only_moving_and_future_stamp():
+def test_parse_obstacles_json_bad_items_and_future_stamp():
     data = {"stamp": 100.0, "obstacles": [
         {"id": 1, "center_world_mm": [300, 200, 50], "size_mm": [40, 40, 100], "yaw_world_deg": 30,
          "vel_world_mps": [0.2, 0, 0], "vel_std_mps": 0.02, "is_moving": True, "motion": "moving"},
         {"id": 2, "center_world_mm": [100, 100, 50], "size_mm": [40, 40, 100], "is_moving": False},
         {"id": 3, "center_world_mm": [1, 2], "size_mm": [1, 1, 1]}]}
-    obs = parse_obstacles_json(data, t_recv=100.02, only_moving=True)
-    assert [o.oid for o in obs] == ["1"]
+    obs = parse_obstacles_json(data, t_recv=100.02)
+    assert [(o.oid, o.moving) for o in obs] == [("1", True), ("2", False)]          # vật 3 thiếu tọa độ: bỏ
     assert obs[0].center_at(100.5) == pytest.approx([0.4, 0.2, 0.05])
     obs = parse_obstacles_json({**data, "stamp": 200.0}, t_recv=100.0)
     assert obs[0].stamp == 100.0                            # stamp ở tương lai -> lấy lúc nhận
@@ -681,40 +683,113 @@ def test_stop_ramp_is_independent_of_start_ramp():
     assert 0.3 < T[1] - T[0] < 0.5
 
 
-@pytest.mark.parametrize("seam, ramp, want", [(False, 250, True), (False, 0, False), (True, 250, False)])
-def test_online_exec_reads_bridge_params_by_position(seam, ramp, want):
-    """Dịch vụ get_parameters trả giá trị theo THỨ TỰ tên đã hỏi: đổi danh sách tên mà quên đổi chỉ số thì sai trong im lặng."""
-    import ast
-    import os
-    import sys
-    import types
+def _bridge_node(val):
+    """Node giả có dịch vụ get_parameters của /robot_bridge; tham số không có thật trong bridge_node.py thì hỏng ngay."""
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "robot7dof_bridge")
-    tree = ast.parse(open(os.path.join(here, "online_exec.py"), encoding="utf-8").read())
-    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_apply_bridge_params")
-    ns = {"os": os}
-    exec(compile(ast.Module([fn], []), "online_exec.py", "exec"), ns)       # chạy nguyên hàm thật, không cần ROS
-    val = dict(online_dt_ms=20, online_f1_vel_pct=65.0, handoff_seamless_mode3=seam, scale_ramp_ms=ramp, scale_stop_ms=123)
-    node_src = open(os.path.join(here, "bridge_node.py"), encoding="utf-8").read()
+    src = open(os.path.join(here, "bridge_node.py"), encoding="utf-8").read()
 
     def pv(name):
-        assert f'dp("{name}"' in node_src, f"bridge không có tham số {name}"
-        v = val[name]
-        t = 1 if isinstance(v, bool) else 2 if isinstance(v, int) else 3
+        assert f'dp("{name}"' in src, f"bridge không có tham số {name}"
+        v = val.get(name)
+        t = 0 if v is None else 1 if isinstance(v, bool) else 2 if isinstance(v, int) else 3
         return types.SimpleNamespace(type=t, bool_value=v if t == 1 else False, integer_value=v if t == 2 else 0, double_value=v if t == 3 else 0.0)
-    srv = types.ModuleType("rcl_interfaces.srv")
-    srv.GetParameters = types.SimpleNamespace(Request=types.SimpleNamespace)
-    old = {k: sys.modules.get(k) for k in ("rcl_interfaces", "rcl_interfaces.srv")}
-    sys.modules["rcl_interfaces"], sys.modules["rcl_interfaces.srv"] = types.ModuleType("rcl_interfaces"), srv
-    try:
-        cli = types.SimpleNamespace(wait_for_service=lambda **k: True, call_async=lambda rq: rq)
-        node = types.SimpleNamespace(create_client=lambda *a: cli, destroy_client=lambda c: None,
-                                     wait=lambda rq, timeout: types.SimpleNamespace(values=[pv(n) for n in rq.names]))
-        logs = []
-        me = types.SimpleNamespace(node=node, log=logs.append, use_scale=False, scale_ramp_s=0.25, scale_stop_ms=100,
-                                   p=types.SimpleNamespace(dt=0.01, cbf=types.SimpleNamespace(qd_scale=0.9)))
-        ns["_apply_bridge_params"](me)
-    finally:
-        for k, v in old.items():
-            sys.modules.pop(k) if v is None else sys.modules.__setitem__(k, v)
-    assert (me.use_scale, me.scale_stop_ms, me.p.dt) == (want, 123, 0.02), logs
-    assert abs(me.p.cbf.qd_scale - 0.5) < 1e-9 and "không đọc được" not in logs[0]
+    cli = types.SimpleNamespace(wait_for_service=lambda **k: True, call_async=lambda rq: rq)
+    return types.SimpleNamespace(create_client=lambda *a: cli, destroy_client=lambda c: None,
+                                 wait=lambda rq, timeout: types.SimpleNamespace(values=[pv(n) for n in rq.names]))
+
+
+@pytest.mark.parametrize("seam, ramp, want", [(False, 250, True), (False, 0, False), (True, 250, False)])
+def test_online_exec_takes_limits_from_the_bridge(seam, ramp, want):
+    """Chu kỳ, trần driver và cấu hình SSM chỉ khai báo ở bridge.yaml. Tới 25/12/2026 bộ điều khiển có bản sao riêng, và bản đó sai."""
+    oe = pytest.importorskip("robot7dof_bridge.online_exec")
+    me = types.SimpleNamespace(p=OnlineParams(), log=lambda _s: None, use_scale=False, scale_ramp_s=0.25, scale_stop_ms=100,
+                               node=_bridge_node(dict(online_dt_ms=20, online_f1_vel_pct=65.0, online_f1_acc_dps2=60.0, scale_ramp_ms=ramp,
+                                                      handoff_seamless_mode3=seam, scale_stop_ms=123, ssm_T_r=0.2, ssm_a_stop=0.4,
+                                                      ssm_entering_is_human=False)))
+    oe.OnlineExec._apply_bridge_params(me)
+    assert (me.use_scale, me.scale_stop_ms, me.p.dt) == (want, 123, 0.02)
+    assert me.p.cbf.qd_scale == pytest.approx(0.5)
+    assert np.degrees(me.p.a_brake[0]) == pytest.approx(60.0) and np.degrees(me.p.a_max[0]) == pytest.approx(57.0)
+    assert (me.p.ssm.T_r, me.p.ssm.a_stop, me.p.ssm.entering_is_human) == (0.2, 0.4, False)
+
+
+def test_default_limits_match_the_driver():
+    """Không đọc được bridge thì giá trị mặc định cũng không được vượt trần driver 120 °/s²."""
+    p = OnlineParams()
+    assert np.all(np.degrees(p.a_max) <= 120.0) and np.all(np.degrees(p.a_brake) <= 120.0 + 1e-9)
+
+
+def _ob(oid="5", moving=True, stamp=0.0):
+    return DynObstacle(oid, np.array([0.45, 0.25, 0.05]), np.array([0.06, 0.06, 0.1]), 0.0, np.array([0.1, 0, 0]) if moving else np.zeros(3),
+                       0.0, stamp, moving, "moving" if moving else "static")
+
+
+def test_store_keeps_obstacle_for_a_while_after_it_stops():
+    """Vừa đứng lại: vẫn là vật cản động với vận tốc 0, chờ Planning Scene bỏ phần nới theo vận tốc. Vật chưa từng chuyển động: không giữ."""
+    from robot7dof_bridge.dyn_obstacles import LINGER_S
+    st = ObstacleStore(dynamic_only=True)
+    st.update([_ob("5"), _ob("6", moving=False)], 10.0)
+    assert [o.oid for o in st.snapshot()[0]] == ["5"]
+    st.update([_ob("5", moving=False)], 10.0 + 0.5 * LINGER_S)
+    assert [(o.oid, o.moving) for o in st.snapshot()[0]] == [("5", False)]
+    st.update([_ob("5", moving=False)], 10.0 + 1.1 * LINGER_S)
+    assert st.snapshot()[0] == []
+
+
+@pytest.mark.parametrize("hz, age, want", [(30.0, 0.05, 0.183), (9.4, 0.10, 0.306)])
+def test_reaction_time_follows_the_camera(hz, age, want):
+    st = ObstacleStore()
+    assert st.reaction_s() is None
+    for i in range(200):
+        st.update([_ob(stamp=i / hz - age)], i / hz)
+    assert st.reaction_s() == pytest.approx(want, abs=0.005)
+
+
+def test_lost_camera_never_speeds_the_robot_up():
+    """Trước 25/12/2026: mất luồng > 0.5 s thì threat() = False, hệ số tốc độ trở về 1.0 đúng lúc không còn thấy gì."""
+    oe = pytest.importorskip("robot7dof_bridge.online_exec")
+    ex = object.__new__(oe.OnlineExec)
+    ex.store, ex._T, t = ObstacleStore(stale_s=0.5, dynamic_only=True), np.eye(4), [0.1]
+    ex.now = lambda: t[0]
+    assert not ex.store.blind(0.1) and ex.slow_scale(None) == 1.0          # chưa từng có camera: chạy bình thường
+    ob = _ob()
+    ob.center[:] = kin.fk(Q_A)[:3, 3] + [0.0, 0.0, 0.10]
+    ex.store.update([ob], 0.1)
+    assert ex.threat([(0.0, Q_A)])
+    t[0] = 5.0
+    assert ex.store.blind(5.0) and ex.threat([(0.0, Q_A)]) and ex.slow_scale(None) == oe.SLOW_MIN
+
+
+def test_camera_box_of_moving_obstacle_is_ignored_from_the_first_cycle(monkeypatch):
+    """Trước 25/12/2026 danh sách bỏ qua lấy từ chu kỳ TRƯỚC: chu kỳ đầu mỗi phiên khối nới cam_obs_* bị tính là vật cản tĩnh."""
+    oe = pytest.importorskip("robot7dof_bridge.online_exec")
+    import contextlib
+    ignored = []
+    monkeypatch.setattr(oe, "dyn_proximities", lambda *a, **k: [])
+    monkeypatch.setattr(oe, "SILENT_FAIL_S", 0.1)
+    geom = types.SimpleNamespace(distances=lambda _q, _d, _s, ign: ignored.append(ign) or [])
+    st = ObstacleStore(dynamic_only=True)
+    st.update([_ob("5")], time.time())
+    rt = types.SimpleNamespace(mir=types.SimpleNamespace(lock=contextlib.nullcontext(), geom=geom, _sync_fingers=lambda: None), store=st, qlog=None,
+                               qt=0.0, now=time.time, state=lambda: None, reset_state=lambda: None, publish=lambda *_a: None, idle=time.sleep)
+    oe.control_loop(rt, [Q_A, Q_B], OnlineParams(), (), "thử", None, None, None, Q_A, np.eye(4), None, "cam_obs_")
+    assert ignored and all("cam_obs_5" in ign for ign in ignored)
+
+
+@pytest.mark.parametrize("j", [2, 3])
+@pytest.mark.parametrize("v", [0.2, 0.4, 0.6])
+def test_joint_brakes_smoothly_before_its_limit(j, v):
+    """Lao tới giới hạn khớp: phải hãm trong khả năng của driver. Trước 25/12/2026 lệnh giật tới 2400 °/s² (robot ảo, ca charge: J3 2859)."""
+    p = OnlineParams()
+    q = np.zeros(7)
+    q[3] = math.radians(-40)
+    q[j] = kin.Q_MAX[j] - 0.25
+    qd, v_ref, a = np.zeros(7), np.zeros(7), 0.0
+    v_ref[j] = v
+    for _ in range(300):
+        new, _ = online_qp(q, qd, v_ref, [], [], p)
+        q2 = np.clip(q + p.dt * new, kin.Q_MIN, kin.Q_MAX)
+        a = max(a, float(np.max(np.abs((q2 - q) / p.dt - qd))) / p.dt)
+        q, qd = q2, (q2 - q) / p.dt
+    assert a <= p.a_max[j] * 1.001
+    assert 0.0 <= kin.Q_MAX[j] - q[j] < math.radians(0.5)                # vẫn dùng được hết tầm khớp

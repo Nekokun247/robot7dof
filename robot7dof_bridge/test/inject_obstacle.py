@@ -5,6 +5,8 @@ tư thế đã đi qua (sau lúc vật cản xuất hiện) với cảnh hiện 
 Dùng trong test/exp_semistatic.sh:
   python3 test/inject_obstacle.py /tmp/go_intruder box 150 30 180 400 -70 90
   python3 test/inject_obstacle.py /tmp/go_intruder elbow 300 15 -14 78   # cột cao 300, r 15, đặt theo KHUỶU TAY
+  python3 test/inject_obstacle.py /tmp/go_intruder ahead 40 40 30 0.6    # hộp 40x40 đứng CHẮN đường: ở 60 % đường đầu tay sắp đi, cao hơn đầu tay 30 mm
+Kiểu "ahead": lấy đường trên /planned_tcp_path, nên vật luôn chắn đoạn đang chạy dù bộ lập đường nào sinh ra nó.
 Kiểu "elbow" (bài B3): vị trí cột tính lúc kích hoạt từ góc khớp hiện tại: tâm = khuỷu (gốc khung 3) + a·u + b·v (mm),
 u = hướng đế -> cổ tay trên mặt ván, v ⟂ u, quay ra phía không có cẳng tay. Nghiệm IK mỗi lần chạy khác nhau nên khuỷu
 không ở cùng một chỗ; đặt theo khuỷu giúp cột luôn sát khuỷu tay mà không chắn đường đi của đầu tay.
@@ -18,6 +20,7 @@ import numpy as np
 import rclpy
 from rclpy.executors import MultiThreadedExecutor
 from robot7dof_scene_tools.srv import CheckStates
+from nav_msgs.msg import Path
 from sensor_msgs.msg import JointState
 
 from robot7dof_bridge import kin
@@ -62,10 +65,13 @@ def main():
 
     rn = rclpy.create_node("intruder_recorder")              # nút riêng để ghi /joint_states và gọi check_states
     rn.create_subscription(JointState, "/joint_states", cb, 50)
+    path = [None]
+    rn.create_subscription(Path, "/planned_tcp_path", lambda m: path.__setitem__(0, [p.pose.position for p in m.poses]), 2)
     chk = rn.create_client(CheckStates, "/scene_tools/check_states")
     ex = MultiThreadedExecutor()
     ex.add_node(rn)
-    threading.Thread(target=ex.spin, daemon=True).start()
+    th = threading.Thread(target=ex.spin, daemon=True)
+    th.start()
     print("sẵn sàng, chờ", trig, flush=True)
     while not os.path.exists(trig):
         time.sleep(0.005)
@@ -74,6 +80,12 @@ def main():
         cyl = elbow_pole(last[0], *vals[:4])
         obj = make_object("intruder", "cylinder", cyl[:2], cyl[2:5])
         print("intruder thật: cylinder " + " ".join(f"{v:.0f}" for v in cyl), flush=True)
+    if kind == "ahead":
+        w, d, over, u = vals
+        s = path[0][int(round(u * (len(path[0]) - 1)))]
+        h = 1000 * s.z + over
+        obj = make_object("intruder", "box", [w, d, h], [1000 * s.x, 1000 * s.y, h / 2])
+        print(f"intruder thật: box {w:.0f} {d:.0f} {h:.0f} {1000 * s.x:.0f} {1000 * s.y:.0f} {h / 2:.0f}", flush=True)
     n.apply([obj])
     on[0] = True
     print(f"đã thêm intruder lúc {time.strftime('%H:%M:%S')}.{int(t * 1000) % 1000:03d} "
@@ -105,6 +117,8 @@ def main():
           + (f"VA CHẠM intruder ở {len(hit)} tư thế ({r.contact[hit[0]]})" if hit else "không va chạm intruder")
           + (f"; gần intruder nhất {1000 * dmin:.0f} mm" if dmin is not None else "; luôn cách intruder > 60 mm"),
           flush=True)
+    ex.shutdown()                           # dừng luồng nhận tin trước khi rclpy giải phóng node, không thì tiến trình bị Aborted
+    th.join(2.0)
     rclpy.shutdown()
 
 

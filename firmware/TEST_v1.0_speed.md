@@ -52,7 +52,7 @@ ros2 run robot7dof_bridge pick_loop -n 3 --log-dir ~/v100s_test/online --scene D
 grep -c "LỆNH GIẬT" ~/v100s_test/online/run_*.txt
 ```
 
-**Đạt:** 3/3, log ghi bộ điều khiển `24/12-7`, lệnh `grep` in `0` ở cả ba file.
+**Đạt:** 3/3, log ghi bộ điều khiển `25/12-1`, lệnh `grep` in `0` ở cả ba file.
 
 ## Gửi lại cho tôi
 

@@ -11,11 +11,7 @@ pytest.importorskip("moveit_msgs")
 
 from robot7dof_bridge import cbf_qp as c
 from robot7dof_bridge import kin as k
-from robot7dof_bridge.move_pose import (
-    monitor_base,
-    path_invalid,
-    remaining_path,
-)
+from robot7dof_bridge.path_monitor import PathProgress, monitor_base, path_invalid
 from robot7dof_bridge.pick_place import PickPlace
 from robot7dof_bridge.scene import make_object
 
@@ -23,33 +19,45 @@ Q_HOME = np.radians([0, 30, 0, -60, 0, -30, 0])
 
 
 def _path(n=11):
-    qs = np.linspace(np.zeros(7), np.full(7, 0.5), n)
-    ts = np.linspace(0.0, 1.0, n)
-    return qs, ts
+    return np.linspace(np.zeros(7), np.full(7, 0.5), n)
 
 
 # ---------------------------------------------------------------- phần đường còn lại
 def test_remaining_path_starts_at_current_and_skips_passed_points():
-    qs, ts = _path()
+    qs = _path()
+    w = PathProgress(qs)
     q_now = qs[4] + 0.01
-    kk, rem = remaining_path(qs, ts, q_now, t_elapsed=0.4)
-    assert kk == 4
+    assert w.update(q_now, dt=0.4) == 4 and w.fraction == pytest.approx(0.4)
+    rem = w.remaining(q_now)
     assert np.allclose(rem[0], q_now)                    # bắt đầu từ tư thế đang đứng
     assert np.allclose(rem[1:], qs[5:])                  # rồi các điểm chưa đi
 
 
-def test_remaining_path_does_not_fall_far_behind_time():
-    """Đường quay lại gần điểm đầu: điểm gần nhất theo góc là điểm 0, nhưng theo thời gian đã ở điểm 8 -> lấy ≥ 3."""
-    qs, ts = _path()
-    qs[8] = qs[0] + 1e-3
-    kk, _ = remaining_path(qs, ts, qs[0], t_elapsed=0.8)
-    assert kk >= 8 - 5
+def test_progress_never_goes_back_when_path_returns_near_start():
+    """Đường đi ra rồi quay lại gần điểm đầu: không được nhảy về đầu, cũng không được nhảy tắt sang đoạn cuối khi mới xuất phát."""
+    out = np.linspace(np.zeros(7), np.full(7, 1.0), 101)
+    qs = np.vstack([out, out[-2::-1] + [0.002, 0, 0, 0, 0, 0, 0]])
+    w = PathProgress(qs)
+    assert w.update(qs[2], 0.03) == 2                    # điểm 198 cũng gần, nhưng robot không thể đã ở đó
+    for i in range(3, 200, 2):
+        assert 0 <= i - w.update(qs[i], 0.03) <= 2       # được chậm hơn robot chút ít (kiểm dư), không được vượt trước
 
 
-def test_remaining_path_at_end():
-    qs, ts = _path()
-    kk, rem = remaining_path(qs, ts, qs[-1], t_elapsed=5.0)
-    assert kk == len(qs) - 1 and rem.shape == (1, 7)
+def test_progress_follows_robot_not_the_clock():
+    """Quỹ đạo phát chậm hoặc bị kéo dài. Trước 25/12/2026 mốc thời gian chạy trước robot: bỏ qua tới 50° đường ngay trước mặt."""
+    qs = _path(101)
+    w = PathProgress(qs)
+    for _ in range(100):                                 # 10 s trôi qua mà robot chỉ đứng ở điểm 20
+        w.update(qs[20], 0.1)
+    assert 19 <= w.k <= 20 and len(w.remaining(qs[20])) >= 81
+
+
+def test_progress_tolerates_noisy_j7_and_reports_the_end():
+    qs = _path()
+    w = PathProgress(qs)
+    noise = np.array([0, 0, 0, 0, 0, 0, math.radians(1.0)])
+    assert w.update(qs[-1] + noise, 5.0) == len(qs) - 1
+    assert w.remaining(qs[-1]).shape == (1, 7)
 
 
 # ---------------------------------------------------------------- quyết định dừng

@@ -26,6 +26,7 @@ EVT_TELEMETRY, EVT_ZDT_RESP, EVT_SERVO_RESP, EVT_ZDT_STATUS, EVT_HOME_SEQ = (
     rc.EVT[k] for k in ("TELEMETRY", "ZDT_RESP", "SERVO_RESP", "ZDT_STATUS", "HOME_SEQ"))
 J7_MECH_ZERO_US = 1470       # robot ảo: vị trí 0 thật của J7 ứng với xung 1470 (chưa hiệu chỉnh PSCK)
 HOME_ORDER, GEAR = rc.HOME_ORDER, rc.GEAR
+TRACK_K = 12.0               # 1/s: vòng vị trí của driver ảo khi đang phát quỹ đạo
 
 
 class SimLink:
@@ -55,6 +56,7 @@ class SimLink:
         self.tj_state, self.tj_buf, self.tj_next, self.tj_played = 0, [], 0, 0
         self.tj_end, self.tj_gen, self.tj_dt, self.tj_under, self.tj_prefill = False, 0, 0.02, 0, 5
         self.tj_last = None
+        self.tacc, self.tj_v, self.tj_step_t = None, np.zeros(NUM_JOINTS), 0.0      # mô hình driver trong phiên TRAJ (_drive)
         self.tj_cmd_t = 0.0                                  # v0.30: lúc phát điểm gần nhất
         self.tj_lock = threading.Lock()
         self.reached = 0
@@ -83,16 +85,19 @@ class SimLink:
 
     # ------------------------------------------------------------ mô phỏng
     def _sim(self):
-        dt, last_tlm = 0.01, 0.0
+        dt, last_tlm, t_prev = 0.01, 0.0, time.perf_counter()
         while self._run:
             with self._lock:
+                now = time.perf_counter()
+                h, t_prev = min(max(now - t_prev, 1e-3), 0.05), now      # vòng lặp Python không đúng nhịp: dùng thời gian thật
                 err = self.target - self.q
-                # bám vị trí: vận tốc mong muốn giới hạn bởi vcap và quãng hãm a
-                v_des = np.sign(err) * np.minimum(self.vcap, np.sqrt(2 * self.amax * np.abs(err)))
-                dv = np.clip(v_des - self.v, -self.amax * dt, self.amax * dt)
-                self.v += dv
-                step = self.v * dt
-                over = np.abs(step) >= np.abs(err)
+                amax, v_ff = self._drive(now)
+                # bám vị trí: vận tốc mong muốn giới hạn bởi vcap và quãng hãm; đang phát quỹ đạo thì cộng vận tốc của các điểm
+                v_des = v_ff + np.sign(err) * np.minimum(np.sqrt(2 * amax * np.abs(err)), TRACK_K * np.abs(err) if v_ff.any() else np.inf)
+                v_des = np.clip(v_des, -self.vcap, self.vcap)
+                self.v += np.clip(v_des - self.v, -amax * h, amax * h)
+                step = self.v * h
+                over = (np.abs(step) >= np.abs(err)) & (np.abs(self.v) <= 2 * amax * h) & ~v_ff.any()
                 self.q = np.where(over, self.target, self.q + step)
                 self.v = np.where(over, 0.0, self.v)
                 gt = self.grip_target
@@ -118,6 +123,14 @@ class SimLink:
                 last_tlm = now
                 self._emit(EVT_TELEMETRY, self._telemetry())
             time.sleep(dt)
+
+    def _drive(self, now):
+        """(gia tốc trần, vận tốc điểm đặt) của mô hình driver, °/s² và °/s. Trong phiên TRAJ driver chỉ tăng tốc tới mức STREAM_SETUP đặt.
+        Tới 25/12/2026 robot ảo luôn dùng 3 x bảng khớp và nhảy thẳng tới từng điểm: lệnh giật 2859 °/s² vẫn "bám" được."""
+        if self.tj_state not in (2, 3) or self.tacc is None:
+            return self.amax, np.zeros(NUM_JOINTS)
+        fresh = now - self.tj_step_t < 2.5 * self.tj_dt
+        return self.tacc, self.tj_v if fresh else np.zeros(NUM_JOINTS)
 
     def _telemetry(self) -> bytes:
         sys_flags = (0x01 if self.stream_ready else 0) | (0x20 if self.seq_busy else 0) | \
@@ -508,8 +521,10 @@ class SimLink:
                 self.tj_sent = np.asarray(q, float).copy()
                 self.tj_cmd_t = time.time()
                 with self._lock:
+                    old = self.target.copy()
                     self.target[:6] = q[:6]                  # F1/FC: đích = điểm này, tốc độ trần = F1
                     self.target[6] = ((1500 + q[6] / 0.135) + self.j7_cal - J7_MECH_ZERO_US) * 0.135
+                    self.tj_v, self.tj_step_t = (self.target - old) / self.tj_dt, time.perf_counter()
                 if g:
                     self.servo_move(1, g, 400)
             t_next += self.tj_dt
@@ -560,6 +575,7 @@ class SimLink:
         with self._lock:
             self.vcap[:6] = np.minimum(np.asarray(vel_dps, float), self.vmax[:6])
             self.vcap[6] = self.vmax[6]
+            self.tacc = np.r_[np.maximum(np.asarray(acc_dps2, float), 1.0), self.amax[6]]
             self.stream_ready = True
         return "OK", b""
 

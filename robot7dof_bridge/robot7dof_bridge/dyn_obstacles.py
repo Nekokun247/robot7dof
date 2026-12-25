@@ -65,8 +65,7 @@ class DynObstacle:
         return z_d + (k_std * self.vel_std * dt if self.moving else 0.0)
 
 
-def parse_obstacles_json(data: dict, t_recv: float, clock_offset: float = 0.0, only_moving=False,
-                         min_speed=0.03):
+def parse_obstacles_json(data: dict, t_recv: float, clock_offset: float = 0.0, min_speed=0.03):
     """dict /obstacles/json -> [DynObstacle]. stamp của tin cộng clock_offset để quy về đồng hồ máy nhận
     (camera thật: stamp ROS; mô phỏng: cùng đồng hồ). Thiếu stamp: dùng t_recv."""
     st = data.get("stamp")
@@ -83,14 +82,12 @@ def parse_obstacles_json(data: dict, t_recv: float, clock_offset: float = 0.0, o
             sz = np.array(o["size_mm"][:3], float) / 1000.0
         except (KeyError, TypeError, ValueError):
             continue
-        if not (np.all(np.isfinite(c)) and np.all(np.isfinite(sz)) and np.all(sz > 0)):
+        if c.shape != (3,) or sz.shape != (3,) or not (np.all(np.isfinite(c)) and np.all(np.isfinite(sz)) and np.all(sz > 0)):
             continue
         v = np.array((o.get("vel_world_mps") or [0.0, 0.0, 0.0])[:3], float)
-        if not np.all(np.isfinite(v)):
+        if v.shape != (3,) or not np.all(np.isfinite(v)):
             v = np.zeros(3)
         moving = bool(o.get("is_moving", False)) and float(np.linalg.norm(v)) >= min_speed
-        if only_moving and not moving:
-            continue
         motion = str(o.get("motion", "moving" if moving else "static"))
         if not moving and motion == "moving":
             motion = "static"
@@ -100,21 +97,58 @@ def parse_obstacles_json(data: dict, t_recv: float, clock_offset: float = 0.0, o
     return out
 
 
-class ObstacleStore:
-    """Bộ nhớ vật cản động an toàn luồng. Fail-safe: mất luồng thì GIỮ vật cản cũ (chỉ báo stale), không xoá."""
+LINGER_S = 1.0       # s: vật vừa đứng lại vẫn được coi là vật cản động (vận tốc 0) thêm ngần này
+T_ACT_S = 0.10       # s: từ lúc tính xong điểm đặt tới lúc khớp chuyển động: 8 điểm chờ trong MCU x 10 ms + trễ driver đo được 10-20 ms
+REACT_MAX_S = 0.6    # s: trần của thời gian phản ứng ước lượng
 
-    def __init__(self, stale_s=0.5):
+
+class ObstacleStore:
+    """Bộ nhớ vật cản an toàn luồng. Fail-safe: mất luồng thì GIỮ vật cản cũ (chỉ báo stale), không xoá.
+
+    dynamic_only (bộ điều khiển trực tuyến): chỉ giữ vật đang chuyển động và vật VỪA đứng lại trong LINGER_S. Lý do của phần sau: khối cam_obs_*
+    trong Planning Scene còn nới theo vận tốc cũ thêm vài trăm ms; bỏ bản chính xác ngay lúc vật dừng thì khối nới đó thành vật cản tĩnh, bộ điều
+    khiển thấy mình ở sâu trong vật 40 mm trong khi thật ra cách 38 mm (robot ảo, 25/12/2026).
+    reaction_s(): thời gian phản ứng ĐO được từ chính luồng tin (chu kỳ + tuổi của tin) cộng T_ACT_S, cho công thức SSM."""
+
+    def __init__(self, stale_s=0.5, dynamic_only=False):
         self._lock = threading.Lock()
         self._obs: list[DynObstacle] = []
+        self._t_moving = {}               # oid -> lần cuối thấy vật chuyển động
+        self._period = self._age = None   # s, trung bình trượt
         self.t_recv = 0.0
         self.stale_s = stale_s
+        self.dynamic_only = dynamic_only
         self.n_msgs = 0
 
     def update(self, obs, t_recv):
+        obs = list(obs)
         with self._lock:
-            self._obs = list(obs)
+            if self.dynamic_only:
+                self._t_moving.update({o.oid: t_recv for o in obs if o.moving})
+                self._t_moving = {k: t for k, t in self._t_moving.items() if t_recv - t <= LINGER_S}
+                obs = [o for o in obs if o.oid in self._t_moving]
+            if self.t_recv > 0.0 and 0.0 < t_recv - self.t_recv < 1.0:
+                self._period = self._mean(self._period, t_recv - self.t_recv)
+            if obs:
+                self._age = self._mean(self._age, max(0.0, t_recv - max(o.stamp for o in obs)))
+            self._obs = obs
             self.t_recv = t_recv
             self.n_msgs += 1
+
+    @staticmethod
+    def _mean(old, new, a=0.1):
+        return new if old is None else (1.0 - a) * old + a * new
+
+    def reaction_s(self):
+        """Vật đổi hướng ngay sau một khung thì khung sau mới thấy: chu kỳ + tuổi của tin + trễ chấp hành. None: chưa có tin."""
+        with self._lock:
+            if self._period is None:
+                return None
+            return min(self._period + (self._age or 0.0) + T_ACT_S, REACT_MAX_S)
+
+    def blind(self, t_now):
+        """Đã từng có luồng vật cản và luồng đó đã mất: không còn thấy vật cản mới. Chưa từng có luồng (chạy không camera): False."""
+        return self.t_recv > 0.0 and self.stale(t_now)
 
     def snapshot(self):
         with self._lock:

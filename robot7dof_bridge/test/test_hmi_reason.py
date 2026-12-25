@@ -39,7 +39,7 @@ def test_every_fail_text_has_a_code():
 
 
 def test_every_service_error_has_a_code():
-    got = list(raised(("move_pose.py", "online_exec.py"), {"RuntimeError", "TimeoutError"}))
+    got = list(raised(("move_pose.py", "motion_exec.py", "far_move.py", "online_exec.py"), {"RuntimeError", "TimeoutError"}))
     assert len(got) >= 10
     bad = [x for x in got if hr.code_of(x[1]) not in ("SOFTWARE",) and "geom" not in x[1]]
     assert not bad, bad

@@ -23,6 +23,7 @@ import math
 import os
 import time
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import numpy as np
 
@@ -123,12 +124,24 @@ def _moving(x):
     return x.k > 0 or (x.is_self and x.k2 > 0)
 
 
+class Plane(NamedTuple):
+    """Một mặt phẳng tách đã nhớ giữa khâu k và vật cản `name` (xem update_planes)."""
+    step: int              # chu kỳ gặp lần cuối
+    k: int                 # khâu
+    loc: np.ndarray        # điểm trên khâu, hệ {k}
+    p_o: np.ndarray        # điểm gần nhất trên vật cản, hệ base
+    n: np.ndarray          # pháp tuyến đơn vị, từ vật cản sang khâu
+    name: str              # tên cặp
+
+
 def barrier_rows(q, F, prox, p: CBFParams, planes=()):
-    """Các hàng ràng buộc CBF  a q̇ ≥ b  cho mọi cặp có d < d_act, cộng các mặt phẳng tách đã lưu (planes).
+    """Các hàng ràng buộc CBF  a q̇ ≥ b  cho mọi cặp có d < d_act, cộng các mặt phẳng tách đã lưu (planes: [Plane]).
+    Cặp (khâu, vật cản) đã có mặt phẳng thì không lấy lại từ prox: điểm gần nhất hiện tại của nó đã nằm trong planes.
     Trả về (A, b, h) với h = d − d_s từng hàng."""
     rows, rhs, hs = [], [], []
     al = p.alpha_eff
-    for k, p_loc, p_o, n in planes:
+    covered = {(c.k, c.name) for c in planes}
+    for _, k, p_loc, p_o, n, _ in planes:
         # vật cản lồi O, mặt phẳng tách qua p_O pháp tuyến n: dist(p, O) ≥ nᵀ(p − p_O) với mọi p ⇒ ràng buộc trên
         # khoảng cách tới mặt phẳng là bảo thủ (an toàn); p gắn cứng trên khâu k (p_loc trong hệ {k})
         pw = F[k][:3, :3] @ p_loc + F[k][:3, 3]
@@ -142,7 +155,7 @@ def barrier_rows(q, F, prox, p: CBFParams, planes=()):
         rhs.append(min(-al * h, 0.0))
         hs.append(h)
     for x in prox:
-        if x.d >= p.d_act or not _moving(x):
+        if x.d >= p.d_act or not _moving(x) or (not x.is_self and (x.k, x.name) in covered):
             continue
         a = x.n @ kin.jacobian(F, upto=x.k, point=x.p)[:3]
         if x.is_self:
@@ -159,12 +172,19 @@ def barrier_rows(q, F, prox, p: CBFParams, planes=()):
     return np.array(rows), np.array(rhs), np.array(hs)
 
 
-def velocity_bounds(q, dt, p: CBFParams):
-    """q̇_min, q̇_max: vận tốc lớn nhất và khoảng còn lại tới giới hạn vị trí (đi tối đa k_lim phần trong một chu kỳ)."""
+def velocity_bounds(q, dt, p: CBFParams, acc=None):
+    """q̇_min, q̇_max theo vận tốc lớn nhất và quãng còn lại tới giới hạn vị trí.
+    Lập đường ngoại tuyến (acc = None): mỗi chu kỳ đi tối đa k_lim phần quãng còn lại; luật thời gian đặt sau.
+    Trực tuyến (acc, rad/s²): phải còn đủ quãng để hãm với gia tốc acc, v²/(2·acc) + v·dt/2 ≤ quãng còn lại. Quy tắc k_lim không dùng
+    được ở đây: nó đòi hãm nhanh hơn acc nhiều lần ngay sát giới hạn."""
     vmax = p.qd_max * p.qd_scale
-    lo = np.maximum(-vmax, p.k_lim * (kin.Q_MIN - q) / dt)
-    hi = np.minimum(vmax, p.k_lim * (kin.Q_MAX - q) / dt)
-    return np.minimum(lo, 0.0), np.maximum(hi, 0.0)
+
+    def cap(room):
+        room = np.maximum(room, 0.0)
+        if acc is None:
+            return np.minimum(vmax, p.k_lim * room / dt)
+        return np.minimum(vmax, acc * (np.sqrt(dt * dt / 4.0 + 2.0 * room / acc) - dt / 2.0))
+    return -cap(q - kin.Q_MIN), cap(kin.Q_MAX - q)
 
 
 def cbf_step(q, F, e, xd_dot, prox, dt, p: CBFParams, qd_sec=None, planes=()):
@@ -182,8 +202,6 @@ def cbf_step(q, F, e, xd_dot, prox, dt, p: CBFParams, qd_sec=None, planes=()):
         qd_sec = qd_sec - np.linalg.pinv(J) @ (J @ qd_sec)
         H += p.mu * np.eye(kin.N)
         f -= p.mu * qd_sec
-    if planes:          # cặp khâu–vật cản đã có trong bộ nhớ mặt phẳng (gồm điểm gần nhất hiện tại): chỉ giữ cặp tự va chạm
-        prox = [x for x in prox if x.is_self]
     Ab, bb, hs = barrier_rows(q, F, prox, p, planes)
     lo, hi = velocity_bounds(q, dt, p)
     A = np.vstack([Ab, np.eye(kin.N), -np.eye(kin.N)])
@@ -281,7 +299,7 @@ def _stuck_reason(q, n_cbf_active):
 def update_planes(cache, prox, F, k, dt, params: CBFParams):
     """Bộ nhớ mặt phẳng tách (mục 6 tài liệu lý thuyết). Điểm gần nhất trên mesh không lồi có thể NHẢY giữa các vùng
     của khâu: chỉ ràng buộc điểm hiện tại thì vùng kia lén tiến vào. Giữ các điểm gần nhất đã gặp (gắn cứng vào khâu)
-    cùng mặt phẳng tách của chúng và ràng buộc tất cả. Phần tử: (bước, khâu k, điểm trong hệ {k}, p_O, n, tên cặp)."""
+    cùng mặt phẳng tách của chúng và ràng buộc tất cả. cache: [Plane], sửa tại chỗ; trả về danh sách còn hiệu lực."""
     if params.cache_s <= 0:
         return []
     for x in prox:
@@ -289,13 +307,12 @@ def update_planes(cache, prox, F, k, dt, params: CBFParams):
             continue
         Rk, tk = F[x.k][:3, :3], F[x.k][:3, 3]
         loc = Rk.T @ (x.p - tk)
-        p_o = x.p - x.d * x.n
-        hit = [i for i, c in enumerate(cache)
-               if c[1] == x.k and c[5] == x.name and np.linalg.norm(c[2] - loc) < 0.002]
+        new = Plane(k, x.k, loc, x.p - x.d * x.n, x.n.copy(), x.name)
+        hit = [i for i, c in enumerate(cache) if c.k == x.k and c.name == x.name and np.linalg.norm(c.loc - loc) < 0.002]
         if hit:                                             # gặp lại: cập nhật mặt phẳng và làm mới thời điểm
-            cache[hit[0]] = (k, x.k, loc, p_o, x.n.copy(), x.name)
+            cache[hit[0]] = new
         else:
-            cache.append((k, x.k, loc, p_o, x.n.copy(), x.name))
+            cache.append(new)
     # Mặt phẳng tách chỉ là cận dưới BẢO THỦ. Khi khâu đã đi vòng qua vật cản, mặt phẳng cũ có thể chặn chuyển động
     # hợp lệ dù khâu đang ở xa. Khoảng cách FCL hiện tại của cặp (khâu, vật cản) là min trên CẢ khâu, nên nếu nó
     # ≥ d_s + plane_keep thì mọi điểm của khâu (kể cả vùng chưa từng là điểm gần nhất) đều đang an toàn: bỏ mặt phẳng.
@@ -304,7 +321,7 @@ def update_planes(cache, prox, F, k, dt, params: CBFParams):
         if not x.is_self:
             pair_d[(x.k, x.name)] = min(pair_d.get((x.k, x.name), math.inf), x.d)
     lim = params.d_safe + params.plane_keep
-    return [c for c in cache if (k - c[0]) * dt <= params.cache_s and pair_d.get((c[1], c[5]), math.inf) < lim]
+    return [c for c in cache if (k - c.step) * dt <= params.cache_s and pair_d.get((c.k, c.name), math.inf) < lim]
 
 
 def joint_step(q, F, v_ref, prox, dt, p: CBFParams, planes=()):
@@ -312,8 +329,6 @@ def joint_step(q, F, v_ref, prox, dt, p: CBFParams, planes=()):
     và giới hạn khớp như cbf_step. Nghiệm = hình chiếu của v_ref lên tập vận tốc an toàn (bộ lọc an toàn)."""
     H = (1.0 + p.lam) * np.eye(kin.N)
     f = -np.asarray(v_ref, float)
-    if planes:
-        prox = [x for x in prox if x.is_self]
     Ab, bb, hs = barrier_rows(q, F, prox, p, planes)
     lo, hi = velocity_bounds(q, dt, p)
     A = np.vstack([Ab, np.eye(kin.N), -np.eye(kin.N)])
@@ -410,7 +425,6 @@ def follow_path(path, dist_fn, params: CBFParams | None = None, *, dt=0.02, v_pa
         sd = v_nom * sigma if sv < Ltot else 0.0
         sv = min(Ltot, sv + sd * dt)
         cache = update_planes(cache, prox, F, k, dt, params)
-        planes = [(c[1], c[2], c[3], c[4]) for c in cache]
         v_ref = t * sd + k_q * e
         if secondary is not None and sv < Ltot:
             g = sec_gain * kin.null_gradient(q, F, secondary, [x for x in prox if x.is_self])
@@ -419,7 +433,7 @@ def follow_path(path, dist_fn, params: CBFParams | None = None, *, dt=0.02, v_pa
                 g *= sec_cap / gn
             v_ref = v_ref + g
             sec_max = max(sec_max, min(gn, sec_cap))
-        qd, info = joint_step(q, F, v_ref, prox, dt, params, planes)
+        qd, info = joint_step(q, F, v_ref, prox, dt, params, cache)
         last_active = info["n_cbf_active"]
         q = np.clip(q + dt * qd, kin.Q_MIN, kin.Q_MAX)
         qs.append(q.copy())
@@ -553,12 +567,11 @@ def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_
         t0 = time.perf_counter()
         if method == "cbf":
             cache = update_planes(cache, prox, F, k, dt, params)
-            planes = [(c[1], c[2], c[3], c[4]) for c in cache]
             qd_sec = None
             if secondary is not None:
                 w = kin.NullWeights(**{**secondary.__dict__, "obstacle": 0.0, "self_coll": 0.0})
                 qd_sec = kin.null_gradient(q, F, w, ())
-            qd, info = cbf_step(q, F, e, xd_dot, prox, dt, params, qd_sec, planes)
+            qd, info = cbf_step(q, F, e, xd_dot, prox, dt, params, qd_sec, cache)
             n_act_max = max(n_act_max, info["n_cbf_active"])
             last_active = info["n_cbf_active"]
         else:

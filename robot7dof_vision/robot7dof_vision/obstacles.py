@@ -807,7 +807,8 @@ class Tracker:
                  h_median_win=3, h_deadband_mm=2.5, h_alpha=0.30,
                  occ_frac=0.03, occ_hold_s=60.0, occ_grow_mm=15.0, occ_absorb_mm=20.0,
                  free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5, contam_frac=0.02,
-                 hold_s=0.3, free_s=0.2, empty_frac=0.15, e0_win_s=1.0, ring_px=6):
+                 hold_s=0.3, free_s=0.2, empty_frac=0.15, e0_win_s=1.0, ring_px=6,
+                 occ_hold_moving_s=5.0, whole_frac=0.85):
         self.match = float(match_m)
         # Che khuất bởi thân robot (cần mặt nạ robot):
         #  - Track chỉ được GIỮ khi bị che nếu đã "xác nhận tự do": từng được thấy với mặt nạ robot có mặt mà khối
@@ -822,6 +823,10 @@ class Tracker:
         #  - Mảnh vụn của vật đang bị che (đáy trong khối đang giữ + occ_absorb_mm) -> gộp, không sinh track mới.
         self.occ_frac = float(occ_frac)
         self.occ_hold_s = float(occ_hold_s)
+        #  - Track đã xác nhận ĐANG CHUYỂN ĐỘNG mà khối bao chạm mặt nạ và không còn được thấy trọn (cỡ phát hiện < whole_frac cỡ lúc
+        #    thấy rõ): _coast_hidden, tối đa occ_hold_moving_s từ lần thấy rõ cuối.
+        self.occ_hold_moving_s = float(occ_hold_moving_s)
+        self.whole_frac = float(whole_frac)
         self.occ_grow_mm = float(occ_grow_mm)
         self.occ_absorb_mm = float(occ_absorb_mm)
         self.free_frac = float(free_frac)
@@ -987,6 +992,44 @@ class Tracker:
         tr["obs"].vel_cam = np.zeros(3)
         tr["obs"].size_vel_mps = np.zeros(3)
 
+    def _hidden_moving(self, tr, raw, cover, t_now):
+        """Vật đang chạy vừa chui (một phần) xuống dưới robot. raw: phát hiện khớp với track, None nếu không thấy gì."""
+        if not (tr["moving"] and self._verified(tr) and cover >= self.occ_frac and "sz_free" in tr):
+            return False
+        if t_now - tr.get("t_vis", tr["t"]) > self.occ_hold_moving_s:
+            return False
+        if raw is None:
+            return True
+        whole, got = np.sort(tr["sz_free"][:2]), np.sort(np.asarray(raw.size_mm[:2], float))
+        return bool(np.any(got < self.whole_frac * whole))
+
+    def _coast_hidden(self, tr, raw_base, pred, occ_mask, t_now):
+        """Vật đang chạy bị robot che: giữ cỡ và VẬN TỐC lúc thấy rõ (thấy dở dang thì tâm phát hiện lùi lại, vận tốc bị kéo thấp), không tính
+        miss. Không đi quá chỗ mà bằng chứng còn cho phép:
+        khối phải còn bị che ít nhất occ_frac (ló ra thì camera đã thấy) và còn phủ lên phần đang thấy được."""
+        p_pred, p00, p01, p11 = pred
+        size, v = tr["sz_free"], tr["v_free"]
+        p_pred, tr["v"] = p_pred + (v - tr["v"]) * max(t_now - tr["t"], 0.0), v.copy()
+        ghost = self._moved(tr, p_pred, size, t_now)
+        ok = self.occluded_fraction(ghost, occ_mask) >= self.occ_frac
+        if raw_base is not None:
+            ok = ok and float(np.linalg.norm(raw_base - p_pred)) <= 0.5e-3 * float(np.hypot(size[0], size[1]))
+        if ok:
+            tr["p"], tr["obs"] = p_pred, ghost
+            tr["p00"], tr["p01"], tr["p11"] = p00, p01, p11
+        tr["obs"].occluded = True
+        tr["miss"], tr["t"], tr["t_obs"] = 0, t_now, t_now
+
+    def _moved(self, tr, p, size, t_now):
+        """Obstacle của track khi không có phép đo mới: đáy ở p, hình dạng như lần cuối."""
+        prev, mov = tr["obs"], tr["moving"]
+        n = prev.R_cam[:, 2]
+        return Obstacle(
+            p + n * (size[2] / 2000.0), p + n * (size[2] / 1000.0), size, prev.yaw_rad, prev.R_cam, prev.area_px, prev.touches_edge,
+            None if mov else prev.poly_px, None if mov else prev.foot_px, prev.kind,
+            tr["v"].copy() if mov else np.zeros(3), math.sqrt(max(tr["p11"], 1e-8)),
+            tr["sv"].copy() if mov else np.zeros(3), prev.omega_rad_s if mov else 0.0, mov, max(0.0, t_now - tr["t0"]))
+
     def _grows(self, raw, prev):
         """Phát hiện raw to hơn khối prev quá occ_grow_mm theo ít nhất một chiều (xét cả hoán đổi dài/rộng)."""
         sz_r = np.asarray(raw.size_mm, float)
@@ -1135,6 +1178,10 @@ class Tracker:
                 if not grow:
                     self._freeze_occluded(tr, t_now)
                     continue
+            hit = matched_tr.get(ti)
+            if occlusion is not None and self._hidden_moving(tr, None if hit is None else obs[hit], cover[ti], t_now):
+                self._coast_hidden(tr, None if hit is None else obs_bases[hit], (p_pred, p00_p, p01_p, p11_p), occlusion, t_now)
+                continue
             if ti not in matched_tr:
                 tr["miss"] += 1
                 tr["t"] = t_now
@@ -1151,21 +1198,7 @@ class Tracker:
                 if float(np.linalg.norm(tr["v"])) < 0.6 * self.v_deadband:
                     tr["moving"] = False
 
-                prev = tr["obs"]
-                n_vec = prev.R_cam[:, 2]
-                c_cam = tr["p"] + n_vec * (prev.size_mm[2] / 2000.0)
-                t_cam = tr["p"] + n_vec * (prev.size_mm[2] / 1000.0)
-                poly_px = None if tr["moving"] else prev.poly_px
-                foot_px = None if tr["moving"] else prev.foot_px
-                tr["obs"] = Obstacle(
-                    c_cam, t_cam, prev.size_mm, prev.yaw_rad, prev.R_cam, prev.area_px, prev.touches_edge,
-                    poly_px, foot_px, prev.kind,
-                    tr["v"].copy() if tr["moving"] else np.zeros(3),
-                    math.sqrt(max(tr["p11"], 1e-8)),
-                    tr["sv"].copy() if tr["moving"] else np.zeros(3),
-                    prev.omega_rad_s if tr["moving"] else 0.0,
-                    tr["moving"], max(0.0, t_now - tr["t0"]),
-                )
+                tr["obs"] = self._moved(tr, tr["p"], tr["obs"].size_mm, t_now)
                 continue
 
             oi = matched_tr[ti]
@@ -1355,6 +1388,7 @@ class Tracker:
                         tr["free_t"] = tr.get("free_t", 0.0) + min(max(t_now - tr.get("t_free", t_now), 0.0), 0.2)
                     tr["free"] = tr.get("free", 0) + 1
                     tr["t_vis"] = tr["t_free"] = t_now
+                    tr["sz_free"], tr["v_free"] = tuple(float(v) for v in tr["obs"].size_mm), tr["v"].copy()
                     if empty_fn is not None:
                         eh = tr.setdefault("e_hist", deque())
                         eh.append((t_now, self.empty_count(tr["obs"], occlusion, empty_fn)[0]))

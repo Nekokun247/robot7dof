@@ -37,6 +37,9 @@ from robot7dof_bridge.cbf_qp import CBFParams, _stuck_reason, barrier_rows, solv
 from robot7dof_bridge.safety import SSMConfig, approach_speed, max_approach_speed
 
 
+LIMIT_ACC = 0.85     # hãm trước giới hạn khớp với chừng này x a_max: chừa phần cho sai số rời rạc của chu kỳ 10 ms
+
+
 @dataclass
 class OnlineParams:
     dt: float = 0.01                      # s: chu kỳ điều khiển (100 Hz)
@@ -46,7 +49,9 @@ class OnlineParams:
     a_esc: float = 0.3                    # m/s²: gia tốc Descartes robot chắc chắn đạt được khi lùi tránh (bảo thủ)
     t_react: float = 0.05                 # s: trễ chấp hành (bộ đệm MCU + driver), phần chưa bù bằng dự đoán
     a_max: np.ndarray = field(default_factory=lambda: np.full(kin.N, 2.0))    # rad/s²
-    a_brake: np.ndarray = field(default_factory=lambda: np.full(kin.N, 4.0))  # rad/s² khi phải giảm tốc gấp
+    # rad/s² khi phải giảm tốc gấp: đúng trần driver trong phiên trực tuyến (online_f1_acc_dps2 = 120 °/s²; OnlineExec đọc lại từ bridge).
+    # Tới 25/12/2026 là 4.0: driver không làm được, nên quãng dừng thật dài hơn quãng dừng bộ điều khiển tưởng.
+    a_brake: np.ndarray = field(default_factory=lambda: np.full(kin.N, math.radians(120.0)))
     rho: float = 1e2                      # phạt bậc hai biến chùng của hàng vật cản ĐỘNG
     rho_lin: float = 1e3                  # phạt bậc nhất (phạt chính xác: chùng = 0 khi bài toán khả thi)
     rho_static: float = 1e4               # hàng vật cản tĩnh + tự va chạm có biến chùng RIÊNG, phạt nặng hơn nhiều:
@@ -65,6 +70,7 @@ class OnlineParams:
     tol: float = math.radians(0.3)        # sai lệch điểm cuối để coi là tới đích
     stuck_s: float = 1.0                  # không tiến được ngần này giây ⇒ xét kẹt
     wait_s: float = 4.0                   # kẹt do vật cản ĐỘNG ở gần: chờ tối đa ngần này giây (vật cản đi qua)
+    hold_when_blind: bool = True          # mất luồng camera: thôi tiến dọc đường, chỉ giữ an toàn tại chỗ, chờ có lại
     use_ssm: bool = True
     ssm: SSMConfig = field(default_factory=SSMConfig)
     sec_gain: float = 0.05
@@ -115,8 +121,6 @@ def online_qp(q, qd_prev, v_ref, prox_static, prox_dyn, p: OnlineParams, planes=
     M = np.eye(kin.N) + p.w_tcp * (J.T * Wd) @ J
     Hq = M + c.lam * np.eye(kin.N)
     fq = -M @ v_ref
-    if planes:
-        prox_static = [x for x in prox_static if x.is_self]
     Ab, bb, hs = barrier_rows(q, F, prox_static, c, planes)
     rows, rhs, kinds = [Ab], [bb], [np.zeros(len(bb), int)]
     al = c.alpha_eff
@@ -165,7 +169,7 @@ def online_qp(q, qd_prev, v_ref, prox_static, prox_dyn, p: OnlineParams, planes=
     kind = np.concatenate(kinds) if kinds else np.zeros(0, int)
 
     c_s = CBFParams(**{**c.__dict__, "qd_scale": c.qd_scale * max(min(speed_scale, 1.0), 0.0)})
-    lo, hi = velocity_bounds(q, p.dt, c_s)
+    lo, hi = velocity_bounds(q, p.dt, c_s, acc=LIMIT_ACC * p.a_max)
     lo, hi = _box_with_accel(lo, hi, np.asarray(qd_prev, float), p.dt, p)
 
     # hai biến chùng: δ_s cho hàng tĩnh / tự va chạm (kind 0), δ_d cho hàng động + SSM (kind 1, 2)
@@ -202,7 +206,7 @@ def online_qp(q, qd_prev, v_ref, prox_static, prox_dyn, p: OnlineParams, planes=
 
 
 # In ra lúc khởi động và ở mỗi đoạn: biết chắc robot đang chạy mã nào. Đổi mỗi khi sửa cách sinh điểm.
-CONTROLLER_REV = "24/12-7"
+CONTROLLER_REV = "25/12-1"
 
 JOIN_TOL = np.radians([0.3] * 6 + [3.0])     # J7: servo đọc về nhiễu ±1°
 
@@ -329,7 +333,6 @@ class OnlineTracker:
         if not hold:
             self.t_run += dt
         self.planes = update_planes(self.planes, ps, F, self.k, dt, p.cbf)
-        planes = [(c[1], c[2], c[3], c[4]) for c in self.planes]
         v_ref = tan * sd + p.k_q * e * (0.0 if hold else 1.0)
         # Mục tiêu phụ (tránh các khâu sát nhau, giới hạn khớp, kỳ dị) CHỈ khi đang né vật cản động: lúc đó robot rời đường đã
         # lập nên cần nó. Bình thường đường đã được tối ưu lúc lập. Trước 24/12 nó luôn bật và tắt đột ngột khi hết đường: ở tư
@@ -344,7 +347,7 @@ class OnlineTracker:
             if gn > p.sec_cap:
                 g *= p.sec_cap / gn
             v_ref = v_ref + self.sec_w * g
-        qd, info = online_qp(q, self.qd, v_ref, ps, pd, p, planes, F=F)
+        qd, info = online_qp(q, self.qd, v_ref, ps, pd, p, self.planes, F=F)
         q_new = np.clip(q + dt * qd, kin.Q_MIN, kin.Q_MAX)
         qd_new = (q_new - q) / dt
         st["a_cmd"] = np.maximum(st["a_cmd"], np.abs(qd_new - self.qd) / dt)       # rad/s²: lệnh giật thì số này lớn

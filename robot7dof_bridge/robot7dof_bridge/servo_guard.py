@@ -25,12 +25,13 @@ from robot7dof_bridge.safety import FULL, REDUCED, STOP, SSMConfig, SSMMonitor, 
 
 class ServoGuard:
     def __init__(self, cfg: SSMConfig | None = None, store: ObstacleStore | None = None, T_base_world=None,
-                 dt: float = 0.01, a_brake: float = 4.0, range_m: float = 0.6, enable: bool = True):
+                 dt: float = 0.01, a_brake: float = 2.0944, range_m: float = 0.6, enable: bool = True):
         self.cfg = cfg or SSMConfig()
         self.mon = SSMMonitor(self.cfg)
         self.store = store or ObstacleStore()
         self.T = np.eye(4) if T_base_world is None else np.asarray(T_base_world, float)
         self.dt, self.a_brake, self.range_m, self.enable = dt, a_brake, range_m, enable
+        self.T_r0 = self.cfg.T_r                              # cấu hình là mức sàn; luồng camera chậm hơn thì lấy số đo
         self.q = None
         self.qd = np.zeros(kin.N)
         self.n_scaled = self.n_braked = self.n_clamped = 0
@@ -89,6 +90,7 @@ class ServoGuard:
             self.reset(q_cmd)
             self.last = {"mode": FULL, "scale": 1.0, "v_allow": None, "d_min": None, "override": False}
             return q_cmd, self.last
+        self.cfg.T_r = max(self.T_r0, self.store.reaction_s() or 0.0)
         items, C0 = self._items(self.q, t)
         stale = self.enable and self.store.stale(t) and any(o.moving for o in self.store.snapshot()[0])
         mode, scale, v_allow = self.mon.step([(d, vh, c) for d, vh, c, _, _, _ in items], t)

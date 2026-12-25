@@ -290,7 +290,7 @@ class RobotBridgeNode(Node):
         T_wb[:3, 3] = bx
         self.obs_store = ObstacleStore(stale_s=float(p("obstacles_stale_s")))
         self.guard = ServoGuard(cfg, self.obs_store, np.linalg.inv(T_wb), dt=self.on_dt_ms / 1000.0,
-                                a_brake=float(p("ssm_a_brake")), enable=bool(p("ssm_enable")))
+                                a_brake=self._guard_brake(), enable=bool(p("ssm_enable")))
         self._guard_lock = threading.Lock()
         self.pub_servo = self.create_publisher(String, "robot/servo_state", 10)
         # điểm đặt phải xử lý ĐÚNG THỨ TỰ: nhóm loại trừ (một luồng) + bỏ điểm cũ theo số thứ tự. Trước đây nhóm
@@ -406,6 +406,11 @@ class RobotBridgeNode(Node):
         t = self._now()
         self.obs_store.update(parse_obstacles_json(data, t), t)
 
+    def _guard_brake(self):
+        """rad/s²: tầng giám sát không được tính là hãm nhanh hơn mức driver làm được."""
+        a = float(self.get_parameter("ssm_a_brake").value)
+        return min(a, math.radians(self.on_f1_acc_abs)) if self.on_f1_acc_abs > 0 else a
+
     def _read_online_acc(self):
         """Mỗi phiên trực tuyến mới đọc lại gia tốc F1: đổi được bằng `ros2 param set /robot_bridge online_f1_acc_dps2 60.0`
         khi launch đang chạy. F1 là cấu hình của cả phiên nên không đổi giữa phiên."""
@@ -413,6 +418,7 @@ class RobotBridgeNode(Node):
         v = 0.0 if v <= 0 else min(540.0, max(40.0, v))
         if v != self.on_f1_acc_abs:
             self.on_f1_acc_abs = v
+            self.guard.a_brake = self._guard_brake()
             self.get_logger().info(f"phiên trực tuyến: gia tốc F1 {v:.0f} °/s²" if v else f"phiên trực tuyến: gia tốc F1 x{self.on_f1_acc}")
 
     def _servo_cmd(self, msg):

@@ -49,6 +49,29 @@ KEEPALIVE_S = 0.1          # lâu hơn mức này không có /robot/servo_state 
 LEAD_TARGET = int(os.environ.get("ROBOT7DOF_ONLINE_LEAD", "8"))
 
 
+# tham số /robot_bridge mà bộ điều khiển trực tuyến phải theo; SSM_PARAMS: tên tham số -> thuộc tính của safety.SSMConfig
+SSM_PARAMS = {"ssm_T_r": "T_r", "ssm_a_stop": "a_stop", "ssm_t_s0": "t_s0", "ssm_Z_d": "Z_d", "ssm_Z_r": "Z_r",
+              "ssm_v_reduced": "v_reduced", "ssm_entering_is_human": "entering_is_human"}
+BRIDGE_PARAMS = ("online_dt_ms", "online_f1_vel_pct", "online_f1_acc_dps2", "handoff_seamless_mode3", "scale_ramp_ms", "scale_stop_ms",
+                 "ssm_human_speed", *SSM_PARAMS)
+
+
+def read_params(node, target, names, timeout=3.0):
+    """{tên: giá trị} các tham số của node khác; tham số không có thì giá trị None."""
+    from rcl_interfaces.srv import GetParameters
+    cli = node.create_client(GetParameters, f"{target}/get_parameters")
+    try:
+        if not cli.wait_for_service(timeout_sec=2.0):
+            raise RuntimeError(f"không thấy dịch vụ tham số của {target}")
+        rq = GetParameters.Request()
+        rq.names = list(names)
+        values = node.wait(cli.call_async(rq), timeout=timeout).values
+    finally:
+        node.destroy_client(cli)
+    field = {1: "bool_value", 2: "integer_value", 3: "double_value", 4: "string_value"}
+    return {n: getattr(x, field[x.type]) if x.type in field else None for n, x in zip(names, values)}
+
+
 class OnlineExec:
     def __init__(self, node, params: OnlineParams | None = None, obstacles_topic="/obstacles/json",
                  cam_prefix="cam_obs_", log=print):
@@ -56,7 +79,7 @@ class OnlineExec:
         self.p = params or OnlineParams()
         self.log = log
         self.cam_prefix = cam_prefix
-        self.store = ObstacleStore(stale_s=0.5)
+        self.store = ObstacleStore(stale_s=0.5, dynamic_only=True)
         self.pub = node.create_publisher(JointState, "/robot/servo_cmd", 10)
         node.create_subscription(String, "/robot/servo_state", self._on_state, 10)
         node.create_subscription(String, obstacles_topic, self._on_obs, 10)
@@ -93,51 +116,50 @@ class OnlineExec:
                 log(f"  (không mở được tiến trình điều khiển riêng: {e}; chạy trong tiến trình)")
 
     def _apply_bridge_params(self):
-        """Lấy online_dt_ms, online_f1_vel_pct của bridge: chu kỳ bộ điều khiển phải bằng chu kỳ phát của MCU, và vận
-        tốc khớp không vượt trần F1 / 1.3 (như chế độ cũ đặt F1 = 1.3 × đỉnh vận tốc)."""
+        """Lấy từ bridge những số mà hai bên phải khớp nhau: chu kỳ phát của MCU, trần vận tốc và gia tốc F1 của driver, cách chuyển giao, cấu
+        hình SSM. Vận tốc khớp ≤ trần F1 / 1.3 (như chế độ cũ đặt F1 = 1.3 × đỉnh vận tốc)."""
+        p, ssm = self.p, self.p.ssm
         try:
-            from rcl_interfaces.srv import GetParameters
-            cli = self.node.create_client(GetParameters, "/robot_bridge/get_parameters")
-            if not cli.wait_for_service(timeout_sec=2.0):
-                raise RuntimeError("không thấy /robot_bridge")
-            rq = GetParameters.Request()
-            rq.names = ["online_dt_ms", "online_f1_vel_pct", "handoff_seamless_mode3", "scale_ramp_ms", "scale_stop_ms"]
-            r = self.node.wait(cli.call_async(rq), timeout=3.0)
-            def num(v, default):                                  # tham số có thể là số nguyên hoặc số thực
-                x = v.double_value if v.type == 3 else (v.integer_value if v.type == 2 else 0)
-                return x or default
-            dt_ms = int(round(num(r.values[0], 10)))
-            f1 = float(num(r.values[1], 100.0))
-            if len(r.values) > 3 and r.values[2].type == 1:
-                # chuyển giao kiểu dừng êm (mặc định) mới dùng vùng chậm + lệnh dừng trên đường (TRAJ_SCALE); nối tiếp: CBF-QP giả
-                # định mỗi điểm phát đúng dt nên không được phát chậm hơn
-                seam = bool(r.values[2].bool_value)
-                ramp = r.values[3].integer_value if r.values[3].type == 2 else 250     # 0 = tắt (bridge.yaml)
-                self.use_scale = not seam and ramp > 0 and os.environ.get("ROBOT7DOF_TRAJ_SCALE", "1") != "0"
-                self.scale_ramp_s = max(ramp, 1) / 1000.0
-                if len(r.values) > 4 and r.values[4].type == 2:
-                    self.scale_stop_ms = int(r.values[4].integer_value)
-            self.node.destroy_client(cli)
+            v = read_params(self.node, "/robot_bridge", BRIDGE_PARAMS)
         except Exception as e:                                   # noqa: BLE001
             self.log(f"  (không đọc được tham số bridge: {e}; dùng 10 ms, F1 100 %)")
-            dt_ms, f1 = 10, 100.0
-        self.p.dt = dt_ms / 1000.0
-        self.p.cbf.qd_scale = min(self.p.cbf.qd_scale, f1 / 100.0 / 1.3)
-        self.log(f"  (trực tuyến: chu kỳ {dt_ms} ms, F1 {f1:.0f} % vmax -> vận tốc khớp ≤ "
-                 f"{100 * self.p.cbf.qd_scale:.0f} % vmax)")
+            v = {}
+        p.dt = int(round(v.get("online_dt_ms") or 10)) / 1000.0
+        p.cbf.qd_scale = min(p.cbf.qd_scale, float(v.get("online_f1_vel_pct") or 100.0) / 100.0 / 1.3)
+        acc = math.radians(float(v.get("online_f1_acc_dps2") or 0.0))
+        if acc > 0.0:                                            # bộ điều khiển không được đòi quá sức driver
+            p.a_brake = np.full(kin.N, acc)
+            p.a_max = np.minimum(p.a_max, 0.95 * acc)
+        for name, attr in SSM_PARAMS.items():
+            if v.get(name) is not None:
+                setattr(ssm, attr, v[name])
+        if v.get("ssm_human_speed") is not None:
+            ssm.human.v_fixed = float(v["ssm_human_speed"])
+        if v:
+            # chuyển giao kiểu dừng êm (mặc định) mới dùng vùng chậm + lệnh dừng trên đường (TRAJ_SCALE); nối tiếp: CBF-QP giả định mỗi
+            # điểm phát đúng dt nên không được phát chậm hơn. scale_ramp_ms = 0: tắt
+            ramp = v.get("scale_ramp_ms")
+            ramp = 250 if ramp is None else int(ramp)
+            self.use_scale = not v.get("handoff_seamless_mode3") and ramp > 0 and os.environ.get("ROBOT7DOF_TRAJ_SCALE", "1") != "0"
+            self.scale_ramp_s = max(ramp, 1) / 1000.0
+            self.scale_stop_ms = int(v.get("scale_stop_ms") or self.scale_stop_ms)
+        self.log(f"  (trực tuyến: chu kỳ {1000 * p.dt:.0f} ms, vận tốc khớp ≤ {100 * p.cbf.qd_scale:.0f} % vmax, gia tốc ≤ "
+                 f"{math.degrees(p.a_max[0]):.0f} °/s², hãm {math.degrees(p.a_brake[0]):.0f} °/s²; SSM T_r ≥ {1000 * ssm.T_r:.0f} ms, "
+                 f"a_dừng {ssm.a_stop:g} m/s²)")
 
     def has_moving(self):
-        """Có vật cản động (luồng vật cản còn mới) không."""
+        """Có vật cản đang chuyển động (luồng vật cản còn mới) không."""
         obs, _ = self.store.snapshot()
-        return bool(obs) and not self.store.stale(self.now())
+        return any(o.moving for o in obs) and not self.store.stale(self.now())
 
     # ---------------- chế độ lai: có cần chuyển sang trực tuyến không
     def threat(self, poses):
         """poses = [(h giây tới, q)]: robot (mô hình cầu) tại các tư thế sắp tới so với vật cản động dự đoán tới cùng lúc.
-        True khi có vật cản động sẽ cách robot < ENGAGE_M (người / vật đi vào từ mép ảnh: < ENGAGE_HUMAN_M)."""
-        obs, t_rx = self.store.snapshot()
+        True khi có vật cản động sẽ cách robot < ENGAGE_M (người / vật đi vào từ mép ảnh: < ENGAGE_HUMAN_M).
+        Mất luồng camera: vẫn xét các vật thấy lần cuối (dự đoán thêm tối đa 0.5 s), không coi như đường đã trống."""
+        obs, _ = self.store.snapshot()
         t = self.now()
-        if not obs or self.store.stale(t):
+        if not obs:
             return False
         if self._T is None:
             mir = self.node.mirror
@@ -169,7 +191,7 @@ class OnlineExec:
         vật — âm: đã trong vùng chuyển giao. None: không có vật cản động."""
         obs, _ = self.store.snapshot()
         t = self.now()
-        if not obs or self.store.stale(t):
+        if not obs:
             return None
         if self._T is None:
             mir = self.node.mirror
@@ -185,7 +207,10 @@ class OnlineExec:
         return best
 
     def slow_scale(self, clear):
-        """Hệ số thời gian của vùng chậm theo clearance(): 1 khi xa hơn SLOW_M, giảm tuyến tính tới SLOW_MIN."""
+        """Hệ số thời gian của vùng chậm theo clearance(): 1 khi xa hơn SLOW_M, giảm tuyến tính tới SLOW_MIN. Mất luồng camera: SLOW_MIN
+        (trước 25/12/2026 mất camera làm robot tăng tốc trở lại)."""
+        if self.store.blind(self.now()):
+            return SLOW_MIN
         if clear is None or clear >= SLOW_M:
             return 1.0
         return SLOW_MIN + (1.0 - SLOW_MIN) * max(0.0, clear) / SLOW_M
@@ -200,7 +225,7 @@ class OnlineExec:
         except ValueError:
             return
         t = self.now()
-        self.store.update(parse_obstacles_json(data, t, only_moving=True), t)
+        self.store.update(parse_obstacles_json(data, t), t)
 
     def _on_state(self, msg):
         try:
@@ -291,13 +316,15 @@ class OnlineExec:
         self.runs.append(rec)
         tag = "trực tuyến" + (f" {what}" if what else "")
         self.log(f"  [{tag}] {rec['t']:.2f} s, d_động_min {rec['d_dyn_min_mm']} mm, d_tĩnh_min {rec['d_static_min_mm']} "
-                 f"mm, chờ {rec['t_wait']} s, SSM giới hạn {rec['ssm_active']} chu kỳ, giám sát ghi đè {rec['override']}, "
+                 f"mm{' (' + rec['pair_static'] + ')' if rec['pair_static'] else ''}, T_r {rec['T_r_ms']} ms, mù {rec['blind']} chu kỳ, chờ {rec['t_wait']} s, SSM giới hạn {rec['ssm_active']} chu kỳ, giám sát ghi đè {rec['override']}, "
                  f"chu kỳ tính {rec['t_step_ms_mean']}/{rec['t_step_ms_max']} ms, tính bù {rec['late']} lần, "
                  f"bộ đệm MCU thấp nhất {rec['lead_min']} điểm" + rec.get("where", "")
                  + (f" -> {reason}" if reason else ""))
         a, j = np.asarray(rec["a_cmd_dps2"]), int(np.argmax(rec["a_cmd_dps2"]))
+        evading = rec["dyn_active"] > 0 or rec["ssm_active"] > 0 or rec["override"] > 0      # né vật cản động: dùng hết gia tốc là đúng
+        note = "  <-- LỆNH GIẬT" if jump[:6].max() > 0.05 or (a[j] > 60 and not evading) else ("  (đang né vật cản động)" if a[j] > 60 else "")
         self.log(f"    lệnh [{rec.get('rev', 'mã CŨ')}, hãm {p.ramp_stop_s:g} s]: gia tốc lớn nhất J{j + 1} {a[j]:.0f} °/s², nấc nối J{int(np.argmax(jump)) + 1} "
-                 f"{jump.max():.2f}°" + ("  <-- LỆNH GIẬT" if a[j] > 60 or jump[:6].max() > 0.05 else ""))
+                 f"{jump.max():.2f}°{note}")
         return code
 
 
@@ -314,10 +341,103 @@ def not_following(q_goal, q_real):
 def empty_rec(what, code, reason, qt=0.0):
     """Bản ghi thống kê khi một đường không chạy được (cùng khoá với control_loop)."""
     return {"what": what, "underruns": 0, "code": int(code), "reason": reason, "t": 0.0, "steps": 0,
-            "d_dyn_min_mm": None, "pair_dyn": "", "d_static_min_mm": None, "slack_max": 0.0, "slack_static_max": 0.0,
+            "d_dyn_min_mm": None, "pair_dyn": "", "pair_static": "", "blind": 0, "T_r_ms": 0, "d_static_min_mm": None, "slack_max": 0.0, "slack_static_max": 0.0,
             "ssm_active": 0, "dyn_active": 0, "t_wait": 0.0, "dev_max_deg": 0.0, "t_step_ms_max": 0.0,
             "t_step_ms_mean": 0.0, "late": 0, "lead_min": None, "resync": 0, "override": 0, "lead_mean": None,
             "modes": {}, "qt": qt, "a_cmd_dps2": [0.0] * 7, "rev": CONTROLLER_REV}
+
+
+class McuLink:
+    """Phía máy tính của luồng điểm 100 Hz: điểm nào đã gửi, bridge báo gì về điểm đó, bộ đệm MCU còn bao nhiêu điểm.
+
+    on_state(st)  đọc /robot/servo_state; trả về (giữ yên?, lỗi hoặc None, độ lệch q khi tầng giám sát ghi đè hoặc None)
+    lead()        ước lượng số điểm đang chờ trong MCU
+    to_make()     số điểm phải tính ngay lần thức này"""
+
+    def __init__(self, dt, lead0):
+        now = time.perf_counter()
+        self.dt, self.lead0 = dt, lead0
+        self.seq0 = self.seq = int(time.time() * 1000) % 1_000_000_000
+        self.sent = {}                                       # số thứ tự -> q đã gửi, chưa được báo lại
+        self.t0 = self.t_state = self.rep_t = now            # lúc bắt đầu; lúc có trạng thái mới gần nhất
+        self.rep_seq, self.rep_lead = None, 0
+        self.lead_hist, self.modes, self.n_override = [], {}, 0
+
+    def silent(self):
+        return time.perf_counter() - self.t_state
+
+    def push(self, q):
+        self.seq += 1
+        self.sent[self.seq] = q.copy()
+        return self.seq
+
+    def on_state(self, st):
+        """Trạng thái cũ hoặc không phải của các điểm đang chờ thì bỏ qua."""
+        if st is None:
+            return False, None, None
+        self.rep_lead = st.get("lead", 0)
+        if st.get("seq") == self.rep_seq:
+            return False, None, None
+        self.rep_seq = st.get("seq")
+        self.t_state = self.rep_t = time.perf_counter()
+        try:
+            k = int(self.rep_seq)
+        except (TypeError, ValueError):
+            return False, None, None
+        if k not in self.sent:
+            return False, None, None
+        mode, q_k = st.get("mode"), self.sent[k]
+        self.lead_hist.append(self.rep_lead)
+        self.modes[mode] = self.modes.get(mode, 0) + 1
+        shift = None
+        if st.get("override"):
+            self.n_override += 1
+            dq = np.asarray(st["q_sent"], float) - q_k
+            if np.max(np.abs(dq)) > 1e-6:
+                shift = dq
+        self.sent = {i: q for i, q in self.sent.items() if i > k}
+        err = st["err"] if st.get("err") and not st.get("ok", True) else None
+        return mode == "stop", err, shift
+
+    def lead(self):
+        """lead lần báo cuối + điểm gửi sau lần báo đó − số nhịp đã trôi qua."""
+        now = time.perf_counter()
+        if self.rep_seq is None:
+            return self.lead0 + self.seq - self.seq0 - (now - self.t0) / self.dt
+        try:
+            after = self.seq - int(self.rep_seq)
+        except (TypeError, ValueError):
+            after = 0
+        return self.rep_lead + after - (now - self.rep_t) / self.dt
+
+    def to_make(self, lead):
+        """Giữ bộ đệm ở ~LEAD_TARGET điểm. Bị khựng (GIL, WSL) thì lần thức sau tính bù một loạt ngay, nên bộ đệm
+        không cạn trừ khi khựng lâu hơn LEAD_TARGET × dt."""
+        if self.silent() > SILENT_HOLD_S:
+            return 0                                         # im lâu: thôi gửi (hàng đợi ROS chỉ 50 tin), chờ bridge trả lời
+        n = int(min(MAX_BURST, max(0, math.ceil(LEAD_TARGET - lead))))
+        if self.seq == self.seq0 or self.silent() > KEEPALIVE_S:
+            n = max(n, 1)                                    # điểm đầu / lâu không có trạng thái: vẫn gửi 1 điểm
+        return n
+
+
+class ClearWait:
+    """Bị kẹt vì vật cản động: vẫn chạy QP giữ yên hoặc lùi, chờ vật cách xa đủ 0.5 s (hoặc quá CLEAR_WAIT_S) rồi mới
+    trả về để lập lại đường trên cảnh sạch."""
+
+    def __init__(self):
+        self.t_block = self.t_free = None
+
+    @property
+    def active(self):
+        return self.t_block is not None
+
+    def start(self, t):
+        self.t_block, self.t_free = t, None
+
+    def over(self, t, near):
+        self.t_free = None if near else (t if self.t_free is None else self.t_free)
+        return (self.t_free is not None and t - self.t_free > 0.5) or t - self.t_block > CLEAR_WAIT_S
 
 
 def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, secondary, cam_prefix):
@@ -327,10 +447,10 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
     mir = rt.mir
     Rb, tb = T[:3, :3], T[:3, 3]
     excl = tuple(exclude)
-    dyn_ids = set()
 
     def static_fn(q):
-        ign = excl + tuple(f"{cam_prefix}{i}" for i in dyn_ids)
+        # khối cam_obs_* của chính vật cản động: đã có bản chính xác hơn trong dyn_fn
+        ign = excl + tuple(f"{cam_prefix}{o.oid}" for o in rt.store.snapshot()[0])
         with mir.lock:
             mir._sync_fingers()
             rows = mir.geom.distances(q, p.cbf.d_act, True, ign)
@@ -339,8 +459,6 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
 
     def dyn_fn(q, t):
         obs, _ = rt.store.snapshot()
-        dyn_ids.clear()
-        dyn_ids.update(o.oid for o in obs)
         if not obs:
             return []
         with mir.lock:
@@ -353,108 +471,64 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
     path = [q0] + [np.asarray(x, float) for x in qs]
     tr = OnlineTracker(path, p, static_fn, dyn_fn, secondary=secondary, q0=q0, qd0=qd0)
     dt = p.dt
-    seq0 = int(time.time() * 1000) % 1_000_000_000
-    sent = {}
-    seq = seq0
-    t_loop = time.perf_counter()
-    t_start = rt.now()
+    link, wait = McuLink(dt, lead0), ClearWait()
+    T_r0 = p.ssm.T_r                                         # cấu hình là mức sàn; luồng camera chậm hơn thì lấy số đo
     t_lim = (timeout or (tr.L / max(p.v_path, 1e-3) * 4 + 30.0))
-    n_resync = n_override = n_late = 0
-    lead_hist, modes = [], {}
-    code = MoveItErrorCodes.SUCCESS
-    reason = ""
-    last_seq_seen = None
-    t_clear = t_free = None
-    rep_seq, rep_t, lead_min = None, time.perf_counter(), 99
-    t_loop0 = time.perf_counter()
+    n_resync = n_late = n_blind = 0
+    lead_min = 99
+    code, reason = MoveItErrorCodes.SUCCESS, ""
     qf = open(rt.qlog, "a", encoding="utf-8") if rt.qlog else None
-    t_state = time.perf_counter()
     rt.reset_state()
-    while True:
+    t_start, t_loop, stop = rt.now(), time.perf_counter(), False
+    while not stop:
         t = rt.now()
         if t - t_start > t_lim:
             code, reason = MoveItErrorCodes.TIMED_OUT, "quá thời gian"
             break
+        # 1. Bridge báo gì về các điểm đã gửi
         st = rt.state()
-        if st is not None:
-            t_state = time.perf_counter() if st.get("seq") != last_seq_seen else t_state
-        silent = time.perf_counter() - t_state
-        if silent > SILENT_FAIL_S:                           # bridge không trả lời: dừng (MCU tự đứng yên)
+        hold, err, shift = link.on_state(st)
+        if link.silent() > SILENT_FAIL_S:                    # bridge không trả lời: dừng (MCU tự đứng yên)
             code, reason = MoveItErrorCodes.CONTROL_FAILED, "mất /robot/servo_state từ bridge"
             break
-        hold = False
-        if st is not None and st.get("seq") != last_seq_seen:
-            last_seq_seen = st.get("seq")
-            try:
-                k = int(st["seq"])
-            except (KeyError, TypeError, ValueError):
-                k = None
-            if k is not None and k in sent:
-                lead_hist.append(st.get("lead", 0))
-                modes[st.get("mode")] = modes.get(st.get("mode"), 0) + 1
-                hold = st.get("mode") == "stop"
-                if st.get("override"):
-                    n_override += 1
-                    q_s = np.asarray(st["q_sent"], float)
-                    if np.max(np.abs(q_s - sent[k])) > 1e-6:      # tầng giám sát đã ghi đè: đồng bộ lại
-                        tr.resync(q_s + (tr.q - sent[k]), None)
-                        n_resync += 1
-                for kk in [x for x in sent if x <= k]:
-                    sent.pop(kk, None)
-                if st.get("err") and not st.get("ok", True):
-                    code, reason = MoveItErrorCodes.CONTROL_FAILED, st["err"]
-                    break
-        # Số điểm cần tính NGAY lần thức này để bộ đệm MCU luôn có ~LEAD_TARGET điểm. Ước lượng số điểm đang chờ
-        # trong MCU = lead lần báo cuối + điểm gửi sau lần báo đó − số nhịp 10 ms đã trôi qua. Bị khựng (GIL, WSL)
-        # thì lần thức sau tính bù một loạt điểm ngay — bộ đệm không cạn trừ khi khựng lâu hơn LEAD_TARGET × dt.
-        if st is not None and st.get("seq") is not None:
-            if st.get("seq") != rep_seq:
-                rep_seq, rep_t = st.get("seq"), time.perf_counter()
-            try:
-                after = seq - int(rep_seq)
-            except (TypeError, ValueError):
-                after = 0
-            lead_est = st.get("lead", 0) + after - (time.perf_counter() - rep_t) / dt
-        else:
-            lead_est = lead0 + seq - seq0 - (time.perf_counter() - t_loop0) / dt
-        n_make = int(min(MAX_BURST, max(0, math.ceil(LEAD_TARGET - lead_est))))
-        if seq == seq0 or time.perf_counter() - t_state > KEEPALIVE_S:
-            n_make = max(n_make, 1)                        # điểm đầu / lâu không có trạng thái: vẫn gửi 1 điểm
-        if silent > SILENT_HOLD_S:
-            n_make = 0                                     # im lâu: thôi gửi (hàng đợi ROS chỉ 50 tin), chờ bridge trả lời lại
-        stop = False
+        if shift is not None:                                # tầng giám sát đã ghi đè: đồng bộ lại
+            tr.resync(tr.q + shift, None)
+            n_resync += 1
+        if err is not None:
+            code, reason = MoveItErrorCodes.CONTROL_FAILED, err
+            break
+        # 2. Camera: thời gian phản ứng đo được, mất luồng thì đứng yên
+        p.ssm.T_r = max(T_r0, rt.store.reaction_s() or 0.0)
+        blind = p.hold_when_blind and rt.store.blind(t)
+        n_blind += blind
+        # 3. Tính đủ số điểm để bộ đệm MCU đầy
+        lead = link.lead()
+        n_make = link.to_make(lead)
         for _ in range(n_make):
             # vật cản dự đoán tới lúc MCU thật sự phát điểm này (sau ~lead điểm), không phải lúc tính
-            t_play = t + max(lead_est, 0.0) * dt
-            q_cmd, info = tr.step(t_play, hold=hold or t_clear is not None)
-            lead_est += 1
-            seq += 1
-            sent[seq] = q_cmd.copy()
+            q_cmd, info = tr.step(t + max(lead, 0.0) * dt, hold=hold or blind or wait.active)
+            lead += 1
+            seq = link.push(q_cmd)
             rt.publish(q_cmd, seq)
             if qf is not None:
-                qf.write(f"{rt.qt + (seq - seq0) * dt:.4f}," + ",".join(f"{v:.6f}" for v in q_cmd) + "\n")
-            if tr.state == "done" and t_clear is None:
-                stop = True
-                break
-            if tr.state == "blocked" and t_clear is None:
-                code = MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE
-                reason = info.get("reason", "kẹt")
-                t_clear = t                                # chờ vật cản động rời đi rồi mới trả về để lập lại
-                t_free = None
-            if t_clear is not None:
-                # vẫn chạy QP mỗi chu kỳ (giữ yên, lùi nếu vật cản lao tới); vật cản động đã cách xa đủ 0.5 s
-                # (hoặc quá CLEAR_WAIT_S) thì trả về cho pick_place lập lại đường trên cảnh sạch
-                near = info.get("n_dyn", 0) > 0
-                t_free = None if near else (t_free if t_free is not None else t)
-                if (t_free is not None and t - t_free > 0.5) or t - t_clear > CLEAR_WAIT_S:
+                qf.write(f"{rt.qt + (seq - link.seq0) * dt:.4f}," + ",".join(f"{v:.6f}" for v in q_cmd) + "\n")
+            if not wait.active:
+                if tr.state == "done":
                     stop = True
                     break
+                if tr.state == "blocked":
+                    code = MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE
+                    reason = info.get("reason", "kẹt")
+                    wait.start(t)
+            if wait.active and wait.over(t, near=info.get("n_dyn", 0) > 0):
+                stop = True
+                break
         if stop:
             break
-        if n_make > 1:
-            n_late += 1                                   # lần thức này phải tính bù
+        n_late += n_make > 1                                 # lần thức này phải tính bù
         if st is not None:
             lead_min = min(lead_min, st.get("lead", LEAD_TARGET))
+        # 4. Ngủ tới nhịp sau
         t_loop += dt
         rem = t_loop - time.perf_counter()
         if rem > 0:
@@ -463,20 +537,20 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
             t_loop = time.perf_counter()
     if qf is not None:
         qf.close()
-        rt.qt += (seq - seq0) * dt + 1.0               # giờ phát trên MCU, các đoạn nối tiếp nhau
+        rt.qt += (link.seq - link.seq0) * dt + 1.0               # giờ phát trên MCU, các đoạn nối tiếp nhau
     q_last = tr.q.copy()
     s = tr.stats
     under = (st or {}).get("under", 0) if st else 0
     rec = {"what": what, "underruns": under, "code": int(code), "reason": reason, "t": rt.now() - t_start, "steps": tr.k,
            "d_dyn_min_mm": None if s["d_dyn_min"] == math.inf else round(s["d_dyn_min"] * 1000, 1),
-           "pair_dyn": s["pair_dyn"],
+           "pair_dyn": s["pair_dyn"], "pair_static": s["pair_static"], "blind": n_blind, "T_r_ms": round(1000 * p.ssm.T_r),
            "d_static_min_mm": None if s["d_static_min"] == math.inf else round(s["d_static_min"] * 1000, 1),
            "slack_max": round(s["slack_max"], 5), "slack_static_max": round(s.get("slack_static_max", 0.0), 6), "ssm_active": s["n_ssm_active"], "dyn_active": s["n_dyn_active"],
            "t_wait": round(s["t_wait"], 2), "dev_max_deg": round(math.degrees(s["dev_max"]), 1),
            "t_step_ms_max": round(s["t_step_max"] * 1000, 2),
            "t_step_ms_mean": round(s["t_step_sum"] / max(tr.k, 1) * 1000, 2),
-           "late": n_late, "lead_min": lead_min, "resync": n_resync, "override": n_override,
-           "lead_mean": round(float(np.mean(lead_hist)), 2) if lead_hist else None, "modes": modes}
+           "late": n_late, "lead_min": lead_min, "resync": n_resync, "override": link.n_override,
+           "lead_mean": round(float(np.mean(link.lead_hist)), 2) if link.lead_hist else None, "modes": link.modes}
     rec["qt"] = rt.qt
     rec["rev"], rec["a_cmd_dps2"] = CONTROLLER_REV, [round(float(v), 1) for v in np.degrees(s["a_cmd"])]
     return code, reason, q_last, rec

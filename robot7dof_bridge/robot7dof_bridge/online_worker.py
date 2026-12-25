@@ -124,7 +124,7 @@ class _Runtime:
 
         self.rclpy = rclpy
         self.node, self.ex = node, ex
-        self.store = ObstacleStore(stale_s=0.5)
+        self.store = ObstacleStore(stale_s=0.5, dynamic_only=True)
         self._state = None
         self.js = None
         self.qlog = os.environ.get("ROBOT7DOF_ONLINE_QLOG")
@@ -168,7 +168,7 @@ class _Runtime:
         except ValueError:
             return
         t = self.now()
-        self.store.update(parse_obstacles_json(data, t, only_moving=True), t)
+        self.store.update(parse_obstacles_json(data, t), t)
 
     def _on_js(self, msg):
         self.js = msg

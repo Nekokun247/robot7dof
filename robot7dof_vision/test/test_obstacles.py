@@ -419,3 +419,57 @@ def test_robot_residue_merged_into_obstacle_is_cut(lag):
     obs = det.detect(f, ex)
     big = max(obs, key=lambda o: o.size_mm[0] * o.size_mm[1])
     assert abs(big.size_mm[2] - 240) < 6 and big.size_mm[1] < 66, [o.size_mm for o in obs]
+
+
+def _moving_scene(rng, z0, x, y, px, size=(60, 60, 80)):
+    return add_box(z0, x, y, px, 20, *size, 0)
+
+
+@pytest.mark.parametrize("fps", [10, 30])
+@pytest.mark.parametrize("v", [100.0, 200.0])
+def test_moving_obstacle_is_tracked_under_the_robot_arm(fps, v):
+    """Hộp chạy ngang qua dưới một tay robot rộng ~110 mm rồi ló ra phía kia: suốt lúc đó phải luôn có trong danh sách, đúng chỗ, đúng cỡ.
+    Trước 25/12/2026 chỉ vật ĐỨNG YÊN được giữ khi bị che: vật đang chạy biến mất sau ~0.3 s, đúng lúc nó ở sát robot nhất."""
+    rng, z0, _, _, det, tr = _tracker_scene()
+    _, x, y = board_depth()
+    arm = np.zeros(z0.shape, bool)
+    arm[:, 640:780] = True
+    t, oid, worst, seen_hidden = 0.0, None, 0.0, 0
+    px = -170.0
+    while px < 210.0:
+        scene = _moving_scene(rng, z0, x, y, px)
+        f = _hide(scene, z0, arm, rng)
+        pub = tr.update(det.detect(f, arm), stamp=t, occlusion=arm, empty_fn=lambda sl, f=f: det.empty_patch(f, sl))
+        if t > 0.6:
+            assert pub, f"mất vật ở x = {px:.0f} mm"
+            c = [float(np.dot(o.center_cam, det.e1)) * 1000 for _, o in pub]
+            i = int(np.argmin(np.abs(np.array(c) - px)))
+            worst = max(worst, abs(c[i] - px))
+            seen_hidden += pub[i][1].occluded
+            oid = oid or pub[i][0]
+        t += 1.0 / fps
+        px += v / fps
+    assert seen_hidden >= 0.25 * fps * 100.0 / v
+    assert worst < 30.0
+    assert tr._published()[0][0] == oid                      # ló ra vẫn là vật cũ
+
+
+def test_moving_obstacle_that_never_comes_out_is_dropped_later():
+    """Chui xuống dưới tay rồi biến mất hẳn (bị nhấc đi): giữ một lúc cho an toàn, không giữ mãi."""
+    rng, z0, _, _, det, tr = _tracker_scene()
+    _, x, y = board_depth()
+    arm = np.zeros(z0.shape, bool)
+    arm[:, 640:780] = True
+    t = 0.0
+    for px in np.arange(-170.0, 40.0, 15.0):
+        f = _hide(_moving_scene(rng, z0, x, y, px), z0, arm, rng)
+        pub = tr.update(det.detect(f, arm), stamp=t, occlusion=arm, empty_fn=lambda sl, f=f: det.empty_patch(f, sl))
+        t += 0.1
+    assert pub and pub[0][1].occluded
+    for k in range(80):
+        f = frames(z0, 1, rng, holes=0.0)[0]
+        pub = tr.update(det.detect(f, arm), stamp=t, occlusion=arm, empty_fn=lambda sl, f=f: det.empty_patch(f, sl))
+        t += 0.1
+        if k == 10:
+            assert pub, "mới 1 s đã bỏ"
+    assert pub == []

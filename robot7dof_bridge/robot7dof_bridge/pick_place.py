@@ -433,7 +433,7 @@ class PickPlace:
             if "dev_max_deg" in st and self.glob == "ompl+cbf":
                 msg += f"; lệch khỏi đường OMPL ≤ {st['dev_max_deg']:.1f}°"
             if st.get("fallback"):
-                msg += " [OMPL thô]"
+                msg += " [chuyển sang cbf+plan]"
             print(msg)
         return code
 
@@ -1785,7 +1785,7 @@ def print_statistics(mp, pp, a, exclude_ids, elapsed_s, picked_count):
             f"các đoạn đi xa ({pp.glob}): {len(ok)}/{len(pp.glob_stats)} lần thành công"
             + (f", thân tay cách vật cản ≥ {min(cl):.0f} mm" if cl else "")
             + (f"; nếu chạy đường OMPL thô: ≥ {min(raw):.0f} mm" if raw else "")
-            + (f"; {sum(1 for x in ok if x.get('fallback'))} lần phải chạy OMPL thô" if any(x.get("fallback") for x in ok) else "")
+            + (f"; {sum(1 for x in ok if x.get('fallback'))} lần phải chuyển sang cbf+plan" if any(x.get("fallback") for x in ok) else "")
         )
 
 
@@ -1865,6 +1865,9 @@ def main():
         pp.scene_name = os.path.splitext(os.path.basename(str(a.file)))[0]
         configure_planner(mp, pp, a)
         pp.vision.setup(mp, a.vision_gate, a.vision_wait)
+        mp.vision_gate = pp.vision                            # canh cả TRONG lúc chạy, không chỉ trước mỗi bước
+        if mp.online is not None:
+            mp.online.p.hold_when_blind = pp.vision.enabled
         task_pub = TaskPublisher(mp, pp)
 
         t0 = time.time()

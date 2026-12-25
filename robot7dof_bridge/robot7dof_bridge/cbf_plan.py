@@ -177,8 +177,7 @@ def steer(q, q_to, dist_fn, cbf: cbf_qp.CBFParams, prm: PlanParams, kmax=60, ok=
         F = kin.fk_frames(q)
         prox = dist_fn(q)
         planes = cbf_qp.update_planes(planes, prox, F, k, prm.dt, cbf)
-        qd, _ = cbf_qp.joint_step(q, F, e / n * min(prm.v, n / prm.dt), prox, prm.dt, cbf,
-                                  [(c[1], c[2], c[3], c[4]) for c in planes])
+        qd, _ = cbf_qp.joint_step(q, F, e / n * min(prm.v, n / prm.dt), prox, prm.dt, cbf, planes)
         q_new = np.clip(q + prm.dt * qd, kin.Q_MIN, kin.Q_MAX)
         if _dmin(dist_fn, q_new) < floor:
             break

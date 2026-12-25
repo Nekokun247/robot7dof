@@ -26,7 +26,8 @@ import rclpy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 from robot7dof_bridge import cbf_qp, kin, smooth                            # noqa: E402
-from robot7dof_bridge.move_pose import MovePose, make_executor, run_law      # noqa: E402
+from robot7dof_bridge.move_pose import MovePose, make_executor
+from robot7dof_bridge.path_timing import run_law      # noqa: E402
 from robot7dof_bridge.scene import SceneClient, load_yaml, objects_from_yaml  # noqa: E402
 from moveit_msgs.msg import CollisionObject                                   # noqa: E402
 from shape_msgs.msg import SolidPrimitive                                     # noqa: E402
