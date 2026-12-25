@@ -35,6 +35,9 @@ timeout -k 5 60 $(bin scene) clear >/dev/null 2>&1
 timeout -k 5 120 $(bin move_pose) go 272 0 197 180 0 0 >/dev/null 2>&1
 TRIG=/tmp/go_intruder_$$; rm -f $TRIG
 HERE=$(cd "$(dirname "$0")" && pwd)
+# MoveIt thuần không in mốc bắt đầu chạy: inject_obstacle tự chờ khớp nhúc nhích rồi đếm DELAY (trước 26/12: chờ cố định 1 s, vật
+# hiện ra đúng lúc tay đã ở trong nó nên lượt chạy không so được)
+[ "$M" = moveit ] && export INTRUDER_AFTER_MOVE=$DELAY
 python3 "$HERE/inject_obstacle.py" $TRIG $ADD > "$OUT/${CASE}_${M}_inject.log" 2>&1 &
 IPID=$!
 for i in $(seq 1 200); do grep -q "sẵn sàng" "$OUT/${CASE}_${M}_inject.log" 2>/dev/null && break; sleep 0.1; done
@@ -51,14 +54,12 @@ for i in $(seq 1 3000); do grep -q "^$STEP" "$LOG" && break; sleep 0.1; done
 N0=$(grep -n "^$STEP" "$LOG" | head -1 | cut -d: -f1)
 if [ "$M" != moveit ]; then
   for i in $(seq 1 3000); do tail -n +$N0 "$LOG" | grep -q "có giám sát" && break; sleep 0.05; done
-else
-  sleep 1.0          # MoveIt thuần không in mốc bắt đầu chạy: lập kế hoạch mất cỡ 1 s
 fi
 T_STEP=$(date +%s.%N)
-sleep $DELAY
+[ "$M" = moveit ] || sleep $DELAY
 touch $TRIG
 [ "$CUE" = 1 ] && printf '\a\n>>>>>>>>>> ĐẶT KHỐI XỐP NGAY: %s <<<<<<<<<<\n\a' "$ADD"
-for i in $(seq 1 100); do grep -q "đã thêm" "$OUT/${CASE}_${M}_inject.log" && break; sleep 0.05; done
+for i in $(seq 1 300); do grep -q "đã thêm" "$OUT/${CASE}_${M}_inject.log" && break; sleep 0.05; done
 echo "$(grep 'đã thêm' "$OUT/${CASE}_${M}_inject.log"): $ADD, ${DELAY} s sau khi robot bắt đầu chạy bước $STEP"
 wait $PID
 grep -q "^intruder thật:" "$OUT/${CASE}_${M}_inject.log" && \

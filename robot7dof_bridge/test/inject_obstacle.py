@@ -75,6 +75,12 @@ def main():
     print("sẵn sàng, chờ", trig, flush=True)
     while not os.path.exists(trig):
         time.sleep(0.005)
+    after = os.environ.get("INTRUDER_AFTER_MOVE")            # MoveIt thuần không in mốc bắt đầu chạy: tự chờ khớp nhúc nhích
+    if after:
+        q0, t_end = np.array(last[0]), time.time() + 30.0
+        while np.max(np.abs(np.array(last[0]) - q0)) < np.radians(0.2) and time.time() < t_end:
+            time.sleep(0.005)
+        time.sleep(float(after))
     t = time.time()
     if kind == "elbow":
         cyl = elbow_pole(last[0], *vals[:4])
