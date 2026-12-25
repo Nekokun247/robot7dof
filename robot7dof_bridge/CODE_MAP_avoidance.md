@@ -33,6 +33,8 @@ Khoảng cách và pháp tuyến của cả bốn tầng đều từ `geom.py` (
 | `dyn_obstacles.py` | đọc `/obstacles/json`, giữ vật cản khi mất camera, đo thời gian phản ứng | `ObstacleStore` |
 | `safety.py`, `servo_guard.py` | khoảng cách bảo vệ SSM, hãm hoặc dừng điểm lệnh | `SSMMonitor` |
 | `far_move.py` | chọn bộ lập đường, lập lại, dùng đường đã lập trước | `go_joints_cbf` |
+| `far_move._wait_scene`, `pick_place._when_clear` | vật cản mới chắn hẳn: đứng yên chờ nó đi rồi lập lại (tối đa 45 s), không bỏ chu trình | `_when_clear` |
+| `move_pose.move_gripper` | đóng / mở kẹp, tự kiểm va chạm dọc hành trình ngón, bỏ qua khối camera của chính vật gắp | |
 | `motion_exec.py` | nạp trước xuống MCU, giám sát, dừng, chuyển sang tầng C | `_execute` → `_watch` |
 | `path_monitor.py` | robot đang ở đâu trên đường, phần còn lại có va chạm không | `PathProgress`, `path_invalid` |
 | `path_timing.py`, `arm_const.py` | luật thời gian, hằng số của tay | |
@@ -44,7 +46,7 @@ Khoảng cách và pháp tuyến của cả bốn tầng đều từ `geom.py` (
 |---|---|---|
 | Khoảng cách `d_s`, `d_act` | `CBFParams` trong `cbf_qp.py` | tầng A, B, C |
 | Gia tốc khớp lớn nhất | `online_f1_acc_dps2` trong `config/bridge.yaml` | 120 °/s², đúng trần của driver |
-| `T_r`, `a_stop` | `ssm_T_r`, `ssm_a_stop` trong `config/bridge.yaml` | `T_r` là mức sàn, lúc chạy lấy số đo từ luồng camera nếu lớn hơn. `a_stop` 0.5 m/s² suy từ driver, **chưa đo trên robot** |
+| `T_r`, `a_stop` | `ssm_T_r`, `ssm_a_stop` trong `config/bridge.yaml` | `T_r` là mức sàn, lúc chạy lấy số đo từ luồng camera nếu lớn hơn. `a_stop` 0.5 m/s² suy từ driver, **chưa đo trên robot** (đo bằng `stop_test`, xem `TEST_vat_can_that.md`) |
 
 Tầng C lấy các tham số này từ `/robot_bridge` lúc khởi động nên chỉ cần sửa `bridge.yaml`.
 
@@ -60,8 +62,10 @@ Tầng C lấy các tham số này từ `/robot_bridge` lúc khởi động nên
 | `vật cản mới cách điểm đích … mm` | bỏ điểm đích, chọn tư thế khác | `far_move._goal_clearance`, `pick_access.access` |
 | `bị chặn: ràng buộc an toàn giữ robot lại` | QP không còn hướng tiến | `cbf_qp._stuck_reason` |
 | `khớp quay lui X°` lớn hơn khoảng 1° | đoạn thẳng phải đổi chiều khớp (sát vật cản hoặc giới hạn), dễ rung nhẹ do độ rơ | `cbf_qp.quiet_line` |
+| `có vật cản mới (...)`, `đứng yên chờ, tối đa … s` | vật vừa tới chắn mọi đường; robot chờ nó đi | `pick_place._when_clear` |
+| `còn vướng khối camera của vật vừa gắp` | camera chưa gỡ khối của vật vừa nhấc, tay nhấc thêm 60 mm cho qua | `pick_place._leave_ghost` |
 | `mù N chu kỳ` | mất luồng camera, robot đứng yên | `ObstacleStore.blind` |
-| `T_r … ms` tăng cao | camera chậm | `ObstacleStore.reaction_s` |
+| `T_r … ms` tăng cao | camera chậm: chạy `ros2 run robot7dof_vision camera_rate` | `ObstacleStore.reaction_s` |
 | `bộ đệm MCU thấp nhất 0 điểm`, `tính bù` nhiều | máy tính khựng | `online_exec.McuLink` |
 | `giám sát ghi đè N` | tầng D sửa lệnh của tầng C | `servo_guard.py` |
 
@@ -79,6 +83,16 @@ Biến môi trường ghi dữ liệu:
 |---|---|
 | `cbf_qp`, `cbf_plan`, `shape_opt` | `python3 -m pytest -q test/test_quiet_line.py test/test_cbf.py test/test_cbf_plan.py test/test_shape_opt.py` |
 | `online_*`, `dyn_obstacles`, `safety`, `servo_guard` | `python3 -m pytest -q test/test_online.py test/test_mcu_link.py` |
-| `motion_exec`, `path_monitor`, `far_move` | `python3 -m pytest -q test/test_monitor.py test/test_phase2.py test/test_stop_hold.py` |
+| `motion_exec`, `path_monitor`, `far_move` | `python3 -m pytest -q test/test_monitor.py test/test_phase2.py test/test_stop_hold.py test/test_block_wait.py` |
 | chọn hướng gắp | `python3 -m pytest -q test/test_grasp_auto.py` |
 | cả hệ, có robot ảo | `bash test/exp_semistatic.sh approach cbfplan`, `bash test/exp_dynamic.sh cross online 0.2` |
+
+## 6. Lấy số liệu
+
+| Việc | Lệnh |
+|---|---|
+| So các bộ lập đường trên robot ảo, lặp N lần | `bash test/run_repeat.sh scenes N`, `bash test/run_repeat.sh semi N` (`METHODS="cbfplan cbf moveit"`) |
+| Lặp trên robot thật, có ghi chạm và khe hở | `pick_loop -n 10 --confirm --note --log-dir <thư mục> ...` |
+| Gộp các thư mục trên thành bảng | `results_table <thư mục> ... --csv bang.csv` |
+| Gia tốc dừng, thời gian dừng | `stop_test --joint 1 --deg 40 --dur 2.5 --repeat 6` |
+| Nhịp camera, `T_r` | `ros2 run robot7dof_vision camera_rate` |

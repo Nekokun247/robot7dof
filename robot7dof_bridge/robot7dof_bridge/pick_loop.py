@@ -10,6 +10,7 @@ Mọi tham số không phải của pick_loop được chuyển nguyên cho pick
   -n N          số lượt
   --pause S     nghỉ giữa hai lượt (giây, mặc định 1)
   --confirm     chờ Enter trước mỗi lượt từ lượt 2
+  --note        sau mỗi lượt hỏi robot có chạm vật cản không và khe hở nhỏ nhất (mm), ghi vào summary.csv (dùng với vật cản THẬT)
   --max-fail K  dừng sau K lượt lỗi (mặc định 1). > 1 chỉ dùng khi đứng cạnh nút dừng: robot chạy tiếp từ chỗ nó vừa dừng
   --log-dir D   thư mục log (mặc định ~/pick_loop_logs/<thời điểm>): run_001.txt ..., summary.csv
 
@@ -36,6 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("-n", "--runs", type=int, required=True)
     ap.add_argument("--pause", type=float, default=1.0)
     ap.add_argument("--confirm", action="store_true")
+    ap.add_argument("--note", action="store_true")
     ap.add_argument("--max-fail", type=int, default=1)
     ap.add_argument("--log-dir", default=None)
     return ap
@@ -72,6 +74,18 @@ def run_once(cmd: list, log: Path, env: dict | None = None) -> tuple[int, str, b
     return rc, buf.decode("utf-8", "replace"), bool(hit) or rc in (130, -signal.SIGINT)
 
 
+def ask_note(ask=input) -> dict:
+    """Điều chỉ người đứng cạnh mới biết. Gõ sai thì hỏi lại; Enter ở khe hở = không đo."""
+    while (c := ask("  Robot hoặc vật đang cầm có CHẠM vật cản không? [c = có / k = không] ").strip().lower()) not in ("c", "k"):
+        pass
+    while True:
+        g = ask("  Khe hở nhỏ nhất nhìn thấy, mm (Enter: không đo): ").strip().replace(",", ".")
+        try:
+            return dict(touch=int(c == "c"), gap_mm="" if not g else float(g))
+        except ValueError:
+            continue
+
+
 def summary(rows: list, want: int, log_dir: Path) -> None:
     ok = [r for r in rows if r["ok"]]
     t = [r["seconds"] for r in ok]
@@ -100,7 +114,7 @@ def main(argv=None, base_cmd=None) -> int:
     cmd = (base_cmd or [sys.executable, "-u", "-m", "robot7dof_bridge.pick_place"]) + rest
     rows, nfail, stopped = [], 0, False
     with open(log_dir / "summary.csv", "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, ["run", "start", "seconds", "ok", "reason"])
+        w = csv.DictWriter(f, ["run", "start", "seconds", "ok", "reason"] + (["touch", "gap_mm"] if a.note else []))
         w.writeheader()
         for k in range(1, a.runs + 1):
             try:
@@ -125,6 +139,12 @@ def main(argv=None, base_cmd=None) -> int:
                 break
             r = dict(run=k, start=start, seconds=round(time.monotonic() - t0, 1), ok=int(rc == 0),
                      reason="" if rc == 0 else reason_of(text))
+            if a.note:
+                try:
+                    r.update(ask_note())
+                except (KeyboardInterrupt, EOFError):
+                    r.update(touch="", gap_mm="")
+                    stopped = True
             rows.append(r)
             w.writerow(r)
             f.flush()                          # mất điện / treo máy vẫn còn kết quả các lượt trước
@@ -132,6 +152,8 @@ def main(argv=None, base_cmd=None) -> int:
                 nfail += 1
                 if nfail >= a.max_fail:
                     break
+            if stopped:
+                break
     summary(rows, a.runs, log_dir)
     if nfail:
         print("Có lỗi: ĐỪNG tắt nguồn servo. Tắt node bridge (đang giữ cổng COM), rồi chạy pc_tool.py <cổng> linkdiag và servo-log")

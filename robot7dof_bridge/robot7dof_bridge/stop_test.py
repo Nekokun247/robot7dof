@@ -46,8 +46,20 @@ def analyse(ts, qs, t_call, j, still_dps=0.5, hold_s=1.0):
     drift = float(qj[still] - qj[i0])
     after = (ts >= ts[still]) & (ts <= ts[still] + hold_s)
     hold = float(np.ptp(qj[after])) if after.sum() >= 2 else float("nan")
-    return {"stopped": True, "t_stop_ms": 1000.0 * (ts[still] - t_call), "drift_deg": drift,
+    v_tool, s_tool, a_tool = tool_stop(ts, qs, i0, still)
+    return {"v_tool": v_tool, "s_tool_mm": 1000.0 * s_tool, "a_tool": a_tool,
+            "stopped": True, "t_stop_ms": 1000.0 * (ts[still] - t_call), "drift_deg": drift,
             "hold_deg": hold, "v_at_call_dps": float(v[i0])}
+
+
+def tool_stop(ts, qs, i0, still, v_min=0.05):
+    """Đầu công cụ lúc gọi dừng: (v m/s, quãng đi thêm m, gia tốc hãm tương đương v²/2s m/s²). Quãng tính cả phần robot còn đi trong lúc
+    lệnh trên đường tới, nên gia tốc này là cận dưới: dùng cho ssm_a_stop thì thiên về an toàn. Chạy chậm hơn v_min: gia tốc = nan."""
+    p = np.array([kin.fk(q)[:3, 3] for q in qs])
+    k = max(int(np.searchsorted(ts, ts[i0] - 0.1)), 0)              # vận tốc trung bình 0.1 s trước lệnh dừng
+    v = float(np.linalg.norm(p[i0] - p[k]) / (ts[i0] - ts[k])) if i0 > k else 0.0
+    s = float(np.linalg.norm(np.diff(p[i0:still + 1], axis=0), axis=1).sum())
+    return v, s, (v * v / (2.0 * s) if v >= v_min and s > 1e-4 else float("nan"))
 
 
 def main():
@@ -91,7 +103,8 @@ def main():
     stop = node.create_client(Trigger, "/robot/halt")
     ex = SingleThreadedExecutor()
     ex.add_node(node)
-    threading.Thread(target=ex.spin, daemon=True).start()
+    th = threading.Thread(target=ex.spin, daemon=True)
+    th.start()
     if not exe.wait_for_server(timeout_sec=10.0) or not stop.wait_for_service(timeout_sec=10.0):
         print("lỗi: không thấy execute_trajectory (move_group) hoặc /robot/halt (bridge)")
         return 1
@@ -155,13 +168,20 @@ def main():
         print(f"lần {r + 1}: J{a.joint} đang quay {m['v_at_call_dps']:+.1f} °/s lúc gọi dừng ({t_call - t_send:.2f} s sau "
               f"khi bắt đầu); dịch vụ trả lời sau {m['t_service_ms']:.0f} ms; đứng yên sau {m['t_stop_ms']:.0f} ms; "
               f"trôi thêm {m['drift_deg']:+.2f}°; trong 1 s sau đó lệch {m['hold_deg']:.2f}°")
+        print(f"        đầu công cụ {m['v_tool']:.3f} m/s, đi thêm {m['s_tool_mm']:.1f} mm -> a_dừng = "
+              + (f"{m['a_tool']:.2f} m/s²" if m["a_tool"] == m["a_tool"] else ("không tính được: chạy quá chậm, tăng --deg hoặc giảm --dur" if m["v_tool"] < 0.05 else
+                                                                               "không tính được: đứng ngay lập tức (robot ảo không có quán tính)")))
         time.sleep(0.5)
     ok = [m for m in results if m["stopped"]]
     if len(ok) > 1:
         print(f"\ntổng hợp {len(ok)} lần: đứng yên sau {np.mean([m['t_stop_ms'] for m in ok]):.0f} ms (tb), "
               f"trôi lớn nhất {max(abs(m['drift_deg']) for m in ok):.2f}°, giữ vị trí lệch lớn nhất "
               f"{max(m['hold_deg'] for m in ok):.2f}°")
+    acc = [m["a_tool"] for m in ok if m["a_tool"] == m["a_tool"]]
+    if acc:
+        print(f"a_dừng nhỏ nhất {min(acc):.2f} m/s² ({len(acc)} lần): giá trị dùng cho ssm_a_stop trong bridge.yaml không được lớn hơn số này")
     ex.shutdown()
+    th.join(timeout=2.0)                        # luồng còn chạy lúc Python đóng thì in "terminate called without an active exception"
     node.destroy_node()
     rclpy.shutdown()
     return 0

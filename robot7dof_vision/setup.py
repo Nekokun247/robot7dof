@@ -42,6 +42,7 @@ setup(
             "check_labels = robot7dof_vision.dataset_tools:main_check",
             "split_dataset = robot7dof_vision.dataset_tools:main_split",
             "yolo_detector = robot7dof_vision.yolo_detector:main",
+            "camera_rate = robot7dof_vision.camera_rate:main",
         ],
     },
 )

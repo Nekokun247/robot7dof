@@ -542,11 +542,11 @@ class PickPlace(GraspCandidates, PickAccess):
             print(f"    -> phần còn lại bị chặn ({r.reason}); lùi về đầu đoạn")
             p_s = np.linalg.inv(self.mp.T_base(FRAME)) @ kin.fk(q_start)
             back = self.mp.line_own(FRAME, p_s[:3, 3], p_s[:3, :3], exclude=self.excl, partial=True)
-            if len(back.qs) >= 2:
-                self.mp.exec_joint_path(back.qs, speed, monitor={"exclude": self.excl, "what": "lùi về đầu đoạn"})
+            went = len(back.qs) >= 2 and self.mp.exec_joint_path(
+                back.qs, speed, monitor={"exclude": self.excl, "what": "lùi về đầu đoạn"}) == MoveItErrorCodes.SUCCESS
             raise Fail(
-                f"{what}: vật cản mới chắn đường, không còn đường thẳng an toàn (đã lùi về đầu đoạn "
-                f"{100 * back.fraction:.0f} %)"
+                f"{what}: vật cản mới chắn đường, không còn đường thẳng an toàn ("
+                + (f"đã lùi về đầu đoạn {100 * back.fraction:.0f} %)" if went else "chưa lùi hết được về đầu đoạn)")
             )
         self.check(code, what)
         return done
