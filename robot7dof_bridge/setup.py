@@ -37,6 +37,8 @@ setup(
             "vision_scene_sync = robot7dof_bridge.vision_scene_sync:main",
             "hmi_monitor = robot7dof_bridge.hmi_monitor:main",
             "hmi_gateway = robot7dof_bridge.hmi_gateway:main",
+            "twin_recorder = robot7dof_bridge.twin_recorder:main",
+            "twin_report = robot7dof_bridge.twin_report:main",
             "dyn_obstacle_sim = robot7dof_bridge.dyn_obstacle_sim:main",
         ],
     },

@@ -59,7 +59,10 @@ def setup(context):
     hmi_gateway = Node(package="robot7dof_bridge", executable="hmi_gateway", name=None, output="screen",
                        parameters=[LaunchConfiguration("hmi_params")])
 
-    out = [bridge, scene_tools, hmi_monitor, hmi_gateway]
+    # ghi từng chu trình thành một phiên và phát lại cho Unity (topic /replay/...), xem twin_recorder.py
+    recorder = Node(package="robot7dof_bridge", executable="twin_recorder", name="twin_recorder", output="screen")
+
+    out = [bridge, scene_tools, hmi_monitor, hmi_gateway, recorder]
 
     vis = context.launch_configurations.get("vision", "auto").lower()
     sim = context.launch_configurations.get("sim", "false").lower() in ("1", "true", "yes")

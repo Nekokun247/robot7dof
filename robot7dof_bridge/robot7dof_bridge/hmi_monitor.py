@@ -17,6 +17,8 @@
 2. /task/state: chương trình gắp thả tắt giữa chừng (Ctrl+C, lỗi) thường không kịp gửi tin kết thúc. Khi topic không còn ai phát mà
    trạng thái cuối vẫn là đang chạy, node này gửi thay một tin FAIL với các số đo cuối cùng.
 
+3. /twin/state (JSON, 10 Hz): sai lệch lệnh – đo, mức của tầng an toàn, vật cản đang chuyển động (twin_state.py).
+
 Chỉ để HIỂN THỊ. Tránh va chạm vẫn do MoveIt, CBF-QP và servo_guard; node này không ra lệnh cho robot.
 Khoảng cách chỉ tính khi có node đang nghe, nên không tốn CPU lúc không mở Unity.
 """
@@ -30,6 +32,7 @@ from robot7dof_bridge import kin
 from robot7dof_bridge.cbf_qp import CBFParams
 from robot7dof_bridge.dyn_obstacles import ObstacleStore, parse_obstacles_json
 from robot7dof_bridge.hmi_reason import code_of
+from robot7dof_bridge import twin_state
 from robot7dof_bridge.safety import SSMConfig, box_distance, protective_distance, robot_spheres, stop_distance
 
 ARM = [f"joint{i}" for i in range(1, 8)]
@@ -179,6 +182,7 @@ class Vision:
 
 def main():
     import rclpy
+    from nav_msgs.msg import Path
     from rclpy.node import Node
     from robot7dof_scene_tools.srv import ComputeDistances
     from sensor_msgs.msg import JointState
@@ -196,6 +200,7 @@ def main():
             self.q, self.t_q = None, 0.0
             self.fut, self.t_call, self.warned = None, 0.0, 0.0
             self.call_q, self.call_excl = None, None
+            self.cycle_s = -1.0
             self.task, self.vision, self.store = Task(), Vision(), ObstacleStore(stale_s=0.5)
             self.create_subscription(JointState, "/joint_states", self.on_js, 5)
             self.create_subscription(String, "/task/state", lambda m: self.task.update(m.data, time.monotonic()), 5)
@@ -205,6 +210,15 @@ def main():
             self.pub_task = self.create_publisher(String, "/task/state", 5)
             self.cli = self.create_client(ComputeDistances, "/scene_tools/compute_distances")
             self.create_timer(1.0 / rate, self.tick)
+            # số liệu theo dõi của bản sao số: sai lệch lệnh – đo, mức an toàn, vật cản động
+            self.track, self.online_cmd, self.safety = twin_state.Tracking(), twin_state.OnlineCommand(), twin_state.Safety()
+            self.create_subscription(JointState, "/robot_bridge/desired_joint_states", self.on_desired, 20)
+            self.create_subscription(String, "/robot/servo_state", self.on_servo, 50)
+            self.create_subscription(String, "/robot/traj_scale", lambda m: self.on_dict(m, self.safety.on_scale), 10)
+            self.create_subscription(String, "/robot/info", lambda m: self.on_dict(m, self.on_info), 5)
+            self.create_subscription(Path, "/planned_tcp_path", lambda _m: self.safety.on_new_path(), 5)
+            self.pub_twin = self.create_publisher(String, "/twin/state", 2)
+            self.create_timer(0.1, self.tick_twin)
 
         def ros_s(self):
             return self.get_clock().now().nanoseconds * 1e-9
@@ -213,6 +227,49 @@ def main():
             i = {n: k for k, n in enumerate(m.name)}
             if all(j in i for j in ARM):
                 self.q, self.t_q = [float(m.position[i[j]]) for j in ARM], time.monotonic()
+                self.track.measured(self.stamp_s(m), self.q)
+
+        def stamp_s(self, m):
+            t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+            return t if t > 0.0 else self.ros_s()
+
+        def on_desired(self, m):
+            i = {n: k for k, n in enumerate(m.name)}
+            if all(j in i for j in ARM):
+                self.track.commanded(self.stamp_s(m), [float(m.position[i[j]]) for j in ARM])
+
+        @staticmethod
+        def on_dict(m, fn):
+            try:
+                d = json.loads(m.data)
+            except ValueError:
+                return
+            if isinstance(d, dict):
+                fn(d)
+
+        def on_servo(self, m):
+            def use(d):
+                self.safety.on_servo(d, self.ros_s())
+                c = self.online_cmd.push(d)
+                if c is not None:
+                    self.track.commanded(*c)
+            self.on_dict(m, use)
+
+        def on_info(self, d):
+            self.safety.on_info(d.get("state"))
+            if d.get("held") or d.get("state") in ("HOMING", "PARKING", "NOT_HOMED", "NO_TELEMETRY", "NO_DRIVER"):
+                self.track.cancel()
+
+        def tick_twin(self):
+            el = float((self.task.last or {}).get("elapsed", 0.0)) if self.task.active(time.monotonic()) else -1.0
+            if el >= 0.0 and not 0.0 <= self.cycle_s <= el:      # chu trình mới: đếm lại sai lệch lớn nhất
+                self.track.reset_peak()
+            self.cycle_s = el
+            if self.pub_twin.get_subscription_count() == 0:
+                return
+            t = self.ros_s()
+            obs = [] if self.store.stale(t) else twin_state.moving(self.store.snapshot()[0], t)
+            self.pub_twin.publish(String(data=json.dumps(dict(track=self.track.state(t), safety=self.safety.state(t), obs=obs))))
 
         def on_obs(self, m):
             try:

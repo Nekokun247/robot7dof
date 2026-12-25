@@ -299,11 +299,11 @@ class MovePose(FarMove, MotionExec, Node):
         st.joint_state.position = pos
         return st
 
-    def solve_ik(self, frame, p, R, tries=8, seed=None, perturb=0.5, all_solutions=False):
+    def solve_ik(self, frame, p, R, tries=8, seed=None, perturb=0.5, all_solutions=False, avoid_collisions=True):
         """Gọi /compute_ik (TRAC-IK, có kiểm tra va chạm) `tries` lần. Lần đầu hạt giống = seed (mặc định tư thế
         hiện tại), các lần sau lệch ngẫu nhiên đều ±perturb rad (kẹp trong giới hạn khớp) để rơi vào nhánh khác.
         Bỏ nghiệm trùng (mọi khớp lệch < 0.02 rad). Trả về nghiệm gần hạt giống nhất (chuẩn 1),
-        hoặc mọi nghiệm xếp theo khoảng cách đó (all_solutions)."""
+        hoặc mọi nghiệm xếp theo khoảng cách đó (all_solutions). avoid_collisions=False: chỉ để biết đích có tới được không."""
         self.need(self.ik, "compute_ik")
         q0 = self.arm_q() if seed is None else np.asarray(seed, float)
         ori = mat_to_quat(R)
@@ -311,7 +311,7 @@ class MovePose(FarMove, MotionExec, Node):
         for k in range(tries):
             rq = GetPositionIK.Request()
             r = rq.ik_request
-            r.group_name, r.ik_link_name, r.avoid_collisions = GROUP, TIP, True
+            r.group_name, r.ik_link_name, r.avoid_collisions = GROUP, TIP, bool(avoid_collisions)
             qs0 = q0 if k == 0 else np.clip(q0 + np.random.uniform(-perturb, perturb, 7), kin.Q_MIN, kin.Q_MAX)
             r.robot_state = self.with_arm(qs0)
             r.timeout = Duration(seconds=0.2).to_msg()

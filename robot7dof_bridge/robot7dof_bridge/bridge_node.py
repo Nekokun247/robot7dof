@@ -638,6 +638,8 @@ class RobotBridgeNode(Node):
             stamp = time.time()
             s = self.br.state()
             if tt is not None and s.cmd_stamp and s.raw.get("traj"):     # v0.30: điểm MCU vừa gửi và ĐÚNG lúc nó gửi
+                if s.traj_state not in (2, 3):                       # quỹ đạo mới chưa phát: "played" còn là của quỹ đạo TRƯỚC, ghép với
+                    return                                           # đường mới thì ra một điểm sai hàng chục độ (như _trk_samples)
                 t, stamp = min(max(s.raw["traj"]["played"] - 1, 0) * self.br.dt, tt.duration), s.cmd_stamp
             if tt is not None:                                       # điểm MCU vừa phát (để đo sai lệch bám)
                 des = [float(np.interp(t, tt._t, tt._q[:, j])) * DEG for j in range(len(self.names))]
