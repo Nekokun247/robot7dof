@@ -29,11 +29,8 @@ class Robot:
         if self.err:
             raise self.err
 
-    def presets(self):
-        return ["Nền", "Camera"]
-
-    def start(self, on_end, d):
-        self.cyc, self.on_end, self.asked = True, on_end, (d["preset"], d["runs"])
+    def start(self, on_end):
+        self.cyc, self.on_end = True, on_end
 
     def cycle_active(self):
         return self.cyc
@@ -165,8 +162,8 @@ def run_cycle(tmp_path, monkeypatch, body, saw=False):
     (tmp_path / "robot7dof_bridge" / "pick_loop.py").write_text(body)
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     monkeypatch.chdir(tmp_path)
-    got, cy = [], hg.Cycle(tmp_path / "log", lambda t0: saw)
-    cy.start([], lambda *a: got.append(a))
+    got, cy = [], hg.Cycle("", tmp_path / "log", lambda t0: saw)
+    cy.start(lambda *a: got.append(a))
     t = time.time()
     while not got and time.time() - t < 10:
         time.sleep(0.02)
@@ -191,9 +188,9 @@ def test_cycle_process_abort(tmp_path, monkeypatch):
     (tmp_path / "robot7dof_bridge" / "pick_loop.py").write_text("import time\nprint('x', flush=True)\ntime.sleep(30)")
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     monkeypatch.chdir(tmp_path)
-    got, cy = [], hg.Cycle(tmp_path / "log", lambda t0: False)
+    got, cy = [], hg.Cycle("", tmp_path / "log", lambda t0: False)
     assert cy.abort() is False
-    cy.start([], lambda *a: got.append(a))
+    cy.start(lambda *a: got.append(a))
     time.sleep(1.0)
     assert cy.abort() is True
     t = time.time()
@@ -202,36 +199,10 @@ def test_cycle_process_abort(tmp_path, monkeypatch):
     assert got[0][:2] == (False, "CANCELLED") and got[0][3] is True and not cy.running()
 
 
-def test_start_picks_preset_and_runs(g):
-    c, r, out, jobs, do = g
-    assert c.status()["presets"] == ["Nền", "Camera"]
-    for kw, want in ((dict(), ("Nền", None)), (dict(preset="", runs=0), ("Nền", None)), (dict(preset="Camera", runs=3), ("Camera", 3))):
-        assert do("START", **kw) == [("ACCEPTED", "")] and r.asked == want
-        r.cyc = False
-    for kw in (dict(preset="Lạ"), dict(runs=51), dict(runs=-1), dict(runs="2"), dict(runs=True)):
-        assert do("START", **kw) == [("REJECTED", "CONFIG")] and not r.cyc
-
-
-def test_presets_from_config():
-    ok, bad = hg.parse_presets(["A | --scene S01", "A | --scene S02", "không có dấu", 'B | --x "', "C |", " D |--from-yolo -n 4 "], "-n 2 --scene X")
-    assert ok == [("Cấu hình riêng", ["-n", "2", "--scene", "X"]), ("A", ["--scene", "S01"]), ("D", ["--from-yolo", "-n", "4"])] and len(bad) == 4
-    assert hg.with_runs(["--from-yolo", "-n", "4"], None) == ["-n", "4", "--from-yolo"]
-    assert hg.with_runs(["--from-yolo", "-n", "4"], 2) == ["-n", "2", "--from-yolo"] and hg.with_runs(["--scene", "X"], None)[:2] == ["-n", "1"]
-
-
-def test_shipped_presets_are_valid():
-    """Mọi chế độ chạy giao kèm phải có thật: kịch bản tồn tại, tham số pick_place đọc được."""
-    import yaml
-    root = Path(__file__).resolve().parents[1]
-    prm = yaml.safe_load((root / "config" / "hmi.yaml").read_text(encoding="utf-8"))["hmi_gateway"]["ros__parameters"]
-    ok, bad = hg.parse_presets(prm["cycle_presets"], prm["cycle_args"])
-    src = (root / "robot7dof_bridge" / "pick_place.py").read_text(encoding="utf-8")
-    assert len(ok) >= 5 and not bad and ok[0][1] == ["--scene", "D01_ban_tinh"]
-    for name, a in ok:
-        assert len(name) <= 28, name                                      # vừa ô chọn trên màn hình
-        for i, x in enumerate(a):
-            assert not x.startswith("--") or f'"{x}"' in src, x
-            assert x != "--scene" or (root / "config" / "scenes" / f"{a[i + 1]}.yaml").exists()
+def test_cycle_bad_args(tmp_path):
+    with pytest.raises(hg.Refuse) as e:
+        hg.Cycle('--x "', tmp_path, lambda t: False).start(None)
+    assert e.value.code == "CONFIG"
 
 
 # ---------------------------------------------------------------- xem trước tư thế đích

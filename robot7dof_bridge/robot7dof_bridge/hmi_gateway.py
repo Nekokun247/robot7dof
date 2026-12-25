@@ -12,7 +12,7 @@ Topic (std_msgs/String chứa JSON):
        MODE_AUTO | MODE_MANUAL       quyền điều khiển; FK, IK, GRIP_* chỉ nhận ở Thủ công, START chỉ nhận ở Tự động
        FK (q) | IK (xyz, rpy của tool_link trong world) | HOME (về góc 0)      đường do OMPL + CBF-QP lập, có giám sát vật cản
        GRIP_OPEN | GRIP_CLOSE
-       START (preset, runs)          chạy chương trình gắp thả: preset = tên một mục trong cycle_presets (bỏ trống = mục đầu), runs = số lượt
+       START                         chạy chương trình gắp thả với tham số cycle_args trong hmi.yaml
        PAUSE | CONTINUE              tạm dừng ở hết đoạn chuyển động đang chạy | chạy tiếp
        ABORT                         kết thúc chu trình đang chạy: robot dừng tại chỗ, không bị khoá như sau E-STOP
        RESET                         bỏ trạng thái giữ sau lệnh dừng; robot không chuyển động
@@ -21,7 +21,6 @@ Topic (std_msgs/String chứa JSON):
        REJECTED: chưa làm gì. FAILED: đã bắt đầu nhưng không xong. code: hmi_reason.py. quiet: lỗi đã được /task/state báo rồi
   /hmi/status   -> 5 Hz: {"mode", "job", "job_id", "cycle", "paused", "last_id", "last_cmd", "last_state", ...}
        vừa là nhịp sống, vừa để Unity lấy lại kết quả nếu câu trả lời bị mất lúc rớt mạng
-       "presets": tên các chế độ chạy trong hmi.yaml, để Unity cho chọn
   /hmi/preview, /hmi/preview_reply: xem trước tư thế đích, robot không chuyển động (hmi_preview.py)
   /hmi/pause    -> std_msgs/Bool (transient local): pick_place đọc để tạm dừng
 
@@ -29,7 +28,6 @@ DỪNG KHẨN không đi qua đây: Unity phát thẳng /robot/estop cho bridge,
 """
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import os
@@ -54,8 +52,6 @@ from robot7dof_bridge.robot_const import GRIP_CLOSE_US, GRIP_MAX_US, GRIP_OPEN_U
 MANUAL_ONLY = ("FK", "IK", "GRIP_OPEN", "GRIP_CLOSE")
 JOBS = MANUAL_ONLY + ("HOME", "RESET")
 COMMANDS = JOBS + ("MODE_AUTO", "MODE_MANUAL", "START", "PAUSE", "CONTINUE", "ABORT", "PICK_OK", "PICK_SKIP")
-MAX_RUNS = 50
-DEFAULT_PRESETS = ["Kịch bản nền | --scene D01_ban_tinh"]
 GHOST_LINKS = ["link0", "link1", "link2", "link3", "link4", "link5", "link6", "link7", "tool_link", "left_link", "right_link"]
 LIMIT_SLACK = math.radians(0.3)          # Unity làm tròn 0.1°: nhận giá trị nằm ngay trên mép giới hạn
 
@@ -89,34 +85,8 @@ def joint_target(q_deg):
     return np.clip(q, kin.Q_MIN + 1e-3, kin.Q_MAX - 1e-3)
 
 
-def parse_presets(items, custom=""):
-    """["Tên | tham số pick_loop", ...] -> [(tên, [tham số])]. custom: tham số cycle_args của người dùng, đứng đầu danh sách.
-    Mục sai cú pháp bị bỏ, trả về kèm danh sách lỗi."""
-    out, bad = [], []
-    for it in ([f"Cấu hình riêng | {custom}"] if str(custom).strip() else []) + [str(i) for i in items]:
-        name, sep, args = it.partition("|")
-        try:
-            a = shlex.split(args)
-        except ValueError as e:
-            bad.append(f"{it!r}: {e}")
-            continue
-        if not name.strip() or not sep or not a or any(n == name.strip() for n, _ in out):
-            bad.append(f"{it!r}: cần dạng 'Tên | tham số', tên không trùng")
-            continue
-        out.append((name.strip(), a))
-    return out, bad
-
-
-def with_runs(args, runs):
-    """Tham số pick_loop với số lượt = runs; runs None thì giữ số trong cấu hình (không có thì 1)."""
-    ap = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
-    ap.add_argument("-n", "--runs", type=int, default=1)
-    known, rest = ap.parse_known_args(list(args))
-    return ["-n", str(known.runs if runs is None else runs), *rest]
-
-
 class Core:
-    """Luật nhận lệnh, không phụ thuộc ROS. `robot` làm việc thật: ready(), run(cmd, d), start(on_end, d), presets(), abort(), cycle_active(), set_pause(b),
+    """Luật nhận lệnh, không phụ thuộc ROS. `robot` làm việc thật: ready(), run(cmd, d), start(on_end), abort(), cycle_active(), set_pause(b),
     pick(ref, ok). `send(dict)` gửi câu trả lời."""
 
     def __init__(self, robot, send, spawn=None):
@@ -145,7 +115,7 @@ class Core:
                 self.set_pause(False)
             return dict(mode=self.mode, job=self.job, job_id=self.job_id, cycle=cyc, paused=self.paused,
                         last_id=la.get("id", ""), last_cmd=la.get("cmd", ""), last_state=la.get("state", ""),
-                        last_code=la.get("code", ""), last_why=la.get("why", ""), last_detail=la.get("detail", ""), last_quiet=la.get("quiet", False), presets=self.robot.presets())
+                        last_code=la.get("code", ""), last_why=la.get("why", ""), last_detail=la.get("detail", ""), last_quiet=la.get("quiet", False))
 
     # ------------------------------------------------------------ nhận lệnh
     def handle(self, raw):
@@ -194,23 +164,12 @@ class Core:
             raise Refuse("MODE", "chỉ nhận ở chế độ Thủ công")
         if cmd == "START" and self.mode != "AUTO":
             raise Refuse("MODE", "chỉ nhận ở chế độ Tự động")
-        if cmd == "START":
-            self._check_start(d)
         if cmd == "FK":                                          # tham số sai thì nói ngay, chưa cần hỏi robot
             d["q_rad"] = joint_target(numbers(d, "q", 7))
         if cmd == "IK":
             numbers(d, "xyz", 3), numbers(d, "rpy", 3)
         self.job, self.job_id = cmd, d["id"]
         self.spawn(lambda: self._work(d))
-
-    def _check_start(self, d):
-        runs = d.get("runs") or None                             # Unity gửi 0 khi không chọn
-        if runs is not None and (isinstance(runs, bool) or not isinstance(runs, int) or not 1 <= runs <= MAX_RUNS):
-            raise Refuse("CONFIG", f"số lượt phải từ 1 đến {MAX_RUNS}")
-        d["runs"], names = runs, self.robot.presets()
-        name = d["preset"] = str(d.get("preset") or (names[0] if names else ""))
-        if name not in names:
-            raise Refuse("CONFIG", f"không có chế độ chạy '{name}' trong hmi.yaml", detail="chế độ chạy không còn trong cấu hình" if name else "")
 
     def busy_code(self):
         """Mã vì sao lúc này không nên tính gì thêm cho robot; rỗng = rảnh."""
@@ -231,7 +190,7 @@ class Core:
                     raise Refuse(code_of(bad), bad)
             if cmd == "START":
                 self.set_pause(False)
-                self.robot.start(lambda ok, code, why, quiet: self._cycle_end(d, ok, code, why, quiet), d)
+                self.robot.start(lambda ok, code, why, quiet: self._cycle_end(d, ok, code, why, quiet))
                 self.reply(d, "ACCEPTED")
                 return
             self.reply(d, "ACCEPTED")
@@ -262,14 +221,18 @@ class Core:
 class Cycle:
     """Chương trình gắp thả chạy như người dùng gõ ở terminal: tiến trình pick_loop riêng, log ra tệp."""
 
-    def __init__(self, log_dir, saw_fail):
-        self.log_dir, self.saw_fail, self.p = Path(log_dir).expanduser(), saw_fail, None
+    def __init__(self, args, log_dir, saw_fail):
+        self.args, self.log_dir, self.saw_fail, self.p = args, Path(log_dir).expanduser(), saw_fail, None
         self.aborted = False
 
     def running(self):
         return self.p is not None and self.p.poll() is None
 
-    def start(self, args, on_end):
+    def start(self, on_end):
+        try:
+            args = shlex.split(self.args)
+        except ValueError as e:
+            raise Refuse("CONFIG", f"cycle_args sai: {e}") from None
         self.log_dir.mkdir(parents=True, exist_ok=True)
         path = self.log_dir / time.strftime("hmi_cycle_%Y%m%d_%H%M%S.txt")
         t0, self.aborted = time.monotonic(), False
@@ -334,10 +297,7 @@ def main():
             self.squeeze_us = int(dp("grip_squeeze_us", 60).value)
             self.info, self.t_info, self.task, self.t_task, self.t_fail = {}, -1e9, {}, -1e9, -1e9
             self.req, self.t_req = {}, -1e9                      # yêu cầu xác nhận gắp đang chờ
-            self.modes, bad = parse_presets(dp("cycle_presets", DEFAULT_PRESETS).value, dp("cycle_args", "").value)
-            for b in bad:
-                node.get_logger().error(f"hmi.yaml, cycle_presets: bỏ qua {b}")
-            self.cycle = Cycle(str(dp("log_dir", "~/robot7dof_logs").value),
+            self.cycle = Cycle(str(dp("cycle_args", "-n 1 --scene D01_ban_tinh").value), str(dp("log_dir", "~/robot7dof_logs").value),
                                lambda t0: self.t_fail >= t0)
             self.pub_grip = node.create_publisher(UInt16, "/gripper_us", 10)
             self.pub_ans = node.create_publisher(String, "/hmi/pick_answer", 10)
@@ -390,12 +350,8 @@ def main():
             self.pub_ans.publish(String(data=json.dumps(dict(id=ref, ok=bool(ok)))))
             return True
 
-        def presets(self):
-            return [n for n, _ in self.modes]
-
-        def start(self, on_end, d):
-            args = with_runs(dict(self.modes)[d["preset"]], d["runs"])
-            self.node.get_logger().info(f"chạy pick_loop {shlex.join(args)}; log: {self.cycle.start(args, on_end)}")
+        def start(self, on_end):
+            self.node.get_logger().info(f"chạy pick_loop {self.cycle.args}; log: {self.cycle.start(on_end)}")
 
         def run(self, cmd, d):
             if cmd == "RESET":
@@ -518,7 +474,7 @@ def main():
     threading.Thread(target=robot.preview.loop, daemon=True).start()
     node.create_subscription(String, "/hmi/request", lambda m: core.handle(m.data), 20)
     node.create_timer(0.2, lambda: pub_s.publish(String(data=json.dumps(core.status(), ensure_ascii=False))))
-    node.get_logger().info(f"sẵn sàng nhận lệnh từ Unity; chế độ chạy: {', '.join(robot.presets())}")
+    node.get_logger().info(f"sẵn sàng nhận lệnh từ Unity; START chạy: pick_loop {robot.cycle.args}")
     ex = make_executor()
     ex.add_node(node)
     ex.add_node(mp)

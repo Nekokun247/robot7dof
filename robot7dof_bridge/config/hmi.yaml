@@ -1,16 +1,9 @@
 # Tham số của hmi_gateway (lệnh vận hành từ Unity). Sửa xong thì chạy lại launch.
 hmi_gateway:
   ros__parameters:
-    # Các chế độ chạy cho người vận hành chọn trên Unity: "Tên (tối đa 28 ký tự) | tham số pick_place". Số lượt chọn trên Unity.
-    cycle_presets:
-      - "Kịch bản nền | --scene D01_ban_tinh"
-      - "Camera, có xác nhận gắp | --from-yolo --hmi-confirm"
-      - "Tường chắn | --scene S01_tuong_chan"
-      - "Nhiều vật cản | --scene S06_nhieu_vat_can"
-      - "Khe hẹp hai cột | --scene A02_khe_hep_hai_cot"
-      - "Vật dưới kệ, tự chọn hướng | --scene G01_duoi_ke --grasp auto"
-    # Tham số riêng của bạn; khác rỗng thì thành mục đầu tiên, tên "Cấu hình riêng"
-    cycle_args: ""
+    # Nút "Chạy" gọi pick_loop với đúng các tham số này. Dùng camera: "-n 1 --from-yolo --hmi-confirm" + các tham số bạn hay dùng
+    # Thêm --online thì chu trình mới giảm tốc / né vật cản ĐỘNG; không có thì chỉ dừng và lập lại đường khi Planning Scene báo đường bị chắn
+    cycle_args: "-n 1 --scene D01_ban_tinh"
     speed_manual: 0.2        # FK, IK: Velocity/Accel Scaling
     speed_home: 0.3          # Home (về góc 0)
     grip_squeeze_us: 60      # sau khi chạm vật, servo ép thêm ngần này µs (0.08 mm khe mỗi µs)

@@ -208,6 +208,7 @@ class TaskPublisher:
             d = self.pp.timer.snapshot()
             if d is not None:
                 d["excl"] = list(self.pp.excl)
+                d["online"] = self.pp.mp.online is not None      # có né vật cản động
                 d.update(self.pp.vision_state())
                 self.pub.publish(String(data=json.dumps(d, ensure_ascii=False)))
         except Exception:  # noqa: BLE001 - chỉ để theo dõi

@@ -1,4 +1,4 @@
-"""Số liệu theo dõi của bản sao số: sai lệch lệnh – đo so ở cùng thời điểm, mức an toàn, vật cản động."""
+"""Số liệu theo dõi của bản sao số: mức an toàn, vật cản động."""
 import math
 import sys
 from pathlib import Path
@@ -16,40 +16,6 @@ def q(j1=0.0, j7=0.0):
     return np.array([D(j1), 0, 0, 0, 0, 0, D(j7)])
 
 
-def test_error_is_compared_at_the_same_instant():
-    """Khớp chạy đều 20 °/s, driver trễ 50 ms -> lệch 1.0°; góc đo tới sau, lệch pha với lệnh."""
-    tr = ts.Tracking()
-    for k in range(100):
-        t = 10 + 0.02 * k
-        tr.commanded(t, q(20 * (t - 10)))
-        tr.measured(t + 0.013, q(20 * (t + 0.013 - 10 - 0.05)))
-    s = tr.state(12.0)
-    assert s["mode"] == "MOVE" and s["joint"] == 1 and abs(s["max"] - 1.0) < 0.02 and abs(s["err"][0] - 1.0) < 0.02
-    assert 0.5 < s["tcp_mm"] < 12 and s["peak"] >= s["max"] - 1e-6
-
-
-def test_hold_error_then_cancelled_when_moved_elsewhere():
-    tr = ts.Tracking()
-    tr.measured(1.0, q())
-    tr.commanded(1.1, q(10))
-    tr.measured(1.2, q(9.9))
-    tr.measured(3.0, q(9.95))
-    s = tr.state(3.0)
-    assert s["mode"] == "HOLD" and abs(s["max"] - 0.05) < 1e-6
-    tr.measured(4.0, q(40))
-    assert tr.state(4.0)["mode"] == "NONE"
-    tr.cancel()
-    assert tr.state(5.0)["err"] == [0.0] * 7
-
-
-def test_j7_is_shown_but_not_the_worst_joint():
-    tr = ts.Tracking()
-    tr.measured(1.0, q(0, 0))
-    tr.commanded(1.0, q(0.1, 3.0))
-    s = tr.state(1.1)
-    assert s["joint"] == 1 and abs(s["max"] - 0.1) < 1e-6 and abs(s["err"][6] - 3.0) < 1e-6
-
-
 def test_online_command_is_delayed_by_the_mcu_queue():
     o = ts.OnlineCommand()
     out = [o.push({"ok": True, "t": 1 + 0.01 * k, "lead": 5, "q_sent": list(q(k))}) for k in range(10)]
@@ -60,22 +26,41 @@ def test_online_command_is_delayed_by_the_mcu_queue():
 
 def test_safety_level():
     s = ts.Safety()
-    assert s.state(0.0)["level"] == "IDLE"
+    lv = lambda t: s.state(t, guard=True)["level"]  # noqa: E731
+    assert lv(0.0) == "IDLE"
     s.on_info("RUN")
-    assert s.state(1.0)["level"] == "NORMAL"
+    assert lv(1.0) == "NORMAL"
     s.on_scale({"permille": 400})
-    assert s.state(1.1) == dict(level="SLOW", pct=40, online=False)
+    assert s.state(1.1, True) == dict(level="SLOW", pct=40, online=False, moving=False, seen=False)
     s.on_scale({"permille": 0})
-    assert s.state(1.2)["level"] == "STOP"
+    assert lv(1.2) == "STOP"
     s.on_scale({"permille": 1000})
-    assert s.state(1.3)["level"] == "STOP" and s.state(1.8)["level"] == "NORMAL"          # giữ 0.5 s cho mắt kịp thấy
+    assert lv(1.3) == "STOP" and lv(1.8) == "NORMAL"          # giữ 0.5 s cho mắt kịp thấy
     s.on_servo({"mode": "reduced", "override": True, "v_allow": 0.1, "ok": True}, 2.0)
-    assert s.state(2.0) == dict(level="SLOW", pct=20, online=True)
+    r = s.state(2.0)
+    assert (r["level"], r["pct"], r["online"]) == ("SLOW", 20, True)
     s.on_servo({"mode": "stop", "ok": True, "override": True}, 2.1)
-    assert s.state(2.1)["level"] == "STOP"
+    assert lv(2.1) == "STOP"
     s.on_info("READY")
     s.on_scale({"permille": "x"})
-    assert s.state(3.0)["level"] == "IDLE" and s.scale == 1.0
+    assert lv(3.0) == "IDLE" and s.scale == 1.0
+
+
+def test_running_without_the_avoidance_layer_is_not_reported_as_normal():
+    """FK, IK, Home và chu trình không có --online: có vật động sát bên robot cũng không giảm tốc (robot ảo, 25/12/2026)."""
+    s = ts.Safety()
+    s.on_info("RUN")
+    assert s.state(1.0, guard=False, moving=True, seen=True) == dict(level="OFF", pct=100, online=False, moving=True, seen=True)
+    assert s.state(1.1, guard=True)["level"] == "NORMAL"
+    s.on_servo({"mode": "full", "ok": True}, 5.0)
+    assert s.state(5.0, guard=False)["level"] == "NORMAL"      # đang chạy trực tuyến thì tầng giám sát của bridge luôn bật
+
+
+def test_moving_flag_survives_flicker_and_is_shown_while_idle():
+    s = ts.Safety()
+    r = s.state(1.0, moving=True, seen=True)
+    assert r["level"] == "IDLE" and r["moving"]
+    assert s.state(1.8, moving=False, seen=True)["moving"] and not s.state(2.1, moving=False, seen=True)["moving"]
 
 
 def test_old_speed_scale_does_not_leak_into_the_next_motion():
@@ -84,10 +69,10 @@ def test_old_speed_scale_does_not_leak_into_the_next_motion():
     s.on_info("RUN")
     s.on_scale({"permille": 0})
     s.on_servo({"mode": "full", "ok": True}, 1.0)
-    assert s.state(2.0)["level"] == "NORMAL"
+    assert s.state(2.0, guard=True)["level"] == "NORMAL"
     s.on_scale({"permille": 300})
     s.on_new_path()
-    assert s.state(3.0)["level"] == "NORMAL"
+    assert s.state(3.0, guard=True)["level"] == "NORMAL"
 
 
 def test_operator_stop_is_not_the_safety_layer():
