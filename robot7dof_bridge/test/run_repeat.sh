@@ -29,8 +29,8 @@ for m in $METHODS; do args "$m" >/dev/null || exit 2; done
 num() { grep -oE "$1" "$2" | head -1 | grep -oE "[-0-9.]+" | head -1; }
 
 reset_robot() {
-  timeout 60 $(bin scene) clear >/dev/null 2>&1
-  timeout 120 $(bin move_pose) go 272 0 197 180 0 0 >/dev/null 2>&1
+  timeout -k 5 60 $(bin scene) clear >/dev/null 2>&1
+  timeout -k 5 120 $(bin move_pose) go 272 0 197 180 0 0 >/dev/null 2>&1
 }
 
 if [ "$KIND" = scenes ]; then
@@ -40,7 +40,7 @@ if [ "$KIND" = scenes ]; then
       for m in $METHODS; do
         reset_robot
         log="$OUT/${s}_${m}_${r}.log"
-        PYTHONUNBUFFERED=1 timeout 900 $(bin pick_place) --scene "$s" $(args $m) > "$log" 2>&1
+        PYTHONUNBUFFERED=1 timeout -k 5 900 $(bin pick_place) --scene "$s" $(args $m) > "$log" 2>&1
         res=$(grep -qE "^XONG" "$log" && echo XONG || echo DUNG)
         t=$(num "thời gian toàn bộ: [0-9.]+" "$log")
         d=$(grep "cả quá trình" "$log" | grep -oE "thân tay cách vật cản ≥ -?[0-9]+" | grep -oE "[-0-9]+$")

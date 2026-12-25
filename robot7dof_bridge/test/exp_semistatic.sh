@@ -31,8 +31,8 @@ case $M in
 esac
 ARGS="$ARGS $EXTRA"
 OUT=${OUT:-/tmp/semistatic}; mkdir -p "$OUT"; LOG="$OUT/${CASE}_${M}.log"
-$(bin scene) clear >/dev/null 2>&1
-$(bin move_pose) go 272 0 197 180 0 0 >/dev/null 2>&1
+timeout -k 5 60 $(bin scene) clear >/dev/null 2>&1
+timeout -k 5 120 $(bin move_pose) go 272 0 197 180 0 0 >/dev/null 2>&1
 TRIG=/tmp/go_intruder_$$; rm -f $TRIG
 HERE=$(cd "$(dirname "$0")" && pwd)
 python3 "$HERE/inject_obstacle.py" $TRIG $ADD > "$OUT/${CASE}_${M}_inject.log" 2>&1 &

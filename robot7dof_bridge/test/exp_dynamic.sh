@@ -29,8 +29,8 @@ if [ "$M" = online ]; then ARGS="--online"; else ARGS=""; fi
 ARGS="$ARGS $EXTRA"
 OUT=${OUT:-/tmp/dynamic}; mkdir -p "$OUT"; TAG="${CASE}_${M}_${V}"; LOG="$OUT/$TAG.log"
 HERE=$(cd "$(dirname "$0")" && pwd)
-$(bin scene) clear >/dev/null 2>&1
-$(bin move_pose) go 272 0 197 180 0 0 >/dev/null 2>&1
+timeout -k 5 60 $(bin scene) clear >/dev/null 2>&1
+timeout -k 5 120 $(bin move_pose) go 272 0 197 180 0 0 >/dev/null 2>&1
 TRIG=/tmp/go_dyn_$$; rm -f $TRIG
 $(bin dyn_obstacle_sim) $SIM --speed $V --trigger $TRIG --log "$OUT/${TAG}_obs.csv" > "$OUT/${TAG}_sim.log" 2>&1 &
 SPID=$!
