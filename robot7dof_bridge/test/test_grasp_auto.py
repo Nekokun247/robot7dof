@@ -18,8 +18,7 @@ SIDE = np.column_stack([[0, 0, -1.0], [0, 1.0, 0], [1.0, 0, 0]])          # ti�
 
 @pytest.fixture(autouse=True, scope="module")
 def _load():
-    """Nạp pick_place (rclpy, MoveIt, OMPL) lúc chạy, không phải lúc pytest thu thập: thu thập nạp mọi file trong thư mục, và
-    tiến trình nặng làm lệch nhịp các bài thời gian thực (test_lossy_link hỏng 4/11 lần khi nạp ở đầu file)."""
+    """Nạp pick_place (rclpy, MoveIt, OMPL) lúc chạy, để thu thập bài thử nhẹ và máy không có ROS chỉ bỏ qua file này."""
     global pick_place
     pick_place = pytest.importorskip("robot7dof_bridge.pick_place")
 
