@@ -39,6 +39,7 @@ import time
 
 import numpy as np
 import rclpy
+from control_msgs.action import FollowJointTrajectory
 from geometry_msgs.msg import Pose, PoseStamped
 from moveit_msgs.action import ExecuteTrajectory, MoveGroup
 from moveit_msgs.msg import Constraints, JointConstraint, MoveItErrorCodes, PlanningScene, RobotState
@@ -67,10 +68,13 @@ from robot7dof_bridge import cbf_qp, geom, kin
 from robot7dof_bridge.arm_const import ARM_JOINTS, GROUP, TIP
 from robot7dof_bridge.far_move import FarMove
 from robot7dof_bridge.motion_exec import MotionExec
-from robot7dof_bridge.pick_safety import STOP_EXIT, Stopped
 from robot7dof_bridge.path_timing import drop_close, run_law
+from robot7dof_bridge.pick_const import FINGER, FINGER_MIMIC, FINGER_V
+from robot7dof_bridge.pick_safety import STOP_EXIT, Stopped
 
 FRAMES = ("world", "base_link")
+GRIP_CHECK_N = 6            # số vị trí ngón kẹp được kiểm va chạm dọc hành trình (gồm chỗ đang đứng)
+GRIP_MIN_S = 0.6            # s: thời gian ngắn nhất của một lần đóng / mở
 ERR = {v: k for k, v in MoveItErrorCodes.__dict__.items() if isinstance(v, int) and k.isupper()}
 
 
@@ -167,6 +171,7 @@ class MovePose(FarMove, MotionExec, Node):
         self.monitor_events = []        # các lần giám sát phát hiện vật cản mới chắn đường và dừng robot
         self.move = ActionClient(self, MoveGroup, "move_action")
         self.exe = ActionClient(self, ExecuteTrajectory, "execute_trajectory")
+        self.grip_cli = ActionClient(self, FollowJointTrajectory, "gripper_controller/follow_joint_trajectory")
         # robot7dof_scene_tools (C++): FCL của MoveIt trên mesh thật của Planning Scene
         self.dist_cli = self.create_client(ComputeDistances, "/scene_tools/compute_distances")
         self.chk_cli = self.create_client(CheckStates, "/scene_tools/check_states")
@@ -667,6 +672,35 @@ class MovePose(FarMove, MotionExec, Node):
         if code == MoveItErrorCodes.SUCCESS and not plan_only and group == GROUP and joints is None:
             self.wait_reached(q)
         return code
+
+    def move_gripper(self, q, exclude=()):
+        """Đưa ngón kẹp tới q (m), gửi thẳng cho gripper_controller. Trả về mã lỗi MoveIt.
+        Trước 26/12/2026 đi qua MoveIt (go_joints): MoveIt không nhận danh sách bỏ qua, nên khối cam_obs_* mà camera dựng quanh chính vật gắp
+        làm nó báo FAILURE đúng lúc đóng kẹp. Ở đây tự kiểm cả hành trình ngón với cảnh hiện tại, bỏ qua đúng các vật trong exclude."""
+        q, now = float(q), self.joint_values()
+        q0 = float(now.get(FINGER, q))
+        for v in np.linspace(q0, q, GRIP_CHECK_N)[1:]:
+            with self.assume(joints={n: v for n in (FINGER, FINGER_MIMIC) if n in now}):
+                r = self.check_states([self.arm_q()], exclude)
+            if not r.valid[0]:
+                print(f"  !! ngón kẹp sẽ chạm khi tới {1000 * v:.1f} mm ({r.contact[0]})")
+                return MoveItErrorCodes.GOAL_IN_COLLISION
+        self._pause_gate()
+        if not self.grip_cli.wait_for_server(timeout_sec=10.0):
+            raise RuntimeError("không thấy action gripper_controller/follow_joint_trajectory (robot_bridge có đang chạy không?)")
+        g, pt = FollowJointTrajectory.Goal(), JointTrajectoryPoint()
+        dur = max(GRIP_MIN_S, 1.875 * abs(q - q0) / FINGER_V)        # 1.875: đỉnh vận tốc của luật min-jerk
+        pt.positions, pt.time_from_start = [q], Duration(seconds=dur).to_msg()
+        g.trajectory.joint_names, g.trajectory.points = [FINGER], [pt]
+        gh = self.wait(self.grip_cli.send_goal_async(g))
+        if not gh.accepted:
+            return self._unless_stopped(self._explain_control_failed(MoveItErrorCodes.CONTROL_FAILED))
+        res = self.wait(gh.get_result_async(), timeout=dur + 30.0).result
+        if res.error_code == FollowJointTrajectory.Result.SUCCESSFUL:
+            return MoveItErrorCodes.SUCCESS
+        if res.error_string:
+            print(f"  !! gripper: {res.error_string}")
+        return self._unless_stopped(MoveItErrorCodes.CONTROL_FAILED)
 
     def plan_joints(self, q, speed, tol=1e-3, planner=None, time_s=None, attempts=None):
         """Chỉ LẬP kế hoạch OMPL tới bộ góc q (không chạy). Trả về (mã lỗi, mảng N×7 các điểm khớp của đường).

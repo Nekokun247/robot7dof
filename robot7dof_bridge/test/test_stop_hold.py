@@ -95,6 +95,17 @@ def rig(mods, robot):
     mp.move = types.SimpleNamespace(wait_for_server=lambda timeout_sec: True,
                                     send_goal_async=lambda _g: fut(types.SimpleNamespace(accepted=True, get_result_async=res)))
     mp.arm_q = lambda: np.zeros(7)
+    mp.joint_values = lambda: {}
+    mp.check_states = lambda _qs, _ex=(): types.SimpleNamespace(valid=[True], contact=[""])
+
+    def grip(_g):                                            # bridge từ chối khi đang bị giữ, trả lỗi khi STOP lúc kẹp đang chạy
+        if robot.held:
+            robot.move()
+            return fut(types.SimpleNamespace(accepted=False))
+        c = robot.move()
+        r = types.SimpleNamespace(error_code=0 if c == 1 else -4, error_string="")
+        return fut(types.SimpleNamespace(accepted=True, get_result_async=lambda: fut(types.SimpleNamespace(result=r))))
+    mp.grip_cli = types.SimpleNamespace(wait_for_server=lambda timeout_sec: True, send_goal_async=grip)
     mp.wait_reached = lambda *_a, **_k: None
     mp.scene_changed = lambda: None
     mp.settle_to = lambda _q: (False, 0, 0)

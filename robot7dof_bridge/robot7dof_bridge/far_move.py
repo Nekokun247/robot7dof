@@ -20,7 +20,10 @@ from robot7dof_bridge import cbf_plan, cbf_qp, geom, kin, smooth
 from robot7dof_bridge.arm_const import PREP_TOL, SMOOTH_SLACK
 from robot7dof_bridge.path_timing import run_law
 
-MAX_REPLANS = 3           # số lần lập lại vì vật cản mới trong một đoạn
+MAX_REPLANS = 3           # số lần lập lại NGAY vì vật cản mới trong một đoạn; quá mức này thì chờ cảnh yên rồi mới lập lại
+BLOCK_WAIT_S = 30.0       # s: tổng thời gian đứng chờ vật cản đi trong một đoạn, hết thì mới báo lỗi
+QUIET_S = 1.0             # s: Planning Scene không đổi chừng này thì coi là đã yên
+WAIT_STEP_S = 6.0         # s: cảnh cứ đổi mãi (camera nhiễu, vật đi qua đi lại) thì sau chừng này vẫn thử lập lại một lần
 GOAL_MIN = 0.008          # m: vật cản XUẤT HIỆN lúc đang chạy mà cách điểm đích ít hơn mức này (= d₀) thì bỏ điểm đích đó
 
 
@@ -45,7 +48,14 @@ class FarMove:
         if os.environ.get("ROBOT7DOF_DUMP_FAR") and self._assumed() is None:
             self._dump_far(q, mode, exclude)
         n_try, n_bad = {"ompl+cbf": tries, "cbf+plan": 2}.get(mode, 1), 0      # n_bad: số đường đã bị bỏ trên CÙNG một cảnh
-        while n_bad < n_try:
+        waited = 0.0
+        while True:
+            if n_bad >= n_try:                          # hết đường trên cảnh này. Do vật cản mới thì chờ nó đi, không bỏ cả chu trình
+                t = self._wait_scene(BLOCK_WAIT_S - waited, need_change=True, log=log) if stat["replans"] and mode != "ompl+cbf" else None
+                if t is None:
+                    break
+                waited, n_bad = waited + t, 0
+                prm, fn = self._far_params(q, params, exclude, log)
             q0, first = self.arm_q(), n_bad == 0 and stat["replans"] == 0
             prep = self._take_prepared(q, mode, exclude, q0) if first else None
             if prep is not None:                        # đã lập trước trong lúc robot chạy bước trước
@@ -54,7 +64,9 @@ class FarMove:
                     log(line)
                 stat.update(prep["stat"])
             else:
+                t_plan = time.time()
                 r = self._plan_cbf_once(q, speed, mode, prm, fn, stat, log, exclude=exclude, retry=n_bad)
+                waited += (time.time() - t_plan) if waited else 0.0       # đang trong lúc chờ: thời gian lập đường cũng tính vào hạn mức
             if r is None or not r.ok:
                 n_bad += 1
                 continue
@@ -66,7 +78,12 @@ class FarMove:
                 continue
             code = self.exec_joint_path(r.qs, speed, monitor={"exclude": exclude, "what": f"đi xa ({mode})",
                                                               "d_plan": r.info.get("d_min")})
-            if code == MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE and stat["replans"] < MAX_REPLANS:
+            if code == MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE:
+                if stat["replans"] >= MAX_REPLANS:      # vật còn qua lại: lập lại ngay thì lại bị chắn
+                    t = self._wait_scene(BLOCK_WAIT_S - waited, log=log)
+                    if t is None:
+                        return code, stat
+                    waited += t
                 stat["replans"] += 1                    # vật cản mới chắn đường: lập lại từ vị trí đang đứng
                 log(f"  -> lập lại đoạn đi xa từ vị trí đang đứng (lần {stat['replans']})")
                 d = self._goal_clearance(q, fn)
@@ -78,6 +95,7 @@ class FarMove:
                 continue
             if code == MoveItErrorCodes.SUCCESS:
                 self.wait_reached(q)
+            stat["waited_s"] = round(waited, 1)
             return code, stat
         if mode == "ompl+cbf":
             # trước 25/12/2026: chạy đường OMPL thô, tức là bỏ biên an toàn đúng ở cảnh chật nhất
@@ -85,6 +103,31 @@ class FarMove:
             code, st2 = self.go_joints_cbf(q, speed, "cbf+plan", exclude, params, log=log)
             return code, {**st2, "mode": mode, "fallback": True, "replans": stat["replans"] + st2["replans"]}
         return MoveItErrorCodes.PLANNING_FAILED, stat
+
+    def _wait_scene(self, budget, need_change=False, log=print):
+        """Đứng yên chờ Planning Scene không đổi trong QUIET_S. need_change: cảnh đang yên mà vẫn bị chắn, phải đổi trước đã.
+        Trả về số giây đã chờ; None khi hết hạn mức (budget, s). Người dùng STOP trong lúc chờ: robot_problem ném Stopped."""
+        if budget <= 0.0:
+            return None
+        log(f"  vật cản còn chắn đường: đứng yên chờ, tối đa {budget:.0f} s")
+        t0 = t_change = t_ask = time.time()
+        v0 = v = self._scene_version()
+        while time.time() - t0 < budget:
+            time.sleep(0.1)
+            now, v2 = time.time(), self._scene_version()
+            if v2 != v:
+                v, t_change = v2, now
+            elif now - t_change >= QUIET_S and not (need_change and v == v0):
+                log(f"  cảnh đã yên sau {now - t0:.1f} s -> lập lại đường")
+                return now - t0
+            if v != v0 and now - t0 >= WAIT_STEP_S and now - t_change < QUIET_S:
+                log(f"  cảnh vẫn đổi sau {now - t0:.1f} s -> thử lập lại đường")
+                return now - t0
+            if now - t_ask >= 0.5:
+                t_ask = now
+                self.robot_problem()
+        log(f"  đã chờ {budget:.0f} s mà vật cản vẫn chắn đường")
+        return None
 
     @staticmethod
     def _goal_clearance(q, fn):
