@@ -35,7 +35,7 @@ pick:                        # tham số kẹp
   speed: 0.5                 # Velocity/Accel Scaling cho đoạn di chuyển xa
   speed_slow: 0.4            # cho đoạn hạ / nhấc thẳng
   max_tilt: 30               # độ: cho phép nghiêng tool khi tư thế chuẩn va chạm (vật sát vật cản)
-  j1_takeup: 1.0             # độ: quay lấy rơ hộp số J1 trước khi hạ (dấu = chiều vào đích, 0 = tắt), xem TEST_j1_backlash.md
+  j1_takeup: 0.0             # độ: quay lấy rơ hộp số J1 trước khi hạ (dấu = chiều vào đích, 0 = tắt), xem TEST_j1_backlash.md
   min_lift: 30               # mm: tối thiểu phải nhấc thẳng được sau khi kẹp (phần còn lại do OMPL)
   grasp: top                 # top: từ trên xuống | side: từ bên hông | auto: tự chọn (ghi đè bằng --grasp)
   # side_yaw: 0              # side: hướng tiến vào vật (độ, hệ world); bỏ trống = hướng từ đế robot tới vật

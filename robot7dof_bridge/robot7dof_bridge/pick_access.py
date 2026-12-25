@@ -146,10 +146,11 @@ class PickAccess:
 
     def _cand_sols(self, cands, excl, grasp=None):
         tries = 6 if len(cands) > 3 else 16
+        ghosts = self.low_ghosts(excl)
 
         def solve(c, n=None):
             dn = np.asarray(c[3], float) / 1000.0
-            return self.mp.solve_ik(FRAME, dn, c[1], tries=n or tries, perturb=1.0, all_solutions=True) or []
+            return self.mp.solve_ik(FRAME, dn, c[1], tries=n or tries, perturb=1.0, all_solutions=True, ghosts=ghosts) or []
 
         if self.line == "moveit":
             for c in cands:
@@ -328,7 +329,7 @@ class PickAccess:
                             f"{r_up.fraction * 100:.0f} % ({r_up.reason})"
                         )
                         continue
-                    ok_r, why_r = self.mp.robust_valid(q_dn, ignore=excl)
+                    ok_r, why_r = self.mp.robust_valid(q_dn, ignore=excl, ghosts=self.low_ghosts(excl))
                     q_up = r_up.qs[-1]
                     approach_path = list(reversed(r_up.qs))
                     approach_info = r_up

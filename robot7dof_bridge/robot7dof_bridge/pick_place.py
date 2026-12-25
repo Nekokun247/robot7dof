@@ -42,7 +42,7 @@ from robot7dof_bridge.cycle_timer import CycleTimer
 from robot7dof_bridge.grasp_candidates import GRASP_MODES, KIND_NAME, GraspCandidates, GraspRef, grasp_kind  # noqa: F401  (test và công cụ đọc từ đây)
 from robot7dof_bridge.move_pose import ARM_JOINTS, ERR, MovePose, fmt, make_executor, mat_to_quat, rpy_to_mat
 from robot7dof_bridge.pick_access import EVAL_CAP, EVAL_FIRST, PickAccess, PlanFail, new_count  # noqa: F401
-from robot7dof_bridge.pick_const import J1, FINGER, FINGER_MAX_MM, FINGER_MIN_MM, FRAME
+from robot7dof_bridge.pick_const import GHOST_ABOVE_MM, J1, FINGER, FINGER_MAX_MM, FINGER_MIN_MM, FRAME
 from robot7dof_bridge.pick_log import _TL, print  # noqa: A004
 from robot7dof_bridge.pick_report import print_statistics
 from robot7dof_bridge.pick_safety import STOP_EXIT, Fail, Stopped, VisionGate, ghost_overlap_frac
@@ -64,7 +64,7 @@ DEF_PICK = dict(
     speed_slow=0.1,
     max_tilt=30,
     min_lift=30,
-    j1_takeup=1.0,                         # °: quay lấy rơ hộp số J1 trước khi hạ (> 0: vào đích theo chiều dương; 0: tắt)
+    j1_takeup=0.0,                         # °: quay lấy rơ hộp số J1 trước khi hạ (dấu = chiều vào đích; 0: tắt), xem TEST_j1_backlash.md
 )
 
 LINE_NAME = {"own": "IK vi phân tự viết", "cbf": "CBF-QP", "paper": "luật bài báo ICMT2025"}
@@ -167,6 +167,21 @@ class PickPlace(GraspCandidates, PickAccess):
                                   max_extra_mm=45.0) >= 0.7:
                 out.append(oid)
         return tuple(out)
+
+    def low_ghosts(self, excl):
+        """Trong excl, các khối cam_obs_* không cao hơn vật gắp quá GHOST_ABOVE_MM: ngón kẹp được phép nằm trong khối khi giải IK.
+        Khối cao hơn thì vẫn chặn, vì có thể là tay người đang ở ngay trên vật."""
+        ids = [e for e in excl if e.startswith("cam_obs_")]
+        if not ids or self._ghost_anchor is None:
+            return ()
+        c, size, _ = self._ghost_anchor
+        try:
+            world = self.sc.world_objects()
+        except Exception:  # noqa: BLE001
+            return ()
+        top = float(c[2]) + float(size[2]) / 2.0 + GHOST_ABOVE_MM
+        return tuple(i for i in ids if i in world and
+                     obj_pose_mm(world[i])[0][2] + world[i].primitives[0].dimensions[2] * 500.0 <= top)
 
     def set_target(self, c_mm, size_mm):
         """Vật này đã nằm trong Planning Scene ở c_mm: obstacle_detector khỏi báo nó thành vật cản lần nữa."""
@@ -708,7 +723,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-prefetch", action="store_true", help="tắt lập trước trong luồng nền")
     ap.add_argument("--squeeze", type=float, default=None, help="độ ép mỗi ngón (mm; hộp giấy 28mm nên dùng 2.0)")
     ap.add_argument("--j1-takeup", type=float, default=None, metavar="ĐỘ",
-                    help="quay lấy rơ J1 trước khi hạ, rồi khoá J1 (độ, trong -3..3; dấu = chiều vào đích; 0 = tắt; mặc định 1)")
+                    help="quay lấy rơ J1 trước khi hạ, rồi khoá J1 (độ, trong -3..3; dấu = chiều vào đích; mặc định 0 = tắt)")
     ap.add_argument("--max-tilt", type=float, default=None, help="góc nghiêng tối đa từ trên (độ; hộp cao nên dùng 15)")
 
     # Tham số thị giác YOLO-seg (Phần F)

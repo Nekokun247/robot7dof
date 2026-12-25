@@ -1,11 +1,12 @@
 """Kiểm chứng hiệu chuẩn camera -> world bằng các marker rời (mặc định id 40–43, 40 mm).
 
-    ros2 run robot7dof_vision verify_calib --ros-args -p mode:=camera|ruler|approach|align|measure
+    ros2 run robot7dof_vision verify_calib --ros-args -p mode:=camera|ruler|approach|j1|align|measure
 
   camera  : chỉ in tọa độ tâm marker trong world theo 2 cách (PnP và ảnh độ sâu).
   ruler   : so với tọa độ đo bằng thước khai trong calib.yaml (verify.ruler_xy_mm).
   approach: đặt một vật đứng ngay tâm marker, nhập chiều cao; robot TỰ TỚI, hạ kẹp mở xuống quanh vật ở đúng chỗ camera báo rồi
             đứng yên (không kẹp); bạn đo khe hở hai bên. Đo sai số camera - robot. Cần robot.launch.py đang chạy.
+  j1      : như approach nhưng chỉ đo độ rơ J1: cùng một vật, vào đích xen kẽ hai chiều của J1. Không phụ thuộc camera.
   align   : bạn đưa mũi nhọn ở đầu kẹp tới ngay trên tâm từng marker rồi Enter; công cụ đọc
             TF world -> tool (động học thuận của robot thật) và tính sai số.
   measure : công cụ in điểm đích; bạn cho robot tới đó bằng lệnh di chuyển của mình, đo lệch
@@ -46,7 +47,7 @@ class VerifyCalib(Node):
         self.declare_parameter("mode", "camera")
         self.declare_parameter("tip_offset_mm", 0.0)
         self.declare_parameter("hover_mm", 10.0)
-        self.declare_parameter("j1_takeup_deg", 1.0)          # mode approach: chiều J1 vào đích (+1 / -1: đo độ rơ; 0: như trước v0.3.5)
+        self.declare_parameter("j1_takeup_deg", 0.0)          # mode approach: quay lấy rơ J1 trước khi hạ (độ, dấu = chiều; 0: tắt)
         self.declare_parameter("object_width_mm", 28.0)       # mode approach: bề rộng vật (mặc định khi hỏi)
         cfg_path = self.get_parameter("config").value
         if not cfg_path:
@@ -228,7 +229,7 @@ def main(args=None):
             if not ref:
                 print("  chưa khai verify.ruler_xy_mm trong calib.yaml")
 
-        elif mode in ("approach", "grip"):              # "grip": tên cũ, nay cũng không kẹp
+        elif mode in ("approach", "grip", "j1"):              # "grip": tên cũ, nay cũng không kẹp
             try:
                 from robot7dof_bridge import calib_approach
             except ImportError as e:
@@ -238,7 +239,13 @@ def main(args=None):
             node.release_camera()
             got = calib_approach.run({i: (float(r["cam"][0]), float(r["cam"][1])) for i, r in res.items()},
                                  width=float(node.get_parameter("object_width_mm").value),
-                                 j1_takeup=float(node.get_parameter("j1_takeup_deg").value))
+                                 j1_takeup=float(node.get_parameter("j1_takeup_deg").value), j1_test=mode == "j1")
+            if mode == "j1":
+                for g in got:
+                    for n, (sgn, d) in enumerate(g.j1.rows, 1):
+                        rows.append([f"j1_{g.id}_{n}{'+' if sgn > 0 else '-'}", *(["", "", round(d, 2), ""] if g.j1.axis == 0 else
+                                                                                   ["", "", "", round(d, 2)]), "", "", ""])
+                got = []
             for g in got:
                 tcp = [round(g.tcp[k], 2) if k in g.tcp else "" for k in (0, 1)]
                 e = [round(float(v), 2) if math.isfinite(v) else "" for v in g.err]

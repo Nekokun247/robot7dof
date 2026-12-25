@@ -116,12 +116,14 @@ class ApproachSession:
         self.pp.excl = (OBJ,) + self.pp._ghost_ids
 
     def blockers(self, xy, h, w, wait_s=4.0):
-        """Khối vật cản camera nằm đè chỗ vật thử mà KHÔNG phải bóng của chính nó (tay người, vật khác sát cạnh). Chờ tối đa wait_s."""
+        """Khối vật cản camera nằm đè chỗ vật thử mà KHÔNG phải bóng của chính nó (tay người, vật khác sát cạnh; khối cao hơn
+        vật nhiều cũng tính là tay người). Chờ tối đa wait_s."""
         import time
         c, size = np.array([xy[0], xy[1], h / 2.0]), (w, w, h)
         t_end = time.time() + wait_s
         while True:
-            bad = set(self.pp._cam_boxes_over(c, size, 0.0)) - set(self.pp.target_ghost_obstacles(c, size))
+            self.pp._ghost_anchor = (c, size, 0.0)
+            bad = set(self.pp._cam_boxes_over(c, size, 0.0)) - set(self.pp.low_ghosts(self.pp.target_ghost_obstacles(c, size)))
             if not bad or time.time() > t_end:
                 return sorted(bad)
             time.sleep(0.2)
@@ -202,6 +204,101 @@ class ApproachSession:
         self._leave(c, size, ask)
         return p, got
 
+    def clear_above(self, xy, h, w, ask):
+        """Chờ camera thấy tay người đã rút khỏi vật; quá 4 s thì in khối đang chặn và hỏi. False = người dùng bỏ qua."""
+        while True:
+            bad = self.blockers(xy, h, w)
+            if not bad:
+                return True
+            for o in bad:
+                d = self._box_text(o)
+                if d:
+                    print(f"    {o}: {d}")
+            if ask("    camera thấy vật cản khác đè lên chỗ này (tay, hoặc vật sát cạnh). Dọn ra rồi Enter, 's' = bỏ qua: "
+                   ).strip().lower() == "s":
+                return False
+
+    def _box_text(self, oid):
+        from .scene import obj_pose_mm
+        co = self.sc.world_objects().get(oid)
+        if co is None or not co.primitives:
+            return ""
+        c, d = obj_pose_mm(co)[0], [v * 1000.0 for v in co.primitives[0].dimensions]
+        return f"tâm ({c[0]:.0f}, {c[1]:.0f}) mm, rộng {d[0]:.0f} x {d[1]:.0f}, mặt trên cao {c[2] + d[2] / 2:.0f} mm"
+
+    def j1_marker(self, xy, h, w, measure, ask=input, log=print, repeats=2):
+        """Đo riêng J1: cùng một tư thế đích, cùng một vật không dời, vào đích xen kẽ chiều dương / âm của J1. measure(trục, tên) như
+        approach_marker. Trả về SimpleNamespace(axis, lever_mm, rows=[(dấu, vật − TCP mm)])."""
+        from .move_pose import rpy_to_mat
+        from .pick_place import FRAME
+        from .pick_const import J1
+        from .pick_safety import Fail, Stopped
+        pp, P = self.pp, self.pp.p
+        base = np.linalg.inv(self.mp.T_base(FRAME))[:2, 3] * 1000.0
+        t = np.array([-(xy[1] - base[1]), xy[0] - base[0]])            # mm đầu công cụ dời cho 1 rad của J1
+        k = int(np.argmax(np.abs(t)))
+        yaw, _, name = next(a for a in AXES if a[1] == k)
+        c, size = np.array([xy[0], xy[1], h / 2.0]), (w, w, h)
+        dn, up = np.array([xy[0], xy[1], grasp_z(h, P["grasp_depth"])]), np.array([xy[0], xy[1], h + P["approach"]])
+        out = SimpleNamespace(axis=k, lever_mm=float(t[k]), rows=[])
+        pp.timer.begin(OBJ, pp.mode_key(), learn=False, task="verify_calib")
+        pp.set_target(c, size)
+        self._put_object(xy, h, w)
+        pp._ghost_anchor = (c, size, 0.0)
+        self._allow_object(c, size)
+        pp.p["j1_takeup"] = 1.0
+        pp.say(f"mở gripper, tới phía trên vật (hai ngón nằm dọc trục {name})", "approach")
+        pp.gripper(P["open"])
+        cands = [(f"tay thẳng đứng, yaw {yaw + f:.0f}°", rpy_to_mat(math.pi, 0.0, math.radians(yaw + f)), up, dn, w) for f in (0.0, 180.0)]
+        pp.access(cands, P["speed"], "vật")
+        path, goal = [np.asarray(q, float) for q in pp.approach_path], pp.approach_goal
+        line = [q for q in path if abs(q[J1] - path[-1][J1]) < 1e-9]    # đoạn hạ với J1 khoá, dùng lại cho mọi lần
+        if abs(path[-1][J1] - path[0][J1] - pp.j1_step()) > 1e-6 or len(line) < 3:
+            raise Fail("không khoá được J1 khi hạ ở chỗ này: chọn marker khác")
+        for i in range(2 * repeats):
+            sgn = 1 if i % 2 == 0 else -1
+            pp.p["j1_takeup"] = float(sgn)
+            sweep = pp.j1_sweep(line[0], pp.j1_step())
+            log(f"\n    == lần {i + 1}/{2 * repeats}: J1 vào đích theo chiều {'dương' if sgn > 0 else 'âm'}")
+            if i and not self.clear_above(xy, h, w, ask):
+                break
+            self._allow_object(c, size)
+            if not pp.j1_sweep_ok(sweep, pp.excl):
+                raise Fail("không đủ chỗ quay lấy rơ J1 ở chỗ này: chọn marker khác")
+            if i:
+                pp.say("tới đầu quãng lấy rơ J1", "approach")
+                pp.check(pp.go_retry(sweep[0], P["speed"]), "tới đầu quãng lấy rơ")
+            down = sweep[:-1] + line
+            try:
+                if i == 0:                                           # chỉ lần đầu cần người nhìn: các lần sau cùng đích
+                    (down, below), look = self._split(down, h + LOOK_MM)
+                    pp.approach_path, pp.approach_info, pp.approach_goal = down, None, (look / 1000.0, goal[1])
+                    pp.straight(look - up, P["speed_slow"], precise=True)
+                    self.mp.wait_reached(None, timeout=2.0)
+                    if ask("    robot ĐỨNG YÊN phía trên vật. Hai ngón có nằm HẲN ra ngoài hai bên vật không? "
+                           "Có = Enter (hạ tiếp, không kẹp), không = 's' (rút lên): ").strip().lower() == "s":
+                        self._leave(c, size, ask)
+                        break
+                    down = below
+                pp.approach_path, pp.approach_info, pp.approach_goal = down, None, goal
+                pp.straight(dn - up, P["speed_slow"], precise=True)
+            except Stopped:
+                raise
+            except Fail as e:
+                print(f"    {e}")
+                if self.low(h):
+                    self._leave(c, size, ask)
+                raise
+            self.mp.wait_reached(None, timeout=2.0)
+            p, _ = self.mp.pose(FRAME)
+            print(f"    TCP đang đứng ở ({p[0] * 1000:.1f}, {p[1] * 1000:.1f}, {p[2] * 1000:.1f}) mm, J1 = {math.degrees(self.mp.arm_q()[J1]):.2f}°")
+            d = measure(k, name)
+            if d is not None:
+                out.rows.append((sgn, float(d)))
+            self._leave(c, size, ask)
+        pp.timer.end(True)
+        return out
+
     def approach_marker(self, xy, h, w, measure, ask=input, log=print):
         """Tiếp cận vật ở xy hai lần vuông góc; measure(trục, tên) được gọi khi robot đã đứng yên. Trả về ({trục: TCP}, {trục: kết quả đo}).
         Bị ngắt (Ctrl+C, Stopped) thì KHÔNG dọn dẹp ở đây: phải dừng robot trước, run() lo."""
@@ -212,6 +309,8 @@ class ApproachSession:
         self._put_object(xy, h, w)
         for yaw, k, name in AXES:
             log(f"\n    == hai ngón nằm dọc trục {name}")
+            if tcp and not self.clear_above(xy, h, w, ask):               # vừa có tay người đo ở trục trước
+                continue
             try:
                 p, d = self._approach_once(xy, h, w, yaw, lambda: measure(k, name), ask)
             except Stopped:
@@ -265,6 +364,7 @@ def ask_numbers(prompt, n, default=None, ask=input):
         except ValueError:
             v = ()
         if len(v) == n and all(math.isfinite(t) for t in v):
+            print(f"    (đã nhập: {' '.join(f'{t:g}' for t in v)})")          # chữ gõ không đi qua tee: in lại để có trong file log
             return v
         print(f"    cần {n} số, dùng dấu chấm cho phần thập phân (ví dụ: {' '.join(['1.5'] * n)})")
 
@@ -290,8 +390,21 @@ def ask_gaps(name, w, ask=input):
         return object_offset(*g)
 
 
-def run(marks, width=28.0, session=None, ask=input, j1_takeup=None):
-    """marks: {id: (x, y) tâm marker do camera đo, mm world}. Trả về [SimpleNamespace(id, cam, tcp, shift, err)]; shift = vật − TCP."""
+def j1_summary(r):
+    """r = kết quả j1_marker. Trả về SimpleNamespace(plus, minus: vị trí TCP so với vật (mm), diff_mm, diff_deg, spread_mm); None nếu thiếu
+    một chiều. diff > 0: vào theo chiều dương thì tay đứng xa hơn về phía dương; diff < 0: tay tụt lại sau (rơ kéo theo thông thường)."""
+    s = 1.0 if r.lever_mm > 0 else -1.0                      # đổi sang chiều dương của J1
+    pos = {g: [-d * s for sg, d in r.rows if sg == g] for g in (1, -1)}
+    if not pos[1] or not pos[-1]:
+        return None
+    plus, minus = float(np.mean(pos[1])), float(np.mean(pos[-1]))
+    return SimpleNamespace(plus=plus, minus=minus, diff_mm=plus - minus, diff_deg=math.degrees((plus - minus) / abs(r.lever_mm)),
+                           spread_mm=max(max(v) - min(v) for v in pos.values()))
+
+
+def run(marks, width=28.0, session=None, ask=input, j1_takeup=None, j1_test=False):
+    """marks: {id: (x, y) tâm marker do camera đo, mm world}. Trả về [SimpleNamespace(id, cam, tcp, shift, err)]; shift = vật − TCP.
+    j1_test: đo riêng độ rơ J1 (mode:=j1), trả về [SimpleNamespace(id, cam, j1, sum)]."""
     from .pick_safety import Fail, Stopped
     if j1_takeup is not None and not abs(j1_takeup) <= 3.0:
         print(f"j1_takeup_deg = {j1_takeup}: phải trong -3..3 độ")
@@ -318,23 +431,27 @@ def run(marks, width=28.0, session=None, ask=input, j1_takeup=None):
         print(f"  TCP sẽ dừng ở z = {grasp_z(h):.0f} mm, sâu {h - grasp_z(h):.0f} mm dưới mặt trên vật, kẹp để mở.")
         for i, xy in sorted(marks.items()):
             print(f"\n--- marker id {i}: camera đo tâm ở ({xy[0]:.1f}, {xy[1]:.1f}) mm")
-            if ask("    đặt vật ĐÚNG TÂM marker, cạnh vật song song mép ván, RÚT TAY RA rồi Enter (robot sẽ chạy), 's' = bỏ qua: "
+            if ask(("    đặt vật GẦN tâm marker (không cần chính xác), dán chặt để KHÔNG XÊ DỊCH suốt 4 lần đo" if j1_test else
+                    "    đặt vật ĐÚNG TÂM marker") + ", cạnh vật song song mép ván, RÚT TAY RA rồi Enter (robot sẽ chạy), 's' = bỏ qua: "
                    ).strip().lower() == "s":
                 continue
-            skip = False
-            while s.blockers(xy, h, w):
-                if ask("    camera thấy vật cản khác đè lên chỗ này (tay, hoặc vật sát cạnh). Dọn ra rồi Enter, 's' = bỏ qua: "
-                       ).strip().lower() == "s":
-                    skip = True
-                    break
-            if skip:
+            if not s.clear_above(xy, h, w, ask):
                 continue
             touched = True
             try:
-                tcp, off = s.approach_marker(xy, h, w, lambda k, name: ask_gaps(name, w, ask), ask)
+                if j1_test:
+                    tcp, off, r = {}, {}, s.j1_marker(xy, h, w, lambda k, name: ask_gaps(name, w, ask), ask)
+                else:
+                    tcp, off = s.approach_marker(xy, h, w, lambda k, name: ask_gaps(name, w, ask), ask)
             except Stopped:
                 raise
             except Fail as e:
+                if j1_test and not s.low(h):
+                    print(f"    không đo được ở marker này: {e}")
+                    s.home()
+                    s.clear()
+                    touched = False
+                    continue
                 print(f"    DỪNG: {e}\n    tay còn ở sát vật nên không tự chạy tiếp: đưa tay lên bằng lệnh move_pose hoặc jog")
                 break
             stuck = ""
@@ -347,7 +464,15 @@ def run(marks, width=28.0, session=None, ask=input, j1_takeup=None):
                 print(f"    không về home được: {e}. Robot đứng yên phía trên vật.")
             s.clear()
             touched = False
-            if tcp:
+            if j1_test:
+                m = j1_summary(r)
+                out.append(SimpleNamespace(id=i, cam=tuple(xy), j1=r, sum=m))
+                if m is None:
+                    print("    thiếu số đo ở một chiều, không tính được độ rơ")
+                else:
+                    print(f"    TCP so với vật, tính theo chiều dương của J1: vào chiều dương {m.plus:+.1f} mm, vào chiều âm {m.minus:+.1f} mm\n"
+                          f"    -> chênh {m.diff_mm:+.1f} mm = {m.diff_deg:+.2f}° ở J1; cùng chiều lệch nhau nhiều nhất {m.spread_mm:.1f} mm")
+            elif tcp:
                 e = marker_error(tcp, off, xy)
                 out.append(SimpleNamespace(id=i, cam=tuple(xy), tcp=tcp, shift=off, err=e))
                 print("    robot − camera: " + "  ".join(

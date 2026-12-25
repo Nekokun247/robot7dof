@@ -13,7 +13,7 @@ class FakeSession:
 
     def __init__(self, bias, axes=(0, 1), blocked=0, home_fail=False):
         self.bias, self.axes, self.blocked, self.home_fail = np.asarray(bias, float), axes, blocked, home_fail
-        self.log, self.gaps, self.halted = [], None, False
+        self.log, self.gaps, self.halted, self.lag = [], None, False, 0.0
 
     def start(self):
         return ""
@@ -21,6 +21,25 @@ class FakeSession:
     def blockers(self, xy, h, w):
         self.blocked -= 1
         return ["cam_obs_1"] if self.blocked >= 0 else []
+
+    def _box_text(self, _o):
+        return ""
+
+    clear_above = cg.ApproachSession.clear_above
+
+    def low(self, _h):
+        return False
+
+    def j1_marker(self, xy, h, w, measure, ask):
+        """Độ rơ giả: vào theo chiều dương thì TCP thật dời `lag` mm về phía dương so với vào theo chiều âm."""
+        r = cg.SimpleNamespace(axis=1, lever_mm=376.0, rows=[])
+        for sgn in (1, -1, 1, -1):
+            tcp = self.lag / 2 * sgn
+            self.gaps = (0.0 - w / 2 - (tcp - 25.0), tcp + 25.0 - w / 2)
+            d = measure(1, "y")
+            if d is not None:
+                r.rows.append((sgn, d))
+        return r
 
     def approach_marker(self, xy, h, w, measure, ask):
         self.log.append(("approach", tuple(xy), h, w))
@@ -154,3 +173,22 @@ def test_ask_numbers():
     assert cg.ask_numbers("", 2, ask=lambda p: next(it)) == (1.5, -2.0)
     assert cg.ask_numbers("", 2, (0.0, 0.0), ask=lambda p: "") == (0.0, 0.0)
     assert cg.ask_numbers("", 1, ask=lambda p: "s") is None
+
+
+@pytest.mark.parametrize("lag", [2.0, -1.8])
+def test_j1_mode_reports_signed_backlash(lag, capsys):
+    s = FakeSession((3.0, -4.0))                                  # sai số camera không ảnh hưởng tới kết quả
+    s.lag = lag
+    (g,) = cg.run({43: MARKS[43]}, session=s, ask=asker(s), j1_test=True)
+    assert g.sum.diff_mm == pytest.approx(lag, abs=0.11) and g.sum.spread_mm == pytest.approx(0.0, abs=1e-9)
+    assert g.sum.diff_deg == pytest.approx(math.degrees(lag / 376.0), abs=0.02)
+    assert "đã nhập" in capsys.readouterr().out                    # số gõ vào phải có trong file log
+    assert [x[0] for x in s.log] == ["home", "clear"]
+
+
+def test_j1_summary_flips_with_lever_sign_and_needs_both_ways():
+    rows = [(1, -1.0), (-1, 1.0), (1, -1.2), (-1, 1.0)]            # vật − TCP
+    a = cg.j1_summary(cg.SimpleNamespace(axis=1, lever_mm=376.0, rows=rows))
+    b = cg.j1_summary(cg.SimpleNamespace(axis=0, lever_mm=-198.0, rows=rows))
+    assert a.diff_mm == pytest.approx(2.1) and b.diff_mm == pytest.approx(-2.1) and a.spread_mm == pytest.approx(0.2)
+    assert cg.j1_summary(cg.SimpleNamespace(axis=1, lever_mm=376.0, rows=rows[:1])) is None

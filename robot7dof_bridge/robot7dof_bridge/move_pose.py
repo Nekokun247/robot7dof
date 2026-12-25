@@ -299,11 +299,14 @@ class MovePose(FarMove, MotionExec, Node):
         st.joint_state.position = pos
         return st
 
-    def solve_ik(self, frame, p, R, tries=8, seed=None, perturb=0.5, all_solutions=False, avoid_collisions=True):
+    def solve_ik(self, frame, p, R, tries=8, seed=None, perturb=0.5, all_solutions=False, avoid_collisions=True,
+                 ghosts=()):
         """Gọi /compute_ik (TRAC-IK, có kiểm tra va chạm) `tries` lần. Lần đầu hạt giống = seed (mặc định tư thế
         hiện tại), các lần sau lệch ngẫu nhiên đều ±perturb rad (kẹp trong giới hạn khớp) để rơi vào nhánh khác.
         Bỏ nghiệm trùng (mọi khớp lệch < 0.02 rad). Trả về nghiệm gần hạt giống nhất (chuẩn 1),
-        hoặc mọi nghiệm xếp theo khoảng cách đó (all_solutions). avoid_collisions=False: chỉ để biết đích có tới được không."""
+        hoặc mọi nghiệm xếp theo khoảng cách đó (all_solutions). avoid_collisions=False: chỉ để biết đích có tới được không.
+        ghosts: khối cam_obs_* là bóng của chính vật gắp. /compute_ik không có danh sách bỏ qua, nên khi không ra nghiệm vì
+        ngón kẹp nằm trong khối đó thì giải lại không xét va chạm rồi tự lọc, chỉ bỏ qua đúng các khối này."""
         self.need(self.ik, "compute_ik")
         q0 = self.arm_q() if seed is None else np.asarray(seed, float)
         ori = mat_to_quat(R)
@@ -329,6 +332,11 @@ class MovePose(FarMove, MotionExec, Node):
                 continue
             sols.append((float(np.abs(qk - q0).sum()), qk))
         sols.sort(key=lambda c: c[0])
+        if not sols and ghosts and avoid_collisions:
+            raw = self.solve_ik(frame, p, R, tries=tries, seed=seed, perturb=perturb, all_solutions=True, avoid_collisions=False)
+            if raw:
+                ok = self.check_states(raw, ghosts, stop_at_first=False).valid
+                sols = [(0.0, qk) for qk, v in zip(raw, ok) if v]
         if all_solutions:
             return [qk for _, qk in sols]
         return sols[0][1] if sols else None
@@ -468,11 +476,12 @@ class MovePose(FarMove, MotionExec, Node):
         r = self.check_states([q], ignore)
         return bool(r.valid[0]), r.contact[0]
 
-    def robust_valid(self, q, ignore=(), delta_deg=0.2, n=6, seed=0):
+    def robust_valid(self, q, ignore=(), delta_deg=0.2, n=6, seed=0, ghosts=()):
         """q hợp lệ VÀ vẫn hợp lệ khi các khớp lệch ngẫu nhiên ±delta_deg (n mẫu, dấu ngẫu nhiên từng khớp):
         loại nghiệm nằm sát mép va chạm (độ sâu 0), vốn hỏng ngay khi robot thật dừng lệch một chút.
-        ignore: vật đang gắp / đang cầm (ngón kẹp cách vật vài mm là bình thường, lệch chút thì chạm)."""
-        ok, why = self.state_valid(q)
+        ignore: vật đang gắp / đang cầm (ngón kẹp cách vật vài mm là bình thường, lệch chút thì chạm).
+        ghosts: khối camera là bóng của chính vật, bỏ qua cả ở q đúng."""
+        ok, why = self.state_valid(q, ghosts)
         if not ok:
             return ok, why
         rng = np.random.default_rng(seed)
