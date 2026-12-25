@@ -8,6 +8,8 @@ Thay đổi và cách kiểm thử bản mới nhất v0.3.2: `robot7dof_vision/
 
 Bộ lập đường CBF-QP ba tầng, không OMPL (`--global cbf+plan`, chưa phải mặc định): cách kiểm thử ở `robot7dof_bridge/TEST_cbf_plan.md`.
 
+Mã nguồn tránh vật cản: file nào làm gì, tham số nằm ở đâu, gỡ lỗi từ đâu: `robot7dof_bridge/CODE_MAP_avoidance.md`.
+
 Tự chọn gắp từ trên hay từ bên hông (`--grasp auto`, chưa phải mặc định): cách kiểm thử ở `robot7dof_bridge/TEST_grasp_auto.md`.
 
 ## Chạy lặp lại kịch bản gắp thả

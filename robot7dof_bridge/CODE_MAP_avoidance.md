@@ -1,0 +1,82 @@
+# Bản đồ mã nguồn tránh vật cản
+
+Mọi đường dẫn tính từ `robot7dof_bridge/robot7dof_bridge/`, trừ khi ghi khác. Đơn vị trong mã: m, rad, s; hệ `world`. Tên biến có đuôi `_mm`, `_deg`, `_ms` thì theo đuôi.
+
+## 1. Dữ liệu đi qua đâu
+
+```
+camera ─ obstacle_detector ─ /obstacles/json ─┬─ vision_scene_sync ─ khối cam_obs_* trong Planning Scene ─ (A) lập đường, (B) giám sát
+         (robot7dof_vision)                   ├─ online_exec / online_worker ─ vật ĐANG chuyển động ─────── (C) CBF-QP 100 Hz
+                                              └─ bridge_node ─ servo_guard ────────────────────────────── (D) chặn cuối trước MCU
+```
+
+| Tầng | Khi nào | Vào từ | File chính |
+|---|---|---|---|
+| A. Lập đường | trước mỗi đoạn đi xa | `far_move.go_joints_cbf` | `cbf_plan.py` (ba tầng), `cbf_qp.follow_path`, `shape_opt.py` (uốn mượt) |
+| A'. Đoạn thẳng gắp/thả | tiến, nhấc, hạ, lùi | `pick_place._straight` | `cbf_qp.track_line` |
+| B. Giám sát lúc chạy | cảnh đổi khi robot đang đi | `motion_exec._watch` | `path_monitor.py` |
+| C. Trực tuyến | có vật cản động ở gần | `motion_exec._handoff_online` | `online_exec.control_loop`, `online_cbf.OnlineTracker` |
+| D. Chặn cuối | mọi điểm của tầng C | `bridge_node._servo_cmd` | `servo_guard.py`, `safety.py` (ISO 10218-2) |
+
+Khoảng cách và pháp tuyến của cả bốn tầng đều từ `geom.py` (mesh thật, bản sao Planning Scene) và `kin.py`; vật cản động thêm `dyn_obstacles.py`.
+
+## 2. Mỗi file làm gì
+
+| File | Nội dung | Đọc hàm nào trước |
+|---|---|---|
+| `cbf_qp.py` | bài toán QP một bước, bộ nhớ mặt phẳng, bám đường | `barrier_rows` → `cbf_step` → `follow_path` |
+| `cbf_plan.py` | tầng 1 thẳng, tầng 2 điểm vòng, tầng 3 cây tìm kiếm | `plan` |
+| `online_cbf.py` | QP có giới hạn gia tốc và biến nới, đồng hồ đường đi | `online_qp` → `OnlineTracker.step` |
+| `online_exec.py` | vòng 100 Hz, bộ đệm MCU (`McuLink`), chờ vật đi (`ClearWait`) | `control_loop` |
+| `online_worker.py` | chạy `control_loop` trong tiến trình riêng | |
+| `dyn_obstacles.py` | đọc `/obstacles/json`, giữ vật cản khi mất camera, đo thời gian phản ứng | `ObstacleStore` |
+| `safety.py`, `servo_guard.py` | khoảng cách bảo vệ SSM, hãm hoặc dừng điểm lệnh | `SSMMonitor` |
+| `far_move.py` | chọn bộ lập đường, lập lại, dùng đường đã lập trước | `go_joints_cbf` |
+| `motion_exec.py` | nạp trước xuống MCU, giám sát, dừng, chuyển sang tầng C | `_execute` → `_watch` |
+| `path_monitor.py` | robot đang ở đâu trên đường, phần còn lại có va chạm không | `PathProgress`, `path_invalid` |
+| `path_timing.py`, `arm_const.py` | luật thời gian, hằng số của tay | |
+| `../../robot7dof_vision/robot7dof_vision/obstacles.py` | gom điểm, theo dõi, vận tốc, vật bị tay che | `Tracker` |
+
+## 3. Tham số an toàn nằm ở đâu
+
+| Đại lượng | Nơi đặt | Ghi chú |
+|---|---|---|
+| Khoảng cách `d_s`, `d_act` | `CBFParams` trong `cbf_qp.py` | tầng A, B, C |
+| Gia tốc khớp lớn nhất | `online_f1_acc_dps2` trong `config/bridge.yaml` | 120 °/s², đúng trần của driver |
+| `T_r`, `a_stop` | `ssm_T_r`, `ssm_a_stop` trong `config/bridge.yaml` | `T_r` là mức sàn, lúc chạy lấy số đo từ luồng camera nếu lớn hơn. `a_stop` 0.5 m/s² suy từ driver, **chưa đo trên robot** |
+
+Tầng C lấy các tham số này từ `/robot_bridge` lúc khởi động nên chỉ cần sửa `bridge.yaml`.
+
+**`ssm_entering_is_human`:** vật đi vào từ mép ảnh (`motion = entering`) có thể là tay người, nên khoảng cách bảo vệ tính theo tốc độ người. Vì vậy robot chậm lại hoặc dừng khi vật còn khá xa, đó là chủ ý.
+
+## 4. Gỡ lỗi: thấy gì thì xem đâu
+
+| Dòng in / hiện tượng | Nghĩa | Xem |
+|---|---|---|
+| `Planning Scene đổi ở giây …: phần đường còn lại va chạm` | tầng B dừng đúng | `motion_exec._watch_scene`, `path_monitor.path_invalid` |
+| không dừng dù vật đã chắn | vật chưa vào Planning Scene, hoặc nằm trong danh sách bỏ qua | `/obstacles/json`, rồi `PickPlace.excl` và `_ghost_ids` |
+| `thẳng bị chặn -> tầng 2` / `tầng 3` | đường thẳng khớp bị chặn, đang tìm vòng | `cbf_plan.plan` |
+| `vật cản mới cách điểm đích … mm` | bỏ điểm đích, chọn tư thế khác | `far_move._goal_clearance`, `pick_access.access` |
+| `bị chặn: ràng buộc an toàn giữ robot lại` | QP không còn hướng tiến | `cbf_qp._stuck_reason` |
+| `mù N chu kỳ` | mất luồng camera, robot đứng yên | `ObstacleStore.blind` |
+| `T_r … ms` tăng cao | camera chậm | `ObstacleStore.reaction_s` |
+| `bộ đệm MCU thấp nhất 0 điểm`, `tính bù` nhiều | máy tính khựng | `online_exec.McuLink` |
+| `giám sát ghi đè N` | tầng D sửa lệnh của tầng C | `servo_guard.py` |
+
+Biến môi trường ghi dữ liệu:
+
+| Biến | Ghi ra |
+|---|---|
+| `ROBOT7DOF_DUMP_FAR=/tmp/far.jsonl` | mỗi bài toán đi xa một dòng, chạy lại bằng `test/planner_bench.py` |
+| `ROBOT7DOF_ONLINE_DUMP=/tmp/online.jsonl` | số liệu từng lần chạy tầng C |
+| `ROBOT7DOF_ONLINE_QLOG=/tmp/q.csv` | từng điểm 100 Hz đã gửi |
+
+## 5. Sửa gì thì chạy test nào
+
+| Sửa | Chạy (trong `robot7dof_bridge/`) |
+|---|---|
+| `cbf_qp`, `cbf_plan`, `shape_opt` | `python3 -m pytest -q test/test_cbf.py test/test_cbf_plan.py test/test_shape_opt.py` |
+| `online_*`, `dyn_obstacles`, `safety`, `servo_guard` | `python3 -m pytest -q test/test_online.py test/test_mcu_link.py` |
+| `motion_exec`, `path_monitor`, `far_move` | `python3 -m pytest -q test/test_monitor.py test/test_phase2.py test/test_stop_hold.py` |
+| chọn hướng gắp | `python3 -m pytest -q test/test_grasp_auto.py` |
+| cả hệ, có robot ảo | `bash test/exp_semistatic.sh approach cbfplan`, `bash test/exp_dynamic.sh cross online 0.2` |

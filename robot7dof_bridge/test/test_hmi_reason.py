@@ -32,7 +32,7 @@ def raised(files, names):
 
 
 def test_every_fail_text_has_a_code():
-    got = list(raised(("pick_place.py", "pick_safety.py"), {"Fail", "PlanFail"}))
+    got = list(raised(("pick_place.py", "pick_access.py", "grasp_candidates.py", "pick_vision.py", "pick_safety.py"), {"Fail", "PlanFail"}))
     assert len(got) >= 12
     bad = [x for x in got if hr.code_of(x[1]) in ("", "OTHER")]
     assert not bad, bad
