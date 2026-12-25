@@ -36,6 +36,8 @@ from robot7dof_bridge import twin_state
 from robot7dof_bridge.safety import SSMConfig, box_distance, protective_distance, robot_spheres, stop_distance
 
 ARM = [f"joint{i}" for i in range(1, 8)]
+TARGET_PREFIXES, TARGET_IDS = ["yolo_", "cube", "block", "target", "pick", "tray", "khay", "drop"], ["can", "tall"]
+RANGE_M = 0.30
 
 
 def is_target(oid: str, prefixes, exact) -> bool:
@@ -192,10 +194,10 @@ def main():
         def __init__(self):
             super().__init__("hmi_monitor")
             dp = self.declare_parameter
-            self.range_m = float(dp("range_m", 0.30).value)
+            self.range_m = float(dp("range_m", RANGE_M).value)
             rate = min(20.0, max(0.5, float(dp("rate_hz", 5.0).value)))
-            self.prefixes = tuple(x.lower() for x in dp("target_prefixes", ["yolo_", "cube", "block", "target", "pick", "tray", "khay", "drop"]).value)
-            self.exact = {x.lower() for x in dp("target_ids", ["can", "tall"]).value}
+            self.prefixes = tuple(x.lower() for x in dp("target_prefixes", TARGET_PREFIXES).value)
+            self.exact = {x.lower() for x in dp("target_ids", TARGET_IDS).value}
             self.T_wb = base_transform(list(dp("base_xyz_m", [0.07, 0.25, 0.0]).value), float(dp("base_yaw_deg", 0.0).value))   # như bridge.yaml
             self.q, self.t_q = None, 0.0
             self.fut, self.t_call, self.warned = None, 0.0, 0.0

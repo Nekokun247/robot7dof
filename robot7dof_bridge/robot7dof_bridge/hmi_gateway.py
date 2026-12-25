@@ -316,8 +316,10 @@ def main():
     from moveit_msgs.srv import GetPositionFK
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from robot7dof_scene_tools.srv import ComputeDistances
     from std_msgs.msg import Bool, String, UInt16
 
+    from robot7dof_bridge.hmi_monitor import RANGE_M, TARGET_IDS, TARGET_PREFIXES, closest
     from robot7dof_bridge.hmi_preview import Preview
     from robot7dof_bridge.move_pose import ERR, MovePose, make_executor
 
@@ -436,9 +438,15 @@ def main():
                                         avoid_collisions=False)
 
         def check(self, q):
-            r = self.mp.check_states([q], compute_distance=True)
-            d = float(r.min_distance[0]) if len(r.min_distance) else math.inf
-            return bool(r.valid[0]), r.contact[0], d if math.isfinite(d) and 0.0 <= d < 10.0 else None
+            """Khoảng cách tính như ô khoảng cách trên màn hình (hmi_monitor): gồm cả khung camera, bỏ vật gắp."""
+            r = self.mp.check_states([q])
+            if not r.valid[0]:
+                return False, r.contact[0], None
+            rq = ComputeDistances.Request()
+            rq.positions, rq.max_distance, rq.include_self = [float(v) for v in q], RANGE_M, True
+            self.mp.need(self.mp.dist_cli, "/scene_tools/compute_distances", 2.0)
+            best = closest(self.mp.wait(self.mp.dist_cli.call_async(rq), 3.0), TARGET_PREFIXES, set(TARGET_IDS))
+            return True, "", None if best is None else max(0.0, best[0])
 
         def links(self, q):
             self.mp.need(self.fk_cli, "compute_fk", 2.0)
