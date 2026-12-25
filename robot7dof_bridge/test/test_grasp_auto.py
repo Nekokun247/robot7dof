@@ -9,12 +9,24 @@ import numpy as np
 import pytest
 
 from robot7dof_bridge import kin
-from robot7dof_bridge.move_pose import rpy_to_mat
 
-pick_place = pytest.importorskip("robot7dof_bridge.pick_place")
+pick_place = None
 C, SIZE = np.array([470.0, 400.0, 46.0]), (28.0, 28.0, 92.0)
-TOP = rpy_to_mat(math.pi, 0, 0)
+TOP = np.diag([1.0, -1.0, -1.0])
 SIDE = np.column_stack([[0, 0, -1.0], [0, 1.0, 0], [1.0, 0, 0]])          # tiến theo +x, trục đóng ngón = y
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _load():
+    """Nạp pick_place (rclpy, MoveIt, OMPL) lúc chạy, không phải lúc pytest thu thập: thu thập nạp mọi file trong thư mục, và
+    tiến trình nặng làm lệch nhịp các bài thời gian thực (test_lossy_link hỏng 4/11 lần khi nạp ở đầu file)."""
+    global pick_place
+    pick_place = pytest.importorskip("robot7dof_bridge.pick_place")
+
+
+def rpy_to_mat(*a):
+    from robot7dof_bridge.move_pose import rpy_to_mat as f
+    return f(*a)
 
 
 def test_lever_top_only_dynamic():
