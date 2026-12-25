@@ -81,6 +81,18 @@ Dựng tường 220 x 40 x 180 mm, tâm tại (450, 260). Chạy lại lệnh đ
 
 ✓ 3/3, tay và vật không chạm tường.
 
+## 7. Mất camera lúc đang chạy (bộ điều khiển từ 25/12-1)
+
+Không dựng vật cản. Camera đang chạy ở terminal riêng (`camera.launch.py` có `obstacles:=true`), tay để sẵn ở nút dừng.
+
+```bash
+ros2 run robot7dof_bridge pick_place --scene S01_tuong_chan --global cbf+plan --speed 0.3 --vision-gate on 2>&1 | tee ~/plan2_test/7_mat_camera.txt
+```
+
+Khi tay đang mang vật đi (bước [7]), nhấn Ctrl+C ở terminal camera.
+
+✓ Khoảng 1–2 s sau robot dừng, có dòng `!! mất luồng camera (...) ở .. % đường -> DỪNG, chờ camera rồi lập lại`. Chờ thêm 3 s không có camera thì chương trình kết thúc bằng `DỪNG`, robot đứng yên.
+
 ## Gửi lại cho tôi
 
 ```bash
