@@ -68,7 +68,7 @@ from robot7dof_bridge.arm_const import ARM_JOINTS, GROUP, TIP
 from robot7dof_bridge.far_move import FarMove
 from robot7dof_bridge.motion_exec import MotionExec
 from robot7dof_bridge.pick_safety import STOP_EXIT, Stopped
-from robot7dof_bridge.path_timing import run_law
+from robot7dof_bridge.path_timing import drop_close, run_law
 
 FRAMES = ("world", "base_link")
 ERR = {v: k for k, v in MoveItErrorCodes.__dict__.items() if isinstance(v, int) and k.isupper()}
@@ -525,13 +525,14 @@ class MovePose(FarMove, MotionExec, Node):
         return (q1, d0, d1) if d1 > d0 + 1e-3 else None
 
     def line_own(self, frame, p, R, start_q=None, exclude=(), check=True, every=1, partial=False, smooth=True, lock=(),
-                 one_way=None):
+                 one_way=None, quiet=True):
         """Lập đường thẳng (own: IK vi phân tự viết kin.follow_line, Thuật toán 4; cbf / paper: luật vận tốc khớp của
         giai đoạn 5, cbf_qp.track_line — theo self.line_method), rồi kiểm tra va chạm mọi điểm
         trong một lần gọi scene_tools/check_states. Trả về kin.LineResult: ok = bám được hết đường VÀ không va chạm.
         Khi có va chạm, hoặc khi partial=True và đường chỉ bám được một phần, r.qs được cắt còn đoạn đầu đã kiểm tra
         không va chạm và r.fraction là phần quãng đường của đoạn đó (dùng để chạy một phần đường, vd. nhấc vật).
-        lock: khớp giữ nguyên góc suốt đoạn; one_way = {khớp: ±1}: chỉ quay một chiều (chỉ có tác dụng với luật "cbf")."""
+        lock: khớp giữ nguyên góc suốt đoạn; one_way = {khớp: ±1}: chỉ quay một chiều (chỉ có tác dụng với luật "cbf").
+        quiet: đường ít đổi chiều khớp nhất (cbf_qp.quiet_line, giải 1-3 lần); False = giải một lần, đủ để biết có đi được không."""
         q0 = self.arm_q() if start_q is None else np.asarray(start_q, float)
         Tg = np.eye(4)
         Tg[:3, :3], Tg[:3, 3] = R, p
@@ -541,8 +542,11 @@ class MovePose(FarMove, MotionExec, Node):
             # giai đoạn 5: luật vận tốc khớp, mô phỏng vòng kín trên mô hình với chu kỳ 20 ms (cbf_qp.track_line)
             prm = self.cbf_params if self.line_method == "cbf" else self.paper_params
             fn = self.dist_fn(exclude, max_distance=prm.d_act)
-            r = cbf_qp.track_line(q0, Tg, fn, self.line_method, prm, v_lin=0.05,
-                                  secondary=w if self.line_method == "cbf" else None, lock=lock, one_way=one_way)
+            if self.line_method == "cbf" and quiet:
+                r = cbf_qp.quiet_line(q0, Tg, fn, prm, v_lin=0.05, secondary=w, lock=lock, one_way=one_way)
+            else:
+                r = cbf_qp.track_line(q0, Tg, fn, self.line_method, prm, v_lin=0.05,
+                                      secondary=w if self.line_method == "cbf" else None, lock=lock, one_way=one_way)
         else:
             # smooth: làm trơn đường khớp (kin.smooth_line) cho đường sẽ chạy thật; đường chỉ để kiểm tra trước thì bỏ qua
             fn = self.dist_fn(exclude) if kin.needs_distance(w) else None
@@ -565,7 +569,7 @@ class MovePose(FarMove, MotionExec, Node):
         """Gửi chuỗi bộ góc khớp thành quỹ đạo. Luật thời gian hình thang theo tham số đường (giống TOTG của MoveIt):
         trên mỗi đoạn, khớp "chậm" nhất quyết định thời gian (vận tốc giới hạn × speed), tăng/giảm tốc với gia tốc
         giới hạn × speed; v = a = 0 ở hai đầu. Bridge làm mượt lại (bậc 5 / FIR) như với quỹ đạo của MoveIt."""
-        qs = np.asarray(qs, float)
+        qs = drop_close(qs)
         if len(qs) < 2:
             return MoveItErrorCodes.SUCCESS
         ts, v, a = run_law(qs, speed)

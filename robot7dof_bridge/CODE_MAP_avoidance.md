@@ -13,7 +13,7 @@ camera ─ obstacle_detector ─ /obstacles/json ─┬─ vision_scene_sync ─
 | Tầng | Khi nào | Vào từ | File chính |
 |---|---|---|---|
 | A. Lập đường | trước mỗi đoạn đi xa | `far_move.go_joints_cbf` | `cbf_plan.py` (ba tầng), `cbf_qp.follow_path`, `shape_opt.py` (uốn mượt) |
-| A'. Đoạn thẳng gắp/thả | tiến, nhấc, hạ, lùi | `pick_place._straight` | `cbf_qp.track_line` |
+| A'. Đoạn thẳng gắp/thả | tiến, nhấc, hạ, lùi | `pick_place._straight` | `cbf_qp.quiet_line` (ít đổi chiều khớp) → `track_line` |
 | B. Giám sát lúc chạy | cảnh đổi khi robot đang đi | `motion_exec._watch` | `path_monitor.py` |
 | C. Trực tuyến | có vật cản động ở gần | `motion_exec._handoff_online` | `online_exec.control_loop`, `online_cbf.OnlineTracker` |
 | D. Chặn cuối | mọi điểm của tầng C | `bridge_node._servo_cmd` | `servo_guard.py`, `safety.py` (ISO 10218-2) |
@@ -59,6 +59,7 @@ Tầng C lấy các tham số này từ `/robot_bridge` lúc khởi động nên
 | `thẳng bị chặn -> tầng 2` / `tầng 3` | đường thẳng khớp bị chặn, đang tìm vòng | `cbf_plan.plan` |
 | `vật cản mới cách điểm đích … mm` | bỏ điểm đích, chọn tư thế khác | `far_move._goal_clearance`, `pick_access.access` |
 | `bị chặn: ràng buộc an toàn giữ robot lại` | QP không còn hướng tiến | `cbf_qp._stuck_reason` |
+| `khớp quay lui X°` lớn hơn khoảng 1° | đoạn thẳng phải đổi chiều khớp (sát vật cản hoặc giới hạn), dễ rung nhẹ do độ rơ | `cbf_qp.quiet_line` |
 | `mù N chu kỳ` | mất luồng camera, robot đứng yên | `ObstacleStore.blind` |
 | `T_r … ms` tăng cao | camera chậm | `ObstacleStore.reaction_s` |
 | `bộ đệm MCU thấp nhất 0 điểm`, `tính bù` nhiều | máy tính khựng | `online_exec.McuLink` |
@@ -76,7 +77,7 @@ Biến môi trường ghi dữ liệu:
 
 | Sửa | Chạy (trong `robot7dof_bridge/`) |
 |---|---|
-| `cbf_qp`, `cbf_plan`, `shape_opt` | `python3 -m pytest -q test/test_cbf.py test/test_cbf_plan.py test/test_shape_opt.py` |
+| `cbf_qp`, `cbf_plan`, `shape_opt` | `python3 -m pytest -q test/test_quiet_line.py test/test_cbf.py test/test_cbf_plan.py test/test_shape_opt.py` |
 | `online_*`, `dyn_obstacles`, `safety`, `servo_guard` | `python3 -m pytest -q test/test_online.py test/test_mcu_link.py` |
 | `motion_exec`, `path_monitor`, `far_move` | `python3 -m pytest -q test/test_monitor.py test/test_phase2.py test/test_stop_hold.py` |
 | chọn hướng gắp | `python3 -m pytest -q test/test_grasp_auto.py` |

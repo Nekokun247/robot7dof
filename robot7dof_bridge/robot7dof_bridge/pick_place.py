@@ -715,7 +715,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="luật đi xa; cbf+plan: bộ lập đường tự viết trên CBF-QP, không dùng OMPL")
     ap.add_argument("--alpha", type=float, default=None, help="CBF-QP: α (1/s)")
     ap.add_argument("--e-track", type=float, default=None, help="CBF-QP: sai số bám e_bám (mm)")
-    ap.add_argument("--null", choices=["on", "off"], default="on", help="bật/tắt tối ưu null-space")
+    ap.add_argument("--null", choices=["on", "off"], default="on", help="null-space trong đoạn đi thẳng: on = chỉ dùng khi đường êm sát giới hạn khớp / kỳ dị; off = không bao giờ")
     ap.add_argument("--place-rpy", type=float, nargs="+", metavar="roll pitch [yaw]", help="hướng gripper cố định khi thả")
     ap.add_argument("--planner", default=None, choices=["RRTConnect", "RRTstar", "BITstar", "ompl:RRTConnect", "ompl:RRTstar"])
     ap.add_argument("--planner-time", type=float, default=None, help="thời gian tối ưu RRTstar / BITstar (s)")

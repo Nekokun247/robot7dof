@@ -10,6 +10,25 @@ from robot7dof_bridge import timing
 from robot7dof_bridge.arm_const import AMAX, VMAX
 
 
+MIN_STEP = math.radians(0.02)      # hai điểm liền nhau gần hơn mức này (mọi khớp) thì bỏ bớt
+
+
+def drop_close(qs):
+    """Bỏ các điểm gần trùng nhau, giữ điểm đầu và cuối; đường lệch không quá MIN_STEP.
+    Đường thẳng CBF-QP khởi hành rất chậm nên các điểm đầu cách nhau chỉ phần nghìn độ. Đứng ngay sau quãng lấy rơ J1 (bước 0.3°),
+    chúng làm gia tốc tính bằng sai phân thành gai: bridge nội suy vọt lố (J6 đi 4.5° rồi quay lại 1.5°) và giãn đoạn 2.4 s thành 10 s."""
+    qs = np.asarray(qs, float)
+    keep = [0]
+    for i in range(1, len(qs) - 1):
+        if np.max(np.abs(qs[i] - qs[keep[-1]])) >= MIN_STEP:
+            keep.append(i)
+    if len(qs) > 1:
+        if len(keep) > 1 and np.max(np.abs(qs[-1] - qs[keep[-1]])) < MIN_STEP:
+            keep.pop()
+        keep.append(len(qs) - 1)
+    return qs[keep]
+
+
 def time_law(qs, speed):
     """Luật thời gian hình thang theo tham số đường của exec_joint_path: (ts, v, a) cho các điểm qs (N×7, rad).
     Tách riêng để công cụ đo (planner_bench) ước lượng thời gian chạy mà không gửi quỹ đạo."""

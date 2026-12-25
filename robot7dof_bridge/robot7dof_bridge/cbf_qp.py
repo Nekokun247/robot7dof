@@ -639,3 +639,47 @@ def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_
                    "t_step_ms_max": 1000 * float(np.max(t_solve)) if t_solve else 0.0,
                    "n_active_max": n_act_max})
     return r
+
+
+# ---------------------------------------------------------------- đường thẳng êm: khớp không quay đi rồi quay lại
+QUIET_JOINTS = (0, 1, 2, 3, 4)      # J1..J5 ép một chiều; J6, J7 để tự do cho hướng của tool
+QUIET_TOL_DEG = 0.05
+
+
+def back_deg(qs):
+    """Độ "quay đi rồi quay lại" của từng khớp (độ): tổng quãng đã quay − |cuối − đầu|. 0 = khớp chỉ quay một chiều.
+    Mỗi lần đổi chiều, khớp đi qua khe hở của hộp số (sau encoder nên không đo được) và đầu công cụ giật nhẹ."""
+    q = np.degrees(np.asarray(qs, float))
+    if len(q) < 2:
+        return np.zeros(kin.N)
+    return np.maximum(np.abs(np.diff(q, axis=0)).sum(axis=0) - np.abs(q[-1] - q[0]), 0.0)
+
+
+def _line_rank(r, params):
+    """Nhỏ hơn = tốt hơn: (không tới đích, sát giới hạn / kỳ dị / vật cản, thiếu khoảng cách tới giới hạn khớp)."""
+    close = r.min_clear is not None and r.min_clear < params.d_safe - 1e-4
+    bad = r.min_margin_deg < kin.M_HARD_DEG or r.min_manip < kin.MANIP_MIN_REL * kin.W_HOME or close
+    return (not r.ok, bad, max(0.0, kin.M_GOOD_DEG - r.min_margin_deg))
+
+
+def quiet_line(q0, T_goal, dist_fn, params, *, secondary=None, lock=(), one_way=None, **kw):
+    """Đường thẳng CBF-QP ít đổi chiều khớp nhất. Ràng buộc va chạm và lock / one_way của nơi gọi giữ nguyên.
+      1. Không null-space: chuyển động nhỏ nhất.
+      2. Khớp J1..J5 nào còn quay đi quay lại: lập lại, ép mỗi khớp chỉ quay theo chiều của tổng quãng đi.
+      3. Kết quả sát giới hạn khớp, kỳ dị hoặc vật cản: thử thêm null-space (secondary) và lấy đường tốt hơn.
+    Vì sao: thế giữ dáng của null-space kéo khớp đi rồi trả về trong đoạn nâng / hạ (robot 26/12: tắt thì êm hơn)."""
+    r = track_line(q0, T_goal, dist_fn, "cbf", params, lock=lock, one_way=one_way, **kw)
+    back = back_deg(r.qs)
+    if r.ok and back[list(QUIET_JOINTS)].max() > QUIET_TOL_DEG:
+        net = np.asarray(r.qs[-1]) - np.asarray(r.qs[0])
+        signs = {j: (1 if net[j] >= 0 else -1) for j in QUIET_JOINTS if j not in lock}
+        r2 = track_line(q0, T_goal, dist_fn, "cbf", params, lock=lock, one_way={**signs, **(one_way or {})}, **kw)
+        if back_deg(r2.qs)[:6].sum() < back[:6].sum() and _line_rank(r2, params) <= _line_rank(r, params):
+            r = r2
+    rank = _line_rank(r, params)
+    if secondary is not None and rank > (False, False, 0.0):
+        rn = track_line(q0, T_goal, dist_fn, "cbf", params, secondary=secondary, lock=lock, one_way=one_way, **kw)
+        if _line_rank(rn, params) < rank or (not r.ok and not rn.ok and rn.fraction > r.fraction):
+            r = rn
+    r.info["back_deg"] = back_deg(r.qs)
+    return r

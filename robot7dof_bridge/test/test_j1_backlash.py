@@ -77,7 +77,7 @@ class FakeMP:
     def path_risk(self, qs, _e):
         return self.risk
 
-    def line_own(self, _f, p, R, start_q=None, exclude=(), partial=False, lock=(), one_way=None):
+    def line_own(self, _f, p, R, start_q=None, exclude=(), partial=False, lock=(), one_way=None, **_k):
         self.calls.append("khoá" if lock else "một chiều" if one_way else "tự do")
         T = np.eye(4)
         T[:3, :3], T[:3, 3] = R, p
@@ -110,7 +110,7 @@ def test_sweep_and_switches():
 def test_fallback_order():
     T = down(Q_UP[0], 60.0)
     for fail, ok, kept, calls in (((), True, True, ["tự do", "khoá"]), (("khoá",), True, True, ["tự do", "khoá", "một chiều"]),
-                                  (("khoá", "một chiều"), True, False, ["tự do", "khoá", "một chiều"]),
+                                  (("khoá", "một chiều"), True, False, ["tự do", "khoá", "một chiều", "tự do"]),    # J1 tự do: lập lại đường êm
                                   (("tự do",), False, False, ["tự do"])):          # đường thường đã hỏng: không thử thêm
         mp = FakeMP(Q_UP[0], fail=fail)
         r, k = make(mp).precise_line(T[:3, 3], T[:3, :3], ())

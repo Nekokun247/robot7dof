@@ -429,9 +429,11 @@ class LineResult:
 
     def clear_text(self):
         """", thân tay gần vật cản nhất X mm (cặp)" — chỉ có khi một cặp lọt vào vùng ảnh hưởng của dist_fn."""
+        b = self.info.get("back_deg")
+        back = "" if b is None else f", khớp quay lui {float(sum(b[:6])):.1f}°"
         if self.min_clear is None:
-            return ""
-        return f", thân tay gần vật cản nhất {self.min_clear * 1000:.0f} mm ({self.min_clear_pair})"
+            return back
+        return back + f", thân tay gần vật cản nhất {self.min_clear * 1000:.0f} mm ({self.min_clear_pair})"
 
 
 def follow_line(q0, T_goal, *, step=0.002, ang_step=1.0 * DEG, iters=30,

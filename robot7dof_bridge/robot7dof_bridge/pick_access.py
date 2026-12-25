@@ -16,6 +16,7 @@ import numpy as np
 from moveit_msgs.msg import MoveItErrorCodes
 
 from robot7dof_bridge import kin
+from robot7dof_bridge.cbf_qp import back_deg
 from robot7dof_bridge.grasp_candidates import KIND_NAME
 from robot7dof_bridge.move_pose import ARM_JOINTS, ERR
 from robot7dof_bridge.pick_const import J1, FINGER, FINGER_MAX_MM, FINGER_MIMIC, FINGER_MIN_MM, FRAME
@@ -26,6 +27,7 @@ EVAL_FIRST = 5
 EVAL_CAP = 24                       # --grasp auto: vòng chấm điểm đầu xét tối đa chừng này hướng của một kiểu gắp
 EVAL_TRIES = 3                      # --grasp auto: số lần gieo IK mỗi hướng ở vòng đầu (một kiểu gắp: 6)
 RANK_TOP = 2
+BACK_GAIN_DEG = 0.3                 # đoạn hạ: đổi từ khoá J1 sang J1 một chiều khi bớt được chừng này độ quay đi quay lại
 DEFER_TIME_S = 15.0
 PREFETCH_TOL = np.radians([2.0] * 6 + [4.0])
 
@@ -133,16 +135,24 @@ class PickAccess:
     def precise_line(self, p, R, excl, start_q=None, partial=False, up=False):
         """line_own giữ phía ăn khớp của J1: khoá J1; không được thì J1 chỉ quay theo chiều lấy rơ; không được nữa thì J1 tự do.
         up: đường lập ngược từ đích lên (lúc chạy thật sẽ đi ngược lại). Trả về (kết quả, có giữ được phía ăn khớp)."""
-        free = self.mp.line_own(FRAME, p, R, start_q=start_q, exclude=excl, partial=partial)
         step = self.j1_step()
+        free = self.mp.line_own(FRAME, p, R, start_q=start_q, exclude=excl, partial=partial, quiet=not step)
         if not step or not free.ok:              # J1 tự do còn không đi được: khỏi tốn thời gian thử hai kiểu chặt hơn
             return free, False
         sgn = (1 if step > 0 else -1) * (-1 if up else 1)
+        best = None                              # khoá J1 đôi khi bắt J2, J7 đi vòng: khi đó J1 quay một chiều êm hơn
         for kw in ({"lock": (J1,)}, {"one_way": {J1: sgn}}):
             r = self.mp.line_own(FRAME, p, R, start_q=start_q, exclude=excl, **kw)
             if r.ok:
-                return r, True
-        return free, False
+                back = float(back_deg(r.qs)[:6].sum())
+                if best is None or back < best[0] - BACK_GAIN_DEG:
+                    best = (back, r)
+                if back <= BACK_GAIN_DEG:
+                    break
+        if best is not None:
+            return best[1], True
+        r = self.mp.line_own(FRAME, p, R, start_q=start_q, exclude=excl, partial=partial)
+        return (r if r.ok else free), False
 
     def _cand_sols(self, cands, excl, grasp=None):
         tries = 6 if len(cands) > 3 else 16
