@@ -71,7 +71,12 @@ def thresholds(cbf: CBFParams, ssm: SSMConfig) -> dict:
             True: (protective_distance(0.0, ssm.v_reduced, ssm), stop_distance(ssm.v_reduced, ssm) + z)}
 
 
-LIMITS = thresholds(CBFParams(), SSMConfig())
+def limits(reaction_s: float | None = None) -> dict:
+    """thresholds() với thời gian phản ứng như servo_guard: mức sàn T_r, camera chậm hơn thì lấy số đo từ luồng camera.
+    Nếu chỉ dùng mức sàn, màn hình còn báo an toàn trong khi robot đã giảm tốc vì vật động."""
+    ssm = SSMConfig()
+    ssm.T_r = max(ssm.T_r, reaction_s or 0.0)
+    return thresholds(CBFParams(), ssm)
 
 
 def base_transform(xyz, yaw_deg):
@@ -102,10 +107,10 @@ def closest_moving(q, obstacles, t, T_wb, range_m, ignore=()):
     return best
 
 
-def message(best, range_m: float, frame: str, moving: bool = False, vision: str = "off") -> dict:
+def message(best, range_m: float, frame: str, moving: bool = False, vision: str = "off", reaction_s: float | None = None) -> dict:
     out = {"near": False, "d_mm": -1.0, "range_mm": round(1000 * range_m), "body": "", "other": "", "moving": False, "vision": vision,
            "p": [0.0] * 3, "q": [0.0] * 3, "frame": frame}
-    warn, danger = LIMITS[bool(moving)]
+    warn, danger = limits(reaction_s)[bool(moving)]
     out.update(warn_mm=round(1000 * warn), danger_mm=round(1000 * danger))
     if best is not None:
         d, b, o, p, q = best
@@ -265,7 +270,8 @@ def main():
                 mv = closest_moving(self.call_q, self.store.snapshot()[0], t, self.T_wb, self.range_m, self.call_excl or ())
                 if mv is not None and (best is None or mv[0] < best[0]):
                     best, moving = mv, True
-            self.pub.publish(String(data=json.dumps(message(best, self.range_m, rs.frame, moving, self.vision.state(time.monotonic())))))
+            self.pub.publish(String(data=json.dumps(message(best, self.range_m, rs.frame, moving, self.vision.state(time.monotonic()),
+                                                          self.store.reaction_s()))))
 
     rclpy.init()
     n = HmiMonitor()

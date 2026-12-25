@@ -210,6 +210,9 @@ def test_thresholds_come_from_controller():
     from robot7dof_bridge.safety import SSMConfig
     s, m = hm.message(None, .3, "world"), hm.message((.02, "link5", "vat", (0, 0, 0), (0, 0, 0)), .3, "world", moving=True)
     assert (s["warn_mm"], s["danger_mm"]) == (25, 10) and (m["warn_mm"], m["danger_mm"]) == (120, 82)
+    slow = hm.message((.02, "link5", "vat", (0, 0, 0), (0, 0, 0)), .3, "world", moving=True, reaction_s=0.31)
+    assert slow["warn_mm"] == 160 and slow["danger_mm"] == 82                  # camera chậm: cảnh báo sớm hơn, như servo_guard
+    assert hm.message(None, .3, "world", reaction_s=0.05)["warn_mm"] == 25 and hm.limits(0.05) == hm.limits()
     a = hm.thresholds(CBFParams(d0=0.02), SSMConfig(Z_d=0.02))
     assert abs(a[False][1] - 0.022) < 1e-9 and abs(a[False][0] - 0.047) < 1e-9 and a[True][0] > a[True][1] > 0.051
 
