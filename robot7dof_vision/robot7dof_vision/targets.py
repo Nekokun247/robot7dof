@@ -596,6 +596,34 @@ def write_yolo_seg(path, items, w, h):
             f.write(f"{int(c)} " + " ".join(f"{x:.6f}" for x in p.ravel()) + "\n")
 
 
+def read_xlabel_json(path, names):
+    """Nhãn X-AnyLabeling (.json cạnh ảnh) -> ([(cls, đa giác N x 2 điểm ảnh)], [mô tả lỗi]). names: tên lớp theo đúng thứ tự số lớp."""
+    import json
+    with open(path, encoding="utf-8") as f:
+        d = json.load(f)
+    items, bad = [], []
+    for s in d.get("shapes") or []:
+        lb, kind = str(s.get("label", "")).strip(), s.get("shape_type", "polygon")
+        if kind != "polygon":
+            bad.append(f"vật '{lb}' vẽ kiểu {kind}, phải là đa giác (polygon)")
+        elif lb not in names:
+            bad.append(f"tên lớp '{lb}' không có trong danh sách {list(names)}")
+        else:
+            items.append((list(names).index(lb), np.asarray(s.get("points") or [], float).reshape(-1, 2)))
+    return items, bad
+
+
+def write_xlabel_json(path, items, names, w, h, image_name):
+    """[(cls, đa giác điểm ảnh)] -> file nhãn X-AnyLabeling: mở thư mục ảnh là thấy và sửa được ngay, không phải nhập (import)."""
+    import json
+    shapes = [{"label": str(names[int(c)]), "score": None, "points": [[round(float(x), 2), round(float(y), 2)] for x, y in poly],
+               "group_id": None, "description": "", "difficult": False, "shape_type": "polygon", "flags": {}, "attributes": {},
+               "kie_linking": []} for c, poly in items if len(poly) >= 3]
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"version": "4.0.0", "flags": {}, "checked": False, "shapes": shapes, "imagePath": image_name, "imageData": None,
+                   "imageHeight": int(h), "imageWidth": int(w)}, f, ensure_ascii=False, indent=2)
+
+
 def simplify_poly(poly, eps_px=1.0):
     """Bớt đỉnh đa giác (Douglas–Peucker) để file nhãn gọn mà viền vẫn sát."""
     p = np.asarray(poly, np.float32).reshape(-1, 1, 2)

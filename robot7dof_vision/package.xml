@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>robot7dof_vision</name>
-  <version>0.3.7</version>
+  <version>0.3.8</version>
   <description>Depth camera cho robot 7 DOF: kiểm tra ảnh, hiệu chuẩn camera -> world bằng ArUco, kiểm chứng.</description>
   <maintainer email="user@example.com">huydq</maintainer>
   <license>Apache-2.0</license>

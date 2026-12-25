@@ -31,18 +31,20 @@ import time
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Pose
+from moveit_msgs.action import ExecuteTrajectory
 from moveit_msgs.msg import MoveItErrorCodes
 from rclpy.duration import Duration as RclDuration
 from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from shape_msgs.msg import SolidPrimitive
+from trajectory_msgs.msg import JointTrajectoryPoint
 
 from robot7dof_bridge import kin
 from robot7dof_bridge.cycle_timer import CycleTimer
 from robot7dof_bridge.grasp_candidates import GRASP_MODES, KIND_NAME, GraspCandidates, GraspRef, grasp_kind  # noqa: F401  (test và công cụ đọc từ đây)
 from robot7dof_bridge.move_pose import ARM_JOINTS, ERR, MovePose, fmt, make_executor, mat_to_quat, rpy_to_mat
 from robot7dof_bridge.pick_access import EVAL_CAP, EVAL_FIRST, PickAccess, PlanFail, new_count  # noqa: F401
-from robot7dof_bridge.pick_const import GHOST_ABOVE_MM, J1, FINGER, FINGER_MAX_MM, FINGER_MIN_MM, FRAME
+from robot7dof_bridge.pick_const import GHOST_ABOVE_MM, J1, FINGER, FINGER_MAX_MM, FINGER_MIN_MM, FINGER_V, FRAME
 from robot7dof_bridge.pick_log import _TL, print  # noqa: A004
 from robot7dof_bridge.pick_report import print_statistics
 from robot7dof_bridge.pick_safety import STOP_EXIT, Fail, Stopped, VisionGate, ghost_overlap_frac
@@ -340,8 +342,37 @@ class PickPlace(GraspCandidates, PickAccess):
             raise Fail(f"{what}: {ERR.get(code, code)}")
 
     # ------------------------------------------------ động tác
+    def _gripper_ghosts(self):
+        """Khối cam_obs_* là bóng của chính vật đang ở giữa hai ngón (camera chưa kịp bỏ nó khỏi vật cản)."""
+        if self._ghost_anchor is None:
+            return ()
+        c, size, yaw = self._ghost_anchor
+        return self.low_ghosts(self.target_ghost_obstacles(c, size, yaw_deg=yaw))
+
+    def _gripper_direct(self, q1):
+        """Gửi thẳng quỹ đạo hai ngón (min-jerk), không qua bộ lập đường. Tay đứng yên, chỉ hai ngón trượt quanh vật."""
+        q0 = float(self.mp.joint_values()[FINGER])
+        T = max(0.6, 1.875 * abs(q1 - q0) / FINGER_V)
+        g = ExecuteTrajectory.Goal()
+        jt = g.trajectory.joint_trajectory
+        jt.joint_names = [FINGER]
+        for u in np.linspace(0.0, 1.0, 16):
+            pt = JointTrajectoryPoint()
+            pt.positions = [float(q0 + (q1 - q0) * (10 * u**3 - 15 * u**4 + 6 * u**5))]
+            pt.velocities = [float((q1 - q0) * (30 * u**2 - 60 * u**3 + 30 * u**4) / T)]
+            pt.time_from_start = RclDuration(seconds=float(u * T)).to_msg()
+            jt.points.append(pt)
+        return self.mp.execute(g, T)
+
     def gripper(self, mm):
+        """Đóng / mở kẹp qua MoveIt. Nhóm gripper không có danh sách bỏ qua như cánh tay, nên khi camera còn dựng khối cam_obs_* đúng chỗ
+        vật gắp thì MoveIt coi ngón kẹp đang va chạm và từ chối (FAILURE): lúc đó gửi thẳng quỹ đạo kẹp."""
         q = max(FINGER_MIN_MM, min(mm, FINGER_MAX_MM)) / 1000.0
+        ghosts = self._gripper_ghosts()
+        if ghosts:
+            print(f"  camera còn báo chính vật gắp là vật cản ({', '.join(ghosts)}): gửi thẳng quỹ đạo kẹp")
+            self.check(self._gripper_direct(q), f"gripper {mm:.1f} mm")
+            return
         self.check(
             self.mp.go_joints([q], 0.5, False, group="gripper", joints=[FINGER], replan=False, tol=1e-4),
             f"gripper {mm:.1f} mm",
@@ -649,6 +680,8 @@ class PickPlace(GraspCandidates, PickAccess):
                         raise
                     print(f"  {e}\n    -> chọn lại tư thế thả với cảnh hiện tại (lần {att + 1})")
                     R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", grasp=None)
+            place_center = np.array([px, py, self.floor_z_mm + sz / 2.0])
+            self._ghost_anchor = (place_center, size, pyaw)      # vật đã chạm ván: camera có thể báo nó là vật cản trước khi kẹp mở
             rel = min(P["open"], width / 2.0 + RELEASE_MM)
             self.say(f"nhả vật ({rel:.1f} mm, mỗi ngón cách mặt vật {rel - width / 2.0:.0f} mm)", "release")
             self.gripper(rel)
@@ -657,8 +690,6 @@ class PickPlace(GraspCandidates, PickAccess):
             self.attached_now = False
             self.mp.scene_changed()
 
-            place_center = np.array([px, py, self.floor_z_mm + sz / 2.0])
-            self._ghost_anchor = (place_center, size, pyaw)
             self.set_target(place_center, size)
             retreat_ghosts = self.target_ghost_obstacles(place_center, size, yaw_deg=pyaw)
             self._ghost_ids = retreat_ghosts

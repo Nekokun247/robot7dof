@@ -54,3 +54,26 @@ def test_second_pass_filters_everything_but_the_ghost():
 def test_no_ghost_no_second_pass():
     sols, calls = fake_mp([np.zeros(7)], [""])(())
     assert sols == [] and calls == []
+
+
+def test_gripper_bypasses_planner_only_for_the_objects_own_ghost():
+    """MoveIt từ chối đóng kẹp khi khối camera của chính vật còn đè lên hai ngón; khối cao (tay người) thì vẫn phải qua MoveIt."""
+    sent = []
+    for h, want in ((97, "direct"), (150, "moveit")):
+        pp = pp_with(cam_obs_1=h)
+        pp.check = lambda code, what: sent.append(code)
+        pp.mp = types.SimpleNamespace(go_joints=lambda *_a, **_k: "moveit", joint_values=lambda: {"right_joint": 0.025},
+                                      execute=lambda g, T: ("direct", g.trajectory.joint_trajectory, T))
+        pp.gripper(10.0)
+        r = sent.pop()
+        assert (r if isinstance(r, str) else r[0]) == want
+        if want == "direct":
+            x = [p.positions[0] for p in r[1].points]
+            assert r[1].joint_names == ["right_joint"] and x[0] == 0.025 and abs(x[-1] - 0.010) < 1e-9 and x == sorted(x, reverse=True)
+            assert max(abs(p.velocities[0]) for p in r[1].points) <= 0.0201 and r[2] >= 0.6
+    pp = pp_with(cam_obs_1=97)
+    pp._ghost_anchor = None
+    pp.check = lambda code, what: sent.append(code)
+    pp.mp = types.SimpleNamespace(go_joints=lambda *_a, **_k: "moveit")
+    pp.gripper(25.0)
+    assert sent == ["moveit"]
