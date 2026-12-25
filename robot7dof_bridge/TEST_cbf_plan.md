@@ -1,6 +1,6 @@
 # Thử bộ lập đường CBF-QP bản 2: uốn đường + hãm ở chỗ cong (25/12/2026)
 
-**Không nạp lại firmware.** Khoảng 25 phút. Mặc định vẫn là `ompl+cbf`; bộ lập đường mới chỉ chạy khi có `--global cbf+plan`.
+**Không nạp lại firmware.** Khoảng 25 phút. Đã thử trên robot 25/12: 14/14 lượt đạt; từ đó `cbf+plan` là mặc định, muốn bộ cũ thì thêm `--global ompl+cbf`.
 
 Lần thử trước (S01, 5 + 5 lượt) đều đạt, nhưng log bám quỹ đạo cho thấy đường `ompl+cbf` có 4/15 đoạn đi xa làm đầu công cụ lệch 8–25 mm.
 

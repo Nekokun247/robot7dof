@@ -120,7 +120,8 @@ def test_unreachable_kind_does_not_eat_the_budget():
     pp.mp = FakeMP(lambda R: pick_place.grasp_kind(R) == "side")
     first = next(options(pp, pick_place.new_count(), ref()))
     assert pick_place.grasp_kind(first[2]) == "side"
-    assert pp.mp.asked.count("top") == pick_place.EVAL_CAP and pp.mp.asked.count("side") == pick_place.EVAL_FIRST
+    n_top = len([c for c in ref().split_flat(pp.top_candidates(C, SIZE, 0.0)[0])[0]])      # chỉ các hướng kẹp phẳng vào vòng đầu
+    assert pp.mp.asked.count("top") == min(pick_place.EVAL_CAP, n_top) and pp.mp.asked.count("side") == pick_place.EVAL_FIRST
 
 
 def test_direction_missed_by_quick_ik_gets_a_second_chance():
@@ -165,3 +166,29 @@ def test_cli_rejects_unknown_grasp():
     assert a.grasp == "auto"
     with pytest.raises(SystemExit):
         pick_place.build_parser().parse_args(["--grasp", "duoi"])
+
+
+def test_flat_grasps_come_before_skewed_ones():
+    """S02 trên robot 25/12: chọn nghiêng 30° quanh x tool, trục đóng ngón lệch mặt vật 30° dù còn hướng kẹp phẳng."""
+    pp = make_pp(max_tilt=30)
+    cands, _ = pp.top_candidates(C, SIZE, 30.0)
+    axes = tuple(rpy_to_mat(0, 0, math.radians(30.0)).T)
+    ref = pick_place.GraspRef(axes, tuple(C), SIZE, 30.0)
+    flat, skew = ref.split_flat(cands)
+    assert len(flat) + len(skew) == len(cands) and flat and skew
+    assert all("quanh x tool" not in c[0] and ref.skew_deg(c[1]) < 1e-3 for c in flat)
+    assert all("quanh x tool" in c[0] and ref.skew_deg(c[1]) > 14 for c in skew)
+    order = []
+
+    def sols(cs, excl, grasp=None):
+        order.append([c[0] for c in cs])
+        return iter(())
+    pp._cand_sols, pp.mp = sols, types.SimpleNamespace(dist_fn=lambda e: None)
+    assert list(pp.access_options(cands, "vật", None, pick_place.new_count(), excl=(), grasp=ref)) == []
+    assert order == [[c[0] for c in flat], [c[0] for c in skew]]
+
+
+def test_skew_of_upright_cylinder_is_tilt_of_closing_axis():
+    ref = pick_place.GraspRef(None, tuple(C), (28.0, 28.0, 92.0), 0.0)
+    assert ref.skew_deg(TOP) == pytest.approx(0) and ref.skew_deg(TOP @ rpy_to_mat(0, 0.5, 0)) == pytest.approx(0)
+    assert ref.skew_deg(TOP @ rpy_to_mat(math.radians(30), 0, 0)) == pytest.approx(30)

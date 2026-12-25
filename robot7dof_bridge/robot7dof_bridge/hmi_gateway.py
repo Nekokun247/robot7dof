@@ -365,9 +365,9 @@ def main():
             return q
 
         def go(self, q, speed):
-            """Đường OMPL qua bộ lọc CBF-QP, giám sát vật cản trong lúc chạy (như đoạn đi xa của pick_place)."""
+            """Đường CBF-QP ba tầng (cbf+plan), giám sát vật cản trong lúc chạy (như đoạn đi xa của pick_place)."""
             q0 = self.mp.arm_q()
-            code, st = self.mp.go_joints_cbf(q, speed, "ompl+cbf", log=lambda s: self.node.get_logger().info(str(s).strip()))
+            code, st = self.mp.go_joints_cbf(q, speed, "cbf+plan", log=lambda s: self.node.get_logger().info(str(s).strip()))
             if code == MoveItErrorCodes.SUCCESS:
                 return
             name = ERR.get(code, str(code))

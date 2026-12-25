@@ -20,6 +20,7 @@ from robot7dof_bridge.scene import obj_pose_mm
 GRASP_MODES = ("top", "side", "auto")
 KIND_NAME = {"top": "trên", "side": "hông"}
 PLACE_ALIGN_MM = 60.0
+SKEW_MAX_DEG = 10.0     # trục đóng ngón lệch mặt vật quá mức này = kẹp lệch (vật hộp 28 mm, ngón tì lên cạnh, dễ xoay vật)
 
 
 def grasp_kind(R):
@@ -40,6 +41,17 @@ class GraspRef:
 
     def kind(self, R):
         return grasp_kind(R) if self.auto else ""
+
+    def skew_deg(self, R):
+        """Trục đóng ngón lệch khỏi pháp tuyến mặt kẹp bao nhiêu độ. Trụ đứng: lệch khỏi mặt phẳng ngang."""
+        if self.axes is not None:
+            return kin.grasp_misalignment_deg(R, self.axes)
+        return math.degrees(math.asin(min(1.0, abs(float(np.asarray(R, float)[2, 1])))))
+
+    def split_flat(self, cands):
+        """(kẹp phẳng, kẹp lệch). Kẹp lệch quá SKEW_MAX_DEG thì ngón chỉ tì lên cạnh vật: chỉ dùng khi không còn hướng phẳng nào."""
+        flat = [c for c in cands if self.skew_deg(c[1]) <= SKEW_MAX_DEG]
+        return flat, [c for c in cands if self.skew_deg(c[1]) > SKEW_MAX_DEG]
 
     def lever_mm(self, R, tip_mm):
         return kin.grasp_lever_mm(R, tip_mm, self.center, self.size, self.yaw)

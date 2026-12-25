@@ -1,12 +1,12 @@
 #!/bin/bash
 # Chạy pick_place trên mọi kịch bản trong config/scenes, in bảng kết quả.
-#   bash test/run_scenes.sh                                   # mọi kịch bản, --line cbf, đoạn đi xa OMPL + lọc CBF-QP
+#   bash test/run_scenes.sh                                   # mọi kịch bản, --line cbf, đoạn đi xa cbf+plan
 #   bash test/run_scenes.sh "own cbf" S02_tru_tron S07_vat_tru_tron
-#   GLOBAL=cbf+plan bash test/run_scenes.sh cbf               # đoạn đi xa: ompl+cbf (mặc định) | cbf+plan | ompl | cbf
+#   GLOBAL=ompl+cbf bash test/run_scenes.sh cbf               # đoạn đi xa: cbf+plan (mặc định) | ompl+cbf | ompl | cbf
 #   GRASP=auto bash test/run_scenes.sh cbf                    # kiểu gắp: top | side | auto (bỏ trống: theo kịch bản)
 # RUN_DIR=<thư mục lib của gói> để gọi thẳng file chạy (không qua ros2 run), vd. khi ros2 CLI thiếu
 bin() { if [ -n "$RUN_DIR" ]; then echo "$RUN_DIR/$1"; else echo "ros2 run robot7dof_bridge $1"; fi; }
-GLOBAL=${GLOBAL:-ompl+cbf}
+GLOBAL=${GLOBAL:-cbf+plan}
 LINES=${1:-cbf}; shift
 SCENES=${*:-$($(bin pick_place) --scene list 2>/dev/null | cut -d: -f1)}
 OUT=${OUT:-/tmp/scenes_$(date +%H%M%S)}; mkdir -p "$OUT"

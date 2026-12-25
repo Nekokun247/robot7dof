@@ -671,7 +671,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="top: từ trên | side: từ bên hông | auto: tự chọn. Ghi đè pick.grasp và pick.grasp_rpy của kịch bản")
     ap.add_argument("--rpy", type=float, nargs="+", metavar="roll pitch [yaw]", help="hướng gripper cố định khi gắp")
     ap.add_argument("--line", choices=["own", "cbf", "paper", "moveit"], default="cbf", help="luật đi thẳng")
-    ap.add_argument("--global", dest="glob", choices=["ompl", "cbf", "ompl+cbf", "cbf+plan"], default="ompl+cbf",
+    ap.add_argument("--global", dest="glob", choices=["ompl", "cbf", "ompl+cbf", "cbf+plan"], default="cbf+plan",
                     help="luật đi xa; cbf+plan: bộ lập đường tự viết trên CBF-QP, không dùng OMPL")
     ap.add_argument("--alpha", type=float, default=None, help="CBF-QP: α (1/s)")
     ap.add_argument("--e-track", type=float, default=None, help="CBF-QP: sai số bám e_bám (mm)")

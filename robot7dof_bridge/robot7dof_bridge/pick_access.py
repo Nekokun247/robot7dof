@@ -234,7 +234,13 @@ class PickAccess:
 
 
         def cand_iter():
-            yield from self._cand_sols(cands, excl, grasp=grasp)
+            flat, skew = grasp.split_flat(cands) if grasp is not None else (cands, [])
+            if flat:
+                yield from self._cand_sols(flat, excl, grasp=grasp)
+            if skew:
+                if flat:
+                    print("  CẢNH BÁO: không hướng kẹp phẳng nào dùng được, xét các hướng kẹp LỆCH mặt vật (ngón tì lên cạnh)")
+                yield from self._cand_sols(skew, excl, grasp=grasp)
             final[0] = True
             if lazy:
                 print(f"  (xét {len(lazy)} nghiệm đã hoãn vì điểm đích cách vật cản < d_s)")
