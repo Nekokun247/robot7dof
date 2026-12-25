@@ -102,6 +102,9 @@ class FakeMP:
         return types.SimpleNamespace(ok=True, fraction=1.0, reason="", qs=[np.zeros(7)] * 3, min_margin_deg=30.0,
                                      min_manip=kin.W_HOME, info={"d_min": 0.05})
 
+    def path_risk(self, *_a, **_k):
+        return 0.05, False, ""
+
     def robust_valid(self, *_a, **_k):
         return True, ""
 

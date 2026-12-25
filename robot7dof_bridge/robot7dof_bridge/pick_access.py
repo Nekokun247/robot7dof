@@ -1,5 +1,6 @@
 """Chọn tư thế và đi tới vật / chỗ thả. Phần của PickPlace, tách riêng ngày 25/12/2026.
 
+    lấy rơ J1 (j1_*)                           vào đích luôn theo một chiều của J1, rồi khoá J1 suốt đoạn hạ
     access ── access_options ── _cand_sols     chấm điểm các hướng (grasp_candidates), sinh lần lượt các tư thế đi thẳng tới được
     prefetch / Prefetch                        chạy trước access_options ở luồng nền trong lúc robot đang làm bước trước"""
 from __future__ import annotations
@@ -17,7 +18,7 @@ from moveit_msgs.msg import MoveItErrorCodes
 from robot7dof_bridge import kin
 from robot7dof_bridge.grasp_candidates import KIND_NAME
 from robot7dof_bridge.move_pose import ARM_JOINTS, ERR
-from robot7dof_bridge.pick_const import FINGER, FINGER_MAX_MM, FINGER_MIMIC, FINGER_MIN_MM, FRAME
+from robot7dof_bridge.pick_const import J1, FINGER, FINGER_MAX_MM, FINGER_MIMIC, FINGER_MIN_MM, FRAME
 from robot7dof_bridge.pick_log import _TL, print  # noqa: A004
 from robot7dof_bridge.pick_safety import Fail
 
@@ -104,6 +105,44 @@ class Prefetch:
 
 class PickAccess:
     """Mixin của PickPlace."""
+
+    # ------------------------------------------------ độ rơ hộp số J1
+    # Trục J1 thẳng đứng nên trọng lực không ép bánh răng về phía nào; encoder nằm ở motor nên không thấy độ rơ. Đầu công cụ
+    # lệch ~2 mm (0.27°) tuỳ J1 vào đích theo chiều nào, mà null-space lại làm J1 đổi chiều ngay trong đoạn hạ. Cách khử:
+    # đoạn đi xa dừng ở J1 = đích − j1_takeup, quay chậm nốt j1_takeup (luôn cùng chiều), rồi hạ xuống với J1 đứng yên
+    # (gần tư thế duỗi không khoá được thì J1 chỉ được quay tiếp theo chiều đó).
+    def j1_step(self):
+        """Góc lấy rơ (rad, có dấu = chiều vào đích); 0 = tắt. Chỉ luật đi thẳng "cbf" khoá được khớp."""
+        return math.radians(float(self.p.get("j1_takeup") or 0.0)) if self.line == "cbf" else 0.0
+
+    @staticmethod
+    def j1_sweep(q_to, step, n=5):
+        """Các tư thế từ J1 = q_to − step tới q_to (gồm hai đầu), khớp khác giữ nguyên."""
+        out = np.repeat(np.asarray(q_to, float)[None], n + 1, axis=0)
+        out[:, J1] -= step * np.linspace(1.0, 0.0, n + 1)
+        return list(out)
+
+    def j1_sweep_ok(self, qs, excl):
+        """Quãng lấy rơ nằm trong giới hạn khớp và cách vật cản >= d_s (đoạn đi xa phải tới được đầu quãng này)."""
+        lim = math.radians(1.0)
+        if not all(kin.Q_MIN[J1] + lim <= q[J1] <= kin.Q_MAX[J1] - lim for q in (qs[0], qs[-1])):
+            return False
+        d, coll, _ = self.mp.path_risk(np.asarray(qs), excl)
+        return not coll and (d is None or d >= self.mp.cbf_params.d_safe)
+
+    def precise_line(self, p, R, excl, start_q=None, partial=False, up=False):
+        """line_own giữ phía ăn khớp của J1: khoá J1; không được thì J1 chỉ quay theo chiều lấy rơ; không được nữa thì J1 tự do.
+        up: đường lập ngược từ đích lên (lúc chạy thật sẽ đi ngược lại). Trả về (kết quả, có giữ được phía ăn khớp)."""
+        free = self.mp.line_own(FRAME, p, R, start_q=start_q, exclude=excl, partial=partial)
+        step = self.j1_step()
+        if not step or not free.ok:              # J1 tự do còn không đi được: khỏi tốn thời gian thử hai kiểu chặt hơn
+            return free, False
+        sgn = (1 if step > 0 else -1) * (-1 if up else 1)
+        for kw in ({"lock": (J1,)}, {"one_way": {J1: sgn}}):
+            r = self.mp.line_own(FRAME, p, R, start_q=start_q, exclude=excl, **kw)
+            if r.ok:
+                return r, True
+        return free, False
 
     def _cand_sols(self, cands, excl, grasp=None):
         tries = 6 if len(cands) > 3 else 16
@@ -269,7 +308,7 @@ class PickAccess:
                     )
                     queue.append((r[0], True))
 
-            deferred_here = []
+            deferred_here, turning = [], []      # turning: J1 phải đổi chiều khi hạ -> nhường các nghiệm khác của CÙNG hướng kẹp
             while qi < len(queue):
                 q_dn, polished = queue[qi]
                 qi += 1
@@ -278,10 +317,10 @@ class PickAccess:
                     if d_goal < self.mp.cbf_params.d_safe:
                         deferred_here.append(q_dn)
                         continue
-                after_ok, approach_path, approach_info, approach_goal = None, None, None, None
+                after_ok, approach_path, approach_info, approach_goal, j1_note = None, None, None, None, ""
                 lift = (None, None)
                 if self.line != "moveit":
-                    r_up = self.mp.line_own(FRAME, up, Rc, start_q=q_dn, exclude=excl)
+                    r_up, kept = self.precise_line(up, Rc, excl, start_q=q_dn, up=True)
                     cnt.tried += 1
                     if not r_up.ok:
                         print(
@@ -294,6 +333,15 @@ class PickAccess:
                     approach_path = list(reversed(r_up.qs))
                     approach_info = r_up
                     approach_goal = (dn, Rc)
+                    if kept:
+                        sweep = self.j1_sweep(q_up, self.j1_step())
+                        if self.j1_sweep_ok(sweep, excl):
+                            q_up, approach_path = sweep[0], sweep[:-1] + approach_path
+                            j1_note = ""
+                        else:
+                            j1_note = "không đủ chỗ quay lấy rơ J1"
+                    else:
+                        j1_note = "J1 phải đổi chiều khi hạ" if self.j1_step() else ""
                     f_dn = 1.0
                 else:
                     q_up = self.mp.solve_ik(FRAME, up, Rc, tries=3, seed=q_dn, perturb=0.1)
@@ -324,7 +372,7 @@ class PickAccess:
                 if f_dn >= 0.999:
                     opt = (
                         cnt.tried, label, Rc, p_up_mm, p_dn_mm, data, q_up,
-                        approach_path, approach_info, approach_goal, after_ok, lift,
+                        approach_path, approach_info, approach_goal, after_ok, lift, j1_note,
                     )
                     if self.line != "moveit":
                         pm = min(r_up.min_margin_deg, r_af.min_margin_deg if after_mm is not None else 180.0)
@@ -367,11 +415,18 @@ class PickAccess:
                         print(f"  tư thế thứ {cnt.tried} ({label}): cầm kiểu này không với tới chỗ thả -> để dành")
                         weak.append((-2000.0, opt, ""))
                         break
+                    if j1_note:
+                        turning.append(opt)
+                        continue
                     yield opt
                     if stop(Rc):
                         break
                     continue
                 print(f"  tư thế thứ {cnt.tried} ({label}): đi thẳng tới {what} chỉ được {f_dn * 100:.0f} %")
+            for opt in turning:
+                if stop(Rc):
+                    break
+                yield opt
             if deferred_here:
                 lazy.append((c_, deferred_here))
         for pm, opt, why in sorted(weak, key=lambda w: -w[0]):
@@ -396,10 +451,12 @@ class PickAccess:
             options = self.access_options(cands, what, after_mm, cnt, excl=self.excl, grasp=grasp)
 
         for opt in options:
-            n, label, Rc, p_up_mm, p_dn_mm, data, q_up, path, r_up, goal, a_ok, lift = opt
+            n, label, Rc, p_up_mm, p_dn_mm, data, q_up, path, r_up, goal, a_ok, lift, j1_note = opt
             self.approach_path, self.approach_info, self.approach_goal, self.after_ok_mm = path, r_up, goal, a_ok
             self.lift_path, self.lift_info = lift
             print(f"  chọn tư thế thứ {n} ({label}): đi thẳng tới {what} hợp lệ 100 %")
+            if j1_note:
+                print(f"    ({j1_note}: đầu công cụ có thể lệch thêm khoảng 2 mm do độ rơ)")
             self._note_plans(what, opt, self.mp.arm_q())
             code = self.go_retry(q_up, speed)
             if code == MoveItErrorCodes.SUCCESS:

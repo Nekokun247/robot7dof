@@ -42,7 +42,7 @@ from robot7dof_bridge.cycle_timer import CycleTimer
 from robot7dof_bridge.grasp_candidates import GRASP_MODES, KIND_NAME, GraspCandidates, GraspRef, grasp_kind  # noqa: F401  (test và công cụ đọc từ đây)
 from robot7dof_bridge.move_pose import ARM_JOINTS, ERR, MovePose, fmt, make_executor, mat_to_quat, rpy_to_mat
 from robot7dof_bridge.pick_access import EVAL_CAP, EVAL_FIRST, PickAccess, PlanFail, new_count  # noqa: F401
-from robot7dof_bridge.pick_const import FINGER, FINGER_MAX_MM, FINGER_MIN_MM, FRAME
+from robot7dof_bridge.pick_const import J1, FINGER, FINGER_MAX_MM, FINGER_MIN_MM, FRAME
 from robot7dof_bridge.pick_log import _TL, print  # noqa: A004
 from robot7dof_bridge.pick_report import print_statistics
 from robot7dof_bridge.pick_safety import STOP_EXIT, Fail, Stopped, VisionGate, ghost_overlap_frac
@@ -64,6 +64,7 @@ DEF_PICK = dict(
     speed_slow=0.1,
     max_tilt=30,
     min_lift=30,
+    j1_takeup=1.0,                         # °: quay lấy rơ hộp số J1 trước khi hạ (> 0: vào đích theo chiều dương; 0: tắt)
 )
 
 LINE_NAME = {"own": "IK vi phân tự viết", "cbf": "CBF-QP", "paper": "luật bài báo ICMT2025"}
@@ -354,24 +355,48 @@ class PickPlace(GraspCandidates, PickAccess):
                   f"({100 * (d['elapsed'] / d['est0'] - 1):+.0f} %)")
         return out
 
-    def straight(self, v_mm, speed, min_mm=None, on_path=None):
+    def straight(self, v_mm, speed, min_mm=None, on_path=None, precise=False):
+        """Đi thẳng v_mm. precise (đoạn hạ gắp / hạ thả): khi phải lập lại đường vẫn giữ J1 khoá và đã lấy rơ."""
         self.vision.require("đi thẳng")
         v = np.asarray(v_mm, float)
         p0, R0 = self.mp.pose(FRAME)
         what = f"đi thẳng {np.linalg.norm(v):.0f} mm"
         n0 = len(self.mp.rec) if self.mp.rec is not None else 0
         try:
-            return self._straight(v, p0, R0, speed, what, min_mm, on_path)
+            return self._straight(v, p0, R0, speed, what, min_mm, on_path, precise)
         finally:
             if self.mp.rec is not None:
                 self.line_rec.extend(self.mp.rec[n0:])
 
-    def _straight(self, v, p0, R0, speed, what, min_mm=None, on_path=None):
+    def _replan_line(self, p_g, R_g, partial, precise, q_pre):
+        """Lập (lại) đoạn thẳng từ chỗ đang đứng. q_pre: tư thế đầu quãng lấy rơ J1, None nếu đoạn này không có."""
+        step = self.j1_step() if precise else 0.0
+        if not step:
+            return self.mp.line_own(FRAME, p_g, R_g, exclude=self.excl, partial=partial)
+        q = self.mp.arm_q()
+        if q_pre is not None and abs(q[J1] - q_pre[J1]) < abs(step) / 2:       # chưa quay lấy rơ: quay rồi mới hạ
+            q_to = q.copy()
+            q_to[J1] += step
+            sweep = self.j1_sweep(q_to, step)
+            if self.j1_sweep_ok(sweep, self.excl):
+                r, kept = self.precise_line(p_g, R_g, self.excl, start_q=q_to)
+                if r.ok and kept:
+                    r.qs = sweep[:-1] + list(r.qs)
+                    return r
+        r, kept = self.precise_line(p_g, R_g, self.excl, partial=partial)
+        if not kept and r.ok:
+            print("    (lập lại, J1 phải đổi chiều khi hạ: đầu công cụ có thể lệch thêm khoảng 2 mm do độ rơ)")
+        return r
+
+    def _straight(self, v, p0, R0, speed, what, min_mm=None, on_path=None, precise=False):
         L = float(np.linalg.norm(v))
         if self.line == "moveit":
             self.check(self.mp.go_cartesian(FRAME, p0 + v / 1000.0, R0, speed, False), what)
             return L
         path, q_now = self.approach_path, self.mp.arm_q()
+        q_pre = None                                       # đầu quãng lấy rơ J1, chỉ khi đường lập sẵn có quãng đó
+        if precise and path is not None and self.j1_step() and abs(path[-1][J1] - path[0][J1] - self.j1_step()) < 1e-3:
+            q_pre = np.asarray(path[0], float)
         goal, self.approach_path, self.approach_goal = self.approach_goal, None, None
         if path is not None:
             lead = np.abs(np.asarray(path[0]) - q_now)
@@ -400,7 +425,7 @@ class PickPlace(GraspCandidates, PickAccess):
             done = L
         else:
             p_g, R_g = goal if goal is not None else (p0 + v / 1000.0, R0)
-            r = self.mp.line_own(FRAME, p_g, R_g, exclude=self.excl, partial=min_mm is not None)
+            r = self._replan_line(p_g, R_g, min_mm is not None, precise, q_pre)
             print(
                 f"  đường thẳng ({LINE_NAME[self.line]}): {r.fraction * 100:.1f} %, bước khớp lớn nhất "
                 f"{math.degrees(r.max_jump):.2f}°, J7 cách giới hạn ≥ {r.min_j7_margin_deg:.0f}°"
@@ -429,7 +454,7 @@ class PickPlace(GraspCandidates, PickAccess):
             added_ghosts = self._refresh_excl_with_ghosts()
             if added_ghosts:
                 print(f"    -> bỏ qua bóng mờ vừa phát sinh tại chân vật: {', '.join(added_ghosts)}")
-            r = self.mp.line_own(FRAME, p_goal, R_goal, exclude=self.excl, partial=False)
+            r = self._replan_line(p_goal, R_goal, False, precise, q_pre)
             if r.ok:
                 print(f"    -> lập lại phần còn lại của đoạn thẳng (lần {rep + 1}): {len(r.qs)} điểm" + r.clear_text())
                 path = r.qs
@@ -533,7 +558,7 @@ class PickPlace(GraspCandidates, PickAccess):
             self.say("tiến thẳng vào vật", "descend")
             for att in range(3):
                 try:
-                    self.straight(p_dn - p_up, P["speed_slow"])
+                    self.straight(p_dn - p_up, P["speed_slow"], precise=True)
                     break
                 except Fail as e:
                     if att == 2 or self.line == "moveit":
@@ -602,7 +627,7 @@ class PickPlace(GraspCandidates, PickAccess):
             self.say("hạ thẳng xuống chỗ thả", "lower")
             for att in range(3):
                 try:
-                    self.straight(pl_dn - pl_up, P["speed_slow"])
+                    self.straight(pl_dn - pl_up, P["speed_slow"], precise=True)
                     break
                 except Fail as e:
                     if att == 2 or self.line == "moveit":
@@ -682,6 +707,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-smooth", action="store_true", help="tắt làm mượt đường đi xa")
     ap.add_argument("--no-prefetch", action="store_true", help="tắt lập trước trong luồng nền")
     ap.add_argument("--squeeze", type=float, default=None, help="độ ép mỗi ngón (mm; hộp giấy 28mm nên dùng 2.0)")
+    ap.add_argument("--j1-takeup", type=float, default=None, metavar="ĐỘ",
+                    help="quay lấy rơ J1 trước khi hạ, rồi khoá J1 (độ, trong -3..3; dấu = chiều vào đích; 0 = tắt; mặc định 1)")
     ap.add_argument("--max-tilt", type=float, default=None, help="góc nghiêng tối đa từ trên (độ; hộp cao nên dùng 15)")
 
     # Tham số thị giác YOLO-seg (Phần F)
@@ -752,6 +779,10 @@ def resolve_scene_and_place(a):
 def configure_planner(mp: MovePose, pp: PickPlace, a):
     if a.squeeze is not None:
         pp.p["squeeze"] = float(a.squeeze)
+    if a.j1_takeup is not None:
+        pp.p["j1_takeup"] = float(a.j1_takeup)
+    if not abs(float(pp.p.get("j1_takeup") or 0.0)) <= 3.0:                  # nan cũng rơi vào đây
+        raise Fail(f"j1_takeup = {pp.p['j1_takeup']}: phải trong -3..3 độ")
     if a.max_tilt is not None:
         pp.p["max_tilt"] = float(a.max_tilt)
     pp.use_prefetch = not a.no_prefetch and not a.step
@@ -774,6 +805,8 @@ def configure_planner(mp: MovePose, pp: PickPlace, a):
             f"CBF-QP: α = {cp.alpha:.2f} /s, d_s = {cp.d_safe * 1000:.1f} mm (d₀ {cp.d0 * 1000:.0f} + e_bám "
             f"{cp.e_track * 1000:.0f}), τ = {cp.tau * 1000:.0f} ms → α hiệu dụng {cp.alpha_eff:.2f} /s"
         )
+    if pp.j1_step():
+        print(f"độ rơ J1: vào đích theo chiều {'dương' if pp.j1_step() > 0 else 'âm'} (quay lấy rơ {abs(pp.p['j1_takeup']):g}°), giữ J1 khi hạ")
     if a.null == "off":
         mp.null_w = kin.NullWeights(**kin.NULL_OFF)
     if a.online:

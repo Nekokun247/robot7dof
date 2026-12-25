@@ -187,10 +187,12 @@ def velocity_bounds(q, dt, p: CBFParams, acc=None):
     return -cap(q - kin.Q_MIN), cap(kin.Q_MAX - q)
 
 
-def cbf_step(q, F, e, xd_dot, prox, dt, p: CBFParams, qd_sec=None, planes=()):
+def cbf_step(q, F, e, xd_dot, prox, dt, p: CBFParams, qd_sec=None, planes=(), lock=(), one_way=None):
     """Một chu kỳ CBF-QP. e = [p_d − p; log(R_d Rᵀ)] (kin.pose_error), xd_dot = vận tốc tham chiếu 6D.
-    Trả về (q̇, info)."""
+    lock: chỉ số các khớp phải đứng yên. one_way = {khớp: ±1}: khớp chỉ được quay theo chiều đó. Trả về (q̇, info)."""
+    lock = list(lock)
     J = kin.jacobian(F)
+    J[:, lock] = 0.0                                    # khớp khoá không đóng góp gì -> nghiệm QP của nó đúng bằng 0
     Wd = _weights(p)
     v_ref = xd_dot + np.concatenate([p.k_pos * e[:3], p.k_rot * e[3:]])
     JW = J.T * Wd
@@ -199,11 +201,22 @@ def cbf_step(q, F, e, xd_dot, prox, dt, p: CBFParams, qd_sec=None, planes=()):
     if qd_sec is not None:                              # ½μ‖q̇ − q̇_phụ‖²: chỉ khi có mục tiêu phụ
         # chiếu vào null-space của J: q̇_phụ ∈ N(J) ⇒ (JᵀWJ + μI) q̇_phụ = μ q̇_phụ, nên số hạng phụ cộng thêm đúng
         # q̇_phụ vào nghiệm mà không làm lệch vận tốc đầu công cụ (không gây sai số dừng của nhiệm vụ bám)
+        qd_sec = np.array(qd_sec, float)
+        qd_sec[lock] = 0.0
         qd_sec = qd_sec - np.linalg.pinv(J) @ (J @ qd_sec)
         H += p.mu * np.eye(kin.N)
         f -= p.mu * qd_sec
     Ab, bb, hs = barrier_rows(q, F, prox, p, planes)
     lo, hi = velocity_bounds(q, dt, p)
+    if one_way:
+        lo, hi = np.array(lo, float), np.array(hi, float)
+        for j, sgn in one_way.items():
+            lo[j], hi[j] = (max(lo[j], 0.0), max(hi[j], 0.0)) if sgn > 0 else (min(lo[j], 0.0), min(hi[j], 0.0))
+    if lock:
+        Ab = np.array(Ab, float)
+        Ab[:, lock] = 0.0
+        lo, hi = np.array(lo, float), np.array(hi, float)
+        lo[lock], hi[lock] = -1.0, 1.0                  # không để giới hạn khớp đẩy khớp đang khoá
     A = np.vstack([Ab, np.eye(kin.N), -np.eye(kin.N)])
     b = np.concatenate([bb, lo, -hi])
     t0 = time.perf_counter()
@@ -492,7 +505,7 @@ def min_jerk(tau):
 
 def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_ang=0.3, dt=0.02,
                settle_s=2.0, tol_p=2e-4, tol_o=0.1 * kin.DEG, secondary: kin.NullWeights | None = None,
-               max_points=80, stuck_s=1.5, accept_p=5e-4, accept_o=0.5 * kin.DEG):
+               max_points=80, stuck_s=1.5, accept_p=5e-4, accept_o=0.5 * kin.DEG, lock=(), one_way=None):
     """Đi thẳng từ fk(q0) tới T_goal bằng luật vận tốc khớp `method` ("cbf" | "paper"), mô phỏng vòng kín trên mô hình
     động học với chu kỳ dt (cùng chu kỳ phát quỹ đạo của MCU). Tham chiếu: nội suy vị trí thẳng, hướng theo trục quay,
     luật thời gian min-jerk, vận tốc đỉnh v_lin (m/s) / w_ang (rad/s). Trả về kin.LineResult; info gồm h_min (CBF),
@@ -501,7 +514,9 @@ def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_
     mà vẫn < accept_p / accept_o (0.5 mm / 0.5°; 0.3° tới 10/12/2026: khi ràng buộc CBF đang hoạt động, mục tiêu phụ null-space kéo sai số hướng xác lập lên ~0.32°) thì cũng coi là tới đích (thêm 09/12/2026): số hạng điều chuẩn của QP
     và thế null-space để lại sai số xác lập hướng ≈ 0.10°, đúng bằng ngưỡng cũ, nên tư thế tool thẳng đứng bị loại oan
     ("không hội tụ") và tầng chọn tư thế chuyển sang tư thế nghiêng 15° (lỗi S09). 0.3° ở đầu tool 138 mm ≈ 0.7 mm,
-    nhỏ hơn độ lặp lại của servo J7 (±10 µs)."""
+    nhỏ hơn độ lặp lại của servo J7 (±10 µs).
+    lock (chỉ với "cbf"): các khớp giữ nguyên góc suốt đoạn, vd. (0,) = khoá J1 để độ rơ hộp số không đổi phía.
+    one_way (chỉ với "cbf"): {khớp: ±1}, khớp chỉ quay một chiều."""
     if params is None:
         params = CBFParams() if method == "cbf" else PaperParams()
     q = np.clip(np.asarray(q0, float), kin.Q_MIN, kin.Q_MAX)
@@ -571,7 +586,7 @@ def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_
             if secondary is not None:
                 w = kin.NullWeights(**{**secondary.__dict__, "obstacle": 0.0, "self_coll": 0.0})
                 qd_sec = kin.null_gradient(q, F, w, ())
-            qd, info = cbf_step(q, F, e, xd_dot, prox, dt, params, qd_sec, cache)
+            qd, info = cbf_step(q, F, e, xd_dot, prox, dt, params, qd_sec, cache, lock, one_way)
             n_act_max = max(n_act_max, info["n_cbf_active"])
             last_active = info["n_cbf_active"]
         else:

@@ -59,7 +59,7 @@ def common_offset(errs):
 class ApproachSession:
     """Dùng lại các bước tiếp cận của pick_place (kiểm va chạm, CBF-QP, giám sát vật cản camera), không có bước kẹp."""
 
-    def __init__(self, speed=0.3, speed_slow=0.1):
+    def __init__(self, speed=0.3, speed_slow=0.1, j1_takeup=None):
         import os
 
         from .move_pose import MovePose, make_executor
@@ -73,7 +73,8 @@ class ApproachSession:
         self.th.start()
         self.pp = PickPlace(self.mp, self.sc, {"pick": {**DEF_PICK, "speed": speed, "speed_slow": speed_slow}}, False)
         self.pp.timer.path = os.devnull                    # không ghi vào lịch sử thời gian chu trình của pick_place
-        configure_planner(self.mp, self.pp, build_parser().parse_args(["--no-prefetch"]))
+        configure_planner(self.mp, self.pp, build_parser().parse_args(
+            ["--no-prefetch"] + ([] if j1_takeup is None else [f"--j1-takeup={j1_takeup}"])))
         # /task/state: báo obstacle_detector rằng vật thử đã có trong Planning Scene, khỏi dựng khối vật cản đè lên nó
         self.task_pub = TaskPublisher(self.mp, self.pp)
 
@@ -143,6 +144,16 @@ class ApproachSession:
                 if ask("    rút tay và dụng cụ đo ra xa rồi Enter để thử lại, 's' = dừng: ").strip().lower() == "s":
                     raise
 
+    def _split(self, path, z_mm):
+        """Cắt đường khớp ở điểm đầu tiên có TCP thấp hơn z_mm. Trả về ((đoạn trên, đoạn dưới), TCP tại chỗ cắt, mm world)."""
+        from . import kin
+        from .pick_place import FRAME
+        Tw = np.linalg.inv(self.mp.T_base(FRAME))
+        P = [(Tw @ kin.fk(q))[:3, 3] * 1000.0 for q in path]
+        i = next((i for i, p in enumerate(P) if p[2] <= z_mm), len(P) - 1)
+        i = min(max(i, 1), len(P) - 2)
+        return (list(path[:i + 1]), list(path[i:])), P[i]
+
     def _approach_once(self, xy, h, w, yaw, measure, ask):
         """Mở kẹp, tới phía trên, hạ xuống quanh vật, đứng yên chờ measure() rồi rút lên. Trả về (TCP mm world lúc dừng, kết quả đo)."""
         from .move_pose import rpy_to_mat
@@ -160,12 +171,13 @@ class ApproachSession:
         pp.gripper(P["open"])
         _, p_up, p_dn, _ = pp.access(cands, P["speed"], "vật")
         pp._refresh_excl_with_ghosts()
-        look = np.array([xy[0], xy[1], h + LOOK_MM])
-        # access() đã lập sẵn đường hạ LIỀN tới đáy; bỏ đi, nếu không straight() sẽ chạy hết đường đó thay vì dừng ở điểm nhìn
-        pp.approach_path = pp.approach_info = pp.approach_goal = None
+        # access() đã lập sẵn đường hạ LIỀN tới đáy (gồm quãng lấy rơ J1, J1 khoá khi hạ, đúng như lúc gắp): cắt đôi ở điểm nhìn
+        info, (above, below), look = pp.approach_info, *self._split(pp.approach_path, h + LOOK_MM)
+        goal = pp.approach_goal
+        pp.approach_path, pp.approach_goal = above, (look / 1000.0, goal[1])
         pp.say(f"hạ tới điểm dừng, đầu ngón cao hơn mặt trên vật {LOOK_MM:.0f} mm", "descend")
         try:
-            pp.straight(look - p_up, P["speed_slow"])
+            pp.straight(look - p_up, P["speed_slow"], precise=True)
             self.mp.wait_reached(None, timeout=2.0)
             if ask("    robot ĐỨNG YÊN phía trên vật. Nhìn từ hai phía: hai ngón có nằm HẲN ra ngoài hai bên vật không? "
                    "Có = Enter (hạ tiếp, không kẹp), không = 's' (rút lên): ").strip().lower() == "s":
@@ -174,7 +186,8 @@ class ApproachSession:
                 return look, None
             pp._refresh_excl_with_ghosts()
             pp.say("hạ thẳng xuống quanh vật, không kẹp", "descend")
-            pp.straight(p_dn - look, P["speed_slow"])
+            pp.approach_path, pp.approach_info, pp.approach_goal = below, info, goal
+            pp.straight(p_dn - look, P["speed_slow"], precise=True)
         except Stopped:
             raise
         except Fail as e:
@@ -277,11 +290,14 @@ def ask_gaps(name, w, ask=input):
         return object_offset(*g)
 
 
-def run(marks, width=28.0, session=None, ask=input):
+def run(marks, width=28.0, session=None, ask=input, j1_takeup=None):
     """marks: {id: (x, y) tâm marker do camera đo, mm world}. Trả về [SimpleNamespace(id, cam, tcp, shift, err)]; shift = vật − TCP."""
     from .pick_safety import Fail, Stopped
+    if j1_takeup is not None and not abs(j1_takeup) <= 3.0:
+        print(f"j1_takeup_deg = {j1_takeup}: phải trong -3..3 độ")
+        return []
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    s = session or ApproachSession()
+    s = session or ApproachSession(j1_takeup=j1_takeup)
     out, touched = [], False
     try:
         bad = s.start()

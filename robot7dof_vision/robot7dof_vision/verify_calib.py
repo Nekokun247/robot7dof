@@ -46,6 +46,7 @@ class VerifyCalib(Node):
         self.declare_parameter("mode", "camera")
         self.declare_parameter("tip_offset_mm", 0.0)
         self.declare_parameter("hover_mm", 10.0)
+        self.declare_parameter("j1_takeup_deg", 1.0)          # mode approach: chiều J1 vào đích (+1 / -1: đo độ rơ; 0: như trước v0.3.5)
         self.declare_parameter("object_width_mm", 28.0)       # mode approach: bề rộng vật (mặc định khi hỏi)
         cfg_path = self.get_parameter("config").value
         if not cfg_path:
@@ -236,7 +237,8 @@ def main(args=None):
             stop_spin(ex, th)                                  # đo camera đã xong: thôi nhận ảnh, nhường CPU cho điều khiển robot
             node.release_camera()
             got = calib_approach.run({i: (float(r["cam"][0]), float(r["cam"][1])) for i, r in res.items()},
-                                 width=float(node.get_parameter("object_width_mm").value))
+                                 width=float(node.get_parameter("object_width_mm").value),
+                                 j1_takeup=float(node.get_parameter("j1_takeup_deg").value))
             for g in got:
                 tcp = [round(g.tcp[k], 2) if k in g.tcp else "" for k in (0, 1)]
                 e = [round(float(v), 2) if math.isfinite(v) else "" for v in g.err]

@@ -25,6 +25,7 @@ Khoảng cách và pháp tuyến của cả bốn tầng đều từ `geom.py` (
 | File | Nội dung | Đọc hàm nào trước |
 |---|---|---|
 | `cbf_qp.py` | bài toán QP một bước, bộ nhớ mặt phẳng, bám đường | `barrier_rows` → `cbf_step` → `follow_path` |
+| `pick_access.py` (`j1_*`, `precise_line`) | khử độ rơ J1: quay lấy rơ một chiều rồi giữ J1 khi hạ | `TEST_j1_backlash.md` |
 | `cbf_plan.py` | tầng 1 thẳng, tầng 2 điểm vòng, tầng 3 cây tìm kiếm | `plan` |
 | `online_cbf.py` | QP có giới hạn gia tốc và biến nới, đồng hồ đường đi | `online_qp` → `OnlineTracker.step` |
 | `online_exec.py` | vòng 100 Hz, bộ đệm MCU (`McuLink`), chờ vật đi (`ClearWait`) | `control_loop` |
