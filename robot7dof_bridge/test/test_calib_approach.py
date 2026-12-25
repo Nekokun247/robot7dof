@@ -192,3 +192,34 @@ def test_j1_summary_flips_with_lever_sign_and_needs_both_ways():
     b = cg.j1_summary(cg.SimpleNamespace(axis=0, lever_mm=-198.0, rows=rows))
     assert a.diff_mm == pytest.approx(2.1) and b.diff_mm == pytest.approx(-2.1) and a.spread_mm == pytest.approx(0.2)
     assert cg.j1_summary(cg.SimpleNamespace(axis=1, lever_mm=376.0, rows=rows[:1])) is None
+
+
+def test_retry_only_when_camera_boxes_are_near(monkeypatch):
+    make_object = pytest.importorskip("robot7dof_bridge.scene").make_object
+    from robot7dof_bridge.pick_safety import Fail
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    s = cg.ApproachSession.__new__(cg.ApproachSession)
+    s.low = lambda _h: False
+    boxes = {"cam_obs_1": make_object("cam_obs_1", "box", [40, 40, 100], [330, 60, 50])}
+    s.sc = cg.SimpleNamespace(world_objects=lambda: boxes)
+    n = []
+
+    def fn():
+        n.append(1)
+        if len(n) < 3:
+            raise Fail("không có nghiệm IK không va chạm tại vật")
+        return "ok"
+    assert s._retry_near_boxes((268.0, 57.0), 92.0, fn) == "ok" and len(n) == 3
+    for near, msg in ((False, "không có nghiệm IK không va chạm"), (True, "đi thẳng tới vật chỉ được 93 %")):
+        if not near:
+            boxes.clear()
+        else:
+            boxes["cam_obs_1"] = make_object("cam_obs_1", "box", [40, 40, 100], [330, 60, 50])
+        n.clear()
+
+        def bad():
+            n.append(1)
+            raise Fail(msg)
+        with pytest.raises(Fail):
+            s._retry_near_boxes((268.0, 57.0), 92.0, bad)
+        assert len(n) == 1

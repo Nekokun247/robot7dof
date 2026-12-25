@@ -47,7 +47,7 @@ class VerifyCalib(Node):
         self.declare_parameter("mode", "camera")
         self.declare_parameter("tip_offset_mm", 0.0)
         self.declare_parameter("hover_mm", 10.0)
-        self.declare_parameter("j1_takeup_deg", 0.0)          # mode approach: quay lấy rơ J1 trước khi hạ (độ, dấu = chiều; 0: tắt)
+        self.declare_parameter("j1_takeup_deg", 1.5)          # mode approach: quay lấy rơ J1 trước khi hạ (độ, dấu = chiều; 0: tắt)
         self.declare_parameter("object_width_mm", 28.0)       # mode approach: bề rộng vật (mặc định khi hỏi)
         cfg_path = self.get_parameter("config").value
         if not cfg_path:
@@ -262,6 +262,8 @@ def main(args=None):
                 m, rest = calib_approach.common_offset([g.err for g in got])
                 if m is not None:
                     print(f"  lệch chung: dx = {m[0]:+.1f}  dy = {m[1]:+.1f} mm; trừ lệch chung còn RMS {rest:.1f} mm")
+                    if rest <= 0.7 and float(np.linalg.norm(m)) > 1.0:
+                        print(f"  các marker lệch giống nhau: bù được bằng  ros2 run robot7dof_vision shift_calib {m[0]:.1f} {m[1]:.1f}")
 
         elif mode in ("align", "measure"):
             hover = float(node.get_parameter("hover_mm").value)

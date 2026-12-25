@@ -12,8 +12,19 @@ Quy sai số ở các marker về góc xoay J1 (TCP thật so với TCP tính):
 | v0.3.5 | 40 (J1 khoảng -44°) | chiều dương | +0.57° | ≤ 0.1 mm |
 | v0.3.5 | 43 | chiều dương | +0.71° | ≤ 0.5 mm |
 
-Sai số là xoay thuần quanh J1, nhưng vào đích theo chiều dương KHÔNG làm nó về 0 ở phía J1 âm. Vì vậy `pick.j1_takeup` mặc định là **0 (tắt)**
-cho tới khi có số đo của chế độ `j1` dưới đây.
+Bảng trên quy hết sai số về J1 nên các góc của v0.3.5 có lẫn phần lệch chung camera / robot khoảng 2 mm (xem dưới).
+
+Kết quả v0.3.6 (chế độ `j1` và hai lượt approach có lấy rơ):
+
+| Phép đo | Kết quả |
+|---|---|
+| `j1`, marker 40, trục y | chiều âm vượt thêm 3 mm so với chiều dương (0.87°), lặp lại y hệt 2 lần |
+| `j1`, marker 43, trục y | chiều âm vượt thêm khoảng 2 mm (0.30°), nhưng cùng chiều cũng xê dịch tới 3 mm |
+| approach lượt 2, marker 40, 42, 43 | lệch đều (-2.0, -1.9) mm, trừ đi còn RMS 0.1 mm |
+| approach lượt 1 | lệch chung (-2.3, -2.5) mm, còn tản mát tới 3 mm (hộp thử không đứng thẳng) |
+
+Vì vậy `pick.j1_takeup` mặc định là **1.5°, chiều dương** (lớn hơn khe rơ đo được), và phần lệch đều được bù một lần bằng
+`shift_calib` (xem `robot7dof_vision/TEST_v0.3.7.md`).
 
 ## Đo riêng J1 (`mode:=j1`)
 
@@ -36,7 +47,7 @@ PYTHONUNBUFFERED=1 ros2 run robot7dof_vision verify_calib --ros-args -p mode:=j1
 | cùng chiều lệch ≤ 0.5 mm, chênh gần 0 | không phải rơ theo chiều quay: có lực kéo J1 về một phía (dây cáp, đế nghiêng) | bù góc theo J1, hoặc xử lý dây |
 | cùng chiều lệch > 1 mm | trục trôi tự do trong khe, hoặc mặt bích / vít lỏng | cơ khí trước, phần mềm không sửa được |
 
-## Khử rơ bằng phần mềm (đang tắt)
+## Khử rơ bằng phần mềm (đang bật)
 
-`--j1-takeup 1` của `pick_place`, `pick.j1_takeup` trong file kịch bản, hoặc `-p j1_takeup_deg:=1.0` của `verify_calib mode:=approach`: J1 quay
-chậm 1° theo một chiều phía trên vật, rồi đứng yên khi hạ. Dấu là chiều vào đích.
+J1 quay chậm 1.5° theo một chiều phía trên vật, rồi đứng yên khi hạ. Dấu là chiều vào đích. Tắt bằng `--j1-takeup 0` của `pick_place`,
+`pick.j1_takeup: 0` trong file kịch bản, hoặc `-p j1_takeup_deg:=0.0` của `verify_calib mode:=approach`.

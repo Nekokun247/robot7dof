@@ -17,6 +17,7 @@ AXES = ((0.0, 1, "y"), (90.0, 0, "x"))      # (yaw tay °, trục world mà hai 
 H_MIN, H_MAX, W_MIN, W_MAX = 20.0, 200.0, 18.0, 36.0
 GAP_OPEN = 50.0                              # mm: khe giữa hai ngón khi mở (pick.open 25 mm mỗi ngón)
 LOOK_MM = 10.0                               # mm: điểm dừng cho người nhìn, đầu ngón cao hơn mặt trên vật chừng này
+J1_SWEEP = 1.5                               # °: quãng lấy rơ ở mode j1 (khe đo được trên robot thật: 0.3-0.9°)
 TOUCH = 0.5                                  # mm: khe nhỏ hơn mức này coi như ngón đã chạm vật
 TIP_ABOVE_BOARD = 10.0                       # mm: đầu ngón luôn cách mặt ván ít nhất chừng này
 
@@ -218,6 +219,30 @@ class ApproachSession:
                    ).strip().lower() == "s":
                 return False
 
+    def _retry_near_boxes(self, xy, h, fn, tries=3, wait_s=3.0, near_mm=150.0):
+        """fn() hỏng vì không có nghiệm IK trong khi camera còn thấy vật gì đó sát chỗ gắp (thường là tay người vừa rút): in ra, chờ, thử lại.
+        Lúc này robot chưa hạ xuống nên thử lại là an toàn."""
+        import time
+        from .pick_safety import Fail, Stopped
+        from .scene import obj_pose_mm
+        for n in range(tries):
+            try:
+                return fn()
+            except Stopped:
+                raise
+            except Fail as e:
+                if n == tries - 1 or "không có nghiệm IK" not in str(e) or self.low(h):
+                    raise
+                near = [k for k, o in self.sc.world_objects().items() if k.startswith("cam_obs_") and o.primitives
+                        and math.hypot(*(obj_pose_mm(o)[0][:2] - np.asarray(xy, float)[:2])) < near_mm]
+                if not near:
+                    raise
+                print("    chưa có chỗ vào vì camera thấy vật cản sát vật thử:")
+                for o in near:
+                    print(f"      {o}: {self._box_text(o)}")
+                print(f"    chờ {wait_s:.0f} s rồi thử lại (lần {n + 2}/{tries})")
+                time.sleep(wait_s)
+
     def _box_text(self, oid):
         from .scene import obj_pose_mm
         co = self.sc.world_objects().get(oid)
@@ -246,7 +271,7 @@ class ApproachSession:
         self._put_object(xy, h, w)
         pp._ghost_anchor = (c, size, 0.0)
         self._allow_object(c, size)
-        pp.p["j1_takeup"] = 1.0
+        pp.p["j1_takeup"] = J1_SWEEP
         pp.say(f"mở gripper, tới phía trên vật (hai ngón nằm dọc trục {name})", "approach")
         pp.gripper(P["open"])
         cands = [(f"tay thẳng đứng, yaw {yaw + f:.0f}°", rpy_to_mat(math.pi, 0.0, math.radians(yaw + f)), up, dn, w) for f in (0.0, 180.0)]
@@ -257,7 +282,7 @@ class ApproachSession:
             raise Fail("không khoá được J1 khi hạ ở chỗ này: chọn marker khác")
         for i in range(2 * repeats):
             sgn = 1 if i % 2 == 0 else -1
-            pp.p["j1_takeup"] = float(sgn)
+            pp.p["j1_takeup"] = sgn * J1_SWEEP
             sweep = pp.j1_sweep(line[0], pp.j1_step())
             log(f"\n    == lần {i + 1}/{2 * repeats}: J1 vào đích theo chiều {'dương' if sgn > 0 else 'âm'}")
             if i and not self.clear_above(xy, h, w, ask):
@@ -312,7 +337,7 @@ class ApproachSession:
             if tcp and not self.clear_above(xy, h, w, ask):               # vừa có tay người đo ở trục trước
                 continue
             try:
-                p, d = self._approach_once(xy, h, w, yaw, lambda: measure(k, name), ask)
+                p, d = self._retry_near_boxes(xy, h, lambda: self._approach_once(xy, h, w, yaw, lambda: measure(k, name), ask))
             except Stopped:
                 raise
             except Fail as e:

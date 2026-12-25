@@ -64,7 +64,7 @@ DEF_PICK = dict(
     speed_slow=0.1,
     max_tilt=30,
     min_lift=30,
-    j1_takeup=0.0,                         # °: quay lấy rơ hộp số J1 trước khi hạ (dấu = chiều vào đích; 0: tắt), xem TEST_j1_backlash.md
+    j1_takeup=1.5,                         # °: quay lấy rơ hộp số J1 trước khi hạ (dấu = chiều vào đích; 0: tắt), xem TEST_j1_backlash.md
 )
 
 LINE_NAME = {"own": "IK vi phân tự viết", "cbf": "CBF-QP", "paper": "luật bài báo ICMT2025"}
@@ -723,7 +723,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-prefetch", action="store_true", help="tắt lập trước trong luồng nền")
     ap.add_argument("--squeeze", type=float, default=None, help="độ ép mỗi ngón (mm; hộp giấy 28mm nên dùng 2.0)")
     ap.add_argument("--j1-takeup", type=float, default=None, metavar="ĐỘ",
-                    help="quay lấy rơ J1 trước khi hạ, rồi khoá J1 (độ, trong -3..3; dấu = chiều vào đích; mặc định 0 = tắt)")
+                    help="quay lấy rơ J1 trước khi hạ, rồi khoá J1 (độ, trong -3..3; dấu = chiều vào đích; 0 = tắt; mặc định 1.5)")
     ap.add_argument("--max-tilt", type=float, default=None, help="góc nghiêng tối đa từ trên (độ; hộp cao nên dùng 15)")
 
     # Tham số thị giác YOLO-seg (Phần F)

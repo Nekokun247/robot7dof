@@ -99,7 +99,7 @@ def test_sweep_and_switches():
     assert np.allclose(s[-1], Q_UP[0]) and s[0, 0] == pytest.approx(Q_UP[0][0] - STEP) and np.all(np.diff(s[:, 0]) > 0)
     assert np.all(s[:, 1:] == Q_UP[0][1:])
     assert pp.j1_sweep_ok(s, ())
-    assert make(None, 0.0).j1_step() == pick_place.DEF_PICK["j1_takeup"] == 0.0 and make(None, line="own").j1_step() == 0.0
+    assert make(None, 0.0).j1_step() == 0.0 and pick_place.DEF_PICK["j1_takeup"] == 1.5 and make(None, line="own").j1_step() == 0.0
     near = make(FakeMP(Q_UP[0], risk=(0.004, False, "x")))
     assert not near.j1_sweep_ok(s, ())
     edge = Q_UP[0].copy()
