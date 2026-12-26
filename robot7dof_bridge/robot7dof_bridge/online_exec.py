@@ -27,7 +27,7 @@ from std_msgs.msg import String
 from rclpy import ok as rclpy_ok
 
 from robot7dof_bridge import kin
-from robot7dof_bridge.dyn_obstacles import ObstacleStore, dyn_proximities, parse_obstacles_json
+from robot7dof_bridge.dyn_obstacles import ObstacleStore, dyn_proximities, parse_obstacles_json, predicted_boxes
 from robot7dof_bridge.online_cbf import CONTROLLER_REV, OnlineParams, OnlineTracker, join_start
 from robot7dof_bridge.safety import box_distance, robot_spheres
 
@@ -95,7 +95,7 @@ class OnlineExec:
         self.log(f"  bộ điều khiển trực tuyến bản {CONTROLLER_REV} ({os.path.dirname(os.path.abspath(__file__))})")
         self._apply_bridge_params()
         self.qlog = os.environ.get("ROBOT7DOF_ONLINE_QLOG")      # CSV điểm đặt: giờ PHÁT trên MCU (số điểm × dt), q1..q7
-        self.qt = 0.0
+        self.qt, self.t_det = 0.0, None
         self.q_cmd = None                     # điểm lệnh cuối của đoạn trước (join_start)
         self._refresh_stop = threading.Event()
         import atexit
@@ -146,6 +146,10 @@ class OnlineExec:
         self.log(f"  (trực tuyến: chu kỳ {1000 * p.dt:.0f} ms, vận tốc khớp ≤ {100 * p.cbf.qd_scale:.0f} % vmax, gia tốc ≤ "
                  f"{math.degrees(p.a_max[0]):.0f} °/s², hãm {math.degrees(p.a_brake[0]):.0f} °/s²; SSM T_r ≥ {1000 * ssm.T_r:.0f} ms, "
                  f"a_dừng {ssm.a_stop:g} m/s²)")
+
+    def prepare(self):
+        if self.worker is not None:
+            self.worker.prepare()
 
     def has_moving(self):
         """Có vật cản đang chuyển động (luồng vật cản còn mới) không."""
@@ -271,12 +275,14 @@ class OnlineExec:
         self.pub.publish(m)
 
     # ---------------- chạy một đường
-    def run(self, qs, exclude=(), what="", d_plan=None, timeout=None, start=None):
+    def run(self, qs, exclude=(), what="", d_plan=None, timeout=None, start=None, t_det=None):
         """start (chế độ lai, firmware ≥ v0.22): tiếp quản quỹ đạo nạp trước KHÔNG dừng — dict q (rad, điểm cuối MCU còn
-        giữ), qd (rad/s), dt (s, chu kỳ của phiên đang chạy), kept (số điểm MCU còn giữ)."""
+        giữ), qd (rad/s), dt (s, chu kỳ của phiên đang chạy), kept (số điểm MCU còn giữ). t_det: lúc phát hiện vật cản động (time.time())."""
         node = self.node
+        self.t_det = t_det
         mir = node.mirror
-        mir.refresh()
+        if t_det is None:                                    # đang né: tiến trình con đã đọc cảnh trong lúc robot dừng (prepare)
+            mir.refresh()
         T = node.T_base(mir.geom.robot.root)
         p = copy.deepcopy(self.p)
         if start is not None:
@@ -293,7 +299,7 @@ class OnlineExec:
         if self.worker is not None:
             res = self.worker.run(dict(qs=[np.asarray(x, float) for x in qs], p=p, exclude=tuple(exclude), what=what,
                                        d_plan=d_plan, timeout=timeout, start=start, q0=q0, T=T,
-                                       secondary=node.far_secondary, cam_prefix=self.cam_prefix, qt=self.qt))
+                                       secondary=node.far_secondary, cam_prefix=self.cam_prefix, qt=self.qt, t_det=t_det))
             if res is None:                                  # tiến trình riêng hỏng: chạy trong tiến trình từ giờ
                 self.log("  (tiến trình điều khiển riêng không trả lời — chuyển sang chạy trong tiến trình)")
                 self.worker = None
@@ -316,7 +322,10 @@ class OnlineExec:
         self.runs.append(rec)
         tag = "trực tuyến" + (f" {what}" if what else "")
         self.log(f"  [{tag}] {rec['t']:.2f} s, d_động_min {rec['d_dyn_min_mm']} mm, d_tĩnh_min {rec['d_static_min_mm']} "
-                 f"mm{' (' + rec['pair_static'] + ')' if rec['pair_static'] else ''}, T_r {rec['T_r_ms']} ms, mù {rec['blind']} chu kỳ, chờ {rec['t_wait']} s, SSM giới hạn {rec['ssm_active']} chu kỳ, giám sát ghi đè {rec['override']}, "
+                 f"mm{' (' + rec['pair_static'] + ')' if rec['pair_static'] else ''}, T_r {rec['T_r_ms']} ms, mù {rec['blind']} chu kỳ, chờ {rec['t_wait']} s, "
+                 + (f"từ lúc phát hiện tới lệnh né đầu tiên {rec['react_ms']} ms, " if rec.get("react_ms") is not None else "") +
+                 f"SSM giới hạn {rec['ssm_active']} chu kỳ, "
+                 f"chủ động né {rec['n_escape'] * p.dt:.2f} s{' (' + rec['escape'] + ')' if rec['escape'] else ''}, giám sát ghi đè {rec['override']}, "
                  f"chu kỳ tính {rec['t_step_ms_mean']}/{rec['t_step_ms_max']} ms, tính bù {rec['late']} lần, "
                  f"bộ đệm MCU thấp nhất {rec['lead_min']} điểm" + rec.get("where", "")
                  + (f" -> {reason}" if reason else ""))
@@ -342,7 +351,7 @@ def empty_rec(what, code, reason, qt=0.0):
     """Bản ghi thống kê khi một đường không chạy được (cùng khoá với control_loop)."""
     return {"what": what, "underruns": 0, "code": int(code), "reason": reason, "t": 0.0, "steps": 0,
             "d_dyn_min_mm": None, "pair_dyn": "", "pair_static": "", "blind": 0, "T_r_ms": 0, "d_static_min_mm": None, "slack_max": 0.0, "slack_static_max": 0.0,
-            "ssm_active": 0, "dyn_active": 0, "t_wait": 0.0, "dev_max_deg": 0.0, "t_step_ms_max": 0.0,
+            "ssm_active": 0, "dyn_active": 0, "n_escape": 0, "escape": "", "t_wait": 0.0, "dev_max_deg": 0.0, "t_step_ms_max": 0.0,
             "t_step_ms_mean": 0.0, "late": 0, "lead_min": None, "resync": 0, "override": 0, "lead_mean": None,
             "modes": {}, "qt": qt, "a_cmd_dps2": [0.0] * 7, "rev": CONTROLLER_REV}
 
@@ -465,16 +474,24 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
             return dyn_proximities(mir.geom, q, obs, t, T, max_distance=p.d_act_dyn + 0.05, k_std=2.0,
                                    exclude=excl)
 
+    def boxes_fn(times):
+        """Vật cản động dự đoán, để chọn hướng né. Rỗng = không chọn: không có vật động, camera đã mất, hoặc là người (tầng giám sát bắt đứng yên)."""
+        obs, _ = rt.store.snapshot()
+        if rt.store.blind(rt.now()) or any(p.ssm.profile_for(o.motion).name == "human" for o in obs):
+            return []
+        return predicted_boxes([o for o in obs if o.oid not in excl], times, T)
+
     sys.setswitchinterval(0.001)          # luồng lập trước (Python) không giữ GIL lâu làm trễ nhịp 10 ms
     qd0 = None if start is None else np.asarray(start["qd"], float)
     lead0 = 0 if start is None else int(start.get("kept", 0))
     path = [q0] + [np.asarray(x, float) for x in qs]
-    tr = OnlineTracker(path, p, static_fn, dyn_fn, secondary=secondary, q0=q0, qd0=qd0)
+    tr = OnlineTracker(path, p, static_fn, dyn_fn, secondary=secondary, q0=q0, qd0=qd0, boxes_fn=boxes_fn if p.use_escape else None)
     dt = p.dt
     link, wait = McuLink(dt, lead0), ClearWait()
     T_r0 = p.ssm.T_r                                         # cấu hình là mức sàn; luồng camera chậm hơn thì lấy số đo
     t_lim = (timeout or (tr.L / max(p.v_path, 1e-3) * 4 + 30.0))
     n_resync = n_late = n_blind = 0
+    t_det, t_first = getattr(rt, "t_det", None), None
     lead_min = 99
     code, reason = MoveItErrorCodes.SUCCESS, ""
     qf = open(rt.qlog, "a", encoding="utf-8") if rt.qlog else None
@@ -510,6 +527,8 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
             lead += 1
             seq = link.push(q_cmd)
             rt.publish(q_cmd, seq)
+            if t_first is None:
+                t_first = time.time()
             if qf is not None:
                 qf.write(f"{rt.qt + (seq - link.seq0) * dt:.4f}," + ",".join(f"{v:.6f}" for v in q_cmd) + "\n")
             if not wait.active:
@@ -546,11 +565,13 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
            "pair_dyn": s["pair_dyn"], "pair_static": s["pair_static"], "blind": n_blind, "T_r_ms": round(1000 * p.ssm.T_r),
            "d_static_min_mm": None if s["d_static_min"] == math.inf else round(s["d_static_min"] * 1000, 1),
            "slack_max": round(s["slack_max"], 5), "slack_static_max": round(s.get("slack_static_max", 0.0), 6), "ssm_active": s["n_ssm_active"], "dyn_active": s["n_dyn_active"],
+           "n_escape": s.get("n_escape", 0), "escape": s.get("escape", ""),
            "t_wait": round(s["t_wait"], 2), "dev_max_deg": round(math.degrees(s["dev_max"]), 1),
            "t_step_ms_max": round(s["t_step_max"] * 1000, 2),
            "t_step_ms_mean": round(s["t_step_sum"] / max(tr.k, 1) * 1000, 2),
            "late": n_late, "lead_min": lead_min, "resync": n_resync, "override": link.n_override,
            "lead_mean": round(float(np.mean(link.lead_hist)), 2) if link.lead_hist else None, "modes": link.modes}
+    rec["react_ms"] = None if t_det is None or t_first is None else round(1000 * (t_first - t_det))     # phát hiện -> điểm né đầu tiên
     rec["qt"] = rt.qt
     rec["rev"], rec["a_cmd_dps2"] = CONTROLLER_REV, [round(float(v), 1) for v in np.degrees(s["a_cmd"])]
     return code, reason, q_last, rec

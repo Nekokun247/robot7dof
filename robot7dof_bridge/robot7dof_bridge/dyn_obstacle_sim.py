@@ -199,8 +199,11 @@ class DynObstacleSim(Node):
         a = self.a
         edge = a.scenario == "hand"
         motion = "entering" if (edge and moving) else ("moving" if moving else "static")
+        # camera nhìn từ trên xuống: chỉ biết mặt trên, coi vật là cột đặc tới mặt ván (như obstacle_detector), kể cả khi vật lơ lửng
+        top = float(c[2]) + self.size[2] / 2.0
+        size, c = [self.size[0], self.size[1], top], [c[0], c[1], top / 2.0]
         return {"id": a.oid, "center_world_mm": [round(float(x), 1) for x in c],
-                "size_mm": [round(float(x), 1) for x in self.size], "yaw_world_deg": 0.0,
+                "size_mm": [round(float(x), 1) for x in size], "yaw_world_deg": 0.0,
                 "vel_world_mps": [round(float(x), 4) for x in vel], "vel_std_mps": round(float(vstd), 4),
                 "is_moving": bool(moving), "motion": motion, "touches_edge": edge, "occluded": False}
 

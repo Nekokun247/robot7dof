@@ -52,6 +52,9 @@ def shape_args() -> tuple:
 AHEAD_S = 1.10               # luôn giữ ~1.1 s điểm chờ trong bộ đệm MCU (64 điểm = 1.28 s ở 20 ms):
                              # máy tính / USB khựng tới ~1 s robot vẫn chạy bình thường
 COMM_TIMEOUT_S = 0.15        # chờ mỗi câu trả lời (bình thường < 10 ms); quá thì gửi lại ngay
+ONLINE_TIMEOUT_S = 0.05      # như trên, trong phiên trực tuyến. MCU tự dừng khi không nghe máy tính quá SERVO_WD_MS (300 ms): đứt 200 ms cộng khoảng nghỉ
+#                              giữa hai lần hỏi (50 ms) cộng nhịp gửi lại thưa (60 ms) là sát 300, robot có lúc tự dừng dù đường truyền đã có lại
+ONLINE_POLL_S = 0.03         # hết điểm để gửi thì hỏi trạng thái mỗi chừng này
 COMM_GIVEUP_S = 3.0          # mất liên lạc liên tục quá 3 s mới bỏ (MCU tự dừng ở điểm cuối đã nhận)
 PAUSE_LOG_S = 0.35           # v0.32.1: vòng gửi điểm đứng lâu hơn mức này (> 2 x COMM_TIMEOUT_S) là máy tính khựng, ghi vào kết quả
 PATIENCE_S = 1.5             # v0.32: bị từ chối vì lý do có thể tự hết thì thử lại chừng này rồi mới báo lỗi
@@ -487,13 +490,13 @@ class OnlineRunner(threading.Thread):
                     idle = time.perf_counter() - self._t_last_push
                 if self.safety_fw and self._vlim != self._vlim_sent:
                     try:
-                        if L.safety_cfg(SERVO_WD_MS, self._vlim, 1, timeout=COMM_TIMEOUT_S)[0] == "OK":
+                        if L.safety_cfg(SERVO_WD_MS, self._vlim, 1, timeout=ONLINE_TIMEOUT_S)[0] == "OK":
                             self._vlim_sent = self._vlim
                     except TimeoutError:
                         pass
                 if pts:
                     try:
-                        st, sh = L.traj_points(idx, pts, timeout=COMM_TIMEOUT_S)
+                        st, sh = L.traj_points(idx, pts, timeout=ONLINE_TIMEOUT_S)
                     except TimeoutError:                        # mất trả lời: gửi lại (MCU bỏ điểm trùng)
                         continue
                     self._t_ok = time.perf_counter()
@@ -535,10 +538,10 @@ class OnlineRunner(threading.Thread):
                         time.sleep(self.dt)
                     return self._finish(True, f"phiên trực tuyến xong: {self._st['sent']} điểm, "
                                               f"hụt điểm {self._st['underruns']} lần")
-                if now - last_poll > 0.05:                      # vẫn cập nhật lead khi đang chờ điểm
+                if now - last_poll > ONLINE_POLL_S:                      # vẫn cập nhật lead khi đang chờ điểm
                     last_poll = now
                     try:
-                        st, ss = L.traj_status(timeout=COMM_TIMEOUT_S)
+                        st, ss = L.traj_status(timeout=ONLINE_TIMEOUT_S)
                     except TimeoutError:
                         continue
                     self._t_ok = time.perf_counter()

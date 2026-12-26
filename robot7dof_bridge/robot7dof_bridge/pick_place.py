@@ -821,6 +821,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="giai đoạn 3: chạy mọi đoạn bằng CBF-QP trực tuyến 100 Hz (vật cản động, SSM ISO 10218-2)")
     ap.add_argument("--online-always", action="store_true",
                     help="với --online: chạy MỌI đoạn bằng CBF-QP trực tuyến (mặc định: lai — chỉ khi có vật cản động ở gần)")
+    ap.add_argument("--no-escape", action="store_true", help="--online: bỏ phần chọn hướng né trước (escape.py), chỉ còn CBF-QP từng chu kỳ (để so sánh)")
     ap.add_argument("--online-stop", type=float, default=None, help="thời gian hãm về đích khi trực tuyến (s, 0.3..3; mặc định 0.8)")
     ap.add_argument("--online-speed", type=float, default=None, help="tốc độ tiến dọc đường khi trực tuyến (rad/s; mặc định 0.4)")
     ap.add_argument("--speed", type=pct_speed, default=None, metavar="0.05..1",
@@ -897,6 +898,7 @@ def configure_planner(mp: MovePose, pp: PickPlace, a):
         from robot7dof_bridge.online_exec import OnlineExec
         op = OnlineParams()
         op.cbf.alpha, op.cbf.e_track, op.cbf.tau = mp.cbf_params.alpha, mp.cbf_params.e_track, mp.cbf_params.tau
+        op.use_escape = not a.no_escape
         if a.online_speed:
             op.v_path = float(a.online_speed)
         if a.online_stop:

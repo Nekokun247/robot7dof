@@ -170,12 +170,20 @@ def test_bag_roundtrip_and_report(tmp_path, capsys):
     assert twin_report.main(["last", "--dir", str(tmp_path), "--sim", "off"]) == 1
 
 
-def scene(ids, diff):
+_SCENES = {}
+
+
+def _make_scene(ids, diff):
     from moveit_msgs.msg import CollisionObject, PlanningScene
     from rclpy.serialization import serialize_message
     m = PlanningScene(is_diff=diff)
     m.world.collision_objects = [CollisionObject(id=i) for i in ids]
     return serialize_message(m)
+
+
+def scene(names, diff):
+    """Cùng nội dung thì trả đúng một chuỗi byte: các byte đệm của CDR là rác trong bộ nhớ, mã hoá hai lần cho hai chuỗi khác nhau."""
+    return _SCENES.setdefault((tuple(names), diff), _make_scene(names, diff))
 
 
 def test_player_seek_rebuilds_state(tmp_path):

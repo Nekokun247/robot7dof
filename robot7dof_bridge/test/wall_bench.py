@@ -24,7 +24,16 @@ from robot7dof_bridge.scene import SceneClient, load_yaml                     # 
 Q_A = np.array([0.61, 0.67, -0.28, -0.36, 0.08, -0.53, 0.37])                 # đang cầm vật, phía +y của tường (S01, bước [7])
 Q_B = np.array([-0.39, 0.38, -0.09, 0.14, -0.10, -0.76, 0.50])
 CUBE = {"id": "cube", "link": "tool_link", "type": 1, "dims": [0.028, 0.028, 0.092], "touch": ["tool_link", "left_link", "right_link"]}
-MODES = ("cbf+plan", "ompl+cbf")
+MODES = ("cbf+plan", "ompl+cbf", "moveit")
+
+
+def plan(mp, mode, q, prm, fn, stat, excl):
+    """Đường khớp tới q, hoặc None. moveit: OMPL RRTConnect của move_group như pick_place --global ompl, không qua bộ lọc nào."""
+    if mode == "moveit":
+        code, P = mp.plan_joints(q, 0.5)
+        return P if code == 1 and P is not None and len(P) > 1 else None
+    one = mp._plan_cbf_once(q, 0.5, mode, prm, fn, stat, lambda *_: None, exclude=excl)
+    return one.qs if one is not None and one.ok else None
 
 
 def attached(q):
@@ -100,11 +109,11 @@ def main():
             line = f"ca {n:2d} tường {L:.0f}x{th:.0f}x{h:.0f}:"
             for mode in MODES:
                 stat, t0 = {}, time.perf_counter()
-                one = mp._plan_cbf_once(q[1], 0.5, mode, prm, fn, stat, lambda *_: None, exclude=excl)
+                P = plan(mp, mode, q[1], prm, fn, stat, excl)
                 t = time.perf_counter() - t0
-                row = {"case": n, "mode": mode, "ok": bool(one is not None and one.ok), "t": t, "tier": stat.get("tier", "")}
+                row = {"case": n, "mode": mode, "ok": P is not None, "t": t, "tier": stat.get("tier", "")}
                 if row["ok"]:
-                    P = np.asarray(one.qs)
+                    P = np.asarray(P)
                     d, coll = clear_of(mp, P, excl)
                     row.update(ok=not coll, d_mm=d, len_deg=math.degrees(smooth.path_len(P)), T=pb.bridge_time(P)[1],
                                end=float(np.degrees(np.max(np.abs(P[-1] - q[1])))))

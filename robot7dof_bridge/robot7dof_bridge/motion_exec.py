@@ -40,6 +40,7 @@ SIG_PERIOD_S = 0.5        # dự phòng: hỏi lại chữ ký cảnh, phòng kh
 BLIND_STOP_S = 0.5        # luồng camera báo hỏng liên tục ngần này giây (sau ngưỡng 0.5 s của chính nó) thì dừng robot
 AHEAD_S = (0.0, 0.3, 0.6, 1.0)     # các mốc dự đoán robot - vật cản động
 # công cụ thử: ép chuyển giao một lần sau X giây của đoạn đầu tiên đủ dài (kiểm tra TRAJ_TRIM không cần vật cản)
+HANDOFF_QUIET_S = 0.045   # s: J1..J6 không đổi qua hai lần /joint_states (20 ms) là đã đứng; chờ lâu hơn chỉ làm chậm lúc né
 FORCE_HANDOFF_S = float(os.environ.get("ROBOT7DOF_FORCE_HANDOFF_S", "0") or 0)
 DEBUG = os.environ.get("MONITOR_DEBUG", "")
 
@@ -385,6 +386,7 @@ class MotionExec:
         Firmware ≥ v0.22 (/robot/handoff, TRAJ_TRIM): MCU chỉ giữ ~0.1 s quỹ đạo phía trước. seamless: CBF-QP nối tiếp từ điểm cuối đó với
         vận tốc đang có, robot không dừng; ngược lại robot dừng êm dọc đường. Firmware cũ: dừng ngay bằng /robot/halt."""
         t_det = time.time()
+        self.online.prepare()
         start, how = None, "dừng"
         info = self._request_handoff()
         if info is None:
@@ -401,13 +403,13 @@ class MotionExec:
         with contextlib.suppress(RuntimeError, TimeoutError):
             self.wait(fut, timeout=10.0)
         if start is None:
-            self.wait_reached(None, timeout=3.0, quiet=0.1)
+            self.wait_reached(None, timeout=3.0, quiet=HANDOFF_QUIET_S, poll=0.01)
         w.advance(self.arm_q() if start is None else start["q"])
         self.online.n_handoff += 1
         print(f"  >> vật cản động tới gần ở giây {t_det - w.t0:.1f} của đoạn ({100 * w.path.fraction:.0f} % đường): "
               f"{how} sau {1000 * (time.time() - t_det):.0f} ms, chạy nốt bằng CBF-QP trực tuyến")
         rest = w.path.qs[w.path.k + 1:]
-        return self.online.run(rest if len(rest) else w.path.qs[-1:], w.exclude, w.what, w.d_plan, start=start)
+        return self.online.run(rest if len(rest) else w.path.qs[-1:], w.exclude, w.what, w.d_plan, start=start, t_det=t_det)
 
     def _request_handoff(self):
         """Trả lời của /robot/handoff (dict), hoặc None khi không có dịch vụ / bị từ chối."""
@@ -475,18 +477,21 @@ class MotionExec:
         finally:
             self._quiet_override = old
 
-    def wait_reached(self, q_goal, tol=REACH_TOL, timeout=REACH_TIMEOUT_S, quiet=None, still_deg=0.1):
+    def wait_reached(self, q_goal, tol=REACH_TOL, timeout=REACH_TIMEOUT_S, quiet=None, still_deg=0.1, poll=0.05):
         """Chờ /joint_states báo robot đã ở q_goal (sai lệch <= tol từng khớp) VÀ đứng yên `quiet` giây
         (J7 còn tự hiệu chỉnh vài lần sau khi tới nơi; MoveIt chỉ cho điểm đầu lệch 0.01 rad).
         Trả về sai lệch lớn nhất (rad)."""
         if quiet is None:
             quiet = REACH_QUIET_S if self._quiet_override is None else self._quiet_override
-        q_goal = None if q_goal is None else np.asarray(q_goal, float)     # None: chỉ chờ đứng yên
+        # None: chỉ chờ đứng yên, xét J1..J6. J7 là servo, số đọc nhiễu ±0.7° (hơn still_deg) dù khớp đứng yên: tính cả J7 thì chờ thừa
+        # 0.3 s mỗi lần dừng, đúng lúc vật cản động đang lao tới (đo 26/12/2026)
+        nj = 6 if q_goal is None else 7
+        q_goal = None if q_goal is None else np.asarray(q_goal, float)
         t_end = time.time() + timeout
         q_prev, t_still = self.arm_q(), time.time()
         while True:
             q = self.arm_q()
-            if np.max(np.abs(q - q_prev)) > math.radians(still_deg):
+            if np.max(np.abs(q - q_prev)[:nj]) > math.radians(still_deg):
                 t_still = time.time()
             q_prev = q
             err = np.zeros(7) if q_goal is None else np.abs(q - q_goal)
@@ -498,4 +503,4 @@ class MotionExec:
                                        f"sau {timeout:.0f} s góc đọc về vẫn lệch đích {np.degrees(err[j]):.2f}° "
                                        f"(J{j + 1})")
                 return float(err.max())
-            time.sleep(0.05)
+            time.sleep(poll)

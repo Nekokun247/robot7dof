@@ -34,9 +34,11 @@ import numpy as np
 
 from robot7dof_bridge import kin
 from robot7dof_bridge.cbf_qp import CBFParams, _stuck_reason, barrier_rows, solve_qp, update_planes, velocity_bounds
+from robot7dof_bridge.escape import HORIZON, EscapePlanner
 from robot7dof_bridge.safety import SSMConfig, approach_speed, max_approach_speed
 
 
+ESCAPE_EVERY = 3     # chu kỳ giữa hai lần chọn hướng né (escape.py tốn ~2 ms mỗi lần)
 LIMIT_ACC = 0.85     # hãm trước giới hạn khớp với chừng này x a_max: chừa phần cho sai số rời rạc của chu kỳ 10 ms
 
 
@@ -72,6 +74,7 @@ class OnlineParams:
     wait_s: float = 4.0                   # kẹt do vật cản ĐỘNG ở gần: chờ tối đa ngần này giây (vật cản đi qua)
     hold_when_blind: bool = True          # mất luồng camera: thôi tiến dọc đường, chỉ giữ an toàn tại chỗ, chờ có lại
     use_ssm: bool = True
+    use_escape: bool = True               # chọn hướng né trước (escape.py); False: chỉ còn CBF-QP phản ứng từng chu kỳ
     ssm: SSMConfig = field(default_factory=SSMConfig)
     sec_gain: float = 0.05
     sec_cap: float = 0.2
@@ -201,12 +204,13 @@ def online_qp(q, qd_prev, v_ref, prox_static, prox_dyn, p: OnlineParams, planes=
             "n_active_ssm": sum(1 for i in act if i < m and kind[i] == 2),
             "h_min": float(hs.min()) if len(hs) else None,
             "h_dyn": None if h_dyn == math.inf else h_dyn,
+            "dyn_rows": (np.array(dr), np.array(db)) if dr else None,
             "v_allow": None if v_allow_min == math.inf else v_allow_min}
     return qd, info
 
 
 # In ra lúc khởi động và ở mỗi đoạn: biết chắc robot đang chạy mã nào. Đổi mỗi khi sửa cách sinh điểm.
-CONTROLLER_REV = "25/12-1"
+CONTROLLER_REV = "26/12-1"
 
 JOIN_TOL = np.radians([0.3] * 6 + [3.0])     # J7: servo đọc về nhiễu ±1°
 
@@ -242,7 +246,7 @@ class OnlineTracker:
     | "done"."""
 
     def __init__(self, path, params: OnlineParams | None = None, static_fn=None, dyn_fn=None,
-                 secondary: kin.NullWeights | None = None, q0=None, qd0=None):
+                 secondary: kin.NullWeights | None = None, q0=None, qd0=None, boxes_fn=None):
         self.p = params or OnlineParams()
         self.static_fn, self.dyn_fn, self.secondary = static_fn, dyn_fn, secondary
         self.q = np.asarray(q0 if q0 is not None else path[0], float).copy()
@@ -250,6 +254,9 @@ class OnlineTracker:
         self.set_path(path)
         self.k = 0
         self.state = "run"
+        self._esc, self._rows = None, None
+        self.boxes_fn = boxes_fn                          # (các mốc thời gian) -> hộp vật cản động dự đoán; None: không chọn hướng né trước
+        self.escape = None if boxes_fn is None else EscapePlanner(self.p.cbf.qd_scale * self.p.cbf.qd_max, self.p.a_max)
         self.sec_w = 0.0                                  # trọng số mục tiêu phụ, 0..1
         self.planes = []
         self.stats = {"d_dyn_min": math.inf, "d_static_min": math.inf, "slack_max": 0.0, "n_ssm_active": 0,
@@ -295,6 +302,23 @@ class OnlineTracker:
         self.q = np.asarray(q, float).copy()
         self.qd = np.zeros(kin.N) if qd is None else np.asarray(qd, float).copy()
 
+    def _escape(self, q, t, v_ref):
+        if self.escape is None:
+            return None
+        if self.k % ESCAPE_EVERY:                          # chọn hướng 33 lần/s là đủ; giữa hai lần dùng lại kết quả
+            return self._esc
+        self._esc = self._choose_escape(q, t, v_ref)
+        return self._esc
+
+    def _choose_escape(self, q, t, v_ref):
+        boxes = self.boxes_fn(t + HORIZON)
+        if not boxes:
+            self.escape.reset()
+            return None
+        c = self.p.cbf
+        st = None if self.static_fn is None else (lambda x: min((r.d for r in self.static_fn(x)), default=c.d_act))
+        return self.escape.step(q, self.qd, boxes, st, v_ref, self.q_end, self._rows)
+
     def step(self, t_now, speed_scale=1.0, hold=False):
         """Một chu kỳ: trả về (q lệnh kế tiếp, info). hold=True: tầng giám sát đang dừng bảo vệ — không tiến dọc đường,
         chỉ giữ an toàn (vẫn né nếu vật cản lao tới)."""
@@ -329,11 +353,17 @@ class OnlineTracker:
         sc = 0.0 if hold else max(min(speed_scale, 1.0), 0.0)
         v_nom = p.v_path * sc * path_speed(self.t_run + dt, self.L - self.s, p)
         sd = v_nom * sigma if self.s < self.L else 0.0
+        s_old = self.s
         self.s = min(self.L, self.s + sd * dt)
         if not hold:
             self.t_run += dt
         self.planes = update_planes(self.planes, ps, F, self.k, dt, p.cbf)
         v_ref = tan * sd + p.k_q * e * (0.0 if hold else 1.0)
+        esc = self._escape(q, t_now + p.cbf.tau, None if hold else v_ref)
+        if esc is not None:                               # vật sắp tới chỗ này: đi theo hướng né đã chọn, tạm bỏ đường
+            self.s, v_ref = s_old, esc[1]
+            st["n_escape"] = st.get("n_escape", 0) + 1
+            st["escape"] = esc[0]
         # Mục tiêu phụ (tránh các khâu sát nhau, giới hạn khớp, kỳ dị) CHỈ khi đang né vật cản động: lúc đó robot rời đường đã
         # lập nên cần nó. Bình thường đường đã được tối ưu lúc lập. Trước 24/12 nó luôn bật và tắt đột ngột khi hết đường: ở tư
         # thế gắp (ngón kẹp cách đế 27 mm) nó đẩy J2 tới 4.5 °/s, robot giật mạnh ở cuối đoạn hạ, đầu đoạn nhấc, và đầu công
@@ -348,6 +378,7 @@ class OnlineTracker:
                 g *= p.sec_cap / gn
             v_ref = v_ref + self.sec_w * g
         qd, info = online_qp(q, self.qd, v_ref, ps, pd, p, self.planes, F=F)
+        self._rows = info["dyn_rows"]
         q_new = np.clip(q + dt * qd, kin.Q_MIN, kin.Q_MAX)
         qd_new = (q_new - q) / dt
         st["a_cmd"] = np.maximum(st["a_cmd"], np.abs(qd_new - self.qd) / dt)       # rad/s²: lệnh giật thì số này lớn
