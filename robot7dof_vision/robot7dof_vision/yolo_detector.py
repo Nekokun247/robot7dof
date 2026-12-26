@@ -35,7 +35,8 @@ from visualization_msgs.msg import Marker, MarkerArray
 from .geometry import R_to_quat, R_to_rpy_deg, tf_msg_to_T
 from .obstacles import Background, pixel_rays, plane_basis
 from .ros_utils import DATA_DIR, array_to_msg, camera_info_KD, color_view, depth16_view
-from .targets import Target, TargetMeasurer, TargetParams, TargetSmoother, rasterize, simplify_poly
+from .color_pose import TopFaceFitter
+from .targets import Target, TargetMeasurer, TargetParams, TargetSmoother, rasterize, refine_by_color, simplify_poly
 from .yolo_env import import_yolo
 
 LATEST_ONLY = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -183,6 +184,9 @@ class YoloDetector(Node):
         self.declare_parameter("background_file", "")   # trống = background_<w>x<h>.npz nếu có
         self.declare_parameter("use_background", True)
         # Tham số lọc ổn định theo thời gian (TargetSmoother)
+        # Tâm ngang + góc theo cạnh mặt trên trên ảnh màu (color_pose.py), chỉ cho vật đúng cỡ này; [0, 0, 0] = tắt, chỉ dùng độ sâu
+        self.declare_parameter("color_box_mm", [28.0, 28.0, 92.0])
+        self.declare_parameter("color_max_per_frame", 2)   # số vật khớp mỗi khung (~10-20 ms/vật), xoay vòng nếu nhiều hơn
         self.declare_parameter("smooth_enabled", True)
         self.declare_parameter("smooth_match_m", 0.025)
         self.declare_parameter("smooth_hold", 3)
@@ -204,6 +208,9 @@ class YoloDetector(Node):
         self.rate_hz = float(p("rate_hz"))
         self.max_dt_s = float(p("max_dt_s"))
         self.smooth_enabled = bool(p("smooth_enabled"))
+        self.color_box = self._box(p("color_box_mm"))
+        self.color_max = max(1, int(p("color_max_per_frame")))
+        self.fitter, self._turn = None, 0
 
         self._proc_lock = threading.Lock()  # bảo vệ cấu hình nóng, measurer, smoother, stats
         self.frames = FramePairer()         # bộ đệm ảnh màu & độ sâu, có khóa riêng
@@ -218,7 +225,7 @@ class YoloDetector(Node):
             min_grip_mm=float(p("min_grip_mm")),
             max_grip_mm=float(p("max_grip_mm")),
         )
-        self.stats = {"n": 0, "infer": [], "measure": [], "no_depth": 0, "n_pub": 0}
+        self.stats = {"n": 0, "infer": [], "measure": [], "no_depth": 0, "n_pub": 0, "color_ok": 0, "color_no": 0}
         self._pub_mk_ids = set()
         self._t_align = 0.0
 
@@ -270,6 +277,10 @@ class YoloDetector(Node):
                     self.rate_hz = float(val)
                 elif nm == "max_dt_s":
                     self.max_dt_s = float(val)
+                elif nm == "color_box_mm":
+                    self.color_box = self._box(val)
+                elif nm == "color_max_per_frame":
+                    self.color_max = max(1, int(val))
                 elif nm == "smooth_enabled":
                     self.smooth_enabled = bool(val)
                     if not self.smooth_enabled:
@@ -392,6 +403,7 @@ class YoloDetector(Node):
             setattr(p, k, type(getattr(p, k))(self.get_parameter(k).value))
         self.measurer = TargetMeasurer(K, D, pixel_rays((h, w), K, D), plane, p, bgd)
         self.smoother.set_grip_limits(p.min_grip_mm, p.max_grip_mm)
+        self.fitter = TopFaceFitter(K, D)
         return True
 
     # ------------------------------------------------------------------ vòng xử lý
@@ -463,6 +475,7 @@ class YoloDetector(Node):
                             if j != i:
                                 others |= m
                     targets.append(self.measurer.measure(c, n, s, poly, depth, others))
+                self._refine(targets, bgr)
 
             if self.smooth_enabled:
                 targets = self.smoother.update(targets)
@@ -478,6 +491,29 @@ class YoloDetector(Node):
 
         self.publish(cmsg.header, targets, 1000.0 * (t1 - t0), world_frame)
         self._publish_debug(cmsg.header, bgr, targets)
+
+    @staticmethod
+    def _box(v):
+        v = [float(x) for x in (v or [])]
+        return v if len(v) == 3 and min(v) > 0 else None
+
+    def _refine(self, targets, bgr):
+        """Tâm ngang + góc theo ảnh màu (gọi bên trong self._proc_lock)."""
+        ok = [t for t in targets if t.ok]
+        if self.color_box is None or self.fitter is None or not ok:
+            return
+        n = min(self.color_max, len(ok))
+        ok.sort(key=lambda t: float(t.top_center_cam[0]))          # thứ tự ổn định giữa các khung để xoay vòng đủ mọi vật
+        p = self.measurer.p
+        for i in range(n):
+            t = ok[(self._turn + i) % len(ok)]
+            try:
+                good = refine_by_color(t, self.fitter, bgr, self.color_box, p.min_grip_mm, p.max_grip_mm)
+            except (cv2.error, ValueError, np.linalg.LinAlgError) as e:
+                good = False
+                self.get_logger().warn(f"khớp ảnh màu lỗi: {e}", throttle_duration_sec=10.0)
+            self.stats["color_ok" if good else "color_no"] += 1
+        self._turn = (self._turn + n) % len(ok)
 
     @staticmethod
     def _near_each_other(dets, p):
@@ -571,11 +607,12 @@ class YoloDetector(Node):
                 return
             snap = dict(s)
             wf = self.world_frame
-            self.stats = {"n": 0, "infer": [], "measure": [], "no_depth": 0, "n_pub": s["n_pub"]}
+            self.stats = {"n": 0, "infer": [], "measure": [], "no_depth": 0, "n_pub": s["n_pub"], "color_ok": 0, "color_no": 0}
         tf_state = f"TF {wf} OK" if self._T_wo is not None else "chưa có TF world"
         self.get_logger().info(
             f"{snap['n']} khung / 10 s ({snap['n'] / 10:.1f} fps), YOLO {np.mean(snap['infer']):.1f} ms, "
             f"đo {np.mean(snap['measure']):.1f} ms, {snap['n_pub']} vật gắp ({tf_state})"
+            + (f", góc theo ảnh màu {snap['color_ok']}/{snap['color_ok'] + snap['color_no']}" if self.color_box else "")
             + (f", {snap['no_depth']} khung thiếu độ sâu" if snap["no_depth"] else "")
         )
 

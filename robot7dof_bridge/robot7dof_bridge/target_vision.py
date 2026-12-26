@@ -60,6 +60,7 @@ class DetectedTarget:
     n_samples: int = 1
     pose_note: str = ""
     round_warn: bool = False
+    pose_src: str = ""           # "color" / "depth"; trống: yolo_detector bản cũ không báo
 
 
 # ------------------------------------------------------------------ hình học 2D thuần
@@ -290,6 +291,7 @@ class YoloTargetClient:
                     grasp_width_mm=float(t.get("grasp_width_mm", min(l_mm, w_mm))),
                     is_round=bool(t.get("round", False)),
                     stable=bool(t.get("stable", False)),
+                    pose_src=str(t.get("pose_src", "")),
                     stamp_ros=stamp_ros,
                 )
             )
@@ -419,6 +421,7 @@ class YoloTargetClient:
                 n_samples=len(win),
                 pose_note=pose_note,
                 round_warn=round_warn,
+                pose_src="color" if all(s.pose_src == "color" for s in win) else ("depth" if any(s.pose_src for s in win) else ""),
             )
         return None
 

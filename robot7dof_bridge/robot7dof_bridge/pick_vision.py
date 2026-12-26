@@ -84,6 +84,8 @@ def run_yolo_cycles(mp, sc, pp, yolo_cli, a, place, mode, rpy, place_rpy_list):
             f"tâm ({tgt.center_mm[0]:.1f}, {tgt.center_mm[1]:.1f}, {tgt.center_mm[2]:.1f}) mm, "
             f"cỡ {tgt.size_mm[0]:.0f}x{tgt.size_mm[1]:.0f}x{tgt.size_mm[2]:.0f} mm, yaw={tgt.yaw_deg:+.1f}° -> '{obj_id}'"
         )
+        if tgt.pose_src == "depth":
+            print("  CẢNH BÁO: tâm và góc lấy từ độ sâu (không khớp được cạnh trên ảnh màu): có thể lệch vài mm và 5-15°, kiểm khe trước khi kẹp")
 
         pp.set_target(tgt.center_mm, tgt.size_mm)
         if pp.vision.enabled:
