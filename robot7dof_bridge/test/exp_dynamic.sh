@@ -15,7 +15,7 @@
 # RUN_DIR=<thư mục lib của gói> để gọi thẳng file chạy (khi ros2 CLI thiếu).
 bin() { if [ -n "$RUN_DIR" ]; then echo "$RUN_DIR/$1"; else echo "ros2 run robot7dof_bridge $1"; fi; }
 CASE=${1:-cross}; M=${2:-online}; V=${3:-0.2}
-STEP="\[7\]"; DELAY=${DELAY:-0.6}
+STEP="[7]"; DELAY=${DELAY:-0.6}
 case $CASE in
   cross)   SIM="--scenario cross --via 450 250 --dir 0 --dist 160 --size 60 60 150" ;;
   stopmid) SIM="--scenario stopmid --via 450 250 --dir 0 --dist 160 --size 60 60 150 --hold 2.5" ;;
@@ -43,18 +43,16 @@ RSTOP=/tmp/stop_rec_$$; rm -f $RSTOP
 python3 "$HERE/record_traj.py" "$OUT/${TAG}_q.csv" $RSTOP > /dev/null 2>&1 &
 RPID=$!
 for i in $(seq 1 100); do grep -q "sẵn sàng" "$OUT/${TAG}_sim.log" 2>/dev/null && break; sleep 0.1; done
-sleep 1
+rm -f "$LOG"; python3 "$HERE/trigger_on_motion.py" "$LOG" "$STEP" $DELAY $TRIG > /dev/null 2>&1 &
+TPID=$!
+sleep 1.5
 VG=""; [ -n "$VPID" ] && VG="--vision-gate off"
 PYTHONUNBUFFERED=1 ROBOT7DOF_ONLINE_DUMP="$OUT/${TAG}_online.jsonl" $(bin pick_place) --scene D01_ban_tinh $ARGS $VG \
   > "$LOG" 2>&1 &
 PID=$!
-for i in $(seq 1 3000); do grep -q "^$STEP" "$LOG" && break; sleep 0.1; done
-N0=$(grep -n "^$STEP" "$LOG" | head -1 | cut -d: -f1)
-sleep 0.3
-sleep $DELAY
-touch $TRIG
-echo "kích hoạt vật cản $CASE (${V} m/s) $DELAY s sau bước $STEP"
 wait $PID
+echo "vật cản $CASE (${V} m/s) kích hoạt $DELAY s sau khi tay bắt đầu chạy ở bước $STEP"
+kill $TPID 2>/dev/null
 sleep 1; touch $RSTOP; wait $RPID
 kill $SPID 2>/dev/null; [ -n "$VPID" ] && kill -INT $VPID 2>/dev/null; sleep 1
 python3 "$HERE/eval_dynamic.py" "$OUT/${TAG}_q.csv" "$OUT/${TAG}_obs.csv" --json "$OUT/$TAG.json"

@@ -92,6 +92,9 @@ def objects_from_yaml(cfg):
     return out
 
 
+RESEND_S = 2.0          # s: xem SceneClient._call
+
+
 class SceneClient(Node):
     def __init__(self, name="scene"):
         super().__init__(name)
@@ -104,7 +107,13 @@ class SceneClient(Node):
             raise RuntimeError("không thấy move_group (chạy robot.launch.py trước)")
         fut = cli.call_async(req)
         t_end = time.time() + timeout
+        # Câu trả lời đầu tiên có thể rơi khi hai bên vừa thấy nhau (client bật lên và hỏi ngay): lệnh ĐỌC thì hỏi lại sau 2 s. Lệnh sửa cảnh
+        # không gửi lại, vì lần đầu có thể đã được thực hiện. Trước 26/12/2026 pick_place có lúc thoát ngay lúc khởi động vì chuyện này.
+        t_again = time.time() + RESEND_S if cli is self.get_cli else float("inf")
         while not fut.done():
+            if time.time() > t_again:
+                cli.remove_pending_request(fut)
+                fut, t_again = cli.call_async(req), time.time() + RESEND_S
             if time.time() > t_end:
                 raise TimeoutError("move_group không trả lời")
             if self.standalone:                                     # node tự spin khi dùng một mình
