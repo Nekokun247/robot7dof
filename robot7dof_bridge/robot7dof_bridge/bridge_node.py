@@ -189,7 +189,7 @@ class RobotBridgeNode(Node):
         dp("online_f1_vel_pct", 100.0)    # % vmax: tốc độ trần F1 của driver trong phiên trực tuyến (xem bridge.yaml)
         dp("ssm_enable", True)
         dp("ssm_T_r", 0.15)                # s: thời gian phản ứng toàn hệ (camera -> MCU); đo lại trên robot thật
-        dp("ssm_a_stop", 1.0)              # m/s²: gia tốc dừng Descartes (stop_test)
+        dp("ssm_a_stop", 0.5)              # m/s²: gia tốc dừng Descartes, như bridge.yaml (stop_test)
         dp("ssm_t_s0", 0.02)
         dp("ssm_Z_d", 0.010)
         dp("ssm_Z_r", 0.005)

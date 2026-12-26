@@ -18,7 +18,8 @@ import sys
 from pathlib import Path
 
 HEAD = ["trường hợp", "lượt", "XONG", "XONG, 95 %", "chạm", "khe hở đo tay mm (nhỏ nhất)", "thân tay–vật cản mm (nhỏ nhất)",
-        "số lần dừng", "dừng sau ms (lớn nhất)", "cách vật cản khi dừng mm (nhỏ nhất)", "chờ s (lớn nhất)", "thời gian s (tb ± đlc)"]
+        "số lần dừng", "dừng sau ms (lớn nhất)", "cách vật cản khi dừng mm (nhỏ nhất)", "chờ s (lớn nhất)", "thời gian s (tb ± đlc)",
+        "số lần né trực tuyến", "phát hiện -> né ms (lớn nhất)", "vật cản động mm (nhỏ nhất, camera)"]
 
 
 def wilson(k, n, z=1.96):
@@ -36,10 +37,12 @@ def parse(text):
     body = re.search(r"thân tay cách vật cản ≥ (-?\d+) mm", whole)
     t = re.search(r"thời gian toàn bộ: ([\d.]+) s", text)
     stops = re.findall(r"^vật cản mới chắn đường lúc .*?: dừng sau (\d+) ms, cách vật cản (>? ?-?\d+) mm khi dừng", text, re.M)
+    react = re.findall(r"tới lệnh né đầu tiên (\d+) ms", text)
+    dyn = re.findall(r"^ *\[trực tuyến.*?d_động_min (-?[\d.]+) mm", text, re.M)
     waits = re.findall(r"cảnh (?:đã yên|vẫn đổi) sau ([\d.]+) s", text)
     return dict(done=bool(re.search(r"^XONG", text, re.M)), body=int(body[1]) if body else None, time=float(t[1]) if t else None,
                 stop_ms=[int(a) for a, _ in stops], stop_mm=[int(b) for _, b in stops if not b.startswith(">")],
-                wait=sum(map(float, waits)))
+                wait=sum(map(float, waits)), react=[int(x) for x in react], dyn=[float(x) for x in dyn])
 
 
 def folder_row(d: Path):
@@ -71,10 +74,12 @@ def folder_row(d: Path):
     told = [r["touch"] for r in runs if r["touch"] is not None]
     ms = [x for r in runs for x in r["stop_ms"]]
     mm = [x for r in runs for x in r["stop_mm"]]
+    rc, dy = [x for r in runs for x in r["react"]], [x for r in runs for x in r["dyn"]]
     tt = [r["time"] for r in runs if r["done"] and r["time"] is not None]
     return [d.name, str(n), f"{ok}/{n}", f"{100 * lo:.0f}–{100 * hi:.0f} %", f"{sum(told)}/{len(told)}" if told else "chưa ghi", low("gap"),
             low("body"), str(len(ms)), str(max(ms)) if ms else "–", str(min(mm)) if mm else ("> 60" if ms else "–"),
-            f"{max(r['wait'] for r in runs):.0f}", (f"{st.mean(tt):.1f}" + (f" ± {st.stdev(tt):.1f}" if len(tt) > 1 else "")) if tt else "–"]
+            f"{max(r['wait'] for r in runs):.0f}", (f"{st.mean(tt):.1f}" + (f" ± {st.stdev(tt):.1f}" if len(tt) > 1 else "")) if tt else "–",
+            str(len(rc)), str(max(rc)) if rc else "–", f"{min(dy):.0f}" if dy else "–"]
 
 
 def main(argv=None):
