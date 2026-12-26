@@ -1,6 +1,6 @@
 # R01_ban_trong: Bàn không khai báo vật cản nào: vật cản thật trên bàn chỉ do camera thấy (cam_obs_*).
 # Vật gắp và chỗ thả giống S01_tuong_chan, nên so được với S01 khi dựng tường xốp thật ở cùng chỗ.
-# Đơn vị mm và độ, hệ WORLD (gốc ở góc ván; đế robot tại world (70, 250, 0)); position = tâm hình.
+# Đơn vị mm và độ, hệ WORLD (gốc ở góc ván; đế robot tại world (70, 250, -2)); position = tâm hình.
 # Chạy: xem TEST_vat_can_that.md
 obstacles: []
 objects:

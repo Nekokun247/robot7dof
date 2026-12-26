@@ -29,6 +29,7 @@ import time
 import numpy as np
 
 from robot7dof_bridge import kin
+from robot7dof_bridge.arm_const import BASE_XYZ_M
 from robot7dof_bridge.cbf_qp import CBFParams
 from robot7dof_bridge.dyn_obstacles import ObstacleStore, parse_obstacles_json
 from robot7dof_bridge.hmi_reason import code_of
@@ -198,7 +199,7 @@ def main():
             rate = min(20.0, max(0.5, float(dp("rate_hz", 5.0).value)))
             self.prefixes = tuple(x.lower() for x in dp("target_prefixes", TARGET_PREFIXES).value)
             self.exact = {x.lower() for x in dp("target_ids", TARGET_IDS).value}
-            self.T_wb = base_transform(list(dp("base_xyz_m", [0.07, 0.25, 0.0]).value), float(dp("base_yaw_deg", 0.0).value))   # như bridge.yaml
+            self.T_wb = base_transform(list(dp("base_xyz_m", list(BASE_XYZ_M)).value), float(dp("base_yaw_deg", 0.0).value))   # như bridge.yaml
             self.q, self.t_q = None, 0.0
             self.fut, self.t_call, self.warned = None, 0.0, 0.0
             self.call_q, self.call_excl = None, None

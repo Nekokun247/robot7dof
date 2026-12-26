@@ -36,8 +36,9 @@ from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 
 from robot7dof_bridge import kin
+from robot7dof_bridge.arm_const import BASE_XYZ_M
 
-BASE = np.array([70.0, 250.0, 0.0])          # mm, world -> base_link
+BASE = np.array(BASE_XYZ_M) * 1000.0         # mm, world -> base_link
 SCEN = {
     "cross": "khối đi ngang qua vùng làm việc qua --via (mặc định giữa chỗ gắp và chỗ thả), ra khỏi vùng",
     "stopmid": "như cross, dừng giữa đường --hold giây rồi đi tiếp",

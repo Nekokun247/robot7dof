@@ -70,6 +70,7 @@ from pc_tool import DEFAULT_BAUD, MR_J7, MR_NOT_HOMED, rc, reason_text   # noqa:
 import json                                                          # noqa: E402
 import threading                                                     # noqa: E402
 
+from robot7dof_bridge.arm_const import BASE_XYZ_M                              # noqa: E402
 from robot7dof_bridge.dyn_obstacles import ObstacleStore, parse_obstacles_json   # noqa: E402
 from robot7dof_bridge.hmi_reason import block_code                              # noqa: E402
 from robot7dof_bridge.safety import SSMConfig                                   # noqa: E402
@@ -208,7 +209,7 @@ class RobotBridgeNode(Node):
         dp("ssm_a_brake", 4.0)             # rad/s²: giảm tốc khớp khi dừng bảo vệ
         dp("obstacles_topic", "/obstacles/json")
         dp("obstacles_stale_s", 0.5)
-        dp("base_xyz_m", [0.07, 0.25, 0.0])   # world -> base_link (robot7dof_description: BASE_X/Y/Z)
+        dp("base_xyz_m", list(BASE_XYZ_M))   # world -> base_link (robot7dof_description: BASE_X/Y/Z)
         dp("base_yaw_deg", 0.0)
 
         p = lambda n: self.get_parameter(n).value                    # noqa: E731

@@ -7,6 +7,9 @@ from robot7dof_bridge.trajectory import DEFAULT_VMAX
 
 GROUP = "arm"
 TIP = "tool_link"
+# m, world -> base_link: phải trùng BASE_X/Y/Z (properties.xacro) và base_xyz_m (bridge.yaml); test_base_offset.py kiểm.
+# z = -2 mm: robot thật đứng thấp hơn lệnh 2 mm (đo 27/12, firmware 1.0.2).
+BASE_XYZ_M = (0.07, 0.25, -0.002)
 ARM_JOINTS = [f"joint{i}" for i in range(1, 8)]
 VMAX = np.radians(DEFAULT_VMAX)          # rad/s: giới hạn vận tốc khớp (= URDF = firmware)
 AMAX = np.full(7, 1.0)                   # rad/s²: giới hạn gia tốc (joint_limits.yaml của MoveIt)

@@ -1,6 +1,6 @@
 # A02_khe_hep_hai_cot: Như A01 nhưng khe giữa hai cột chỉ còn 70 mm: hạ/nhấc thẳng sát cả hai cột.
 # Vật gắp: hộp thật 28 x 28 x 92 mm, dựng đứng.
-# Đơn vị mm và độ, hệ WORLD (gốc ở góc ván; đế robot tại world (70, 250, 0)); position = tâm hình. Trụ: size = [cao, bán kính].
+# Đơn vị mm và độ, hệ WORLD (gốc ở góc ván; đế robot tại world (70, 250, -2)); position = tâm hình. Trụ: size = [cao, bán kính].
 # Kịch bản so sánh: CBF-QP (--line cbf --global ompl+cbf) với MoveIt thuần (--line moveit --global ompl).
 # Chạy: ros2 run robot7dof_bridge pick_place --scene A02_khe_hep_hai_cot --line cbf --global ompl+cbf
 obstacles:
