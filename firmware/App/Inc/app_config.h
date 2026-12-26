@@ -10,7 +10,7 @@
 
 #define FW_VERSION_MAJOR        1
 #define FW_VERSION_MINOR        0       /* < 64 */
-#define FW_VERSION_PATCH        0       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
+#define FW_VERSION_PATCH        1       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
 /* MOTION_STATUS và LINK_DIAG chỉ có một byte cho phần đầu (thiết kế thời 0.x): 2 bit cao = major, 6 bit thấp = minor */
 #define FW_VERSION_WIRE         ((uint8_t)((FW_VERSION_MAJOR << 6) | FW_VERSION_MINOR))
 

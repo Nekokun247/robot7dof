@@ -22,6 +22,10 @@
 
 Firmware không đổi. A01, A02 (khe hẹp) giữ tốc độ cũ. Thêm `pick_place --speed`, `--speed-slow`. Bài thử: `TEST_v1.0_speed.md`.
 
+## v1.0.1 (27/12/2026): bù lệch homing J4
+
+`home_off` của J4: -23850 -> **-21000** (0.01° trục motor), tức 7.95° -> **7.00°** ở khớp. Gốc 0 của J4 dời 0.95°. Phải nạp lại firmware và homing lại.
+
 ## Sau v1.0
 
 Chỉ nhận bản vá lỗi (v1.0.x). Bản nào đổi cách robot chạy thì tăng số phiên bản và chạy lại `TEST_v1.0.md`.
