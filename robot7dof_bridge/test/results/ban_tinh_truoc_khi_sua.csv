@@ -1,0 +1,7 @@
+kind,case,method,rep,result,time_s,d_body_mm,margin_deg,stop_ms,d_after_mm,collided,replans
+semi,approach,cbfplan,1,XONG,88.1,,,10,5,0,1
+semi,approach,cbf,1,XONG,90.1,,,18,10,0,2
+semi,approach,cbfplan,2,XONG,97.6,,,12,10,0,2
+semi,approach,cbf,2,XONG,88.5,,,19,7,0,1
+semi,approach,cbfplan,3,XONG,43.2,,,12,10,0,1
+semi,approach,cbf,3,XONG,45.2,,,26,10,0,1

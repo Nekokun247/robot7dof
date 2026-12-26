@@ -2,8 +2,6 @@ kind,case,method,rep,result,time_s,d_body_mm,margin_deg,stop_ms,d_after_mm,colli
 semi,carry,cbfplan,1,XONG,32.0,,,14,11,0,1
 semi,carry,cbf,1,XONG,36.7,,,33,12,0,2
 semi,carry,moveit,1,XONG,34.1,,,,6,0,0
-semi,approach,cbfplan,1,XONG,88.1,,,10,5,0,1
-semi,approach,cbf,1,XONG,90.1,,,18,10,0,2
 semi,approach,moveit,1,XONG,27.2,,,,,0,0
 semi,lower,cbfplan,1,DUNG,,,,19,104,0,0
 semi,lower,cbf,1,DUNG,,,,19,104,0,0
@@ -11,8 +9,6 @@ semi,lower,moveit,1,DUNG,,,,,29,0,0
 semi,carry,cbfplan,2,XONG,32.8,,,18,14,0,1
 semi,carry,cbf,2,XONG,36.4,,,16,11,0,2
 semi,carry,moveit,2,XONG,34.3,,,,2,0,0
-semi,approach,cbfplan,2,XONG,97.6,,,12,10,0,2
-semi,approach,cbf,2,XONG,88.5,,,19,7,0,1
 semi,approach,moveit,2,XONG,26.9,,,,,0,0
 semi,lower,cbfplan,2,DUNG,,,,16,106,0,0
 semi,lower,cbf,2,DUNG,,,,20,106,0,0
@@ -20,8 +16,6 @@ semi,lower,moveit,2,DUNG,,,,,29,0,0
 semi,carry,cbfplan,3,XONG,33.5,,,23,14,0,2
 semi,carry,cbf,3,XONG,34.5,,,25,10,0,1
 semi,carry,moveit,3,XONG,35.2,,,,0,0,0
-semi,approach,cbfplan,3,XONG,43.2,,,12,10,0,1
-semi,approach,cbf,3,XONG,45.2,,,26,10,0,1
 semi,approach,moveit,3,XONG,29.2,,,,,0,0
 semi,lower,cbfplan,3,DUNG,,,,203,104,0,0
 semi,lower,cbf,3,DUNG,,,,23,106,0,0
