@@ -17,7 +17,7 @@ bin() { if [ -n "$RUN_DIR" ]; then echo "$RUN_DIR/$1"; else echo "ros2 run robot
 CASE=${1:-carry}; M=${2:-cbf}; DLY=$3      # $3: trễ (s) sau khi bước bắt đầu, ghi đè mặc định
 case $CASE in
   carry)    STEP="\[7\]"; DELAY=0.6; ADD="box 150 30 250 460 210 125" ;;
-  lower)    STEP="\[8\]"; DELAY=0.5; ADD="box 50 50 40 400 90 20" ;;
+  lower)    STEP="\[8\]"; DELAY=0.5; ADD="box 50 50 40 175 25 20" ;;
   approach) STEP="\[2\]"; DELAY=0.3; ADD="ahead 40 40 30 0.6" ;;
   elbow)    STEP="\[6\]"; DELAY=0.4; ADD="elbow 300 15 -14 73" ;;   # B3: cột cạnh KHUỶU TAY lúc nhấc vật (đặt theo khuỷu)
   *) echo "carry | lower | approach | elbow"; exit 2 ;;

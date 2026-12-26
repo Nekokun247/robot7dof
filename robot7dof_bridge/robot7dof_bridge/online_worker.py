@@ -122,8 +122,6 @@ def _failed(job, reason):
 class _Runtime:
     """Môi trường chạy của control_loop trong tiến trình con (xem online_exec.control_loop)."""
 
-    SCENE_MAX_AGE_S = 2.0
-
     def __init__(self, node, ex):
         import rclpy
         from moveit_msgs.msg import PlanningScene
@@ -248,7 +246,7 @@ class _Runtime:
                 except Exception:                                  # noqa: BLE001
                     m.dirty = True
             return
-        if m.dirty or time.time() - m.t_load > self.SCENE_MAX_AGE_S:
+        if m.stale():
             self._fut = self._request()
 
     def refresh_now(self, timeout=3.0):

@@ -37,6 +37,7 @@ MONITOR_FAST_S = 0.03     # chu kỳ canh khi cảnh vừa đổi hoặc đang c
 MONITOR_IDLE_S = 0.1      # chu kỳ canh lúc yên
 RECHECK_S = 1.5           # sau mỗi lần cảnh đổi, kiểm lại liên tục trong ngần này giây: các bản sao cảnh cập nhật lệch nhau vài chục ms
 SIG_PERIOD_S = 0.5        # dự phòng: hỏi lại chữ ký cảnh, phòng khi mất tin trên topic
+SIG_SILENT_S = 0.1        # như trên, khi topic im hẳn (robot đang chạy thì MoveIt phải phát góc khớp liên tục, im là hỏng)
 BLIND_STOP_S = 0.5        # luồng camera báo hỏng liên tục ngần này giây (sau ngưỡng 0.5 s của chính nó) thì dừng robot
 AHEAD_S = (0.0, 0.3, 0.6, 1.0)     # các mốc dự đoán robot - vật cản động
 # công cụ thử: ép chuyển giao một lần sau X giây của đoạn đầu tiên đủ dài (kiểm tra TRAJ_TRIM không cần vật cản)
@@ -72,6 +73,8 @@ class _Watch:
 
 class MotionExec:
     """Mixin của MovePose: cần arm_q(), check_states(), mirror, wait() và các client / publisher tạo trong MovePose.__init__."""
+
+    _warned_silent = False
 
     # ------------------------------------------------ cảnh
     def _on_scene(self, msg):
@@ -349,7 +352,12 @@ class MotionExec:
         if self.scene_evt.wait(timeout=MONITOR_FAST_S if fast else MONITOR_IDLE_S):
             self.scene_evt.clear()
             w.t_change, w.sig = self.scene_evt_t, None              # chữ ký cũ không còn đúng
-        elif time.time() - w.t_sig >= SIG_PERIOD_S:
+            return
+        silent = self._mirror is not None and self._mirror.silent() and time.time() - w.t0 > self._mirror.SILENT_S
+        if silent and not self._warned_silent and self._mirror.silent(1.5) and time.time() - w.t0 > 1.5:
+            self._warned_silent = True
+            print("  !! MoveIt không còn phát tin cảnh đổi (/monitored_planning_scene): tự hỏi lại cảnh 10 lần/giây. Nên khởi động lại robot.launch.py")
+        if time.time() - w.t_sig >= (SIG_SILENT_S if silent else SIG_PERIOD_S):
             w.t_sig = time.time()
             try:
                 sig = self.scene_sig()
@@ -359,6 +367,8 @@ class MotionExec:
                 return
             if w.sig is not None and sig != w.sig:
                 w.t_change = time.time()
+                if self._mirror is not None:
+                    self._mirror.invalidate()                   # không có tin nào tới: bản sao để kiểm va chạm vẫn là cảnh cũ
             w.sig = sig
 
     def _stop_and_wait(self, gh, fut):

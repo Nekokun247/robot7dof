@@ -89,7 +89,7 @@ ros2 run robot7dof_bridge pick_loop -n 10 --confirm --note --log-dir ~/ketqua/ba
 
 ## 7. Vật cản chắn hẳn rồi rời đi (3 lượt, tính năng mới)
 
-Như bước 6, nhưng dựng tường **sát phía trên chỗ thả** (390, 80), giữ khoảng 8 giây rồi nhấc ra.
+Như bước 6, nhưng dựng tường **sát phía trên chỗ thả** (175, 25), giữ khoảng 8 giây rồi nhấc ra.
 
 ```bash
 ros2 run robot7dof_bridge pick_loop -n 3 --confirm --note --log-dir ~/ketqua/cho_vat_di --scene R01_ban_trong --vision-gate on --speed 0.5

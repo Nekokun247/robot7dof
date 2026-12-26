@@ -15,7 +15,7 @@ objects:
   position: [470, 420, 46]
   yaw: 20
 places:
-  place_a: [370, 190, 0]
+  place_a: [175, 25, 0]
 pick:
   approach: 80
   grasp_depth: 25

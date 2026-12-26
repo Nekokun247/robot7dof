@@ -22,7 +22,7 @@ OBJ=$(grep -A4 "^objects" "$YML" 2>/dev/null | grep position | sed 's/.*position
 echo "== $T ($SCENE), $M, $N lần. Vật cản: $WHAT. Vật: hộp thật 28×28×92 dựng đứng, tâm $OBJ (hệ world, mm)"
 for i in $(seq 1 "$N"); do
   if [ "$AUTO" != 1 ]; then
-    read -r -p "Lần $i: đặt hộp về chỗ gắp, dọn chỗ thả (390, 80), tay người ra khỏi ván, rồi Enter... " _
+    read -r -p "Lần $i: đặt hộp về chỗ gắp, dọn chỗ thả (175, 25), tay người ra khỏi ván, rồi Enter... " _
   fi
   $(bin scene) clear >/dev/null 2>&1
   $(bin move_pose) go 272 0 197 180 0 0 >/dev/null 2>&1

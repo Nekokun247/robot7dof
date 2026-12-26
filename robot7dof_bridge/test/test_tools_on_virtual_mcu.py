@@ -11,6 +11,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_lossy_link import FW, ROOT, Mcu, exe, pytestmark                  # noqa: E402,F401
 
 BR = ROOT / "robot7dof_bridge" / "robot7dof_bridge"
+sys.path.insert(0, str(BR))
+from robot_const import FW_VERSION                                          # noqa: E402
+
 OLD = "d3894c3"                                                              # bridge v0.32.2 + firmware 0.32.0
 
 
@@ -35,7 +38,7 @@ def test_pc_tool_read_commands(mcu):
     rc, out = run(BR, "pc_tool.py", mcu.port, "cpu", "--clear")
     assert rc == 0 and "Tải CPU" in out, out
     rc, out = run(BR, "pc_tool.py", mcu.port, "linkdiag")
-    assert "CẢNH BÁO: driver" not in out and "firmware 1.0.0" in out
+    assert "CẢNH BÁO: driver" not in out and f"firmware {FW_VERSION}" in out
 
 
 def test_drvcfg_reads_every_driver(mcu):

@@ -7,8 +7,8 @@ Chế độ tĩnh (scene.yaml):
   ros2 run robot7dof_bridge pick_place --object cube --place place_a
 
 Chế độ thị giác YOLO-seg (/targets/json, Phần F):
-  ros2 run robot7dof_bridge pick_place --from-yolo --target-size 28 28 92 --max-tilt 15 --place-xy 250 -160
-  ros2 run robot7dof_bridge pick_place --from-yolo --target-size 28 28 92 --max-tilt 15 --place-xy 250 -160 --loop --place-offset 0 45
+  ros2 run robot7dof_bridge pick_place --from-yolo --scene R01_ban_trong --target-size 28 28 92 --max-tilt 15   # thả ở places của kịch bản: (175, 25)
+  ros2 run robot7dof_bridge pick_place --from-yolo --scene R01_ban_trong --target-size 28 28 92 --max-tilt 15 --loop --place-xy 300 60 --place-offset 0 45   # nhiều vật, nhiều ô thả
 
 Các phần của chương trình:
   pick_place.py        trình tự gắp – thả (_run), đoạn thẳng, dòng lệnh
@@ -810,7 +810,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-snap-floor", action="store_true", help="không căn đáy vật YOLO về pick.floor_z")
     ap.add_argument("--loop", action="store_true", help="chạy lặp gắp lần lượt tới khi hết vật trên bàn")
     ap.add_argument("--max-picks", type=int, default=10, help="số vật tối đa trong --loop")
-    ap.add_argument("--place-offset", type=float, nargs=2, default=[0.0, 45.0], metavar=("DX", "DY"))
+    ap.add_argument("--place-offset", type=float, nargs=2, default=[0.0, 0.0], metavar=("DX", "DY"),
+                    help="--loop: ô thả kế tiếp cách ô trước (mm). Mặc định 0 0: mọi vật vào cùng chỗ thả cố định, còn vật ở đó thì dừng")
     ap.add_argument("--place-ignore-radius", type=float, default=30.0,
                     help="bán kính bỏ qua vật YOLO quanh điểm đã thả (mm; tự mở rộng nếu vật nằm ngang)")
     ap.add_argument("--stop-on-fail", action="store_true", help="trong --loop: dừng ngay khi 1 vật không tìm được đường")

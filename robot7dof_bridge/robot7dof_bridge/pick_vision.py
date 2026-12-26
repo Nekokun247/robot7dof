@@ -70,7 +70,7 @@ def run_yolo_cycles(mp, sc, pp, yolo_cli, a, place, mode, rpy, place_rpy_list):
                 break
             print(f"  ô thả ({cand_pl[0]:.0f}, {cand_pl[1]:.0f}) mm bị '{blocker}' chắn -> thử ô kế")
         if place_k is None:
-            raise Fail("các ô thả dự kiến đều bị vật cản chiếm chỗ")
+            raise Fail("các ô thả dự kiến đều bị vật cản chiếm chỗ (thả nhiều vật liên tiếp: thêm --place-offset DX DY)")
 
         next_idx = 0
         while f"yolo_{tgt.name}_{next_idx}" in world:

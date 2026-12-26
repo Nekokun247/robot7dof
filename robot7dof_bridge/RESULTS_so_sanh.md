@@ -10,6 +10,8 @@ Robot ảo không có quán tính, độ rơ hay nhiễu camera: các số này 
 
 ## 1. Vật cản tĩnh
 
+Các số ở mục 1 và 2 đo với chỗ thả CŨ của từng kịch bản (tới 26/12/2026). Từ 27/12 mọi kịch bản thả ở (175, 25): muốn dùng chỗ thả mới trong luận văn thì phải đo lại.
+
 Khoảng cách: thân tay tới vật cản gần nhất trong cả chu trình, nhỏ nhất của 3 lượt. Khớp: góc còn lại tới giới hạn khớp, nhỏ nhất của 3 lượt.
 
 | Kịch bản | Đề xuất: xong / mm / khớp ° / s | OMPL + CBF | MoveIt thuần |

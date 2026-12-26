@@ -1,7 +1,7 @@
 # Mô tả môi trường làm việc cho MoveIt (Planning Scene). ĐƠN VỊ: mm và độ, hệ world.
 # position = TÂM của hình hộp / hình trụ.  Nạp: ros2 run robot7dof_bridge scene load
 #
-# Bố trí hiện tại: vật ở bên trái robot (y = 275), sát tường (x = 300, cao 150 mm); chỗ thả ở (300, 100).
+# Bố trí hiện tại: vật ở bên trái robot (y = 275), sát tường (x = 300, cao 150 mm); chỗ thả cố định ở (175, 25), giữa vùng thả x 150..200, y 0..50.
 # Ván gỗ đã có trong URDF (thuộc base_link, mặt trên z = 0), nên không khai báo khối table bên dưới.
 # Vật đặt trên ván: z tâm = cao / 2 (đáy ở z = 0). Khi gắp, pick_place tự nâng vật trong mô hình lên 1 mm.
 
@@ -24,7 +24,7 @@ objects:                     # vật để gắp (cũng là vật cản cho tớ
     yaw: 0
 
 places:                      # chỗ thả: [x, y] tâm vật và yaw (độ); đáy vật đặt cách mặt bàn (pick.floor_z) 2 mm
-  place_a: [300, 100, 0]
+  place_a: [175, 25, 0]
 
 pick:                        # tham số kẹp
   approach: 80               # mm: điểm chờ lùi lại dọc trục tool (gắp từ trên: phía trên vật; gắp ngang: phía sau)

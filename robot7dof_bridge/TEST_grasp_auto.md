@@ -40,7 +40,7 @@ for i in 1 2 3; do ros2 run robot7dof_bridge pick_place --scene D01_ban_tinh --g
 for i in 1 2 3; do ros2 run robot7dof_bridge pick_place --scene D01_ban_tinh --grasp top  --global cbf+plan --step 2>&1 | tee ~/grasp_auto/b2_top_$i.txt; done
 ```
 
-Mỗi lần đặt vật về chỗ cũ. ✓ Cả 6 lần `XONG`; vật không trượt, không xoay trong tay; đứng vững ở (400, 90).
+Mỗi lần đặt vật về chỗ cũ. ✓ Cả 6 lần `XONG`; vật không trượt, không xoay trong tay; đứng vững ở (175, 25).
 Ghi lại: vật có xoay trong tay không, lệch chỗ thả bao nhiêu mm.
 
 ## Bài 3. Dưới kệ (G01), chỉ làm khi bài 2 đạt
