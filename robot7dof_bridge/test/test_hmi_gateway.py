@@ -32,6 +32,14 @@ class Robot:
     def start(self, on_end):
         self.cyc, self.on_end = True, on_end
 
+    waited = -1.0
+
+    def blocked(self):
+        return dict(wait=self.waited, wait_leave=False)
+
+    def clear_wait(self):
+        self.waited = -1.0
+
     def cycle_active(self):
         return self.cyc
 
@@ -90,6 +98,16 @@ def test_failure_always_replied_and_job_released(g, err, code):
     assert s["job"] == "" and s["last_code"] == code and s["last_cmd"] == "HOME"
     r.err = None
     assert do("HOME")[-1] == ("DONE", "")
+
+
+def test_status_reports_waiting_for_an_obstacle_only_during_a_job(g):
+    c, r, out, jobs, do = g
+    r.waited = 3.2
+    assert c.status()["wait"] == -1.0                                      # không có lệnh nào đang chạy
+    do("HOME", work=False)
+    assert c.status()["wait"] == 3.2
+    jobs.pop(0)()
+    assert c.status()["wait"] == -1.0 and r.waited == -1.0                 # lệnh sau không thấy số cũ
 
 
 def test_busy_and_resend_same_id(g):

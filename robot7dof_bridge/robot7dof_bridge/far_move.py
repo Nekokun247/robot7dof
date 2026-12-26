@@ -30,6 +30,15 @@ GOAL_MIN = 0.008          # m: vật cản XUẤT HIỆN lúc đang chạy mà c
 class FarMove:
     """Mixin của MovePose: cần arm_q(), dist_fn(), plan_joints(), path_risk(), exec_joint_path(), mirror, cbf_params."""
 
+    # Chỉ để hiển thị. wait_since: time.time() lúc robot phải đứng lại vì vật cản mới; đặt ở execute() và _wait_scene, chuyển động kế tiếp xoá.
+    # wait_leave: đang chờ vật rời đi (True) hay đang tìm đường / tư thế khác (False).
+    wait_since, wait_leave = None, False
+
+    def blocked(self):
+        """dict(wait, wait_leave): đã đứng vì vật cản bao lâu (s), -1 = không."""
+        t = self.wait_since                         # luồng khác có thể xoá giữa chừng
+        return dict(wait=-1.0 if t is None else round(max(0.0, time.time() - t), 1), wait_leave=t is not None and self.wait_leave)
+
     def go_joints_cbf(self, q, speed, mode, exclude=(), params=None, tries=3, log=print):
         """Tới bộ góc q bằng đường đã qua CBF-QP (cbf_qp.follow_path), chạy bằng exec_joint_path.
         mode "cbf":      CBF-QP một mình bám đường thẳng trong không gian khớp q_hiện_tại -> q (KHÔNG dùng OMPL);
@@ -105,12 +114,21 @@ class FarMove:
         return MoveItErrorCodes.PLANNING_FAILED, stat
 
     def _wait_scene(self, budget, need_change=False, log=print):
+        self.wait_leave = True
+        try:
+            return self._wait_scene_quiet(budget, need_change, log)
+        finally:
+            self.wait_leave = False
+
+    def _wait_scene_quiet(self, budget, need_change, log):
         """Đứng yên chờ Planning Scene không đổi trong QUIET_S. need_change: cảnh đang yên mà vẫn bị chắn, phải đổi trước đã.
         Trả về số giây đã chờ; None khi hết hạn mức (budget, s). Người dùng STOP trong lúc chờ: robot_problem ném Stopped."""
         if budget <= 0.0:
             return None
         log(f"  vật cản còn chắn đường: đứng yên chờ, tối đa {budget:.0f} s")
         t0 = t_change = t_ask = time.time()
+        if self.wait_since is None:
+            self.wait_since = t0
         v0 = v = self._scene_version()
         while time.time() - t0 < budget:
             time.sleep(0.1)

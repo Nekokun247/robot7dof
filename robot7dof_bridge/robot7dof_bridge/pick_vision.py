@@ -208,6 +208,9 @@ class TaskPublisher:
             d = self.pp.timer.snapshot()
             if d is not None:
                 d["excl"] = list(self.pp.excl)
+                d.update(self.pp.mp.blocked() if d["state"] == "RUN" else dict(wait=-1.0, wait_leave=False))    # đứng lại vì vật cản
+                if d["wait"] >= 1.0:
+                    self.pp.timer.blocked()
                 d["online"] = self.pp.mp.online is not None      # có né vật cản động
                 d.update(self.pp.vision_state())
                 self.pub.publish(String(data=json.dumps(d, ensure_ascii=False)))

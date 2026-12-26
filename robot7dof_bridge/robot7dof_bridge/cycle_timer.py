@@ -210,6 +210,11 @@ class CycleTimer:
         self._emit()
 
     @_safe
+    def blocked(self):
+        """Robot phải đứng lại vì vật cản: như tạm dừng, không hiệu chỉnh theo chu trình này và không so với dự tính."""
+        self.learn, self.interrupted = False, True
+
+    @_safe
     def end(self, ok, why=""):
         if self.state != "RUN":
             return

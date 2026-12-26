@@ -133,8 +133,15 @@ class MotionExec:
     # ------------------------------------------------ chạy
     def execute(self, goal, duration, monitor=None):
         """_execute + báo bắt đầu / kết thúc chuyển động cho đồng hồ chu trình (motion_cb), nếu có."""
+        self._wait0 = self.wait_since
         self._pause_gate()
         self._show_path(goal.trajectory.joint_trajectory)
+        code = self._execute_timed(goal, duration, monitor)
+        if code == REPLAN and self.wait_since is None:
+            self.wait_since = time.time()                        # vật cản mới chắn đường: từ đây robot đứng yên
+        return code
+
+    def _execute_timed(self, goal, duration, monitor):
         cb = self.motion_cb
         if cb is None:
             return self._unless_stopped(self._execute(goal, duration, monitor))
@@ -147,6 +154,7 @@ class MotionExec:
     def _pause_gate(self):
         """Đang tạm dừng thì chờ ở đây. STOP trong lúc chờ: robot_problem ném Stopped như mọi chỗ khác. Đường đã lập trước khi chờ vẫn
         được kiểm lại với cảnh hiện tại ngay trước khi chạy (path_risk trong _execute)."""
+        self.wait_since = None                                   # sắp chuyển động: hết đứng vì vật cản
         if not self.paused:
             return
         print("  (tạm dừng theo lệnh từ màn hình vận hành)", flush=True)
@@ -219,6 +227,7 @@ class MotionExec:
         if monitor is not None:
             w = self._check_before_start(monitor)
             if w is None:
+                self.wait_since = self._wait0                    # chưa nhúc nhích: vẫn là lần chờ cũ
                 return REPLAN
         if not self.exe.wait_for_server(timeout_sec=10.0):
             raise RuntimeError("không thấy action execute_trajectory của move_group")

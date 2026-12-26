@@ -122,6 +122,61 @@ def test_no_path_from_the_start_fails_at_once(clk):
     assert code == E.PLANNING_FAILED and clk.t == 0.0
 
 
+def test_waiting_time_is_reported_until_the_next_motion(clk):
+    """Màn hình vận hành phải nói được vì sao robot đứng yên. Các lần chờ nối nhau (lập lại không thành) tính là một."""
+    arm = Arm(clk, [BLOCK] * (far_move.MAX_REPLANS + 1), busy_until=4.0)
+    seen, real = [], arm.robot_problem
+    arm.robot_problem = lambda: (seen.append(arm.blocked()["wait"] if arm.blocked()["wait_leave"] else 99), real())
+    run = arm.exec_joint_path
+
+    def motion(*a, **k):
+        arm.wait_since = None                               # như _pause_gate ở đầu mỗi chuyển động
+        return run(*a, **k)
+    arm.exec_joint_path = motion
+    assert arm.blocked()["wait"] == -1.0
+    assert go(arm)[0] == OK and arm.blocked()["wait"] == -1.0
+    assert seen == sorted(seen) and seen[0] < 1.0 and seen[-1] >= 4.0
+    arm._wait_scene(2.0, need_change=True, log=lambda _s: None)
+    clk.t += 1.0                                            # đang tính tư thế khác
+    arm._wait_scene(2.0, need_change=True, log=lambda _s: None)
+    assert arm.blocked()["wait"] == pytest.approx(5.0, abs=0.3)
+
+
+def test_every_motion_ends_the_wait():
+    from robot7dof_bridge import motion_exec
+    o = types.SimpleNamespace(wait_since=1.0, paused=False)
+    motion_exec.MotionExec._pause_gate(o)
+    assert o.wait_since is None
+
+
+def test_time_counts_from_the_stop_not_from_the_wait(monkeypatch):
+    """Robot ảo 27/12: tường chắn đường -> dừng, tìm đường khác mất 12 s mà không qua _wait_scene."""
+    from robot7dof_bridge import motion_exec as me
+    c = Clock()
+    monkeypatch.setattr(me, "time", c)
+    monkeypatch.setattr(far_move, "time", c)
+
+    class M(me.MotionExec, far_move.FarMove):
+        paused, motion_cb, res = False, None, [BLOCK, BLOCK, OK]
+
+        def __init__(self):
+            pass
+
+        def _show_path(self, *_a):
+            pass
+
+        def _execute(self, *_a):
+            c.t += 1.0
+            return self.res.pop(0)
+    m, goal = M(), types.SimpleNamespace(trajectory=types.SimpleNamespace(joint_trajectory=None))
+    m._unless_stopped = lambda code: code
+    assert m.execute(goal, 1.0) == BLOCK and m.blocked() == dict(wait=0.0, wait_leave=False)
+    c.t += 12.0
+    assert m.blocked()["wait"] == 12.0
+    assert m.execute(goal, 1.0) == BLOCK and m.blocked()["wait"] == 0.0       # đã đi được một đoạn rồi mới dừng lại
+    assert m.execute(goal, 1.0) == OK and m.blocked()["wait"] == -1.0
+
+
 def test_stop_while_waiting(clk):
     arm = Arm(clk, [BLOCK] * 9, busy_until=1e9, stop_at=3.0)
     with pytest.raises(move_pose.Stopped):
