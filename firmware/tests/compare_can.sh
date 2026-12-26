@@ -16,6 +16,7 @@ mask() { awk '$1=="R" && $3=="B7" {$27="xx"; $28="xx"} $1=="R" && $3=="AD" {$6="
 mkdir "$OUT/old"; git archive "$OLD" . | tar -x -C "$OUT/old"
 cp tests/can_trace.c "$OUT/old/tests/"
 sed -i "s/ -23850, / -21000, /" "$OUT/old/App/Src/robot.c"      # v1.0.1: bù lệch J4 là số hiệu chỉnh, không phải logic -> cho bản cũ dùng số mới
+sed -i "s/ -8775, / -9525, /" "$OUT/old/App/Src/robot.c"       # v1.0.2: bù lệch J6
 build "$OUT/old" "$OUT/a.out"; build . "$OUT/b.out"
 ARG=khong-stop; [ -n "${STOP:-}" ] && ARG=co-stop
 (cd "$OUT"; ./a.out $ARG > a.txt & A=$!; ./b.out $ARG > b.txt & B=$!; wait $A; wait $B)

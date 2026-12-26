@@ -1,6 +1,6 @@
 """SINH TỰ ĐỘNG bởi firmware/tools/gen_config.py từ robot.c, app_config.h, pc_link.h. KHÔNG sửa tay:
 sửa trong firmware rồi chạy lại  python3 firmware/tools/gen_config.py"""
-FW_VERSION = "1.0.1"  # phiên bản firmware của mã nguồn này
+FW_VERSION = "1.0.2"  # phiên bản firmware của mã nguồn này
 GEAR = [50, 50, 50, 30, 15, 15]  # J1..J6: tỉ số truyền
 DIR = [1, 1, 1, 1, 1, 1]  # J1..J6: chiều khớp so với chiều dương của motor
 QMIN_DEG = [-90, -20, -40, -120, -120, -180, -125]  # J1..J7: giới hạn khớp (°)
@@ -8,7 +8,7 @@ QMAX_DEG = [90, 115, 120, 65, 120, 65, 125]
 VMAX_DPS = [40, 40, 50, 60, 90, 90, 90]  # J1..J7: tốc độ khớp tối đa (°/s)
 ACC_DPS2 = [60, 60, 90, 120, 180, 180]  # J1..J6: gia tốc khớp mặc định (°/s²)
 HOME_MODE = [3, 3, 3, 3, 3, 3]  # J1..J6: chế độ lệnh 9A
-HOME_OFFSET_MOTOR_CDEG = [-15000, 33000, 28000, -21000, 8925, -8775]  # J1..J6: bù lệch sau home, 0.01° trục motor
+HOME_OFFSET_MOTOR_CDEG = [-15000, 33000, 28000, -21000, 8925, -9525]  # J1..J6: bù lệch sau home, 0.01° trục motor
 HOME_ORDER = [3, 5, 1, 0, 2, 4]  # thứ tự homing, chỉ số 0..5
 J7_CENTER_US = 1485  # xung ứng với góc 0 của J7
 GRIP_OPEN_US = 1500  # mở hoàn toàn

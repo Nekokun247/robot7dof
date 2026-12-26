@@ -69,7 +69,7 @@ static int run_move(uint32_t *t, int32_t from, int32_t to, int32_t upd, int32_t 
 static void test_move(uint32_t t)
 {
     int early;
-    static const int32_t off[] = { -15000, 33000, 28000, -21000, 8925, -8775, 150, -150, 60, 45 };
+    static const int32_t off[] = { -15000, 33000, 28000, -21000, 8925, -9525, 150, -150, 60, 45 };
     for (int k = 0; k < 10; k++)
         for (int e = -8; e <= 8; e += 4)
             for (int dl = 0; dl < 30; dl += 7) {          /* khởi động trễ tới 1.5 s vẫn không kết luận sớm */

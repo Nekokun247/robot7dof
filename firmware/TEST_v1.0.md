@@ -23,7 +23,7 @@ python3 $P/pc_tool.py /dev/ttyACM0 motion | tee ~/v100_test/1_motion.txt
 python3 $P/pc_tool.py /dev/ttyACM0 drvcfg | tee ~/v100_test/1_drvcfg.txt
 ```
 
-**Đạt:** `Firmware 1.0.1`; `drvcfg` in `ĐẠT: cả 6 driver`. Gửi tôi bảng này dù đạt hay không: tôi cần dòng `bảo vệ kẹt`.
+**Đạt:** `Firmware 1.0.2`; `drvcfg` in `ĐẠT: cả 6 driver`. Gửi tôi bảng này dù đạt hay không: tôi cần dòng `bảo vệ kẹt`.
 
 ## 2. Nút và homing
 
@@ -35,7 +35,7 @@ python3 $P/pc_tool.py /dev/ttyACM0 cpu --clear > /dev/null
 ros2 launch robot7dof_bridge robot.launch.py port:=/dev/ttyACM0 2>&1 | tee -a ~/v100_test/2_launch.txt
 ```
 
-**Đạt:** `firmware MCU 1.0.1, bridge v1.0.0`. Giữ launch mở tới hết bài 5.
+**Đạt:** `firmware MCU 1.0.2, bridge v1.0.0`. Giữ launch mở tới hết bài 5.
 
 ## 3. STOP và E-STOP (terminal 2, đã `source`)
 
