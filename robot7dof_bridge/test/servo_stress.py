@@ -57,8 +57,8 @@ def main() -> int:
     ap.add_argument("--j7-deg", type=float, default=15.0)
     ap.add_argument("--ms", type=int, default=400, help="thời gian mỗi lần chạy")
     ap.add_argument("--phases", default="idle,grip,j7,both")
-    ap.add_argument("--grip-open", type=int, default=GRIP_OPEN, help="xung mở (gắp thả thật: 1952)")
-    ap.add_argument("--grip-close", type=int, default=GRIP_CLOSE, help="xung đóng (gắp thả thật: 2148)")
+    ap.add_argument("--grip-open", type=int, default=GRIP_OPEN, help="xung mở (gắp thả thật: 1940)")
+    ap.add_argument("--grip-close", type=int, default=GRIP_CLOSE, help="xung đóng (gắp thả thật: 2020)")
     ap.add_argument("--dwell", type=float, default=0.6, help="đứng yên sau mỗi lần chạy (s)")
     a = ap.parse_args()
     if not 0 < a.j7_deg <= 45 or a.ms < 200:

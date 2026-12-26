@@ -94,7 +94,7 @@ class ParseTests(unittest.TestCase):
         from types import SimpleNamespace
         from robot_bridge import RobotBridge
         br = RobotBridge.__new__(RobotBridge)
-        st = SimpleNamespace(online=0xFF, raw=dict(grip_state=5))
+        st = SimpleNamespace(online=0xFF, gripper_us=0, raw=dict(grip_state=5))
         br.state = lambda: st
         self.assertIsNone(br.servo_problem("j7", 0))
         self.assertTrue(br.gripper_result(0)[0])                   # đang kẹp vật
@@ -102,6 +102,9 @@ class ParseTests(unittest.TestCase):
         self.assertFalse(br.gripper_result(0)[0])                  # hết giờ mà vẫn "đang chạy"
         st.raw = dict(grip_state=7)
         self.assertFalse(br.gripper_result(0)[0])                  # bị chặn / không nhúc nhích
+        for pos, ok in ((1990, True), (1800, False), (2050, False)):    # lệnh 2020: vật chặn sớm 30 µs là kẹp được, còn ở chỗ mở thì không
+            st.raw, st.gripper_us = dict(grip_state=7, grip_cmd_us=2020), pos
+            self.assertEqual(br.gripper_result(0)[0], ok)
         st.online = 0x3F
         self.assertIn("J7", br.servo_problem("j7", 0))
         self.assertIn("gripper", br.servo_problem("gripper", 0))

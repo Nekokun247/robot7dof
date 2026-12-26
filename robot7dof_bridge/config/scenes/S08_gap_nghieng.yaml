@@ -20,7 +20,7 @@ pick:
   approach: 80
   grasp_depth: 25
   lift: 80
-  squeeze: 4
+  squeeze: 0
   open: 25
   speed: 0.5
   speed_slow: 0.4

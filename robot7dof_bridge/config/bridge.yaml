@@ -38,9 +38,10 @@ robot_bridge:
     # Gripper: bảng quy đổi xung servo <-> độ mở MỖI NGÓN (right_joint, mm), nội suy tuyến tính từng đoạn.
     # Đo trên gripper thật: khe hở hai ngón = 2 x giá trị mm.
     #   1500 µs = 30 mm (khe 60, mở hết) | 1800 µs = 25 mm (khe 50, bình thường, lúc khởi động) | 2300 µs = 5 mm (khe 10, đóng hết)
-    # Thêm điểm đo để chính xác hơn (ví dụ 2000 µs = ? mm), hai danh sách phải cùng số phần tử.
-    gripper_map_us: [1500, 1800, 2300]
-    gripper_map_mm: [30.0, 25.0, 5.0]
+    #   2020 µs = 14 mm: đo 27/12/2026 với vật thật rộng 28 mm, ở xung này đã kẹp chặt (bảng cũ nội suy ra 16.2 mm nên siết quá tay).
+    # Kẹp vật 28 mm với pick.squeeze = 0 -> đúng 2020 µs. Thêm điểm đo với vật bề rộng khác: hai danh sách phải cùng số phần tử.
+    gripper_map_us: [1500, 1800, 2020, 2300]
+    gripper_map_mm: [30.0, 25.0, 14.0, 5.0]
     # 22/12/2026: 400 -> 800. Cả hai lần servo treo có log đều xảy ra ngay lúc gripper bắt đầu chạy; chạy chậm một nửa để
     # giảm dòng khởi động. MoveIt cần allowed_goal_duration_margin >= 3.0 (moveit_controllers.yaml), nếu không sẽ báo hết giờ.
     gripper_time_ms: 800

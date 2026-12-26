@@ -7,8 +7,8 @@ Chế độ tĩnh (scene.yaml):
   ros2 run robot7dof_bridge pick_place --object cube --place place_a
 
 Chế độ thị giác YOLO-seg (/targets/json, Phần F):
-  ros2 run robot7dof_bridge pick_place --from-yolo --target-size 28 28 92 --squeeze 2.0 --max-tilt 15 --place-xy 250 -160
-  ros2 run robot7dof_bridge pick_place --from-yolo --target-size 28 28 92 --squeeze 2.0 --max-tilt 15 --place-xy 250 -160 --loop --place-offset 0 45
+  ros2 run robot7dof_bridge pick_place --from-yolo --target-size 28 28 92 --max-tilt 15 --place-xy 250 -160
+  ros2 run robot7dof_bridge pick_place --from-yolo --target-size 28 28 92 --max-tilt 15 --place-xy 250 -160 --loop --place-offset 0 45
 
 Các phần của chương trình:
   pick_place.py        trình tự gắp – thả (_run), đoạn thẳng, dòng lệnh
@@ -58,7 +58,7 @@ DEF_PICK = dict(
     approach=80,
     grasp_depth=25,
     lift=80,
-    squeeze=4.0,
+    squeeze=0.0,                           # mm siết thêm mỗi ngón; bảng gripper_map đã cho lực kẹp đủ (28 mm -> 2020 µs)
     open=25,
     speed=0.3,
     speed_slow=0.1,
@@ -789,7 +789,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--planner-time", type=float, default=None, help="thời gian tối ưu RRTstar / BITstar (s)")
     ap.add_argument("--no-smooth", action="store_true", help="tắt làm mượt đường đi xa")
     ap.add_argument("--no-prefetch", action="store_true", help="tắt lập trước trong luồng nền")
-    ap.add_argument("--squeeze", type=float, default=None, help="độ ép mỗi ngón (mm; hộp giấy 28mm nên dùng 2.0)")
+    ap.add_argument("--squeeze", type=float, default=None, help="siết thêm mỗi ngón (mm, mặc định 0: vật 28 mm đóng ở 2020 µs; mỗi mm thêm khoảng 31 µs)")
     ap.add_argument("--j1-takeup", type=float, default=None, metavar="ĐỘ",
                     help="quay lấy rơ J1 trước khi hạ, rồi khoá J1 (độ, trong -3..3; dấu = chiều vào đích; 0 = tắt; mặc định 1.5)")
     ap.add_argument("--max-tilt", type=float, default=None, help="góc nghiêng tối đa từ trên (độ; hộp cao nên dùng 15)")

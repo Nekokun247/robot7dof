@@ -175,8 +175,8 @@ class RobotBridgeNode(Node):
         dp("fir_max_dev_deg", 0.5)
         dp("finger_joint", "right_joint")
         dp("finger_mimic", "left_joint")
-        dp("gripper_map_us", [1500, 1800, 2300])
-        dp("gripper_map_mm", [30.0, 25.0, 5.0])
+        dp("gripper_map_us", [1500, 1800, 2020, 2300])
+        dp("gripper_map_mm", [30.0, 25.0, 14.0, 5.0])
         dp("gripper_time_ms", 400)
         dp("goal_tol_deg", 1.0)            # sai lệch cho phép J1..J6 khi kết thúc quỹ đạo
         dp("goal_tol_j7_deg", 2.5)         # J7 (servo, telemetry nhiễu ±1°)

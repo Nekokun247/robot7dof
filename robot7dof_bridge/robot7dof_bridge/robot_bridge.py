@@ -40,6 +40,7 @@ from traj_runner import PATIENCE_S, OnlineRunner, StreamRunner, safe_stop
 from trajectory import JointLimits
 
 NJ = 7
+GRIP_NEAR_US = 40            # firmware chỉ báo "kẹp vật" khi còn cách lệnh > 40 µs (GRIPPER_GRASP_US); dừng cách 26..40 µs khi ĐÓNG cũng là đã ép vào vật
 START_TOL_DEG = 0.5          # điểm đầu quỹ đạo lệch vị trí hiện tại hơn mức này -> chèn đoạn nối
 V_CAP, A_CAP = np.asarray(trj.DEFAULT_VMAX, float), np.asarray(trj.DEFAULT_AMAX, float)      # °/s, °/s²: bảng khớp của firmware
 
@@ -546,9 +547,13 @@ class RobotBridge:
             bad = self.servo_problem("gripper")
             if bad:
                 return False, bad
-            g = (self.state().raw or {}).get("grip_state")
+            s = self.state()
+            raw = s.raw or {}
+            g = raw.get("grip_state")
             if g is None:
                 return True, "firmware không báo trạng thái gripper"
+            if g == 7 and 0 < raw.get("grip_cmd_us", 0) - s.gripper_us <= GRIP_NEAR_US:
+                return True, "đang kẹp vật (kẹp nhẹ)"
             if g == 7:                                           # BỊ CHẶN / không nhúc nhích dù đã gửi lại lệnh
                 return False, "gripper không tới được vị trí lệnh (bị chặn, hoặc không nhận lệnh)"
             if g not in (0, 1):                                  # 0 chưa rõ, 1 đang chạy
