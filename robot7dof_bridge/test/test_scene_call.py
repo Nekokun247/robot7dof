@@ -27,3 +27,16 @@ def test_changing_is_never_repeated(monkeypatch):
     with pytest.raises(TimeoutError):
         sc._call(sc.apply_cli, None, timeout=0.3)
     assert len(calls) == 1
+
+
+def test_held_object_is_checked_against_the_camera_frame_only_while_held():
+    msg = pytest.importorskip("moveit_msgs.msg")
+    names = ["cam_frame", "link1", "tool_link"]
+    acm = msg.AllowedCollisionMatrix(entry_names=names, default_entry_names=["cam_frame"], default_entry_values=[True])
+    acm.entry_values = [msg.AllowedCollisionEntry(enabled=r) for r in ([True, False, False], [False, True, True], [False, True, True])]
+    held = scene.held_acm(acm, "cube", ("tool_link",))
+    assert held.entry_names == names + ["cube"]
+    assert [list(r.enabled) for r in held.entry_values] == [[True, False, False, False], [False, True, True, False],
+                                                            [False, True, True, True], [False, False, True, True]]
+    assert scene.held_acm(held, "cube", ("tool_link",)) == held                # gắn lại: không nhân đôi hàng
+    assert scene.held_acm(held, "cube") == acm                                 # tháo ra: về như cũ

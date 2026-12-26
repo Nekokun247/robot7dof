@@ -76,6 +76,14 @@ from robot7dof_bridge.safety import SSMConfig                                   
 from robot7dof_bridge.servo_guard import ServoGuard                             # noqa: E402
 
 DEG = math.pi / 180.0
+TRIM_DEG = 1.5            # °: góc đọc về vượt giới hạn khớp không quá mức này là nhiễu (servo J7 ±0.7°), không phải khớp đi quá
+
+
+def trim_to_limits(q_deg):
+    """Kéo góc đọc về vào trong giới hạn khớp khi nó chỉ vượt vì nhiễu. Khớp đứng ĐÚNG giới hạn mà số đọc nhích ra ngoài 0.1° thì MoveIt và phần kiểm
+    va chạm đều coi trạng thái đang đứng là không hợp lệ: không lập được đường nào, không mở được kẹp, robot kẹt tới khi có người xoay tay
+    (26/12/2026, J7 ở -125°). Vượt nhiều hơn TRIM_DEG thì để nguyên cho người dùng thấy."""
+    return [min(max(x, lo), hi) if lo - TRIM_DEG <= x <= hi + TRIM_DEG else x for x, lo, hi in zip(q_deg, rc.QMIN_DEG, rc.QMAX_DEG)]
 BRIDGE_REV = "v1.0.0"
 NEED_FW = (0, 32, 0)
 US_MIN, US_MAX = rc.GRIP_MIN_US, rc.GRIP_MAX_US                      # giới hạn gripper của firmware
@@ -379,7 +387,7 @@ class RobotBridgeNode(Node):
         m = JointState()
         m.header.stamp = self._ros_time(stamp)
         m.name = self.names + [self.finger, self.mimic]
-        m.position = [x * DEG for x in q] + [g, g]
+        m.position = [x * DEG for x in trim_to_limits(q)] + [g, g]
         m.velocity = [x * DEG for x in v] + [0.0, 0.0]
         self.pub.publish(m)
 

@@ -22,7 +22,8 @@ import time
 import rclpy
 import yaml
 from geometry_msgs.msg import Pose
-from moveit_msgs.msg import AttachedCollisionObject, CollisionObject, PlanningScene, PlanningSceneComponents
+from moveit_msgs.msg import (AllowedCollisionEntry, AllowedCollisionMatrix, AttachedCollisionObject, CollisionObject, PlanningScene,
+                             PlanningSceneComponents)
 from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene
 from rclpy.node import Node
 from shape_msgs.msg import SolidPrimitive
@@ -95,6 +96,21 @@ def objects_from_yaml(cfg):
 RESEND_S = 2.0          # s: xem SceneClient._call
 
 
+def held_acm(acm, oid, touch=None):
+    """Ma trận va chạm có thêm hàng cho vật đang cầm (touch = các khâu được chạm vật; None = bỏ hàng của vật). Không có hàng này thì MoveIt KHÔNG
+    kiểm vật cầm với khung camera, vì SRDF tắt mặc định mọi cặp của cam_frame: OMPL thuần có thể vung vật qua khung (26/12/2026)."""
+    keep = [i for i, n in enumerate(acm.entry_names) if n != oid]
+    out = AllowedCollisionMatrix(entry_names=[acm.entry_names[i] for i in keep],
+                                 default_entry_names=acm.default_entry_names, default_entry_values=acm.default_entry_values)
+    rows = [[bool(acm.entry_values[i].enabled[j]) for j in keep] for i in keep]
+    if touch is not None:
+        row = [n in touch for n in out.entry_names]
+        rows = [r + [x] for r, x in zip(rows, row)] + [row + [True]]
+        out.entry_names = list(out.entry_names) + [oid]
+    out.entry_values = [AllowedCollisionEntry(enabled=r) for r in rows]
+    return out
+
+
 class SceneClient(Node):
     def __init__(self, name="scene"):
         super().__init__(name)
@@ -122,16 +138,23 @@ class SceneClient(Node):
                 time.sleep(0.01)
         return fut.result()
 
-    def apply(self, world_objects=(), attached=()):
+    def apply(self, world_objects=(), attached=(), acm=None):
         ps = PlanningScene()
         ps.is_diff = True
         ps.robot_state.is_diff = True
         ps.world.collision_objects = list(world_objects)
         ps.robot_state.attached_collision_objects = list(attached)
+        if acm is not None:
+            ps.allowed_collision_matrix = acm
         req = ApplyPlanningScene.Request()
         req.scene = ps
         if not self._call(self.apply_cli, req).success:
             raise RuntimeError("move_group từ chối thay đổi Planning Scene")
+
+    def acm(self):
+        req = GetPlanningScene.Request()
+        req.components.components = PlanningSceneComponents.ALLOWED_COLLISION_MATRIX
+        return self._call(self.get_cli, req).scene.allowed_collision_matrix
 
     def get(self):
         req = GetPlanningScene.Request()
@@ -178,14 +201,14 @@ class SceneClient(Node):
         else:
             a.object.header.frame_id = FRAME                       # MoveIt chuyển bản trong world (cùng id) sang tay
         a.touch_links = list(touch)
-        self.apply(attached=[a])
+        self.apply(attached=[a], acm=held_acm(self.acm(), oid, touch))
 
     def detach(self, oid, link="tool_link"):
         a = AttachedCollisionObject()
         a.link_name = link
         a.object.id = oid
         a.object.operation = CollisionObject.REMOVE                # tháo khỏi tay, MoveIt đặt lại vào world
-        self.apply(attached=[a])
+        self.apply(attached=[a], acm=held_acm(self.acm(), oid))
 
 
 def _qmul(a, b):

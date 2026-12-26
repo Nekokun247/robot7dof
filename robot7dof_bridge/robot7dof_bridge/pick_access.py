@@ -29,6 +29,9 @@ EVAL_TRIES = 3                      # --grasp auto: số lần gieo IK mỗi hư
 RANK_TOP = 2
 BACK_GAIN_DEG = 0.3                 # đoạn hạ: đổi từ khoá J1 sang J1 một chiều khi bớt được chừng này độ quay đi quay lại
 DEFER_TIME_S = 15.0
+SEARCH_S = 10.0                     # tìm quá chừng này mà đã có tư thế để dành còn cách giới hạn khớp >= WEAK_OK_DEG thì dùng luôn. 26/12: hộp đặt
+WEAK_OK_DEG = 5.0                   # sát vật làm robot đứng yên 55 s để thử hết 54 tư thế rồi mới lấy tư thế để dành từ trước
+OUT_OF_REACH = "chạm giới hạn khớp"
 PREFETCH_TOL = np.radians([2.0] * 6 + [4.0])
 
 
@@ -275,7 +278,8 @@ class PickAccess:
     def access_options(self, cands, what, after_mm, cnt, excl=None, grasp=None):
         excl = tuple(self.excl if excl is None else excl)
         weak = []
-        lazy, final = [], [False]
+        lazy, siblings, final = [], [], [False]
+        t_open = [time.time() + SEARCH_S]    # hết giờ tìm tư thế tốt hẳn; không tính lúc bên gọi đang chạy robot
         fn_goal = self.mp.dist_fn(excl) if self.line == "cbf" else None
         auto = grasp is not None and grasp.auto
 
@@ -293,8 +297,9 @@ class PickAccess:
                 yield from self._cand_sols(skew, excl, grasp=grasp)
             final[0] = True
             if lazy:
-                print(f"  (xét {len(lazy)} nghiệm đã hoãn vì điểm đích cách vật cản < d_s)")
+                print(f"  (xét {len(lazy)} hướng đã hoãn vì điểm đích cách vật cản < d_s)")
                 yield from lazy
+            yield from siblings
 
         for c_, sols in cand_iter():
             label, Rc, p_up_mm, p_dn_mm, data = c_
@@ -319,6 +324,13 @@ class PickAccess:
                     )
                     queue.append((r[0], True))
 
+            ready = max((w for w in weak if w[0] >= WEAK_OK_DEG and not stop(w[1][2])), key=lambda w: w[0], default=None)
+            if ready is not None and time.time() > t_open[0]:
+                print(f"  (đã tìm {SEARCH_S:.0f} s: dùng tư thế để dành, khớp cách giới hạn {ready[0]:.0f}°)")
+                weak.remove(ready)
+                t = time.time()
+                yield ready[1]
+                t_open[0] += time.time() - t
             deferred_here, turning = [], []      # turning: J1 phải đổi chiều khi hạ -> nhường các nghiệm khác của CÙNG hướng kẹp
             while qi < len(queue):
                 q_dn, polished = queue[qi]
@@ -338,6 +350,10 @@ class PickAccess:
                             f"  tư thế thứ {cnt.tried} ({label}): đi thẳng tới {what} chỉ được "
                             f"{r_up.fraction * 100:.0f} % ({r_up.reason})"
                         )
+                        rest = [q for q, done in queue[qi:] if not done]
+                        if rest and not final[0] and r_up.reason.startswith(OUT_OF_REACH):
+                            siblings.append((c_, rest))      # nghiệm khác của cùng hướng kẹp chỉ cứu được 9 % số lần: xét sau các hướng khác
+                            break
                         continue
                     ok_r, why_r = self.mp.robust_valid(q_dn, ignore=excl, ghosts=self.low_ghosts(excl))
                     q_up = r_up.qs[-1]
@@ -429,7 +445,9 @@ class PickAccess:
                     if j1_note:
                         turning.append(opt)
                         continue
+                    t = time.time()
                     yield opt
+                    t_open[0] += time.time() - t
                     if stop(Rc):
                         break
                     continue
