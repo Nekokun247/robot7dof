@@ -39,3 +39,12 @@ def test_file_round_trip(tmp_path):
     rt.append(row(-4, 2), p)
     r = rt.load(p)
     assert len(r) == 2 and r[0]["homing"] == 1 and r[1]["dy"] == 2 and len(rt.groups(r)) == 1
+
+
+def test_old_file_without_yaw_columns_is_upgraded(tmp_path):
+    p = tmp_path / "c.csv"
+    p.write_text("time,homing,x,y,dx,dy,q1,q2,q3,q4,q5,q6,q7\n2026-12-28T00:37:25,0,250.0,420.0,-1.01,-2.01,1,2,3,4,5,6,7\n", encoding="utf-8")
+    rt.append({**row(-5, 1), "yaw_x": 90.0, "yaw_y": 0.0}, str(p))
+    r = rt.load(str(p))
+    assert len(r) == 2 and r[0]["q7"] == 7 and np.isnan(r[0]["yaw_x"]) and r[1]["yaw_x"] == 90 and r[1]["dy"] == 1
+    assert "+90° / +0°" in "\n".join(rt.report(r))

@@ -60,12 +60,14 @@ def common_offset(errs):
 class ApproachSession:
     """Dùng lại các bước tiếp cận của pick_place (kiểm va chạm, CBF-QP, giám sát vật cản camera), không có bước kẹp."""
 
-    def __init__(self, speed=0.3, speed_slow=0.1, j1_takeup=None):
+    def __init__(self, speed=0.3, speed_slow=0.1, j1_takeup=None, yaws=None):
+        """yaws: {'x': yaw, 'y': yaw} (°) ép hướng kẹp của từng lượt đo; không nêu thì tự chọn một trong hai hướng ngược nhau 180°."""
         import os
 
         from .move_pose import MovePose, make_executor
         from .pick_place import DEF_PICK, PickPlace, TaskPublisher, build_parser, configure_planner
         from .scene import SceneClient
+        self.yaws = dict(yaws or {})
         self.mp, self.sc = MovePose("verify_approach"), SceneClient("verify_approach_scene")
         self.ex = make_executor()
         self.ex.add_node(self.mp)
@@ -157,7 +159,7 @@ class ApproachSession:
         i = min(max(i, 1), len(P) - 2)
         return (list(path[:i + 1]), list(path[i:])), P[i]
 
-    def _approach_once(self, xy, h, w, yaw, measure, ask):
+    def _approach_once(self, xy, h, w, yaw, measure, ask, only=None):
         """Mở kẹp, tới phía trên, hạ xuống quanh vật, đứng yên chờ measure() rồi rút lên. Trả về (TCP mm world lúc dừng, kết quả đo)."""
         from .move_pose import rpy_to_mat
         from .pick_place import FRAME
@@ -166,8 +168,8 @@ class ApproachSession:
         c, size = np.array([xy[0], xy[1], h / 2.0]), (w, w, h)
         dn = np.array([xy[0], xy[1], grasp_z(h, P["grasp_depth"])])
         up = np.array([xy[0], xy[1], h + P["approach"]])
-        cands = [(f"tay thẳng đứng, yaw {yaw + f:.0f}°", rpy_to_mat(math.pi, 0.0, math.radians(yaw + f)), up, dn, w)
-                 for f in (0.0, 180.0)]
+        cands = [(f"tay thẳng đứng, yaw {a:.0f}°", rpy_to_mat(math.pi, 0.0, math.radians(a)), up, dn, w)
+                 for a in ((yaw, yaw + 180.0) if only is None else (only,))]
         pp._ghost_anchor = (c, size, 0.0)
         self._allow_object(c, size)
         pp.say("mở gripper, tới phía trên vật", "approach")
@@ -337,7 +339,8 @@ class ApproachSession:
             if tcp and not self.clear_above(xy, h, w, ask):               # vừa có tay người đo ở trục trước
                 continue
             try:
-                p, d = self._retry_near_boxes(xy, h, lambda: self._approach_once(xy, h, w, yaw, lambda: measure(k, name), ask))
+                p, d = self._retry_near_boxes(xy, h, lambda: self._approach_once(xy, h, w, yaw, lambda: measure(k, name), ask,
+                                                                                   only=self.yaws.get(name)))
             except Stopped:
                 raise
             except Fail as e:
