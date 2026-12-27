@@ -28,7 +28,7 @@
 #define PC_CMD_SET_ZERO         0x14
 #define PC_CMD_CLEAR_PROTECT    0x15
 #define PC_CMD_STREAM_SETUP     0x16
-#define PC_CMD_STREAM_POINT     0x17
+/* 0x17 (STREAM_POINT) và 0x2C (CAN_CFG): bỏ ở v0.33, trả ERR_UNKNOWN. Không dùng lại hai mã này cho lệnh khác. */
 #define PC_CMD_SERVO_MOVE       0x18
 #define PC_CMD_SERVO_TORQUE     0x19
 #define PC_CMD_ZDT_RAW          0x20
@@ -55,8 +55,19 @@
                                            quãng 0 <-> 1000 (0 = tức thì). -> [u8 state, u16 r hiện tại ‰, u16 đích ‰,
                                            u32 played, u8 fill]. Chỉ khi quỹ đạo TRAJ đang chạy; BEGIN đặt lại 1000. */
 #define PC_CMD_LINK_DIAG        0x2B    /* v0.24: [u8 page [, u8 clear]] -> chẩn đoán đường truyền (page 0) / nhịp quỹ đạo +
-                                           tuổi số đọc vị trí (page 1). clear = 1: xoá bộ đếm của trang SAU khi đọc.
-                                           Bố cục: xem PcLink_BuildLinkDiag trong pc_link.c và pc_tool.parse_link_diag */
+                                           tuổi số đọc vị trí (page 1) / v0.25: bus CAN, lô lệnh, driver tự gửi (page 2) /
+                                           v0.25.1: nhật ký lỗi giao thức CAN (page 3).
+                                           v0.26: lập lịch bus CAN (page 4). v0.27: Response của driver, kiểm chứng nhận biết hoàn thành (page 5). v0.28: bus servo (page 6).
+                                           v0.32: câu trả lời gửi lại, độ trễ STOP (page 7). v0.33: tải CPU (page 8..10).
+                                           clear = 1: xoá bộ đếm của trang SAU khi đọc.
+                                           Bố cục: xem build_link_diag trong pc_link.c và pc_tool.parse_link_diag */
+#define PC_CMD_MOTION_STATUS    0x2D    /* v0.29: [] -> trạng thái chuyển động, vì sao quỹ đạo chưa chạy được, lần từ chối và
+                                           lần firmware tự dừng gần nhất. Bố cục: Motion_BuildStatus (motion.c) */
+#define PC_CMD_TRAJ_REPORT      0x2E    /* v0.30: [] -> báo cáo sai số bám của quỹ đạo gần nhất đã kết thúc (Mon_BuildReport, monitor.c).
+                                           Có sau khi phát hết ~MON_TAIL_MS; ERR_PARAM = chưa có quỹ đạo nào */
+#define PC_CMD_REC              0x2F    /* v0.30: hộp đen. [u8 0] thông tin (Mon_RecInfo) | [u8 1, u16 from] đọc -> [u16 from, u8 lần đóng
+                                           băng, n x RecItem] (n = 0: chưa đóng băng hoặc hết) | [u8 2] xoá, ghi tiếp | [u8 3]
+                                           đóng băng ngay để xem */
 #define PC_CMD_MOVE_SYNC        0x24    /* mask, 7 x i32 pos, u8 speed_pct, u16 min_time_ms -> trả u32 T_ms */
 #define PC_CMD_BOOTLOADER       0x30    /* "BOOT" (4 byte) -> trả OK, dừng motor, nhảy vào bootloader ROM
                                            (nạp lại firmware qua USART1 bằng tools/flash_uart.py) */
@@ -73,13 +84,13 @@
  * (v0.14 đầu tiên dùng 0x40..0x43 -> trả lời 0xC0..0xC3 trùng mã sự kiện, PC không nhận được.) */
 _Static_assert(PC_CMD_TRAJ_STATUS < 0x40 && PC_CMD_GET_TASKS < 0x40 && PC_CMD_GRIPPER < 0x40 &&
                PC_CMD_SERVO_CFG < 0x40 && PC_CMD_SERVO_LOG < 0x40 && PC_CMD_SAFETY_CFG < 0x40 && PC_CMD_TRAJ_TRIM < 0x40 && PC_CMD_TRAJ_SCALE < 0x40 &&
-               PC_CMD_LINK_DIAG < 0x40,
+               PC_CMD_LINK_DIAG < 0x40 && PC_CMD_MOTION_STATUS < 0x40 && PC_CMD_TRAJ_REPORT < 0x40 && PC_CMD_REC < 0x40,
                "ma lenh PC phai < 0x40");
 
 #define PC_EVT_TELEMETRY        0xC0
 #define PC_EVT_ZDT_RESP         0xC1
 #define PC_EVT_SERVO_RESP       0xC2
-#define PC_EVT_ZDT_STATUS       0xC3    /* addr, code, status (9F/E2/EE/9E) */
+#define PC_EVT_ZDT_STATUS       0xC3    /* addr, code, status (9F/E2/EE/9E). 9F: driver báo, hoặc MCU tự nhận biết (v0.27) */
 #define PC_EVT_HOME_SEQ         0xC4    /* state, joint (1..6), error (xem home_seq.h) */
 
 void     PcLink_Init(void);

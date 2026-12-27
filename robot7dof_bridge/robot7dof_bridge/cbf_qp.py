@@ -23,6 +23,7 @@ import math
 import os
 import time
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import numpy as np
 
@@ -123,12 +124,24 @@ def _moving(x):
     return x.k > 0 or (x.is_self and x.k2 > 0)
 
 
+class Plane(NamedTuple):
+    """Một mặt phẳng tách đã nhớ giữa khâu k và vật cản `name` (xem update_planes)."""
+    step: int              # chu kỳ gặp lần cuối
+    k: int                 # khâu
+    loc: np.ndarray        # điểm trên khâu, hệ {k}
+    p_o: np.ndarray        # điểm gần nhất trên vật cản, hệ base
+    n: np.ndarray          # pháp tuyến đơn vị, từ vật cản sang khâu
+    name: str              # tên cặp
+
+
 def barrier_rows(q, F, prox, p: CBFParams, planes=()):
-    """Các hàng ràng buộc CBF  a q̇ ≥ b  cho mọi cặp có d < d_act, cộng các mặt phẳng tách đã lưu (planes).
+    """Các hàng ràng buộc CBF  a q̇ ≥ b  cho mọi cặp có d < d_act, cộng các mặt phẳng tách đã lưu (planes: [Plane]).
+    Cặp (khâu, vật cản) đã có mặt phẳng thì không lấy lại từ prox: điểm gần nhất hiện tại của nó đã nằm trong planes.
     Trả về (A, b, h) với h = d − d_s từng hàng."""
     rows, rhs, hs = [], [], []
     al = p.alpha_eff
-    for k, p_loc, p_o, n in planes:
+    covered = {(c.k, c.name) for c in planes}
+    for _, k, p_loc, p_o, n, _ in planes:
         # vật cản lồi O, mặt phẳng tách qua p_O pháp tuyến n: dist(p, O) ≥ nᵀ(p − p_O) với mọi p ⇒ ràng buộc trên
         # khoảng cách tới mặt phẳng là bảo thủ (an toàn); p gắn cứng trên khâu k (p_loc trong hệ {k})
         pw = F[k][:3, :3] @ p_loc + F[k][:3, 3]
@@ -142,7 +155,7 @@ def barrier_rows(q, F, prox, p: CBFParams, planes=()):
         rhs.append(min(-al * h, 0.0))
         hs.append(h)
     for x in prox:
-        if x.d >= p.d_act or not _moving(x):
+        if x.d >= p.d_act or not _moving(x) or (not x.is_self and (x.k, x.name) in covered):
             continue
         a = x.n @ kin.jacobian(F, upto=x.k, point=x.p)[:3]
         if x.is_self:
@@ -159,18 +172,27 @@ def barrier_rows(q, F, prox, p: CBFParams, planes=()):
     return np.array(rows), np.array(rhs), np.array(hs)
 
 
-def velocity_bounds(q, dt, p: CBFParams):
-    """q̇_min, q̇_max: vận tốc lớn nhất và khoảng còn lại tới giới hạn vị trí (đi tối đa k_lim phần trong một chu kỳ)."""
+def velocity_bounds(q, dt, p: CBFParams, acc=None):
+    """q̇_min, q̇_max theo vận tốc lớn nhất và quãng còn lại tới giới hạn vị trí.
+    Lập đường ngoại tuyến (acc = None): mỗi chu kỳ đi tối đa k_lim phần quãng còn lại; luật thời gian đặt sau.
+    Trực tuyến (acc, rad/s²): phải còn đủ quãng để hãm với gia tốc acc, v²/(2·acc) + v·dt/2 ≤ quãng còn lại. Quy tắc k_lim không dùng
+    được ở đây: nó đòi hãm nhanh hơn acc nhiều lần ngay sát giới hạn."""
     vmax = p.qd_max * p.qd_scale
-    lo = np.maximum(-vmax, p.k_lim * (kin.Q_MIN - q) / dt)
-    hi = np.minimum(vmax, p.k_lim * (kin.Q_MAX - q) / dt)
-    return np.minimum(lo, 0.0), np.maximum(hi, 0.0)
+
+    def cap(room):
+        room = np.maximum(room, 0.0)
+        if acc is None:
+            return np.minimum(vmax, p.k_lim * room / dt)
+        return np.minimum(vmax, acc * (np.sqrt(dt * dt / 4.0 + 2.0 * room / acc) - dt / 2.0))
+    return -cap(q - kin.Q_MIN), cap(kin.Q_MAX - q)
 
 
-def cbf_step(q, F, e, xd_dot, prox, dt, p: CBFParams, qd_sec=None, planes=()):
+def cbf_step(q, F, e, xd_dot, prox, dt, p: CBFParams, qd_sec=None, planes=(), lock=(), one_way=None):
     """Một chu kỳ CBF-QP. e = [p_d − p; log(R_d Rᵀ)] (kin.pose_error), xd_dot = vận tốc tham chiếu 6D.
-    Trả về (q̇, info)."""
+    lock: chỉ số các khớp phải đứng yên. one_way = {khớp: ±1}: khớp chỉ được quay theo chiều đó. Trả về (q̇, info)."""
+    lock = list(lock)
     J = kin.jacobian(F)
+    J[:, lock] = 0.0                                    # khớp khoá không đóng góp gì -> nghiệm QP của nó đúng bằng 0
     Wd = _weights(p)
     v_ref = xd_dot + np.concatenate([p.k_pos * e[:3], p.k_rot * e[3:]])
     JW = J.T * Wd
@@ -179,13 +201,22 @@ def cbf_step(q, F, e, xd_dot, prox, dt, p: CBFParams, qd_sec=None, planes=()):
     if qd_sec is not None:                              # ½μ‖q̇ − q̇_phụ‖²: chỉ khi có mục tiêu phụ
         # chiếu vào null-space của J: q̇_phụ ∈ N(J) ⇒ (JᵀWJ + μI) q̇_phụ = μ q̇_phụ, nên số hạng phụ cộng thêm đúng
         # q̇_phụ vào nghiệm mà không làm lệch vận tốc đầu công cụ (không gây sai số dừng của nhiệm vụ bám)
+        qd_sec = np.array(qd_sec, float)
+        qd_sec[lock] = 0.0
         qd_sec = qd_sec - np.linalg.pinv(J) @ (J @ qd_sec)
         H += p.mu * np.eye(kin.N)
         f -= p.mu * qd_sec
-    if planes:          # cặp khâu–vật cản đã có trong bộ nhớ mặt phẳng (gồm điểm gần nhất hiện tại): chỉ giữ cặp tự va chạm
-        prox = [x for x in prox if x.is_self]
     Ab, bb, hs = barrier_rows(q, F, prox, p, planes)
     lo, hi = velocity_bounds(q, dt, p)
+    if one_way:
+        lo, hi = np.array(lo, float), np.array(hi, float)
+        for j, sgn in one_way.items():
+            lo[j], hi[j] = (max(lo[j], 0.0), max(hi[j], 0.0)) if sgn > 0 else (min(lo[j], 0.0), min(hi[j], 0.0))
+    if lock:
+        Ab = np.array(Ab, float)
+        Ab[:, lock] = 0.0
+        lo, hi = np.array(lo, float), np.array(hi, float)
+        lo[lock], hi[lock] = -1.0, 1.0                  # không để giới hạn khớp đẩy khớp đang khoá
     A = np.vstack([Ab, np.eye(kin.N), -np.eye(kin.N)])
     b = np.concatenate([bb, lo, -hi])
     t0 = time.perf_counter()
@@ -281,7 +312,7 @@ def _stuck_reason(q, n_cbf_active):
 def update_planes(cache, prox, F, k, dt, params: CBFParams):
     """Bộ nhớ mặt phẳng tách (mục 6 tài liệu lý thuyết). Điểm gần nhất trên mesh không lồi có thể NHẢY giữa các vùng
     của khâu: chỉ ràng buộc điểm hiện tại thì vùng kia lén tiến vào. Giữ các điểm gần nhất đã gặp (gắn cứng vào khâu)
-    cùng mặt phẳng tách của chúng và ràng buộc tất cả. Phần tử: (bước, khâu k, điểm trong hệ {k}, p_O, n, tên cặp)."""
+    cùng mặt phẳng tách của chúng và ràng buộc tất cả. cache: [Plane], sửa tại chỗ; trả về danh sách còn hiệu lực."""
     if params.cache_s <= 0:
         return []
     for x in prox:
@@ -289,13 +320,12 @@ def update_planes(cache, prox, F, k, dt, params: CBFParams):
             continue
         Rk, tk = F[x.k][:3, :3], F[x.k][:3, 3]
         loc = Rk.T @ (x.p - tk)
-        p_o = x.p - x.d * x.n
-        hit = [i for i, c in enumerate(cache)
-               if c[1] == x.k and c[5] == x.name and np.linalg.norm(c[2] - loc) < 0.002]
+        new = Plane(k, x.k, loc, x.p - x.d * x.n, x.n.copy(), x.name)
+        hit = [i for i, c in enumerate(cache) if c.k == x.k and c.name == x.name and np.linalg.norm(c.loc - loc) < 0.002]
         if hit:                                             # gặp lại: cập nhật mặt phẳng và làm mới thời điểm
-            cache[hit[0]] = (k, x.k, loc, p_o, x.n.copy(), x.name)
+            cache[hit[0]] = new
         else:
-            cache.append((k, x.k, loc, p_o, x.n.copy(), x.name))
+            cache.append(new)
     # Mặt phẳng tách chỉ là cận dưới BẢO THỦ. Khi khâu đã đi vòng qua vật cản, mặt phẳng cũ có thể chặn chuyển động
     # hợp lệ dù khâu đang ở xa. Khoảng cách FCL hiện tại của cặp (khâu, vật cản) là min trên CẢ khâu, nên nếu nó
     # ≥ d_s + plane_keep thì mọi điểm của khâu (kể cả vùng chưa từng là điểm gần nhất) đều đang an toàn: bỏ mặt phẳng.
@@ -304,7 +334,7 @@ def update_planes(cache, prox, F, k, dt, params: CBFParams):
         if not x.is_self:
             pair_d[(x.k, x.name)] = min(pair_d.get((x.k, x.name), math.inf), x.d)
     lim = params.d_safe + params.plane_keep
-    return [c for c in cache if (k - c[0]) * dt <= params.cache_s and pair_d.get((c[1], c[5]), math.inf) < lim]
+    return [c for c in cache if (k - c.step) * dt <= params.cache_s and pair_d.get((c.k, c.name), math.inf) < lim]
 
 
 def joint_step(q, F, v_ref, prox, dt, p: CBFParams, planes=()):
@@ -312,8 +342,6 @@ def joint_step(q, F, v_ref, prox, dt, p: CBFParams, planes=()):
     và giới hạn khớp như cbf_step. Nghiệm = hình chiếu của v_ref lên tập vận tốc an toàn (bộ lọc an toàn)."""
     H = (1.0 + p.lam) * np.eye(kin.N)
     f = -np.asarray(v_ref, float)
-    if planes:
-        prox = [x for x in prox if x.is_self]
     Ab, bb, hs = barrier_rows(q, F, prox, p, planes)
     lo, hi = velocity_bounds(q, dt, p)
     A = np.vstack([Ab, np.eye(kin.N), -np.eye(kin.N)])
@@ -410,7 +438,6 @@ def follow_path(path, dist_fn, params: CBFParams | None = None, *, dt=0.02, v_pa
         sd = v_nom * sigma if sv < Ltot else 0.0
         sv = min(Ltot, sv + sd * dt)
         cache = update_planes(cache, prox, F, k, dt, params)
-        planes = [(c[1], c[2], c[3], c[4]) for c in cache]
         v_ref = t * sd + k_q * e
         if secondary is not None and sv < Ltot:
             g = sec_gain * kin.null_gradient(q, F, secondary, [x for x in prox if x.is_self])
@@ -419,7 +446,7 @@ def follow_path(path, dist_fn, params: CBFParams | None = None, *, dt=0.02, v_pa
                 g *= sec_cap / gn
             v_ref = v_ref + g
             sec_max = max(sec_max, min(gn, sec_cap))
-        qd, info = joint_step(q, F, v_ref, prox, dt, params, planes)
+        qd, info = joint_step(q, F, v_ref, prox, dt, params, cache)
         last_active = info["n_cbf_active"]
         q = np.clip(q + dt * qd, kin.Q_MIN, kin.Q_MAX)
         qs.append(q.copy())
@@ -467,6 +494,9 @@ def path_clearance(path, dist_fn, max_step=math.radians(1.0)):
     return (None if d_all == math.inf else d_all, p_all, None if d_arm == math.inf else d_arm, p_arm)
 
 
+NEAR_GOAL = 6e-3     # m (kể cả 0.1 m x góc rad): gần đích hơn mức này mà hết giờ thì thử đi nốt không có mục tiêu phụ
+
+
 def min_jerk(tau):
     """s(τ) = 10τ³ − 15τ⁴ + 6τ⁵ và ds/dτ, τ ∈ [0, 1]."""
     tau = min(max(tau, 0.0), 1.0)
@@ -475,7 +505,7 @@ def min_jerk(tau):
 
 def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_ang=0.3, dt=0.02,
                settle_s=2.0, tol_p=2e-4, tol_o=0.1 * kin.DEG, secondary: kin.NullWeights | None = None,
-               max_points=80, stuck_s=1.5, accept_p=5e-4, accept_o=0.5 * kin.DEG):
+               max_points=80, stuck_s=1.5, accept_p=5e-4, accept_o=0.5 * kin.DEG, lock=(), one_way=None):
     """Đi thẳng từ fk(q0) tới T_goal bằng luật vận tốc khớp `method` ("cbf" | "paper"), mô phỏng vòng kín trên mô hình
     động học với chu kỳ dt (cùng chu kỳ phát quỹ đạo của MCU). Tham chiếu: nội suy vị trí thẳng, hướng theo trục quay,
     luật thời gian min-jerk, vận tốc đỉnh v_lin (m/s) / w_ang (rad/s). Trả về kin.LineResult; info gồm h_min (CBF),
@@ -484,7 +514,9 @@ def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_
     mà vẫn < accept_p / accept_o (0.5 mm / 0.5°; 0.3° tới 10/12/2026: khi ràng buộc CBF đang hoạt động, mục tiêu phụ null-space kéo sai số hướng xác lập lên ~0.32°) thì cũng coi là tới đích (thêm 09/12/2026): số hạng điều chuẩn của QP
     và thế null-space để lại sai số xác lập hướng ≈ 0.10°, đúng bằng ngưỡng cũ, nên tư thế tool thẳng đứng bị loại oan
     ("không hội tụ") và tầng chọn tư thế chuyển sang tư thế nghiêng 15° (lỗi S09). 0.3° ở đầu tool 138 mm ≈ 0.7 mm,
-    nhỏ hơn độ lặp lại của servo J7 (±10 µs)."""
+    nhỏ hơn độ lặp lại của servo J7 (±10 µs).
+    lock (chỉ với "cbf"): các khớp giữ nguyên góc suốt đoạn, vd. (0,) = khoá J1 để độ rơ hộp số không đổi phía.
+    one_way (chỉ với "cbf"): {khớp: ±1}, khớp chỉ quay một chiều."""
     if params is None:
         params = CBFParams() if method == "cbf" else PaperParams()
     q = np.clip(np.asarray(q0, float), kin.Q_MIN, kin.Q_MAX)
@@ -502,7 +534,9 @@ def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_
     mman, best_e, best_k, last_active = math.inf, math.inf, 0, 0
     cache = []          # mặt phẳng tách đã gặp: (bước, khâu k, điểm trong hệ {k}, p_O, n, tên cặp)
     reason, ok = "", False
-    for k in range(n_max):
+    k = -1
+    while k + 1 < n_max:
+        k += 1
         tau = min(k * dt / Tdur, 1.0)
         s, ds = min_jerk(tau)
         sd = ds / Tdur if k * dt < Tdur else 0.0
@@ -527,6 +561,13 @@ def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_
             n_viol += 1
         eg = kin.pose_error(T_goal, F[-1])
         eg_n = float(np.linalg.norm(eg[:3]) + 0.1 * np.linalg.norm(eg[3:]))
+        if (secondary is not None and eg_n < NEAR_GOAL
+                and (k == n_max - 1 or (k * dt > Tdur and (k - best_k) * dt > stuck_s))
+                and (np.linalg.norm(eg[:3]) >= accept_p or np.linalg.norm(eg[3:]) >= accept_o)):
+            # Sắp bị loại dù chỉ còn cách đích ~1 mm: gần tư thế duỗi, σ_min² của J nhỏ ngang μ nên số hạng μ‖q̇ − q̇_phụ‖²
+            # làm sai số cuối tắt rất chậm. Bỏ mục tiêu phụ và cho thêm settle_s để đi nốt. Đường đang đạt thì không vào đây.
+            secondary, best_e, best_k = None, eg_n, k
+            n_max = k + 1 + int(settle_s / dt)
         if k * dt >= Tdur and np.linalg.norm(eg[:3]) < tol_p and np.linalg.norm(eg[3:]) < tol_o:
             ok = True
             break
@@ -541,12 +582,11 @@ def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_
         t0 = time.perf_counter()
         if method == "cbf":
             cache = update_planes(cache, prox, F, k, dt, params)
-            planes = [(c[1], c[2], c[3], c[4]) for c in cache]
             qd_sec = None
             if secondary is not None:
                 w = kin.NullWeights(**{**secondary.__dict__, "obstacle": 0.0, "self_coll": 0.0})
                 qd_sec = kin.null_gradient(q, F, w, ())
-            qd, info = cbf_step(q, F, e, xd_dot, prox, dt, params, qd_sec, planes)
+            qd, info = cbf_step(q, F, e, xd_dot, prox, dt, params, qd_sec, cache, lock, one_way)
             n_act_max = max(n_act_max, info["n_cbf_active"])
             last_active = info["n_cbf_active"]
         else:
@@ -598,4 +638,48 @@ def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_
                    "t_step_ms_mean": 1000 * float(np.mean(t_solve)) if t_solve else 0.0,
                    "t_step_ms_max": 1000 * float(np.max(t_solve)) if t_solve else 0.0,
                    "n_active_max": n_act_max})
+    return r
+
+
+# ---------------------------------------------------------------- đường thẳng êm: khớp không quay đi rồi quay lại
+QUIET_JOINTS = (0, 1, 2, 3, 4)      # J1..J5 ép một chiều; J6, J7 để tự do cho hướng của tool
+QUIET_TOL_DEG = 0.05
+
+
+def back_deg(qs):
+    """Độ "quay đi rồi quay lại" của từng khớp (độ): tổng quãng đã quay − |cuối − đầu|. 0 = khớp chỉ quay một chiều.
+    Mỗi lần đổi chiều, khớp đi qua khe hở của hộp số (sau encoder nên không đo được) và đầu công cụ giật nhẹ."""
+    q = np.degrees(np.asarray(qs, float))
+    if len(q) < 2:
+        return np.zeros(kin.N)
+    return np.maximum(np.abs(np.diff(q, axis=0)).sum(axis=0) - np.abs(q[-1] - q[0]), 0.0)
+
+
+def _line_rank(r, params):
+    """Nhỏ hơn = tốt hơn: (không tới đích, sát giới hạn / kỳ dị / vật cản, thiếu khoảng cách tới giới hạn khớp)."""
+    close = r.min_clear is not None and r.min_clear < params.d_safe - 1e-4
+    bad = r.min_margin_deg < kin.M_HARD_DEG or r.min_manip < kin.MANIP_MIN_REL * kin.W_HOME or close
+    return (not r.ok, bad, max(0.0, kin.M_GOOD_DEG - r.min_margin_deg))
+
+
+def quiet_line(q0, T_goal, dist_fn, params, *, secondary=None, lock=(), one_way=None, **kw):
+    """Đường thẳng CBF-QP ít đổi chiều khớp nhất. Ràng buộc va chạm và lock / one_way của nơi gọi giữ nguyên.
+      1. Không null-space: chuyển động nhỏ nhất.
+      2. Khớp J1..J5 nào còn quay đi quay lại: lập lại, ép mỗi khớp chỉ quay theo chiều của tổng quãng đi.
+      3. Kết quả sát giới hạn khớp, kỳ dị hoặc vật cản: thử thêm null-space (secondary) và lấy đường tốt hơn.
+    Vì sao: thế giữ dáng của null-space kéo khớp đi rồi trả về trong đoạn nâng / hạ (robot 26/12: tắt thì êm hơn)."""
+    r = track_line(q0, T_goal, dist_fn, "cbf", params, lock=lock, one_way=one_way, **kw)
+    back = back_deg(r.qs)
+    if r.ok and back[list(QUIET_JOINTS)].max() > QUIET_TOL_DEG:
+        net = np.asarray(r.qs[-1]) - np.asarray(r.qs[0])
+        signs = {j: (1 if net[j] >= 0 else -1) for j in QUIET_JOINTS if j not in lock}
+        r2 = track_line(q0, T_goal, dist_fn, "cbf", params, lock=lock, one_way={**signs, **(one_way or {})}, **kw)
+        if back_deg(r2.qs)[:6].sum() < back[:6].sum() and _line_rank(r2, params) <= _line_rank(r, params):
+            r = r2
+    rank = _line_rank(r, params)
+    if secondary is not None and rank > (False, False, 0.0):
+        rn = track_line(q0, T_goal, dist_fn, "cbf", params, secondary=secondary, lock=lock, one_way=one_way, **kw)
+        if _line_rank(rn, params) < rank or (not r.ok and not rn.ok and rn.fraction > r.fraction):
+            r = rn
+    r.info["back_deg"] = back_deg(r.qs)
     return r

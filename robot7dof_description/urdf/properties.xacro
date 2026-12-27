@@ -12,6 +12,8 @@
   <!-- Vi tri base_link trong he world (m, do). Mac dinh: world trung base_link -->
   <xacro:property name="BASE_X" value="0.070"/>
   <xacro:property name="BASE_Y" value="0.250"/>
-  <xacro:property name="BASE_Z" value="0.0"/>
+  <!-- 27/12/2026: robot that dung thap hon lenh 2 mm (lenh z = 2 thi cham van, firmware 1.0.2) -> ha goc robot 2 mm.
+       Doi o day thi doi ca base_xyz_m (bridge.yaml) va BASE_XYZ_M (arm_const.py); test_base_offset.py kiem ba cho khop nhau. -->
+  <xacro:property name="BASE_Z" value="-0.002"/>
   <xacro:property name="BASE_YAW" value="0"/>
 </robot>

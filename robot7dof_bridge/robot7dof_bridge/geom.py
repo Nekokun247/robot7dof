@@ -552,6 +552,25 @@ class SceneGeom:
                 self.other.setdefault(n, float(v))
 
     @staticmethod
+    def _half(b):
+        """Nửa cạnh hộp bao của một thân, theo trục riêng (tâm hộp là b.c)."""
+        return (np.array(b.shape.aabb_local.max_, float) - np.array(b.shape.aabb_local.min_, float)) / 2
+
+    def world_boxes(self):
+        """[(tên, tâm, trục 3x3, nửa cạnh)] hộp bao theo trục riêng của từng vật cản, hệ gốc của robot_description."""
+        return [(b.name, b.T[:3, :3] @ b.c + b.T[:3, 3], b.T[:3, :3].copy(), self._half(b)) for b in self.world]
+
+    def hang_below(self, q, p_tool, T_base):
+        """Ở tư thế q, điểm thấp nhất của tay kẹp và vật đang cầm nằm dưới đầu công cụ p_tool (hệ base) bao nhiêu mét."""
+        st = self.place(q)
+        z = []
+        for i in range(st.n_moving):
+            if st.k[i] == len(self.robot.arm):
+                T, b = T_base @ st.T[i], st.bodies[i]
+                z.append(T[2, :3] @ b.c + T[2, 3] - np.abs(T[2, :3]) @ self._half(b))
+        return max(0.0, float(p_tool[2] - min(z))) if z else 0.0
+
+    @staticmethod
     def _signature(world, att, touch, acm):
         def body(b):
             return (b.name, b.owner, b.kind, tuple(np.round(b.T[:3, :], 5).ravel()), round(b.r, 5))
@@ -885,6 +904,9 @@ class SceneMirror:
     """Bản sao Planning Scene trong tiến trình. node: MovePose (có ps_cli, js, wait)."""
 
     REFRESH_MAX_AGE_S = 2.0      # dự phòng: đọc lại cảnh ít nhất mỗi ngần này giây khi đang dùng
+    # MoveIt có lúc ngừng phát /monitored_planning_scene dù vẫn nhận vật cản (27/12/2026, robot ảo; không rõ vì sao). Khi đó bản sao cũ tới 2 s,
+    # vật đang cầm đã chạm hộp mới đặt rồi robot mới dừng. Topic im quá SILENT_S thì tự hỏi lại cảnh dày hơn (nội dung không đổi: chỉ tốn vài ms).
+    SILENT_S, SILENT_AGE_S = 0.5, 0.2
 
     def __init__(self, node, arm_joints):
         self.node = node
@@ -892,6 +914,7 @@ class SceneMirror:
         self._rlock = threading.Lock()
         self.dirty = True
         self.t_load = 0.0
+        self.t_msg = 0.0             # lúc nhận tin gần nhất trên topic, kể cả tin chỉ có góc khớp
         self.n_load = 0
         urdf = self._param("robot_description")
         robot = RobotModel(urdf, arm_joints)
@@ -919,8 +942,15 @@ class SceneMirror:
     def invalidate(self):
         self.dirty = True
 
+    def silent(self, sec=SILENT_S):
+        return time.time() - self.t_msg > sec
+
+    def stale(self):
+        return self.dirty or time.time() - self.t_load > (self.SILENT_AGE_S if self.silent() else self.REFRESH_MAX_AGE_S)
+
     def on_scene_msg(self, msg):
         """Gọi từ callback /monitored_planning_scene: chỉ tin có đổi vật cản / vật cầm / ACM mới đánh dấu."""
+        self.t_msg = time.time()
         if (not msg.is_diff or msg.world.collision_objects or msg.robot_state.attached_collision_objects
                 or msg.allowed_collision_matrix.entry_names):
             self.dirty = True
@@ -928,10 +958,10 @@ class SceneMirror:
     def refresh(self, force=False):
         # Hỏi dịch vụ NGOÀI khoá self.lock (giai đoạn 3: vòng điều khiển 100 Hz đọc self.geom dưới khoá này, không
         # được đứng chờ một lần hỏi Planning Scene); chỉ giữ khoá lúc nạp cảnh mới. _rlock: một lần hỏi tại một thời điểm.
-        if not (force or self.dirty or time.time() - self.t_load > self.REFRESH_MAX_AGE_S):
+        if not (force or self.stale()):
             return
         with self._rlock:
-            if not (force or self.dirty or time.time() - self.t_load > self.REFRESH_MAX_AGE_S):
+            if not (force or self.stale()):
                 return                          # luồng khác vừa nạp xong
             from moveit_msgs.msg import PlanningSceneComponents as C
             from moveit_msgs.srv import GetPlanningScene

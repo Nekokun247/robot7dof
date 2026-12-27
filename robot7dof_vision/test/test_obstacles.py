@@ -209,12 +209,14 @@ def _tracker_scene(size=(80, 50, 100), pos=(40, 20), seed=11):
     return rng, z0, scene, box_px, det, tr
 
 
-def _run(tr, det, rng, depth_fn, occ, t, n):
+def _run(tr, det, rng, depth_fn, occ, t, n, empty=True):
+    """empty=True: như obstacle_detector thật (v0.3.1, có bằng chứng trống); False: quy tắc cũ chỉ theo tỷ lệ che."""
     pub = None
     for _ in range(n):
         t += 0.1
         f = depth_fn()
-        pub = tr.update(det.detect(f, occ), stamp=t, occlusion=occ)
+        pub = tr.update(det.detect(f, occ), stamp=t, occlusion=occ,
+                        empty_fn=(lambda sl: det.empty_patch(f, sl)) if empty else None)
     return pub, t
 
 
@@ -321,24 +323,24 @@ def test_split_fragment_of_occluded_obstacle_absorbed():
     assert np.all(np.asarray(pub[0][1].size_mm) >= size0 - 1.0)
 
 
-def _startup_ghost(reset):
+def _startup_ghost(reset, empty=False):
     """Trước MoveIt: chỉ có TF khâu cố định -> mặt nạ nhỏ ở đế, xa cánh tay -> bóng ma cánh tay bị 'xác nhận tự do'.
     MoveIt lên: mặt nạ đủ khâu phủ cánh tay. reset=True mô phỏng obstacle_detector gọi reset_free() lúc đủ khâu."""
     rng, z0, scene, box_px, det, tr = _tracker_scene(size=(60, 50, 350))   # 'scene' = cánh tay robot
     base_only = np.zeros_like(box_px)
     base_only[650:, 600:700] = True                                       # mặt nạ thiếu: chỉ quanh đế
-    pub, t = _run(tr, det, rng, lambda: frames(scene, 1, rng)[0], base_only, 0.0, 6)
+    pub, t = _run(tr, det, rng, lambda: frames(scene, 1, rng)[0], base_only, 0.0, 6, empty)
     assert len(pub) == 1
     if reset:
         tr.reset_free()
     full = cv2.dilate(box_px.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
     f_robot = lambda: np.where(full, 0, frames(scene, 1, rng)[0]).astype(np.uint16)
-    pub, t = _run(tr, det, rng, f_robot, full, t, 8)
+    pub, t = _run(tr, det, rng, f_robot, full, t, 8, empty)
     return pub
 
 
 def test_startup_ghost_dropped_after_mask_becomes_complete():
-    assert _startup_ghost(reset=True) == []
+    assert _startup_ghost(reset=True) == [] and _startup_ghost(reset=True, empty=True) == []
 
 
 def test_startup_ghost_is_held_without_reset():
@@ -417,3 +419,57 @@ def test_robot_residue_merged_into_obstacle_is_cut(lag):
     obs = det.detect(f, ex)
     big = max(obs, key=lambda o: o.size_mm[0] * o.size_mm[1])
     assert abs(big.size_mm[2] - 240) < 6 and big.size_mm[1] < 66, [o.size_mm for o in obs]
+
+
+def _moving_scene(rng, z0, x, y, px, size=(60, 60, 80)):
+    return add_box(z0, x, y, px, 20, *size, 0)
+
+
+@pytest.mark.parametrize("fps", [10, 30])
+@pytest.mark.parametrize("v", [100.0, 200.0])
+def test_moving_obstacle_is_tracked_under_the_robot_arm(fps, v):
+    """Hộp chạy ngang qua dưới một tay robot rộng ~110 mm rồi ló ra phía kia: suốt lúc đó phải luôn có trong danh sách, đúng chỗ, đúng cỡ.
+    Trước 25/12/2026 chỉ vật ĐỨNG YÊN được giữ khi bị che: vật đang chạy biến mất sau ~0.3 s, đúng lúc nó ở sát robot nhất."""
+    rng, z0, _, _, det, tr = _tracker_scene()
+    _, x, y = board_depth()
+    arm = np.zeros(z0.shape, bool)
+    arm[:, 640:780] = True
+    t, oid, worst, seen_hidden = 0.0, None, 0.0, 0
+    px = -170.0
+    while px < 210.0:
+        scene = _moving_scene(rng, z0, x, y, px)
+        f = _hide(scene, z0, arm, rng)
+        pub = tr.update(det.detect(f, arm), stamp=t, occlusion=arm, empty_fn=lambda sl, f=f: det.empty_patch(f, sl))
+        if t > 0.6:
+            assert pub, f"mất vật ở x = {px:.0f} mm"
+            c = [float(np.dot(o.center_cam, det.e1)) * 1000 for _, o in pub]
+            i = int(np.argmin(np.abs(np.array(c) - px)))
+            worst = max(worst, abs(c[i] - px))
+            seen_hidden += pub[i][1].occluded
+            oid = oid or pub[i][0]
+        t += 1.0 / fps
+        px += v / fps
+    assert seen_hidden >= 0.25 * fps * 100.0 / v
+    assert worst < 30.0
+    assert tr._published()[0][0] == oid                      # ló ra vẫn là vật cũ
+
+
+def test_moving_obstacle_that_never_comes_out_is_dropped_later():
+    """Chui xuống dưới tay rồi biến mất hẳn (bị nhấc đi): giữ một lúc cho an toàn, không giữ mãi."""
+    rng, z0, _, _, det, tr = _tracker_scene()
+    _, x, y = board_depth()
+    arm = np.zeros(z0.shape, bool)
+    arm[:, 640:780] = True
+    t = 0.0
+    for px in np.arange(-170.0, 40.0, 15.0):
+        f = _hide(_moving_scene(rng, z0, x, y, px), z0, arm, rng)
+        pub = tr.update(det.detect(f, arm), stamp=t, occlusion=arm, empty_fn=lambda sl, f=f: det.empty_patch(f, sl))
+        t += 0.1
+    assert pub and pub[0][1].occluded
+    for k in range(80):
+        f = frames(z0, 1, rng, holes=0.0)[0]
+        pub = tr.update(det.detect(f, arm), stamp=t, occlusion=arm, empty_fn=lambda sl, f=f: det.empty_patch(f, sl))
+        t += 0.1
+        if k == 10:
+            assert pub, "mới 1 s đã bỏ"
+    assert pub == []

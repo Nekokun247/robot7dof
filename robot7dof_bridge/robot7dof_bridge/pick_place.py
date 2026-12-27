@@ -7,150 +7,87 @@ Chế độ tĩnh (scene.yaml):
   ros2 run robot7dof_bridge pick_place --object cube --place place_a
 
 Chế độ thị giác YOLO-seg (/targets/json, Phần F):
-  ros2 run robot7dof_bridge pick_place --from-yolo --target-size 28 28 92 --squeeze 2.0 --max-tilt 15 --place-xy 250 -160
-  ros2 run robot7dof_bridge pick_place --from-yolo --target-size 28 28 92 --squeeze 2.0 --max-tilt 15 --place-xy 250 -160 --loop --place-offset 0 45
+  ros2 run robot7dof_bridge pick_place --from-yolo --scene R01_ban_trong --target-size 28 28 92 --max-tilt 15   # thả ở places của kịch bản: (175, 25)
+  ros2 run robot7dof_bridge pick_place --from-yolo --scene R01_ban_trong --target-size 28 28 92 --max-tilt 15 --loop --place-xy 300 60 --place-offset 0 45   # nhiều vật, nhiều ô thả
+
+Các phần của chương trình:
+  pick_place.py        trình tự gắp – thả (_run), đoạn thẳng, dòng lệnh
+  pick_access.py       chấm điểm, chọn tư thế, lập trước ở luồng nền
+  grasp_candidates.py  sinh các hướng gắp và thả
+  pick_vision.py       gắp theo YOLO, xác nhận từ màn hình, trạng thái nhiệm vụ
+  pick_safety.py       cổng thị giác, dừng;  pick_report.py  bảng số liệu;  pick_const.py, pick_log.py  dùng chung
 """
 from __future__ import annotations
 
 import argparse
-import builtins
-import itertools
-import json
 import math
 import os
+import re
+import signal
 import sys
 import threading
 import time
-from types import SimpleNamespace
 
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Pose
 from moveit_msgs.msg import MoveItErrorCodes
+from rclpy.duration import Duration as RclDuration
+from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from shape_msgs.msg import SolidPrimitive
 
 from robot7dof_bridge import kin
+from robot7dof_bridge.cycle_timer import CycleTimer
+from robot7dof_bridge.grasp_candidates import GRASP_MODES, KIND_NAME, GraspCandidates, GraspRef, grasp_kind  # noqa: F401  (test và công cụ đọc từ đây)
 from robot7dof_bridge.move_pose import ARM_JOINTS, ERR, MovePose, fmt, make_executor, mat_to_quat, rpy_to_mat
-from robot7dof_bridge.pick_safety import Fail, VisionGate, ghost_overlap_frac
+from robot7dof_bridge.pick_access import EVAL_CAP, EVAL_FIRST, PickAccess, PlanFail, new_count  # noqa: F401
+from robot7dof_bridge.pick_const import GHOST_ABOVE_MM, J1, FINGER_MAX_MM, FINGER_MIN_MM, FRAME
+from robot7dof_bridge.pick_log import _TL, print  # noqa: A004
+from robot7dof_bridge.pick_report import print_statistics
+from robot7dof_bridge.pick_safety import STOP_EXIT, Fail, Stopped, VisionGate, ghost_overlap_frac
+from robot7dof_bridge.pick_vision import HmiConfirm, TaskPublisher, run_yolo_cycles, still_there  # noqa: F401
 from robot7dof_bridge.scene import SceneClient, default_scene_file, load_yaml, obj_pose_mm, objects_from_yaml
 from robot7dof_bridge.target_vision import (
-    TargetFilterConfig,
     YoloTargetClient,
     box_2d_clear,
     load_scene_preserve,
-    remove_from_scene,
-    sync_target_to_scene,
 )
 
-FRAME = "world"
-FINGER = "right_joint"
-FINGER_MIMIC = "left_joint"
 DEF_PICK = dict(
     approach=80,
     grasp_depth=25,
     lift=80,
-    squeeze=4.0,
+    squeeze=0.0,                           # mm siết thêm mỗi ngón; bảng gripper_map đã cho lực kẹp đủ (28 mm -> 2020 µs)
     open=25,
     speed=0.3,
     speed_slow=0.1,
     max_tilt=30,
     min_lift=30,
+    j1_takeup=1.5,                         # °: quay lấy rơ hộp số J1 trước khi hạ (dấu = chiều vào đích; 0: tắt), xem TEST_j1_backlash.md
 )
-FINGER_MIN_MM, FINGER_MAX_MM = 5.0, 30.0
 
 LINE_NAME = {"own": "IK vi phân tự viết", "cbf": "CBF-QP", "paper": "luật bài báo ICMT2025"}
 RELEASE_MM = 4.0
-PLACE_ALIGN_MM = 60.0
-EVAL_FIRST = 5
-RANK_TOP = 2
-DEFER_TIME_S = 15.0
-PLACE_CLEARANCE_MM = 2.0
+MAX_LINE_REPLANS = 5                  # số lần lập lại phần còn lại của một đoạn thẳng khi vật cản mới chắn; từ lần 2 chờ cảnh yên trước
+GHOST_WAIT_S = 1.0                    # s: chờ camera gỡ khối của vật vừa nhấc lên
+CLEAR_WAIT_S = 45.0                   # s: chờ vật cản mới rời đi trước khi bỏ chu trình (tính cả thời gian lập lại)
+LINE_WAIT_S = 15.0                    # s: chờ tối đa mỗi lần như vậy
 REUSE_TOL = np.radians([1.5] * 6 + [3.0])
 ATTACH_GAP_MM = 1.0
-PREFETCH_TOL = np.radians([2.0] * 6 + [4.0])
-
-_TL = threading.local()
 
 
-def print(*a, **k):  # noqa: A001
-    buf = getattr(_TL, "buf", None)
-    if buf is not None and k.get("file") is None:
-        buf.append(k.get("sep", " ").join(str(x) for x in a))
-        return
-    builtins.print(*a, **k)
+def pct_speed(s):
+    v = float(s)
+    if not 0.05 <= v <= 1.0:                                 # nan cũng rơi vào đây
+        raise argparse.ArgumentTypeError(f"{s}: tốc độ phải trong 0.05..1")
+    return v
 
 
-class Prefetch:
-    """Tính trước phương án tới điểm chờ trong luồng nền với bộ tham số bất biến (không race condition)."""
-
-    def __init__(self, pp, cands, what, after_mm, q, joints=None, excl=None, grasp_axes=None, ghost_ids=()):
-        self.pp = pp
-        self.excl = tuple(pp.excl if excl is None else excl)
-        self.grasp_axes = None if grasp_axes is None else [np.array(v, float) for v in grasp_axes]
-        self.ghost_ids = tuple(ghost_ids)
-        self.cnt = SimpleNamespace(tried=0, n_ik=0, plan_fail=0, last_err=None)
-        self.gen = pp.access_options(
-            cands, what, after_mm, self.cnt, excl=self.excl, grasp_axes=self.grasp_axes
-        )
-        self.q = np.asarray(q, float)
-        self.joints = dict(joints or {})
-        self.first, self.err, self.buf, self.version = None, None, [], None
-        self.t0, self.t_used = time.time(), 0.0
-        self.done = threading.Event()
-        self.mp = pp.mp
-        threading.Thread(target=self._run, daemon=True, name="prefetch").start()
-
-    def _run(self):
-        _TL.buf = self.buf
-        try:
-            with self.mp.assume(self.q, self.joints):
-                if self.mp.geom_mode == "inproc":
-                    self.mp.mirror.refresh()
-                self.version = self.mp.mirror.geom.version
-                self.first = next(self.gen, None)
-                if self.first is not None:
-                    self.pp.prepare_global(self.first[6], excl=self.excl, ghost_ids=self.ghost_ids)
-        except BaseException as e:  # noqa: BLE001
-            self.err = e
-        finally:
-            _TL.buf = None
-            self.t_used = time.time() - self.t0
-            self.done.set()
-
-    def take(self, pp):
-        t_w = time.time()
-        self.done.wait()
-        waited = time.time() - t_w
-        for line in self.buf:
-            builtins.print(line)
-        why = ""
-        if self.err is not None:
-            why = f"lỗi khi lập trước ({type(self.err).__name__}: {self.err})"
-        elif self.first is None:
-            why = "lập trước không ra phương án"
-        else:
-            if self.mp.geom_mode == "inproc":
-                self.mp.mirror.refresh()
-            if self.mp.mirror.geom.version != self.version:
-                why = "Planning Scene đã đổi trong lúc lập trước"
-            dq = np.abs(self.mp.arm_q() - self.q)
-            if not why and np.any(dq > PREFETCH_TOL):
-                why = f"tư thế thật lệch tư thế giả định {np.degrees(dq.max()):.1f}°"
-        if why:
-            builtins.print(f"  (bỏ kết quả lập trước: {why}; lập lại)")
-            return None
-        builtins.print(f"  (dùng kết quả lập trước: tính {self.t_used:.1f} s, chờ thêm {waited:.1f} s)")
-        return self.gen, self.first, self.cnt
-
-
-class PlanFail(Fail):
-    """Có tư thế hợp lệ nhưng bộ lập đường đi xa không lập được đường tới."""
-
-
-class PickPlace:
+class PickPlace(GraspCandidates, PickAccess):
     def __init__(self, mp: MovePose, sc: SceneClient, cfg: dict, step: bool):
         self.mp, self.sc, self.step = mp, sc, step
+        self.scene_name = ""                   # tên kịch bản, ghi vào cycles.jsonl
         self.p = {**DEF_PICK, **(cfg.get("pick") or {})}
         self.cfg = cfg
         self.n = 0
@@ -170,15 +107,23 @@ class PickPlace:
         self.approach_info = None
         self.approach_goal = None
         self.lift_path, self.lift_info = None, None
-        self.grasp_axes = None
         self.stats = []
         self.line_rec = []
         self.floor_z_mm = float(self.p.get("floor_z") or 0.0)
         self.round = False
         self.attached_now = False
         self.vision = VisionGate()
+        self.timer = CycleTimer()
+        self.run_i, self.run_n = 1, 1
+        # Vật gắp cho obstacle_detector (qua /task/state): chỉ các vật này được bỏ qua khi tìm vật cản
+        self.target_box = None             # [x, y, dài, rộng, cao] mm world: vật đang gắp / vừa thả
+        self.placed_boxes = []             # các vật đã thả ở những chu trình trước (vẫn nằm trong Planning Scene)
+        self.held_size = None              # [dài, rộng, cao] khi đang cầm
+        self.env = "?"                     # real | sim | gz (từ /robot/info)
 
-    def say(self, msg):
+    def say(self, msg, stage=None):
+        if stage:
+            self.timer.stage(stage)
         self.vision.require(msg)
         self.n += 1
         now = time.time()
@@ -193,10 +138,12 @@ class PickPlace:
         if self._base_xy_cache is not None:
             return self._base_xy_cache
         try:
-            b = self.mp.tf.lookup_transform(FRAME, "base_link", Time()).transform.translation
+            # chờ TF: vừa khởi động thì chưa có, mà trả (0, 0) là sai hướng đế -> vật và sai tầm với của YOLO
+            b = self.mp.tf.lookup_transform(FRAME, "base_link", Time(), RclDuration(seconds=2.0)).transform.translation
             self._base_xy_cache = (float(b.x * 1000.0), float(b.y * 1000.0))
             return self._base_xy_cache
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            print(f"  CẢNH BÁO: không đọc được TF {FRAME} -> base_link ({e}); tạm coi đế ở (0, 0)")
             return 0.0, 0.0
 
     def target_ghost_obstacles(self, c_mm, size_mm, margin_mm=8.0, world=None, yaw_deg=0.0) -> tuple[str, ...]:
@@ -224,6 +171,56 @@ class PickPlace:
                                   max_extra_mm=45.0) >= 0.7:
                 out.append(oid)
         return tuple(out)
+
+    def low_ghosts(self, excl):
+        """Trong excl, các khối cam_obs_* không cao hơn vật gắp quá GHOST_ABOVE_MM: ngón kẹp được phép nằm trong khối khi giải IK.
+        Khối cao hơn thì vẫn chặn, vì có thể là tay người đang ở ngay trên vật."""
+        ids = [e for e in excl if e.startswith("cam_obs_")]
+        if not ids or self._ghost_anchor is None:
+            return ()
+        c, size, _ = self._ghost_anchor
+        try:
+            world = self.sc.world_objects()
+        except Exception:  # noqa: BLE001
+            return ()
+        top = float(c[2]) + float(size[2]) / 2.0 + GHOST_ABOVE_MM
+        return tuple(i for i in ids if i in world and
+                     obj_pose_mm(world[i])[0][2] + world[i].primitives[0].dimensions[2] * 500.0 <= top)
+
+    def set_target(self, c_mm, size_mm):
+        """Vật này đã nằm trong Planning Scene ở c_mm: obstacle_detector khỏi báo nó thành vật cản lần nữa."""
+        self.held_size = None
+        self.target_box = [round(float(v), 1) for v in (c_mm[0], c_mm[1], *size_mm)]
+
+    def vision_state(self):
+        """Phần thêm vào /task/state cho obstacle_detector."""
+        k = list(self.placed_boxes) + ([self.target_box] if self.target_box is not None else [])
+        return {"known": k, "held": None if self.held_size is None else [round(v, 1) for v in self.held_size]}
+
+    def wait_target_released(self, c_mm, size_mm, yaw_deg, timeout=1.2):
+        """Chờ khối cam_obs_* của chính vật gắp biến khỏi Planning Scene sau khi vừa khóa vật. Khi vật nằm sát vật khác, camera thấy
+        hai vật thành một khối; phải đợi khối đó tách ra thì phần của vật bên cạnh mới đúng chỗ. Hết giờ thì đi tiếp (phần trùng
+        đáy vật vẫn được bỏ qua theo target_ghost_obstacles)."""
+        t_end = time.time() + timeout
+        while time.time() < t_end:
+            if not self._cam_boxes_over(c_mm, size_mm, yaw_deg):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def _cam_boxes_over(self, c_mm, size_mm, yaw_deg):
+        try:
+            world = self.sc.world_objects()
+        except Exception:  # noqa: BLE001
+            return []
+        out = []
+        for oid, co in world.items():
+            if oid.startswith("cam_obs_") and co.primitives and co.primitives[0].type == SolidPrimitive.BOX:
+                oc, oyaw = obj_pose_mm(co)
+                d = [x * 1000.0 for x in co.primitives[0].dimensions]
+                if not box_2d_clear(c_mm[:2], [0.6 * v for v in size_mm[:2]], yaw_deg, oc[:2], d[:2], oyaw, clear_mm=0.0):
+                    out.append(oid)
+        return out
 
     def is_place_blocked(
         self, px, py, size_mm, yaw_deg=0.0, clear_mm=10.0, ignore_ids=(), world=None
@@ -260,6 +257,70 @@ class PickPlace:
             self._ghost_ids = tuple(dict.fromkeys(self._ghost_ids + added))
         return added
 
+    def _leave_ghost(self, excl):
+        """Nhấc xong mà vật đang cầm còn nằm trong khối camera của chính nó: chờ camera gỡ khối, hết giờ thì nhấc thêm cho qua khối.
+        Bỏ qua khối đó cả đoạn mang vật thì không được, vì sau khi rời chỗ gắp nó có thể là vật thật."""
+        if not self._ghost_ids:
+            return
+        t_end = time.time() + GHOST_WAIT_S
+        while True:
+            r = self.mp.check_states([self.mp.arm_q()], excl)
+            if r.valid[0]:
+                return
+            if time.time() >= t_end:
+                break
+            time.sleep(0.1)
+        extra = self.p.get("lift_extra", 60)
+        print(f"  còn vướng khối camera của vật vừa gắp ({r.contact[0]}) -> nhấc thêm {extra} mm")
+        try:
+            with self.mp.no_settle():
+                self.straight([0, 0, extra], self.p["speed_slow"], min_mm=10.0)
+        except Fail as e:
+            print(f"  không nhấc thêm được ({e})")
+
+    @staticmethod
+    def _world_sig(world):
+        """{id: vị trí và kích thước làm tròn 5 mm} để biết vật nào mới tới hoặc vừa bị dời trong chu trình này."""
+        out = {}
+        for i, co in world.items():
+            c, _yaw = obj_pose_mm(co)
+            dims = [1000.0 * d for pr in co.primitives[:1] for d in pr.dimensions]
+            out[i] = tuple(round(float(v) / 5.0) for v in (*c, *dims))
+        return out
+
+    def _newcomers(self):
+        """Các vật không có (hoặc nằm chỗ khác) lúc bắt đầu chu trình, trừ chính vật đang gắp thả."""
+        return sorted(i for i, v in self._world_sig(self.sc.world_objects()).items()
+                      if i != self._obj_id and i not in self._ghost_ids and self._world0.get(i) != v)
+
+    def _when_clear(self, step):
+        """Chạy step(). Hỏng trong lúc có vật cản mới tới thì đứng yên chờ cảnh đổi rồi thử lại, trong CLEAR_WAIT_S kể từ lần hỏng đầu.
+        Không có vật mới (cảnh vốn đã không gắp / thả được) thì báo lỗi ngay. MoveIt thuần (đường cơ sở để so sánh) không có phần này."""
+        t0 = None
+        while True:
+            try:
+                return step()
+            except Fail as e:
+                new = [] if self.glob == "ompl" else self._newcomers()
+                if not new:
+                    raise
+                t0 = t0 or time.time()
+                print(f"  {e}\n    -> có vật cản mới ({', '.join(new[:4])})")
+                if self.mp._wait_scene(CLEAR_WAIT_S - (time.time() - t0), need_change=True) is None:
+                    raise
+
+    def access_wait(self, *a, pre=None, **k):
+        """access() có chờ vật cản mới rời đi; kết quả lập trước (pre) chỉ dùng cho lần thử đầu."""
+        first = [pre]
+        return self._when_clear(lambda: self.access(*a, pre=first.pop() if first else None, **k))
+
+    def set_speed(self, far=None, slow=None):
+        """Ghi đè tốc độ nạp trước của scene; None = giữ nguyên."""
+        if far is not None:
+            self.p["speed"] = far
+        if slow is not None:
+            self.p["speed_slow"] = slow
+
     def go_retry(self, q, speed, tries=3):
         if self.glob != "ompl":
             return self.go_global_cbf(q, speed)
@@ -279,7 +340,8 @@ class PickPlace:
         return code
 
     def glob_name(self):
-        return {"ompl": "OMPL", "cbf": "CBF-QP một mình (không OMPL)", "ompl+cbf": "OMPL + bộ lọc CBF-QP"}[self.glob]
+        return {"ompl": "OMPL", "cbf": "CBF-QP một mình (không OMPL)", "ompl+cbf": "OMPL + bộ lọc CBF-QP",
+                "cbf+plan": "CBF-QP ba tầng, không OMPL"}[self.glob]
 
     @staticmethod
     def _global_excl(excl, ghost_ids=()):
@@ -288,13 +350,13 @@ class PickPlace:
         return tuple(x for x in excl if (":" in x) or (x in gs))
 
     def prepare_global(self, q, excl=None, ghost_ids=None):
-        if self.glob in ("cbf", "ompl+cbf"):
+        if self.glob in ("cbf", "ompl+cbf", "cbf+plan"):
             ex = self.excl if excl is None else excl
             gs = self._ghost_ids if ghost_ids is None else ghost_ids
             self.mp.prepare_joints_cbf(q, self.p["speed"], self.glob, exclude=self._global_excl(ex, gs))
 
     def prefetch_home(self, q_end):
-        if not self.use_prefetch or self.line == "moveit" or self.glob not in ("cbf", "ompl+cbf"):
+        if not self.use_prefetch or self.line == "moveit" or self.glob not in ("cbf", "ompl+cbf", "cbf+plan"):
             return
 
         def run():
@@ -302,6 +364,7 @@ class PickPlace:
             try:
                 with self.mp.assume(q_end):
                     self.prepare_global(np.zeros(len(ARM_JOINTS)), excl=(), ghost_ids=())
+                self.timer.plan_ahead("home", self._far_s(q_end, np.zeros(len(ARM_JOINTS))))
             except Exception:  # noqa: BLE001
                 pass
             finally:
@@ -329,7 +392,7 @@ class PickPlace:
             if "dev_max_deg" in st and self.glob == "ompl+cbf":
                 msg += f"; lệch khỏi đường OMPL ≤ {st['dev_max_deg']:.1f}°"
             if st.get("fallback"):
-                msg += " [OMPL thô]"
+                msg += " [chuyển sang cbf+plan]"
             print(msg)
         return code
 
@@ -339,321 +402,79 @@ class PickPlace:
 
     # ------------------------------------------------ động tác
     def gripper(self, mm):
+        """Mở / đóng kẹp tới mm mỗi ngón. Khối camera là bóng của chính vật gắp không được chặn ngón kẹp; khối cao hơn hẳn vật thì vẫn
+        chặn, vì có thể là tay người."""
+        self._refresh_excl_with_ghosts()
+        low = self.low_ghosts(self.excl)
+        excl = tuple(e for e in self.excl if not e.startswith("cam_obs_") or e in low)
         q = max(FINGER_MIN_MM, min(mm, FINGER_MAX_MM)) / 1000.0
-        self.check(
-            self.mp.go_joints([q], 0.5, False, group="gripper", joints=[FINGER], replan=False, tol=1e-4),
-            f"gripper {mm:.1f} mm",
-        )
+        self.check(self.mp.move_gripper(q, excl), f"gripper {mm:.1f} mm")
 
-    def _tilts_with_deg(self, R, axes=("y", "x"), flips=(0.0, math.pi), signs=(1, -1)):
-        """Sinh (góc_nghiêng_độ, nhãn, R_mới) không cần parse lại chuỗi."""
-        out = []
-        tilts = [0] + [t for t in (15, 30, 45) if t <= self.p["max_tilt"]]
-        for t in tilts:
-            for ax in axes:
-                for sg in signs:
-                    if t == 0 and (ax != axes[0] or sg != signs[0]):
-                        continue
-                    a = math.radians(sg * t)
-                    T = rpy_to_mat(0, a, 0) if ax == "y" else rpy_to_mat(a, 0, 0)
-                    for flip in flips:
-                        lb = (
-                            (f"chúi xuống {t}°" if signs == (1,) else f"nghiêng {sg * t:+d}° quanh {ax} tool")
-                            if t
-                            else "không nghiêng"
-                        )
-                        out.append((t, lb, R @ rpy_to_mat(0, 0, flip) @ T))
+    def mode_key(self):
+        on = "-" if self.mp.online is None else ("lai" if self.mp.online.auto else f"tt{self.mp.online.p.v_path:g}")
+        return f"{self.env}|{self.line}|{self.glob}|{on}|{self.p['speed']:g}|{self.p['speed_slow']:g}"
+
+    def run(self, obj_id, *a, **k):
+        """Một chu trình gắp thả, có đo thời gian dự tính / thực tế."""
+        self.timer.begin(obj_id, self.mode_key(), self.run_i, self.run_n,
+                         learn=not self.step, task=f"{self.scene_name}|{re.sub(r'_[0-9]+$', '', str(obj_id))}")
+        try:
+            out = self._run(obj_id, *a, **k)
+        except KeyboardInterrupt:
+            self.timer.end(False, "người dùng huỷ")
+            raise
+        except BaseException as e:
+            self.timer.end(False, str(e) or type(e).__name__)
+            raise
+        self.timer.end(True)
+        d = self.timer.snapshot() or {}
+        if d.get("est0", -1) > 0:
+            print(f"thời gian chu trình: dự tính {d['est0']:.1f} s (tính từ quỹ đạo lúc kẹp vật), thực tế {d['elapsed']:.1f} s "
+                  f"({100 * (d['elapsed'] / d['est0'] - 1):+.0f} %)")
         return out
 
-    def tilts(self, R, axes=("y", "x"), flips=(0.0, math.pi), signs=(1, -1)):
-        return [(lb, Rc) for _, lb, Rc in self._tilts_with_deg(R, axes=axes, flips=flips, signs=signs)]
-
-    def _cand_sols(self, cands, excl, grasp_axes=None):
-        tries = 6 if len(cands) > 3 else 16
-
-        def solve(c, n=None):
-            dn = np.asarray(c[3], float) / 1000.0
-            return self.mp.solve_ik(FRAME, dn, c[1], tries=n or tries, perturb=1.0, all_solutions=True) or []
-
-        if self.line == "moveit":
-            for c in cands:
-                yield c, solve(c)
-            return
-        t_end = time.time() + DEFER_TIME_S
-        n_rank = 6 if tries > 6 else 4
-
-        def score(c, n=None):
-            sols = solve(c, n)
-            if not sols:
-                return None
-            ranked = self.mp.rank_solutions(
-                sols[: max(n_rank, 6) if n else n_rank], exclude=excl, with_score=True, top=RANK_TOP
-            )
-            _, tier, pen, info = ranked[0]
-            if grasp_axes is not None:
-                info = dict(info, grasp_deg=kin.grasp_misalignment_deg(c[1], grasp_axes))
-                pen += kin.grasp_penalty(info["grasp_deg"])
-            return tier, pen, c, [r[0] for r in ranked], info
-
-        scored, i, good, any0 = [], 0, False, False
-        while i < len(cands) and (len(scored) < EVAL_FIRST or (not good and time.time() < t_end)):
-            sc = score(cands[i])
-            i += 1
-            if sc is not None:
-                scored.append(sc)
-                good |= sc[0] == 0 and sc[4]["margin_deg"] >= kin.M_GOOD_DEG
-        scored.sort(key=lambda s: s[:2])
-        if len(scored) > 1:
-            b = scored[0][4]
-            print(
-                f"  (chấm điểm {len(scored)} hướng; tốt nhất: khớp cách giới hạn {b['margin_deg']:.0f}°, "
-                f"đổi dáng {math.degrees(b['shape_rad']):.0f}°, khâu cách nhau ≥ {b['self_mm']:.0f} mm, "
-                + (
-                    f"thân tay cách vật cản {b['obst_mm']:.0f} mm"
-                    if b["obst_mm"] < 59.5
-                    else "thân tay cách vật cản ≥ 60 mm"
-                )
-                + (f", kẹp lệch mặt vật {b['grasp_deg']:.0f}°)" if "grasp_deg" in b else ")")
-            )
-        deferred = [s for s in scored if s[0] > 0]
-        for s in scored:
-            if s[0] == 0:
-                any0 = True
-                yield s[2], s[3]
-        for c in cands[i:]:
-            sc = score(c)
-            if sc is None:
-                continue
-            if sc[0] == 0 or time.time() > t_end:
-                any0 |= sc[0] == 0
-                yield sc[2], sc[3]
-            else:
-                deferred.append(sc)
-        if not any0 and tries < 16 and deferred:
-            print("  (chưa có hướng nào có mọi khớp cách giới hạn >= 8°: tìm lại nghiệm IK kỹ hơn)")
-            for c in cands:
-                sc = score(c, 16)
-                if sc is not None and sc[0] == 0:
-                    yield sc[2], sc[3]
-        if deferred:
-            print(
-                f"  (không còn hướng nào có mọi khớp cách giới hạn >= {kin.M_HARD_DEG:.0f}°; thử {len(deferred)} "
-                "hướng còn lại, điểm tốt trước)"
-            )
-            for s in sorted(deferred, key=lambda s: s[:2]):
-                yield s[2], s[3]
-
-    def prefetch(self, cands, what, after_mm, q, finger_mm, excl=None, grasp_axes=None, ghost_ids=()):
-        if not self.use_prefetch or self.line == "moveit":
-            return None
-        v = max(FINGER_MIN_MM, min(finger_mm, FINGER_MAX_MM)) / 1000.0
-        names = set(self.mp.joint_values())
-        joints = {n: v for n in (FINGER, FINGER_MIMIC) if n in names}
-        return Prefetch(
-            self, cands, what, after_mm, q, joints,
-            excl=excl, grasp_axes=grasp_axes, ghost_ids=ghost_ids,
-        )
-
-    def access_options(self, cands, what, after_mm, cnt, excl=None, grasp_axes=None):
-        excl = tuple(self.excl if excl is None else excl)
-        weak = []
-        lazy, final = [], [False]
-        fn_goal = self.mp.dist_fn(excl) if self.line == "cbf" else None
-
-        def cand_iter():
-            yield from self._cand_sols(cands, excl, grasp_axes=grasp_axes)
-            final[0] = True
-            if lazy:
-                print(f"  (xét {len(lazy)} nghiệm đã hoãn vì điểm đích cách vật cản < d_s)")
-                yield from lazy
-
-        for c_, sols in cand_iter():
-            label, Rc, p_up_mm, p_dn_mm, data = c_
-            cnt.n_ik += bool(len(sols)) and not final[0]
-            if cnt.plan_fail >= self.max_plan_fail:
-                break
-            up = np.asarray(p_up_mm, float) / 1000.0
-            dn = np.asarray(p_dn_mm, float) / 1000.0
-            queue = [(q, False) for q in sols[: 3 if len(cands) > 3 else 6]]
-            qi = 0
-
-            def polish(q_dn, polished):
-                if self.line != "cbf" or polished:
-                    return
-                r = self.mp.polish_clearance(q_dn, exclude=excl)
-                if r is not None:
-                    print(
-                        f"    -> nắn tư thế dư: khoảng cách tại {what} {r[1] * 1000:.0f} -> "
-                        f"{r[2] * 1000:.0f} mm, xét lại"
-                    )
-                    queue.append((r[0], True))
-
-            deferred_here = []
-            while qi < len(queue):
-                q_dn, polished = queue[qi]
-                qi += 1
-                if fn_goal is not None and not final[0] and not polished:
-                    d_goal = min((x.d for x in fn_goal(q_dn)), default=1.0)
-                    if d_goal < self.mp.cbf_params.d_safe:
-                        deferred_here.append(q_dn)
-                        continue
-                after_ok, approach_path, approach_info, approach_goal = None, None, None, None
-                lift = (None, None)
-                if self.line != "moveit":
-                    r_up = self.mp.line_own(FRAME, up, Rc, start_q=q_dn, exclude=excl)
-                    cnt.tried += 1
-                    if not r_up.ok:
-                        print(
-                            f"  tư thế thứ {cnt.tried} ({label}): đi thẳng tới {what} chỉ được "
-                            f"{r_up.fraction * 100:.0f} % ({r_up.reason})"
-                        )
-                        continue
-                    ok_r, why_r = self.mp.robust_valid(q_dn, ignore=excl)
-                    q_up = r_up.qs[-1]
-                    approach_path = list(reversed(r_up.qs))
-                    approach_info = r_up
-                    approach_goal = (dn, Rc)
-                    f_dn = 1.0
-                else:
-                    q_up = self.mp.solve_ik(FRAME, up, Rc, tries=3, seed=q_dn, perturb=0.1)
-                    if q_up is None:
-                        continue
-                    cnt.tried += 1
-                    f_dn = self.mp.cartesian_fraction(FRAME, dn, Rc, q_up)
-                if f_dn >= 0.999 and after_mm is not None:
-                    a_v = np.asarray(after_mm, float)
-                    if self.line != "moveit":
-                        r_af = self.mp.line_own(FRAME, dn + a_v / 1000.0, Rc, start_q=q_dn, exclude=excl)
-                        f_af = r_af.fraction if not r_af.ok else 1.0
-                        lift = (list(r_af.qs), r_af) if r_af.ok else (None, None)
-                    else:
-                        f_af = self.mp.cartesian_fraction(FRAME, dn + a_v / 1000.0, Rc, q_dn)
-                    a_ok = (
-                        np.linalg.norm(a_v)
-                        if f_af >= 0.999
-                        else f_af * np.linalg.norm(a_v) - 5.0
-                    )
-                    if a_ok < self.p["min_lift"]:
-                        print(
-                            f"  tư thế thứ {cnt.tried} ({label}): tới {what} được nhưng nhấc thẳng chỉ "
-                            f"{max(a_ok, 0):.0f} mm (cần >= {self.p['min_lift']} mm)"
-                        )
-                        continue
-                    after_ok = min(a_ok, np.linalg.norm(a_v))
-                if f_dn >= 0.999:
-                    opt = (
-                        cnt.tried, label, Rc, p_up_mm, p_dn_mm, data, q_up,
-                        approach_path, approach_info, approach_goal, after_ok, lift,
-                    )
-                    if self.line != "moveit":
-                        pm = min(r_up.min_margin_deg, r_af.min_margin_deg if after_mm is not None else 180.0)
-                        if not ok_r:
-                            print(f"  tư thế thứ {cnt.tried} ({label}): sát mép va chạm tại {what} ({why_r}) -> để dành")
-                            weak.append((pm - 1000.0, opt, why_r))
-                            polish(q_dn, polished)
-                            continue
-                        if pm < kin.M_HARD_DEG:
-                            print(f"  tư thế thứ {cnt.tried} ({label}): sát giới hạn khớp ({pm:.0f}°) -> để dành")
-                            weak.append((pm, opt, ""))
-                            continue
-                        mm = [
-                            r.min_manip
-                            for r in (r_up, r_af if after_mm is not None else None)
-                            if r is not None and r.min_manip > 0
-                        ]
-                        mr = min(mm, default=math.inf) / kin.W_HOME
-                        if mr < kin.MANIP_MIN_REL:
-                            print(f"  tư thế thứ {cnt.tried} ({label}): gần kỳ dị (w={mr * 100:.0f}%) -> để dành")
-                            weak.append((pm - 200.0, opt, ""))
-                            continue
-                        if self.line == "cbf":
-                            ds = self.mp.cbf_params.d_safe
-                            dm = [
-                                r.info.get("d_min")
-                                for r in (r_up, r_af if after_mm is not None else None)
-                                if r is not None and r.info
-                            ]
-                            dm = min([d for d in dm if d is not None], default=None)
-                            if dm is not None and dm < ds - 1e-4:
-                                print(
-                                    f"  tư thế thứ {cnt.tried} ({label}): cách vật cản {dm * 1000:.0f} mm "
-                                    f"< d_s {ds * 1000:.0f} mm -> để dành"
-                                )
-                                weak.append((dm * 1000 - 500.0, opt, ""))
-                                polish(q_dn, polished)
-                                continue
-                    yield opt
-                    if cnt.plan_fail >= self.max_plan_fail:
-                        break
-                    continue
-                print(f"  tư thế thứ {cnt.tried} ({label}): đi thẳng tới {what} chỉ được {f_dn * 100:.0f} %")
-            if deferred_here:
-                lazy.append((c_, deferred_here))
-        for pm, opt, why in sorted(weak, key=lambda w: -w[0]):
-            if cnt.plan_fail >= self.max_plan_fail:
-                break
-            if pm < -700:
-                print(f"  CẢNH BÁO: dùng tư thế sát mép va chạm ({why})")
-            elif pm < -400:
-                print(f"  CẢNH BÁO: dùng tư thế đoạn thẳng cách vật cản < d_s ({pm + 500:.0f} mm)")
-            yield opt
-
-    def access(self, cands, speed, what, after_mm=None, pre=None, grasp_axes=None):
-        self.vision.require(f"tới {what}")
-        taken = pre.take(self) if pre is not None else None
-        if taken is not None:
-            gen, first, cnt = taken
-            options = itertools.chain([first] if first is not None else [], gen)
-        else:
-            cnt = SimpleNamespace(tried=0, n_ik=0, plan_fail=0, last_err=None)
-            ga = self.grasp_axes if grasp_axes is None else grasp_axes
-            options = self.access_options(cands, what, after_mm, cnt, excl=self.excl, grasp_axes=ga)
-
-        for opt in options:
-            if cnt.plan_fail >= self.max_plan_fail:
-                break
-            n, label, Rc, p_up_mm, p_dn_mm, data, q_up, path, r_up, goal, a_ok, lift = opt
-            self.approach_path, self.approach_info, self.approach_goal, self.after_ok_mm = path, r_up, goal, a_ok
-            self.lift_path, self.lift_info = lift
-            print(f"  chọn tư thế thứ {n} ({label}): đi thẳng tới {what} hợp lệ 100 %")
-            code = self.go_retry(q_up, speed)
-            if code == MoveItErrorCodes.SUCCESS:
-                return Rc, np.asarray(p_up_mm, float), np.asarray(p_dn_mm, float), data
-            cnt.last_err = ERR.get(code, code)
-            cnt.plan_fail += 1
-            print(f"    -> {self.glob_name()} không đưa được tay tới tư thế này ({cnt.last_err}), thử tư thế kế tiếp")
-        tried, plan_fail, last_err, n_ik = cnt.tried, cnt.plan_fail, cnt.last_err, cnt.n_ik
-        if plan_fail:
-            raise PlanFail(
-                f"có tư thế đi thẳng tới {what} được, nhưng {self.glob_name()} không đưa được tay tới điểm chờ "
-                f"({plan_fail} tư thế, lỗi cuối: {last_err})"
-            )
-        if n_ik == 0:
-            raise Fail(
-                f"không có nghiệm IK không va chạm tại {what} cho {len(cands)} hướng đã thử (chạm vật cản/bàn hoặc ngoài tầm với)"
-            )
-        if tried == 0:
-            raise Fail(f"có nghiệm IK tại {what} nhưng không suy ra được tư thế điểm chờ cùng nhánh")
-        raise Fail(f"không có tư thế nào đi thẳng tới {what} mà không va chạm (đã thử {tried})")
-
-    def straight(self, v_mm, speed, min_mm=None, on_path=None):
+    def straight(self, v_mm, speed, min_mm=None, on_path=None, precise=False):
+        """Đi thẳng v_mm. precise (đoạn hạ gắp / hạ thả): khi phải lập lại đường vẫn giữ J1 khoá và đã lấy rơ."""
         self.vision.require("đi thẳng")
         v = np.asarray(v_mm, float)
         p0, R0 = self.mp.pose(FRAME)
         what = f"đi thẳng {np.linalg.norm(v):.0f} mm"
         n0 = len(self.mp.rec) if self.mp.rec is not None else 0
         try:
-            return self._straight(v, p0, R0, speed, what, min_mm, on_path)
+            return self._straight(v, p0, R0, speed, what, min_mm, on_path, precise)
         finally:
             if self.mp.rec is not None:
                 self.line_rec.extend(self.mp.rec[n0:])
 
-    def _straight(self, v, p0, R0, speed, what, min_mm=None, on_path=None):
+    def _replan_line(self, p_g, R_g, partial, precise, q_pre):
+        """Lập (lại) đoạn thẳng từ chỗ đang đứng. q_pre: tư thế đầu quãng lấy rơ J1, None nếu đoạn này không có."""
+        step = self.j1_step() if precise else 0.0
+        if not step:
+            return self.mp.line_own(FRAME, p_g, R_g, exclude=self.excl, partial=partial)
+        q = self.mp.arm_q()
+        if q_pre is not None and abs(q[J1] - q_pre[J1]) < abs(step) / 2:       # chưa quay lấy rơ: quay rồi mới hạ
+            q_to = q.copy()
+            q_to[J1] += step
+            sweep = self.j1_sweep(q_to, step)
+            if self.j1_sweep_ok(sweep, self.excl):
+                r, kept = self.precise_line(p_g, R_g, self.excl, start_q=q_to)
+                if r.ok and kept:
+                    r.qs = sweep[:-1] + list(r.qs)
+                    return r
+        r, kept = self.precise_line(p_g, R_g, self.excl, partial=partial)
+        if not kept and r.ok:
+            print("    (lập lại, J1 phải đổi chiều khi hạ: đầu công cụ có thể lệch thêm khoảng 2 mm do độ rơ)")
+        return r
+
+    def _straight(self, v, p0, R0, speed, what, min_mm=None, on_path=None, precise=False):
         L = float(np.linalg.norm(v))
         if self.line == "moveit":
             self.check(self.mp.go_cartesian(FRAME, p0 + v / 1000.0, R0, speed, False), what)
             return L
         path, q_now = self.approach_path, self.mp.arm_q()
+        q_pre = None                                       # đầu quãng lấy rơ J1, chỉ khi đường lập sẵn có quãng đó
+        if precise and path is not None and self.j1_step() and abs(path[-1][J1] - path[0][J1] - self.j1_step()) < 1e-3:
+            q_pre = np.asarray(path[0], float)
         goal, self.approach_path, self.approach_goal = self.approach_goal, None, None
         if path is not None:
             lead = np.abs(np.asarray(path[0]) - q_now)
@@ -682,7 +503,7 @@ class PickPlace:
             done = L
         else:
             p_g, R_g = goal if goal is not None else (p0 + v / 1000.0, R0)
-            r = self.mp.line_own(FRAME, p_g, R_g, exclude=self.excl, partial=min_mm is not None)
+            r = self._replan_line(p_g, R_g, min_mm is not None, precise, q_pre)
             print(
                 f"  đường thẳng ({LINE_NAME[self.line]}): {r.fraction * 100:.1f} %, bước khớp lớn nhất "
                 f"{math.degrees(r.max_jump):.2f}°, J7 cách giới hạn ≥ {r.min_j7_margin_deg:.0f}°"
@@ -699,7 +520,7 @@ class PickPlace:
         q_start = np.asarray(path[0], float)
         if on_path is not None:
             on_path(np.asarray(path[-1], float))
-        for rep in range(3):
+        for rep in range(MAX_LINE_REPLANS):
             rinfo = getattr(r, "info", None) if path is not None else None
             code = self.mp.exec_joint_path(
                 path,
@@ -711,7 +532,9 @@ class PickPlace:
             added_ghosts = self._refresh_excl_with_ghosts()
             if added_ghosts:
                 print(f"    -> bỏ qua bóng mờ vừa phát sinh tại chân vật: {', '.join(added_ghosts)}")
-            r = self.mp.line_own(FRAME, p_goal, R_goal, exclude=self.excl, partial=False)
+            if rep >= 1:                                   # bị chắn lại lần nữa: vật còn đang qua lại, chờ cảnh yên
+                self.mp._wait_scene(LINE_WAIT_S)
+            r = self._replan_line(p_goal, R_goal, False, precise, q_pre)
             if r.ok:
                 print(f"    -> lập lại phần còn lại của đoạn thẳng (lần {rep + 1}): {len(r.qs)} điểm" + r.clear_text())
                 path = r.qs
@@ -719,11 +542,11 @@ class PickPlace:
             print(f"    -> phần còn lại bị chặn ({r.reason}); lùi về đầu đoạn")
             p_s = np.linalg.inv(self.mp.T_base(FRAME)) @ kin.fk(q_start)
             back = self.mp.line_own(FRAME, p_s[:3, 3], p_s[:3, :3], exclude=self.excl, partial=True)
-            if len(back.qs) >= 2:
-                self.mp.exec_joint_path(back.qs, speed)
+            went = len(back.qs) >= 2 and self.mp.exec_joint_path(
+                back.qs, speed, monitor={"exclude": self.excl, "what": "lùi về đầu đoạn"}) == MoveItErrorCodes.SUCCESS
             raise Fail(
-                f"{what}: vật cản mới chắn đường, không còn đường thẳng an toàn (đã lùi về đầu đoạn "
-                f"{100 * back.fraction:.0f} %)"
+                f"{what}: vật cản mới chắn đường, không còn đường thẳng an toàn ("
+                + (f"đã lùi về đầu đoạn {100 * back.fraction:.0f} %)" if went else "chưa lùi hết được về đầu đoạn)")
             )
         self.check(code, what)
         return done
@@ -742,250 +565,23 @@ class PickPlace:
         self.mp.scene_changed()
 
     # ------------------------------------------------ cách tiếp cận vật
-    def extent(self, u, size, yaw):
-        sx, sy, sz = size
-        if getattr(self, "round", False):
-            return sx * math.hypot(u[0], u[1]) + sz * abs(u[2])
-        ca, sa = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
-        return abs(u[0] * ca + u[1] * sa) * sx + abs(-u[0] * sa + u[1] * ca) * sy + abs(u[2]) * sz
-
-    def top_candidates(self, c, size, yaw):
-        """Từ trên xuống: duyệt theo lớp tilt tăng dần (0° -> 15° -> 30°), sắp xếp yaw gần đế->vật."""
-        P = self.p
-        sx, sy, sz = size
-        width = min(sx, sy)
-        g_yaw = yaw if sy <= sx else yaw + 90.0
-        top = c[2] + sz / 2.0
-        depth = max(0.0, min(P["grasp_depth"], sz - 5.0, 40.0))
-        p_dn = np.array([c[0], c[1], top - depth], dtype=float)
-        gap_open = 2.0 * min(P["open"], FINGER_MAX_MM)
-
-        if getattr(self, "round", False):
-            g_yaws = [(g_yaw + k, width) for k in (0, 90, -90, 45, -45, 135, -135, 180)]
-        else:
-            g_yaws = [(g_yaw, width)] + ([(g_yaw + 90.0, max(sx, sy))] if max(sx, sy) <= gap_open - 8.0 else [])
-
-        bx, by = self.base_xy_mm()
-        pref_deg = math.degrees(math.atan2(c[1] - by, c[0] - bx))
-        g_yaws.sort(key=lambda item: abs((item[0] - pref_deg + 90.0) % 180.0 - 90.0))
-
-        by_tilt = {}
-        for gy, wd in g_yaws:
-            R = rpy_to_mat(math.pi, 0.0, math.radians(gy))
-            for t_deg, lb, Rc in self._tilts_with_deg(R):
-                p_up = p_dn - Rc[:, 2] * (P["approach"] + depth)
-                lbl = lb if len(g_yaws) == 1 else f"yaw kẹp {gy:.0f}°, {lb}"
-                by_tilt.setdefault(t_deg, []).append((lbl, Rc, p_up, p_dn, wd))
-
-        out = []
-        for tk in sorted(by_tilt):
-            out.extend(by_tilt[tk])
-        return out, f"từ trên xuống, đầu ngón sâu {depth:.0f} mm dưới mặt trên"
-
-    @staticmethod
-    def grasp_heights(c, sz):
-        bottom, top = c[2] - sz / 2, c[2] + sz / 2
-        z0 = max(c[2], bottom + 18.0)
-        zs = [z0] + [z for z in np.arange(z0 + 10.0, top - 12.0 + 1e-6, 10.0)]
-        if top - 12.0 > z0 + 1.0 and abs(zs[-1] - (top - 12.0)) > 1.0:
-            zs.append(top - 12.0)
-        return zs
-
-    def side_candidates(self, c, size, yaw, gap_open):
-        P = self.p
-        sx, sy, sz = size
-        if P.get("side_yaw") is not None:
-            th0 = float(P["side_yaw"])
-        else:
-            bx, by = self.base_xy_mm()
-            th0 = math.degrees(math.atan2(c[1] - by, c[0] - bx))
-        zs = self.grasp_heights(c, sz)
-        out = []
-        for z in zs:
-            for off in (0, 30, -30, 60, -60):
-                th = math.radians(th0 + off)
-                d = np.array([math.cos(th), math.sin(th), 0.0])
-                half_depth = self.extent(d, size, yaw) / 2
-                width = self.extent(np.array([-math.sin(th), math.cos(th), 0.0]), size, yaw)
-                if width > gap_open - 8:
-                    continue
-                ins = min(P["grasp_depth"], 40.0)
-                p_dn = np.array([c[0], c[1], z]) + d * (ins - half_depth)
-                zc = d
-                yc = np.array([-math.sin(th), math.cos(th), 0.0])
-                R = np.column_stack([np.cross(yc, zc), yc, zc])
-                for _, lb, Rc in self._tilts_with_deg(R, axes=("y",), signs=(1,)):
-                    p_up = p_dn - Rc[:, 2] * P["approach"]
-                    out.append((f"hướng {th0 + off:.0f}°, {lb}, kẹp ở z {z:.0f} mm", Rc, p_up, p_dn, width))
-        return out, (
-            f"từ bên hông, đầu ngón vượt mặt gần {min(P['grasp_depth'], 40):.0f} mm, "
-            f"kẹp ở z {zs[0]:.0f}…{zs[-1]:.0f} mm"
-        )
-
-    def rpy_candidates(self, c, size, yaw, gap_open, roll_deg, pitch_deg, yaw_deg=None):
-        P = self.p
-        sx, sy, sz = size
-        tool_z0 = rpy_to_mat(math.radians(roll_deg), math.radians(pitch_deg), 0.0)[:, 2]
-        if yaw_deg is not None:
-            yaws = [float(yaw_deg)]
-        elif abs(tool_z0[2]) > 0.9:
-            yaws = [yaw + k for k in (0, 90, 180, -90, 45, -45, 135, -135)]
-        else:
-            bx, by = self.base_xy_mm()
-            th0 = math.atan2(c[1] - by, c[0] - bx)
-            best = []
-            for yd in range(-180, 180, 5):
-                z_ax = rpy_to_mat(math.radians(roll_deg), math.radians(pitch_deg), math.radians(yd))[:, 2]
-                hz = math.hypot(z_ax[0], z_ax[1])
-                ang = math.atan2(z_ax[1], z_ax[0]) if hz > 1e-6 else th0
-                diff = abs((ang - th0 + math.pi) % (2 * math.pi) - math.pi)
-                best.append((diff, yd))
-            y0 = min(best)[1]
-            offs = [
-                0, 30, -30, 60, -60, 15, -15, 45, -45, 75, -75, 90, -90,
-                105, -105, 120, -120, 135, -135, 150, -150, 165, -165, 180,
-            ]
-            yaws = [y0 + o for o in offs]
-        out = []
-        horizontal = abs(tool_z0[2]) < 0.5
-        zs = self.grasp_heights(c, sz) if horizontal else [None]
-        for zg in zs:
-            for yd in yaws:
-                R = rpy_to_mat(math.radians(roll_deg), math.radians(pitch_deg), math.radians(yd))
-                d, yt = R[:, 2], R[:, 1]
-                half_depth = self.extent(d, size, yaw) / 2
-                width = self.extent(yt, size, yaw)
-                if width > gap_open - 8:
-                    continue
-                ins = min(P["grasp_depth"], 40.0)
-                p_dn = np.asarray(c, float) - d * half_depth + d * ins
-                if zg is not None:
-                    p_dn[2] = zg
-                p_up = p_dn - d * P["approach"]
-                lb = f"roll {roll_deg:.0f}°, pitch {pitch_deg:.0f}°, yaw {yd:.0f}°"
-                out.append((lb + (f", kẹp ở z {zg:.0f} mm" if zg is not None else ""), R, p_up, p_dn, width))
-        desc = f"theo hướng roll {roll_deg:.0f}° / pitch {pitch_deg:.0f}°, tiến dọc trục tool"
-        if horizontal:
-            desc += f", kẹp ở z {zs[0]:.0f}…{zs[-1]:.0f} mm"
-        return out, desc
-
-    def near_obstacles(self, px, py, within_mm, world=None):
-        """Vật cản có mép đáy cách (px, py) dưới within_mm (tương thích ngược với test_monitor.py)."""
-        out = {}
-        if world is None:
-            try:
-                world = self.sc.world_objects()
-            except Exception:  # noqa: BLE001
-                return out
-        for oid, co in world.items():
-            if oid in getattr(self, "excl", ()) or not co.primitives:
-                continue
-            pr = co.primitives[0]
-            if pr.type not in (SolidPrimitive.BOX, SolidPrimitive.CYLINDER):
-                continue
-            oc, oyaw = obj_pose_mm(co)
-            d = [x * 1000 for x in pr.dimensions]
-            osz = (2 * d[1], 2 * d[1], d[0]) if pr.type == SolidPrimitive.CYLINDER else tuple(d)
-            if pr.type == SolidPrimitive.CYLINDER:
-                oyaw = math.degrees(math.atan2(oc[1] - py, oc[0] - px))
-            if math.hypot(oc[0] - px, oc[1] - py) - 0.5 * math.hypot(osz[0], osz[1]) < within_mm:
-                out[oid] = (oc, oyaw, osz)
-        return out
-
-    def place_candidates(self, R_used, off, c, size, yaw, place, place_rpy=None, world=None):
-        P = self.p
-        px, py, pyaw = place
-        R_obj = rpy_to_mat(0, 0, math.radians(yaw))
-        sxyz = np.asarray(size, float)
-        bx, by = self.base_xy_mm()
-        th_pl = math.atan2(py - by, px - bx)
-
-        def make(name, R_pl):
-            R_rel = R_pl @ R_used.T
-            Ro = R_rel @ R_obj
-            k = int(np.argmax(np.abs(Ro[2, :])))
-            tilt = math.degrees(math.acos(min(1.0, abs(Ro[2, k]))))
-            if tilt > 3.0:
-                return None, tilt
-            half_h = float(np.abs(Ro[2, :]) @ sxyz) / 2
-            c_pl = np.array([px, py, self.floor_z_mm + half_h + PLACE_CLEARANCE_MM])
-            t_dn = c_pl + R_rel @ off
-            return (name, R_pl, t_dn + np.array([0, 0, P["approach"]]), t_dn, R_rel), tilt
-
-        out = []
-        if place_rpy is None:
-            dth = th_pl - math.atan2(c[1] - by, c[0] - bx) - math.radians(pyaw - yaw)
-            variants = []
-            h_used = math.atan2(R_used[1, 0], R_used[0, 0])
-            seen = []
-            for oid, (oc, oyaw, osz) in self.near_obstacles(px, py, PLACE_ALIGN_MM, world=world).items():
-                for k in range(4):
-                    h = math.radians(oyaw + 90.0 * k)
-                    a_ = (h - h_used - math.radians(pyaw - yaw) + math.pi) % (2 * math.pi) - math.pi
-                    if any(abs((a_ - x + math.pi) % (2 * math.pi) - math.pi) < math.radians(5) for x in seen):
-                        continue
-                    seen.append(a_)
-                    variants.append(
-                        (f"thẳng hàng cạnh {oid}, tay {math.degrees(h) % 360:.0f}° ({math.degrees(a_):+.0f}°)", a_)
-                    )
-            variants += [("như lúc gắp", 0.0), ("như lúc gắp, xoay 180°", math.pi)]
-            for o in (0, 30, -30, 60, -60):
-                for e in (0.0, math.pi):
-                    a_ = dth + math.radians(o) + e
-                    variants.append(
-                        (
-                            f"xoay theo hướng đế robot{', lệch %+d°' % o if o else ''}"
-                            f"{', +180°' if e else ''} ({math.degrees(a_):+.0f}°)",
-                            a_,
-                        )
-                    )
-            for name, extra in variants:
-                cnd, _ = make(name, rpy_to_mat(0, 0, math.radians(pyaw - yaw) + extra) @ R_used)
-                if cnd is not None:
-                    out.append(cnd)
-            return out, "giữ độ nghiêng tay như lúc gắp"
-
-        r, p_ = math.radians(place_rpy[0]), math.radians(place_rpy[1])
-        if len(place_rpy) >= 3:
-            yaws = [float(place_rpy[2])]
-        else:
-            def score(yd):
-                R = rpy_to_mat(r, p_, math.radians(yd))
-                z = R[:, 2]
-                if math.hypot(z[0], z[1]) > 0.3:
-                    return abs((math.atan2(z[1], z[0]) - th_pl + math.pi) % (2 * math.pi) - math.pi)
-                return 0.0
-
-            yaws = sorted(range(-180, 180, 15), key=score)
-        worst = 0.0
-        for yd in yaws:
-            cnd, tilt = make(
-                f"roll {place_rpy[0]:.0f}°, pitch {place_rpy[1]:.0f}°, yaw {yd:.0f}°",
-                rpy_to_mat(r, p_, math.radians(yd)),
-            )
-            if cnd is None:
-                worst = max(worst, tilt)
-                continue
-            out.append(cnd)
-        if not out:
-            raise Fail(f"hướng thả roll {place_rpy[0]:.0f}° / pitch {place_rpy[1]:.0f}° làm vật nghiêng {worst:.0f}°")
-        return out, f"tool roll {place_rpy[0]:.0f}° / pitch {place_rpy[1]:.0f}°"
 
     # ------------------------------------------------ chu trình gắp – thả
-    def run(self, obj_id, place_xy_yaw, mode="top", rpy=None, place_rpy=None, go_home=True, settle_home=True):
+    def _run(self, obj_id, place_xy_yaw, mode="top", rpy=None, place_rpy=None, go_home=True, settle_home=True):
         P = self.p
         self.attached_now = False
         self.approach_path = self.approach_info = self.approach_goal = None
         self.lift_path = self.lift_info = None
         self._ghost_anchor = None
         self._ghost_ids = ()
-        self.grasp_axes = None
         self.excl = ()
 
         try:
             world = self.sc.world_objects()
             if obj_id not in world:
                 raise Fail(f"không có vật '{obj_id}' trong Planning Scene (scene list để xem)")
+            self._world0 = self._world_sig(world)
+            self._obj_id = obj_id
             co = world[obj_id]
             if not co.primitives or co.primitives[0].type not in (SolidPrimitive.BOX, SolidPrimitive.CYLINDER):
                 raise Fail("chỉ gắp được vật hình hộp hoặc hình trụ đứng")
@@ -1000,6 +596,8 @@ class PickPlace:
                 cands, desc = self.rpy_candidates(c, size, yaw, gap_open, *rpy)
             elif mode == "side":
                 cands, desc = self.side_candidates(c, size, yaw, gap_open)
+            elif mode == "auto":
+                cands, desc = self.auto_candidates(c, size, yaw, gap_open)
             else:
                 cands, desc = self.top_candidates(c, size, yaw)
             if not cands or min(x[4] for x in cands) > gap_open - 8:
@@ -1018,44 +616,44 @@ class PickPlace:
                 print(f"  (bỏ qua mảnh bóng mờ trùng vật gắp khi tiếp cận: {', '.join(ghosts)})")
             self._ghost_ids = ghosts
             self.excl = (obj_id,) + ghosts
+            self.set_target(c, size)
 
             ca, sa = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
-            pick_axes = (
-                None
-                if self.round
-                else [np.array([ca, sa, 0.0]), np.array([-sa, ca, 0.0]), np.array([0.0, 0.0, 1.0])]
+            axes = None if self.round else ((ca, sa, 0.0), (-sa, ca, 0.0), (0.0, 0.0, 1.0))
+            ref = GraspRef(
+                axes, tuple(c), tuple(size), float(yaw), auto=mode == "auto",
+                place_ok=self.place_checker(c, size, yaw, place_xy_yaw, place_rpy, world),
             )
-            self.grasp_axes = pick_axes
             pre = self.prefetch(
                 cands, "vật", [0, 0, P["lift"]], self.mp.arm_q(), P["open"],
-                excl=self.excl, grasp_axes=pick_axes, ghost_ids=ghosts,
+                excl=self.excl, grasp=ref, ghost_ids=ghosts,
             )
-            self.say(f"mở gripper ({P['open']} mm)")
+            self.say(f"mở gripper ({P['open']} mm)", "open")
             self.gripper(P["open"])
-            self.say(f"tới điểm chờ cách vật {P['approach']} mm ({self.glob_name()}, tránh vật cản)")
-            R_used, p_up, p_dn, width = self.access(
-                cands, P["speed"], "vật", after_mm=[0, 0, P["lift"]], pre=pre, grasp_axes=pick_axes
+            self.say(f"tới điểm chờ cách vật {P['approach']} mm ({self.glob_name()}, tránh vật cản)", "approach")
+            R_used, p_up, p_dn, width = self.access_wait(
+                cands, P["speed"], "vật", after_mm=[0, 0, P["lift"]], pre=pre, grasp=ref
             )
-            self.grasp_axes = None
 
             self._ghost_anchor = (c, size, yaw)
             self._refresh_excl_with_ghosts()
-            self.say("tiến thẳng vào vật")
+            self.say("tiến thẳng vào vật", "descend")
             for att in range(3):
                 try:
-                    self.straight(p_dn - p_up, P["speed_slow"])
+                    self.straight(p_dn - p_up, P["speed_slow"], precise=True)
                     break
                 except Fail as e:
                     if att == 2 or self.line == "moveit":
                         raise
                     print(f"  {e}\n    -> chọn lại tư thế kẹp với cảnh hiện tại (lần {att + 1})")
                     self._refresh_excl_with_ghosts()
-                    R_used, p_up, p_dn, width = self.access(
-                        cands, P["speed"], "vật", after_mm=[0, 0, P["lift"]], grasp_axes=pick_axes
+                    R_used, p_up, p_dn, width = self.access_wait(
+                        cands, P["speed"], "vật", after_mm=[0, 0, P["lift"]], grasp=ref
                     )
 
-            self.say(f"gắn '{obj_id}' vào tay")
+            self.say(f"gắn '{obj_id}' vào tay", "close")
             self.attach_held(obj_id, co, c, yaw)
+            self.held_size = [float(v) for v in size]
             place_excl = (f"{obj_id}:base_link",)
             world_now = self.sc.world_objects()
             lift_ghosts = self.target_ghost_obstacles(c, size, world=world_now, yaw_deg=yaw)
@@ -1074,30 +672,33 @@ class PickPlace:
             if self.lift_path is not None and lift >= P["lift"] - 1:
                 pre = self.prefetch(
                     pc, "chỗ thả", None, self.lift_path[-1], close_mm,
-                    excl=place_excl, grasp_axes=None, ghost_ids=(),
+                    excl=place_excl, grasp=None, ghost_ids=(),
                 )
             self.say(f"đóng gripper ({close_mm:.1f} mm, vật rộng {width:.0f} mm, ép {P['squeeze']:.1f} mm/ngón)")
             self.gripper(close_mm)
             self.say(
                 f"nhấc thẳng {lift:.0f} mm"
-                + ("" if lift >= P["lift"] - 1 else " (tư thế này chỉ đi thẳng được tới đó, phần còn lại do OMPL)")
+                + ("" if lift >= P["lift"] - 1 else " (tư thế này chỉ đi thẳng được tới đó, phần còn lại do OMPL)"),
+                "lift",
             )
             if self.lift_path is not None and lift >= P["lift"] - 1:
                 self.approach_path, self.approach_info, self.approach_goal = self.lift_path, self.lift_info, None
             with self.mp.no_settle():                    # ngay sau là đoạn mang vật: không chờ đứng yên
                 self.straight([0, 0, lift], P["speed_slow"], min_mm=P["min_lift"])
 
+            self._leave_ghost(place_excl)
             # Rời khỏi vị trí gắp -> tắt neo bóng mờ, khôi phục giám sát toàn phần
             self._ghost_anchor = None
             self._ghost_ids = ()
             self.excl = place_excl
             self.say(
                 f"mang vật tới phía trên chỗ thả ({px:.0f}, {py:.0f}) mm, {pdesc} "
-                f"({self.glob_name()}, tránh vật cản cùng vật)"
+                f"({self.glob_name()}, tránh vật cản cùng vật)",
+                "carry",
             )
             try:
                 with self.mp.no_settle():                # ngay sau là đoạn hạ thẳng
-                    R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", pre=pre, grasp_axes=None)
+                    R_pl, pl_up, pl_dn, _ = self.access_wait(pc, P["speed"], "chỗ thả", pre=pre, grasp=None)
             except PlanFail as e:
                 extra = P.get("lift_extra", 60)
                 print(f"  {e}\n    -> nhấc thêm {extra} mm rồi thử lại")
@@ -1105,31 +706,32 @@ class PickPlace:
                     self.straight([0, 0, extra], P["speed_slow"], min_mm=10.0)
                 except Fail as e2:
                     print(f"  không nhấc thêm được ({e2})")
-                R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", grasp_axes=None)
-            self.say("hạ thẳng xuống chỗ thả")
+                R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", grasp=None)
+            self.say("hạ thẳng xuống chỗ thả", "lower")
             for att in range(3):
                 try:
-                    self.straight(pl_dn - pl_up, P["speed_slow"])
+                    self.straight(pl_dn - pl_up, P["speed_slow"], precise=True)
                     break
                 except Fail as e:
                     if att == 2 or self.line == "moveit":
                         raise
                     print(f"  {e}\n    -> chọn lại tư thế thả với cảnh hiện tại (lần {att + 1})")
-                    R_pl, pl_up, pl_dn, _ = self.access(pc, P["speed"], "chỗ thả", grasp_axes=None)
+                    R_pl, pl_up, pl_dn, _ = self.access_wait(pc, P["speed"], "chỗ thả", grasp=None)
+            place_center = np.array([px, py, self.floor_z_mm + sz / 2.0])
+            self._ghost_anchor = (place_center, size, pyaw)      # vật đã chạm ván: camera có thể báo nó là vật cản trước khi kẹp mở
             rel = min(P["open"], width / 2.0 + RELEASE_MM)
-            self.say(f"nhả vật ({rel:.1f} mm, mỗi ngón cách mặt vật {rel - width / 2.0:.0f} mm)")
+            self.say(f"nhả vật ({rel:.1f} mm, mỗi ngón cách mặt vật {rel - width / 2.0:.0f} mm)", "release")
             self.gripper(rel)
             self.say(f"tháo '{obj_id}' khỏi tay (vật ở lại chỗ thả)")
             self.sc.detach(obj_id)
             self.attached_now = False
             self.mp.scene_changed()
 
-            place_center = np.array([px, py, self.floor_z_mm + sz / 2.0])
-            self._ghost_anchor = (place_center, size, pyaw)
+            self.set_target(place_center, size)
             retreat_ghosts = self.target_ghost_obstacles(place_center, size, yaw_deg=pyaw)
             self._ghost_ids = retreat_ghosts
             self.excl = (obj_id,) + retreat_ghosts
-            self.say(f"rút thẳng lên {P['approach']} mm")
+            self.say(f"rút thẳng lên {P['approach']} mm", "retreat")
             try:
                 with self.mp.no_settle():                # ngay sau là đoạn về home
                     self.straight(
@@ -1148,8 +750,8 @@ class PickPlace:
             self._ghost_ids = ()
             self.excl = ()
             if go_home:
-                self.say("về home")
-                self.check(self.go_retry([0.0] * len(ARM_JOINTS), P["speed"]), "về home")
+                self.say("về home", "home")
+                self._when_clear(lambda: self.check(self.go_retry([0.0] * len(ARM_JOINTS), P["speed"]), "về home"))
                 if settle_home:
                     ran, e0, e1 = self.mp.settle_to([0.0] * len(ARM_JOINTS))
                     if ran:
@@ -1159,7 +761,6 @@ class PickPlace:
         finally:
             self._ghost_anchor = None
             self._ghost_ids = ()
-            self.grasp_axes = None
             self.excl = ()
 
 
@@ -1173,19 +774,24 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--place-xy", type=float, nargs="+", metavar="x y [yaw]", help="chỗ thả (mm, độ), hệ world")
     ap.add_argument("--no-load", action="store_true", help="không nạp lại scene.yaml")
     ap.add_argument("--step", action="store_true", help="chờ Enter trước mỗi bước")
-    ap.add_argument("--grasp", choices=["top", "side"], default=None, help="top | side")
+    ap.add_argument("--hmi-confirm", action="store_true", help="với --from-yolo: chờ xác nhận trên màn hình Unity trước khi gắp mỗi vật")
+    ap.add_argument("--grasp", choices=list(GRASP_MODES), default=None,
+                    help="top: từ trên | side: từ bên hông | auto: tự chọn. Ghi đè pick.grasp và pick.grasp_rpy của kịch bản")
     ap.add_argument("--rpy", type=float, nargs="+", metavar="roll pitch [yaw]", help="hướng gripper cố định khi gắp")
     ap.add_argument("--line", choices=["own", "cbf", "paper", "moveit"], default="cbf", help="luật đi thẳng")
-    ap.add_argument("--global", dest="glob", choices=["ompl", "cbf", "ompl+cbf"], default="ompl+cbf", help="luật đi xa")
+    ap.add_argument("--global", dest="glob", choices=["ompl", "cbf", "ompl+cbf", "cbf+plan"], default="cbf+plan",
+                    help="luật đi xa; cbf+plan: bộ lập đường tự viết trên CBF-QP, không dùng OMPL")
     ap.add_argument("--alpha", type=float, default=None, help="CBF-QP: α (1/s)")
     ap.add_argument("--e-track", type=float, default=None, help="CBF-QP: sai số bám e_bám (mm)")
-    ap.add_argument("--null", choices=["on", "off"], default="on", help="bật/tắt tối ưu null-space")
+    ap.add_argument("--null", choices=["on", "off"], default="on", help="null-space trong đoạn đi thẳng: on = chỉ dùng khi đường êm sát giới hạn khớp / kỳ dị; off = không bao giờ")
     ap.add_argument("--place-rpy", type=float, nargs="+", metavar="roll pitch [yaw]", help="hướng gripper cố định khi thả")
     ap.add_argument("--planner", default=None, choices=["RRTConnect", "RRTstar", "BITstar", "ompl:RRTConnect", "ompl:RRTstar"])
     ap.add_argument("--planner-time", type=float, default=None, help="thời gian tối ưu RRTstar / BITstar (s)")
     ap.add_argument("--no-smooth", action="store_true", help="tắt làm mượt đường đi xa")
     ap.add_argument("--no-prefetch", action="store_true", help="tắt lập trước trong luồng nền")
-    ap.add_argument("--squeeze", type=float, default=None, help="độ ép mỗi ngón (mm; hộp giấy 28mm nên dùng 2.0)")
+    ap.add_argument("--squeeze", type=float, default=None, help="siết thêm mỗi ngón (mm, mặc định 0: vật 28 mm đóng ở 2020 µs; mỗi mm thêm khoảng 31 µs)")
+    ap.add_argument("--j1-takeup", type=float, default=None, metavar="ĐỘ",
+                    help="quay lấy rơ J1 trước khi hạ, rồi khoá J1 (độ, trong -3..3; dấu = chiều vào đích; 0 = tắt; mặc định 1.5)")
     ap.add_argument("--max-tilt", type=float, default=None, help="góc nghiêng tối đa từ trên (độ; hộp cao nên dùng 15)")
 
     # Tham số thị giác YOLO-seg (Phần F)
@@ -1204,7 +810,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-snap-floor", action="store_true", help="không căn đáy vật YOLO về pick.floor_z")
     ap.add_argument("--loop", action="store_true", help="chạy lặp gắp lần lượt tới khi hết vật trên bàn")
     ap.add_argument("--max-picks", type=int, default=10, help="số vật tối đa trong --loop")
-    ap.add_argument("--place-offset", type=float, nargs=2, default=[0.0, 45.0], metavar=("DX", "DY"))
+    ap.add_argument("--place-offset", type=float, nargs=2, default=[0.0, 0.0], metavar=("DX", "DY"),
+                    help="--loop: ô thả kế tiếp cách ô trước (mm). Mặc định 0 0: mọi vật vào cùng chỗ thả cố định, còn vật ở đó thì dừng")
     ap.add_argument("--place-ignore-radius", type=float, default=30.0,
                     help="bán kính bỏ qua vật YOLO quanh điểm đã thả (mm; tự mở rộng nếu vật nằm ngang)")
     ap.add_argument("--stop-on-fail", action="store_true", help="trong --loop: dừng ngay khi 1 vật không tìm được đường")
@@ -1215,7 +822,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="giai đoạn 3: chạy mọi đoạn bằng CBF-QP trực tuyến 100 Hz (vật cản động, SSM ISO 10218-2)")
     ap.add_argument("--online-always", action="store_true",
                     help="với --online: chạy MỌI đoạn bằng CBF-QP trực tuyến (mặc định: lai — chỉ khi có vật cản động ở gần)")
-    ap.add_argument("--online-speed", type=float, default=None, help="tốc độ tiến dọc đường khi trực tuyến (rad/s)")
+    ap.add_argument("--no-escape", action="store_true", help="--online: bỏ phần chọn hướng né trước (escape.py), chỉ còn CBF-QP từng chu kỳ (để so sánh)")
+    ap.add_argument("--online-stop", type=float, default=None, help="thời gian hãm về đích khi trực tuyến (s, 0.3..3; mặc định 0.8)")
+    ap.add_argument("--online-speed", type=float, default=None, help="tốc độ tiến dọc đường khi trực tuyến (rad/s; mặc định 0.4)")
+    ap.add_argument("--speed", type=pct_speed, default=None, metavar="0.05..1",
+                    help="nạp trước: tốc độ các đoạn đi xa (thay cho pick.speed của scene)")
+    ap.add_argument("--speed-slow", type=pct_speed, default=None, metavar="0.05..1",
+                    help="nạp trước: tốc độ các đoạn đi thẳng hạ / nhấc (thay cho pick.speed_slow của scene)")
     ap.add_argument("--obstacles-topic", default="/obstacles/json", help="nguồn vật cản động (camera / dyn_obstacle_sim)")
     return ap
 
@@ -1251,6 +864,10 @@ def resolve_scene_and_place(a):
 def configure_planner(mp: MovePose, pp: PickPlace, a):
     if a.squeeze is not None:
         pp.p["squeeze"] = float(a.squeeze)
+    if a.j1_takeup is not None:
+        pp.p["j1_takeup"] = float(a.j1_takeup)
+    if not abs(float(pp.p.get("j1_takeup") or 0.0)) <= 3.0:                  # nan cũng rơi vào đây
+        raise Fail(f"j1_takeup = {pp.p['j1_takeup']}: phải trong -3..3 độ")
     if a.max_tilt is not None:
         pp.p["max_tilt"] = float(a.max_tilt)
     pp.use_prefetch = not a.no_prefetch and not a.step
@@ -1273,6 +890,8 @@ def configure_planner(mp: MovePose, pp: PickPlace, a):
             f"CBF-QP: α = {cp.alpha:.2f} /s, d_s = {cp.d_safe * 1000:.1f} mm (d₀ {cp.d0 * 1000:.0f} + e_bám "
             f"{cp.e_track * 1000:.0f}), τ = {cp.tau * 1000:.0f} ms → α hiệu dụng {cp.alpha_eff:.2f} /s"
         )
+    if pp.j1_step():
+        print(f"độ rơ J1: vào đích theo chiều {'dương' if pp.j1_step() > 0 else 'âm'} (quay lấy rơ {abs(pp.p['j1_takeup']):g}°), giữ J1 khi hạ")
     if a.null == "off":
         mp.null_w = kin.NullWeights(**kin.NULL_OFF)
     if a.online:
@@ -1280,8 +899,11 @@ def configure_planner(mp: MovePose, pp: PickPlace, a):
         from robot7dof_bridge.online_exec import OnlineExec
         op = OnlineParams()
         op.cbf.alpha, op.cbf.e_track, op.cbf.tau = mp.cbf_params.alpha, mp.cbf_params.e_track, mp.cbf_params.tau
+        op.use_escape = not a.no_escape
         if a.online_speed:
             op.v_path = float(a.online_speed)
+        if a.online_stop:
+            op.ramp_stop_s = min(3.0, max(0.3, float(a.online_stop)))
         mp.online = OnlineExec(mp, op, obstacles_topic=a.obstacles_topic)
         mp.online.auto = not a.online_always
         print(("LAI: quỹ đạo nạp trước, chuyển sang " if mp.online.auto else "TRỰC TUYẾN mọi đoạn: ")
@@ -1289,163 +911,30 @@ def configure_planner(mp: MovePose, pp: PickPlace, a):
               f"SSM T_r = {op.ssm.T_r * 1000:.0f} ms, a_dừng = {op.ssm.a_stop} m/s², nguồn vật cản {a.obstacles_topic}")
 
 
-def run_yolo_cycles(mp, sc, pp, yolo_cli, a, place, mode, rpy, place_rpy_list):
-    n_cycles = max(1, int(a.max_picks)) if a.loop else 1
-    base_xy = pp.base_xy_mm()
-    dx_off, dy_off = float(a.place_offset[0]), float(a.place_offset[1])
-    max_trials = 1 if (dx_off == 0.0 and dy_off == 0.0) else 6
-    ignore_zones: list[tuple[float, float, float]] = []
-    picked_ids: list[str] = []
-    slot_idx = 0
-    attempt = 0
-
-    while len(picked_ids) < n_cycles and attempt < n_cycles + 5:
-        attempt += 1
-        fcfg = TargetFilterConfig(
-            class_name=a.target_class,
-            min_conf=a.target_min_conf,
-            require_stable=True,
-            floor_z_mm=pp.floor_z_mm,
-            snap_bottom_to_floor=not a.no_snap_floor,
-            select=a.target_select,
-            base_xy_mm=base_xy,
-            reach_mm=(float(a.reach_mm[0]), float(a.reach_mm[1])),
-            settle_s=a.target_settle if picked_ids else 0.0,
-            lock_frames=a.target_lock_frames,
-            nominal_size_mm=tuple(a.target_size) if a.target_size else None,
-        )
-        print(f"\n--- Chu trình YOLO #{len(picked_ids) + 1}: đang khóa vật ổn định trên {a.targets_topic} ---")
-        tgt = yolo_cli.wait_for_target(fcfg, timeout_s=a.target_timeout, ignore_xy=ignore_zones)
-        if tgt is None:
-            if not picked_ids:
-                raise Fail(f"hết thời gian chờ ({a.target_timeout:.1f} s): {yolo_cli.last_diag or 'không thấy vật hợp lệ'}")
-            print(f"kết thúc vòng lặp ({yolo_cli.last_diag or 'hết vật mới'}; đã gắp {len(picked_ids)} vật).")
-            break
-
-        if tgt.round_warn:
-            print("  CẢNH BÁO: yolo_detector đang báo round=True (góc yaw=0°); hãy đặt round_circ:=1.0 cho hộp vuông!")
-
-        world = sc.world_objects()
-        prev_slot_idx = slot_idx
-        place_k = None
-        for trial in range(max_trials):
-            cand_pl = [
-                place[0] + (slot_idx + trial) * dx_off,
-                place[1] + (slot_idx + trial) * dy_off,
-                place[2],
-            ]
-            blocker = pp.is_place_blocked(cand_pl[0], cand_pl[1], tgt.size_mm, yaw_deg=place[2], world=world)
-            if blocker is None:
-                place_k = cand_pl
-                slot_idx += trial + 1
-                break
-            print(f"  ô thả ({cand_pl[0]:.0f}, {cand_pl[1]:.0f}) mm bị '{blocker}' chắn -> thử ô kế")
-        if place_k is None:
-            raise Fail("các ô thả dự kiến đều bị vật cản chiếm chỗ")
-
-        next_idx = 0
-        while f"yolo_{tgt.name}_{next_idx}" in world:
-            next_idx += 1
-        obj_id = f"yolo_{tgt.name}_{next_idx}"
-        sync_target_to_scene(sc, tgt, obj_id=obj_id)
-        mp.scene_changed()
-        note = f" [{tgt.pose_note}]" if tgt.pose_note else ""
-        print(
-            f"khóa từ YOLO ({tgt.n_samples} khung): '{tgt.name}'{note} (conf={tgt.conf:.2f}), "
-            f"tâm ({tgt.center_mm[0]:.1f}, {tgt.center_mm[1]:.1f}, {tgt.center_mm[2]:.1f}) mm, "
-            f"cỡ {tgt.size_mm[0]:.0f}x{tgt.size_mm[1]:.0f}x{tgt.size_mm[2]:.0f} mm, yaw={tgt.yaw_deg:+.1f}° -> '{obj_id}'"
-        )
-
-        ign_r = max(float(a.place_ignore_radius), 0.5 * max(tgt.size_mm[:2]) + 15.0)
-        is_last = (len(picked_ids) + 1 >= n_cycles) or (not a.loop)
-        try:
-            pp.run(obj_id, place_k, mode, rpy, place_rpy_list, go_home=True, settle_home=is_last)
-        except Fail as e:
-            if pp.attached_now or (not a.loop) or a.stop_on_fail:
-                raise
-            print(f"  bỏ qua vật '{obj_id}' ({e}) -> gỡ khỏi Planning Scene và thử vật tiếp theo")
-            remove_from_scene(sc, obj_id)
-            mp.scene_changed()
-            ignore_zones.append((tgt.center_mm[0], tgt.center_mm[1], ign_r))
-            slot_idx = prev_slot_idx
-            continue
-
-        picked_ids.append(obj_id)
-        ignore_zones.append((place_k[0], place_k[1], ign_r))
-
-    if a.loop and picked_ids and len(picked_ids) < n_cycles:
-        ran, e0, e1 = mp.settle_to([0.0] * len(ARM_JOINTS))
-        if ran:
-            print(f"  chỉnh cuối về home: J1–J6 lệch {e0:.3f}° → {e1:.3f}°")
-    return picked_ids
-
-
-def print_statistics(mp, pp, a, exclude_ids, elapsed_s, picked_count):
-    print(
-        f"thời gian toàn bộ: {elapsed_s:.1f} s (đã gắp {picked_count} vật; "
-        f"đi thẳng: {a.line}, đi xa: {a.glob}, null-space: {a.null})"
-    )
-    fn = mp.dist_fn(exclude=tuple(exclude_ids), max_distance=0.15)
-    for name, rec in (("các đoạn đi thẳng", pp.line_rec), ("cả quá trình (gồm OMPL)", mp.rec)):
-        if not rec:
-            continue
-        Q = np.asarray(rec[:: max(1, len(rec) // 300)])
-        mm = np.array([kin.joint_margins_deg(q) for q in Q])
-        pr = [fn(q) for q in Q]
-        co = [x for x in (kin.min_obstacle(p) for p in pr) if x is not None]
-        cs = [x for x in (kin.min_self(p) for p in pr) if x is not None]
-        co = min(co, key=lambda x: x.d) if co else None
-        cs = min(cs, key=lambda x: x.d) if cs else None
-        print(
-            f"{name}: J7 cách giới hạn ≥ {mm[:, 6].min():.0f}°, khớp gần giới hạn nhất ≥ {mm.min():.0f}°"
-            + (f", thân tay cách vật cản ≥ {co.d * 1000:.0f} mm ({co.name})" if co else ", thân tay cách vật cản > 150 mm")
-            + (f", hai khâu gần nhau nhất {cs.d * 1000:.0f} mm ({cs.name})" if cs else "")
-            + f", khả năng thao tác ≥ {100 * min(kin.manip_rel(q) for q in Q):.0f} % so với home"
-        )
-    if mp.online is not None and not mp.online.runs:
-        print("lai: không có vật cản động ở gần, mọi đoạn chạy quỹ đạo nạp trước")
-    if mp.online is not None and mp.online.runs:
-        R = mp.online.runs
-        dd = [r["d_dyn_min_mm"] for r in R if r["d_dyn_min_mm"] is not None]
-        print(f"trực tuyến: {len(R)} đoạn ({mp.online.n_handoff} lần chuyển từ quỹ đạo nạp trước), vật cản động gần nhất {min(dd) if dd else '-'} mm, "
-              f"chờ {sum(r['t_wait'] for r in R):.1f} s, SSM giới hạn {sum(r['ssm_active'] for r in R)} chu kỳ, "
-              f"giám sát ghi đè {sum(r['override'] for r in R)} lần, chu kỳ tính lớn nhất "
-              f"{max(r['t_step_ms_max'] for r in R):.1f} ms")
-        dump = os.environ.get("ROBOT7DOF_ONLINE_DUMP")
-        if dump:
-            with open(dump, "a", encoding="utf-8") as f:
-                for r in R:
-                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    for ev in mp.monitor_events:
-        print(
-            f"vật cản mới chắn đường lúc {ev['what']}: dừng sau {ev['t_check_ms']:.0f} ms, "
-            + (f"cách vật cản {ev['d_stop_mm']:.0f} mm khi dừng" if ev["d_stop_mm"] is not None else "cách vật cản > 60 mm khi dừng")
-        )
-    if pp.glob_stats:
-        ok = [x for x in pp.glob_stats if x.get("code") == MoveItErrorCodes.SUCCESS]
-        cl = [x["clear_mm"] for x in ok if x.get("clear_mm") is not None]
-        raw = [x["raw_clear_mm"] for x in ok if x.get("raw_clear_mm") is not None]
-        print(
-            f"các đoạn đi xa ({pp.glob}): {len(ok)}/{len(pp.glob_stats)} lần thành công"
-            + (f", thân tay cách vật cản ≥ {min(cl):.0f} mm" if cl else "")
-            + (f"; nếu chạy đường OMPL thô: ≥ {min(raw):.0f} mm" if raw else "")
-            + (f"; {sum(1 for x in ok if x.get('fallback'))} lần phải chạy OMPL thô" if any(x.get("fallback") for x in ok) else "")
-        )
-
-
-def main():
+def _main():
     a = build_parser().parse_args(rclpy.utilities.remove_ros_args(sys.argv)[1:])
     cfg, obj, place, exit_code = resolve_scene_and_place(a)
     if exit_code is not None:
         return exit_code
 
-    rclpy.init()
+    # Không để rclpy bắt Ctrl+C: nó đóng ROS trước, chương trình không còn gọi được lệnh dừng và robot chạy nốt quỹ đạo không ai giám sát
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    for s in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(s, signal.default_int_handler)
     mp, sc = MovePose(), SceneClient("pick_place_scene")
     yolo_cli = YoloTargetClient(mp, topic=a.targets_topic, max_age_s=a.target_max_age) if a.from_yolo else None
     ex = make_executor()
     ex.add_node(mp)
     ex.add_node(sc)
-    th = threading.Thread(target=ex.spin, daemon=True)
+    task_pub = None
+
+    def spin():
+        try:
+            ex.spin()
+        except rclpy.executors.ExternalShutdownException:   # Ctrl+C: rclpy tự đóng trước, không phải lỗi
+            pass
+
+    th = threading.Thread(target=spin, daemon=True)
     th.start()
     try:
         if not a.no_load:
@@ -1466,14 +955,24 @@ def main():
                 print(f"đã nạp scene ({len(objs)} đối tượng, giữ nguyên cam_obs_*)" + (f", xoá {', '.join(gone)}" if gone else ""))
 
         mp.current_state()
+        if os.environ.get("ROBOT7DOF_LOOP", "1/1").split("/")[0] in ("", "1"):
+            mp.resume()                                      # người dùng vừa gõ lệnh chạy; lượt 2 trở đi của pick_loop thì không
+        bad = mp.robot_problem()                             # v0.29: hỏi trước khi lập kế hoạch, thay vì CONTROL_FAILED sau đó
+        if bad:
+            raise Fail(bad)
         mode = a.grasp or (cfg.get("pick") or {}).get("grasp", "top")
+        if mode not in GRASP_MODES:
+            raise Fail(f"pick.grasp = '{mode}' không hợp lệ (chọn {' | '.join(GRASP_MODES)})")
         rpy = None
         if a.rpy is not None:
+            if a.grasp is not None:
+                print(f"--rpy và --grasp {a.grasp} mâu thuẫn nhau: chỉ dùng một trong hai")
+                return 2
             if len(a.rpy) not in (2, 3):
                 print("--rpy cần 2 số (roll pitch) hoặc 3 số (roll pitch yaw)")
                 return 2
             rpy = (a.rpy[0], a.rpy[1], a.rpy[2] if len(a.rpy) == 3 else None)
-        elif (cfg.get("pick") or {}).get("grasp_rpy") is not None:
+        elif a.grasp is None and (cfg.get("pick") or {}).get("grasp_rpy") is not None:
             g = list(cfg["pick"]["grasp_rpy"])
             rpy = (g[0], g[1], g[2] if len(g) > 2 else None)
         place_rpy = a.place_rpy or (cfg.get("pick") or {}).get("place_rpy")
@@ -1482,8 +981,16 @@ def main():
         place_rpy_list = [float(v) for v in place_rpy] if place_rpy is not None else None
 
         pp = PickPlace(mp, sc, cfg, a.step)
+        pp.set_speed(a.speed, a.speed_slow)
+        if not (a.online and a.online_always):
+            print(f"tốc độ nạp trước: đi xa {pp.p['speed']:g}, đi thẳng {pp.p['speed_slow']:g} (× giới hạn khớp)")
+        pp.scene_name = os.path.splitext(os.path.basename(str(a.file)))[0]
         configure_planner(mp, pp, a)
         pp.vision.setup(mp, a.vision_gate, a.vision_wait)
+        mp.vision_gate = pp.vision                            # canh cả TRONG lúc chạy, không chỉ trước mỗi bước
+        if mp.online is not None:
+            mp.online.p.hold_when_blind = pp.vision.enabled
+        task_pub = TaskPublisher(mp, pp)
 
         t0 = time.time()
         mp.rec = []
@@ -1496,6 +1003,15 @@ def main():
         print_statistics(mp, pp, a, picked_ids or [obj or "yolo_target"], time.time() - t0, len(picked_ids))
         mp.rec = None
         return 0
+    except Stopped as e:
+        print(f"\nDỪNG: {e}")
+        try:
+            att = sc.attached_objects()
+        except (RuntimeError, TimeoutError):
+            att = {}
+        if att:
+            print(f"  lưu ý: đang kẹp {', '.join(att)}. Chạy lại pick_place sẽ MỞ KẸP ngay ở bước 1: đỡ vật trước.")
+        return STOP_EXIT
     except Fail as e:
         print(f"\nDỪNG: {e}")
         try:
@@ -1509,14 +1025,34 @@ def main():
         print(f"\nlỗi: {e}")
         return 1
     except KeyboardInterrupt:
-        print("\nđã huỷ (robot dừng ở bước hiện tại)")
+        try:
+            ok = mp.halt()
+        except (RuntimeError, TimeoutError, KeyboardInterrupt):
+            ok = False
+        print("\nDỪNG: người dùng huỷ" + (", robot dừng tại chỗ" if ok else ". CẢNH BÁO: không gửi được lệnh dừng, robot có thể còn chạy"))
         return 1
     finally:
+        if task_pub is not None:
+            task_pub.close()
         ex.shutdown()
         th.join(timeout=2.0)
         mp.destroy_node()
         sc.destroy_node()
         rclpy.try_shutdown()
+
+
+def main():
+    """Chạy _main rồi thoát. Dừng giữa chừng thì luồng lập trước có thể còn đang ở trong lõi C++: để Python tự đóng lúc đó sẽ in
+    "terminate called without an active exception" (Aborted) và mất mã thoát, nên thoát thẳng."""
+    code = _main()
+    left = [t for t in threading.enumerate() if t.name.startswith("prefetch")]
+    for t in left:
+        t.join(timeout=1.0)
+    if any(t.is_alive() for t in left):
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(int(code or 0))
+    return code
 
 
 if __name__ == "__main__":

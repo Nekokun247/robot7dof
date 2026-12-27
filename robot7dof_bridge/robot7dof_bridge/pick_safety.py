@@ -10,8 +10,17 @@ import time
 import numpy as np
 
 
+STOP_TAG = "ĐÃ NHẬN LỆNH STOP"      # đầu câu trả lời của /robot/ready khi robot đang bị giữ sau STOP
+STOP_EXIT = 3                       # mã thoát của pick_place khi dừng vì STOP
+
+
 class Fail(Exception):
     pass
+
+
+class Stopped(Exception):
+    """Người dùng đã gọi /robot/stop. CỐ Ý không kế thừa Fail / RuntimeError: các nhánh "thử lại" bắt hai loại đó, mà sau STOP thì
+    không được thử lại gì cả (24/12: pick_place coi STOP là lỗi quỹ đạo, tự chọn lại tư thế rồi chạy tiếp)."""
 
 
 def ghost_overlap_frac(oc, osz, oyaw_deg, tc, tsz, tyaw_deg, margin_mm=8.0, max_extra_mm=45.0, n=9):
@@ -49,6 +58,7 @@ class VisionGate:
         self.last = None           # dict status gần nhất
         self.t_last = 0.0          # time.monotonic() lúc nhận
         self.n_blocked = 0
+        self.wait_since = None    # time.time() lúc require() bắt đầu chờ; None = không chờ (để hiển thị)
 
     def setup(self, node, mode="auto", wait_s=3.0):
         import json
@@ -102,10 +112,14 @@ class VisionGate:
         self.n_blocked += 1
         print(f"  CHỜ thị giác trước '{what}': {why} ...")
         t_end = time.monotonic() + self.wait_s
-        while time.monotonic() < t_end:
-            time.sleep(0.05)
-            ok, why = self.state()
-            if ok:
-                print("  thị giác đã tươi lại, đi tiếp")
-                return
+        self.wait_since = time.time()
+        try:
+            while time.monotonic() < t_end:
+                time.sleep(0.05)
+                ok, why = self.state()
+                if ok:
+                    print("  thị giác đã tươi lại, đi tiếp")
+                    return
+        finally:
+            self.wait_since = None
         raise Fail(f"dừng vì thị giác không sẵn sàng ({why}) trước bước '{what}'")

@@ -2,11 +2,15 @@
  * @file    robot.c
  */
 #include "robot.h"
+#include "can_sched.h"
 #include "traj.h"
 #include "zdt_can.h"
 #include "zl_servo.h"
 #include "app_main.h"
 #include "home_seq.h"
+#include "motion.h"
+#include "monitor.h"
+#include "stop_plan.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "semphr.h"
@@ -24,9 +28,9 @@ const JointCfg g_joint_cfg[NUM_STEPPERS] = {
     { 1,  50,  +1,   -9000,    9000,     400,         60,       3000, 0,    3,    -15000,             60 },  /* J1: CCW 150°    (khớp 3.00°) */
     { 2,  50,  +1,   -2000,    11500,    400,         60,       3000, 0,    3,     33000,             60 },  /* J2: CW 330°     (khớp 6.60°) */
     { 3,  50,  +1,   -4000,    12000,    500,         90,       3000, 0,    3,     28000,             60 },  /* J3: CW 280°     (khớp 5.60°) */
-    { 4,  30,  +1,   -12000,   6500,     600,         120,      3000, 0,    3,    -23850,             45 },  /* J4: CCW 238.5°  (khớp 7.95°) */
+    { 4,  30,  +1,   -12000,   6500,     600,         120,      3000, 0,    3,    -21000,             45 },  /* J4: CCW 210°    (khớp 7.00°) */
     { 5,  15,  +1,   -12000,   12000,    900,         180,      3000, 0,    3,      8925,             30 },  /* J5: CW 89.25°   (khớp 5.95°) */
-    { 6,  15,  +1,   -18000,   6500,     900,         180,      3000, 0,    3,     -8775,             30 },  /* J6: CCW 87.75°  (khớp 5.85°) */
+    { 6,  15,  +1,   -18000,   6500,     900,         180,      3000, 0,    3,     -9525,             30 },  /* J6: CCW 95.25°  (khớp 6.35°) */
 };
 /* vmax: J1/J2 40°/s = 333 RPM motor, J3 50°/s = 417 RPM, J4 60°/s = 300 RPM, J5/J6 90°/s = 225 RPM */
 /* vmax/acc chọn theo tải: J1 (quán tính cả tay) và J2 (mô-men trọng lực lớn nhất)
@@ -48,29 +52,32 @@ const ServoJointCfg g_j7_cfg = { SERVO_ID_J7, +1, J7_CENTER_US, -12500, 12500, 9
 
 static SemaphoreHandle_t s_mtx;
 static volatile bool    s_stream_ready;
-static volatile TickType_t s_last_stream_tick;
+static uint16_t         s_stream_acc[NUM_STEPPERS];      /* v0.31: gia tốc F1 đang đặt, °/s² khớp */
+static int32_t          s_tgt_mdeg[NUM_STEPPERS];        /* v0.31: đích đã làm mượt + gửi trước */
+static bool             s_tgt_valid;
 static int32_t          s_j7_last_cdeg;
 static bool             s_j7_last_valid;
+
+/* v0.34: STOP êm. Robot đang chạy theo đường nào, để biết phải hãm từ đâu. Tất cả trong mutex. */
+typedef enum { REF_NONE = 0, REF_TRAJ, REF_MOVE } RefSrc;
+static RefSrc            s_ref_src;                      /* NONE: không có chuyển động nào do lớp này ra lệnh */
+static uint32_t          s_ref_ms;                       /* TRAJ: lúc gửi lô gần nhất; MOVE: lúc gửi lệnh */
+static StopRef           s_ref[NUM_JOINTS];              /* TRAJ: đường ra lệnh ở lô gần nhất */
+static StopProf          s_prof[NUM_JOINTS];             /* MOVE */
+static uint16_t          s_traj_dt_ms = 20;
+static volatile bool     s_stopping;
+static volatile uint32_t s_stop_end_ms;
+
+static uint32_t now_ms(void) { return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS); }
 
 /* ------------------------------ đổi đơn vị ------------------------------ */
 /* Chiều của giá trị đọc 0x36 so với lệnh FD.
  * Lệnh FD: byte hướng tuyệt đối (00 = CW) -> chiều lệnh chỉ phụ thuộc dir trong bảng.
  * Đọc 0x36: theo chiều dương ở menu Dir của driver -> driver Dir = CCW thì đọc về ngược dấu.
  * (Bản v0.10/v0.11 đảo cả lệnh lẫn đọc nên hai cái triệt tiêu nhau: sai, đã sửa ở v0.12.)        */
-static const int8_t s_read_sign_cfg[NUM_STEPPERS] = ZDT_READ_SIGN;
-
 static int32_t read_sign(uint8_t j)
 {
-    if (s_read_sign_cfg[j] != 0) return s_read_sign_cfg[j];
-    return (Zdt_State(g_joint_cfg[j].addr)->drv_flags & ZDT_DF_MOTDIR_CCW) ? -1 : 1;
-}
-
-bool Robot_DirKnown(uint8_t mask)
-{
-    for (uint8_t j = 0; j < NUM_STEPPERS; j++)
-        if ((mask & (1u << j)) && s_read_sign_cfg[j] == 0 && !Zdt_State(g_joint_cfg[j].addr)->drv_flags_valid)
-            return false;
-    return true;
+    return (Zdt_ReadSign(g_joint_cfg[j].addr) < 0) ? -1 : 1;      /* v0.27: một nguồn duy nhất, zdt_can.c */
 }
 
 int32_t Robot_JointToMotorCmd(uint8_t j, int32_t joint_cdeg)
@@ -80,12 +87,12 @@ int32_t Robot_JointToMotorCmd(uint8_t j, int32_t joint_cdeg)
     return (int32_t)(v / 100);
 }
 
-/* Góc khớp TƯƠNG ĐỐI -> đơn vị lệnh motor (không trừ zero_offset) */
-int32_t Robot_JointRelToMotor(uint8_t j, int32_t joint_cdeg)
+/* v0.31: như trên, góc khớp 0.001° (làm tròn): motor có độ phân giải 0.01° trục motor = 0.0002..0.0007° khớp */
+static int32_t mdeg_to_motor(uint8_t j, int32_t mdeg)
 {
     const JointCfg *c = &g_joint_cfg[j];
-    int64_t v = (int64_t)joint_cdeg * c->gear * c->dir * ZDT_POS_CMD_SCALE;
-    return (int32_t)(v / 100);
+    int64_t v = (int64_t)(mdeg - c->zero_offset_cdeg * 10) * c->gear * c->dir * ZDT_POS_CMD_SCALE;
+    return (int32_t)((v >= 0 ? v + 500 : v - 500) / 1000);
 }
 
 int32_t Robot_MotorReadToJoint(uint8_t j, int32_t raw)
@@ -146,10 +153,22 @@ static uint16_t j7_time_ms(int32_t target, uint16_t vel_x10dps)
     return (uint16_t)((t > 9999u) ? 9999u : t);
 }
 
+void Robot_Lock(void)   { xSemaphoreTake(s_mtx, portMAX_DELAY); }
+void Robot_Unlock(void) { xSemaphoreGive(s_mtx); }
+
+/* v0.29: khớp chưa homing chỉ được chạy chậm: giới hạn khớp không có nghĩa khi gốc toạ độ chưa đúng */
+static uint32_t slow_cap(uint32_t v, bool slow)
+{
+    if (!slow) return v;
+    v = v * UNHOMED_JOG_PCT / 100u;
+    return v ? v : 1u;
+}
+
 /* Lệnh chuyển động mới / dừng / home huỷ mọi chế độ quỹ đạo (STREAM cũ và TRAJ có bộ đệm) */
 static void cancel_motion_streams(void)
 {
     s_stream_ready = false;
+    s_ref_src = REF_NONE;
     Traj_Abort();
 }
 
@@ -166,73 +185,93 @@ void Robot_Init(void)
     s_j7_last_valid = false;
 }
 
+static int32_t j7_current_cdeg(void)
+{
+    if (s_j7_last_valid) return s_j7_last_cdeg;
+    uint16_t pwm = Servo_GetPwm(SERVO_ID_J7);
+    return Robot_J7PwmToCdeg(pwm ? pwm : g_j7_cfg.center_us);
+}
+
+/* v0.34: ghi lại hình thang mà driver sẽ chạy từ chỗ đang đứng tới goal */
+static void prof_set(uint8_t j, int32_t goal_cdeg, float v, float a)
+{
+    float x0 = (float)Robot_JointCdeg(j) / 100.0f, d = (float)goal_cdeg / 100.0f - x0, s = fabsf(d);
+    if (s < 0.005f || v <= 0.0f || a <= 0.0f) return;
+    if (v * v > a * s) v = sqrtf(a * s);                    /* đường ngắn: chưa tới tốc độ đặt đã phải hãm */
+    s_prof[j] = (StopProf){ true, x0, (d < 0.0f) ? -v : v, v / a, s / v + v / a };
+}
+
+/* Lệnh MOVE trước còn đang chạy thì lệnh mới không xuất phát từ đứng yên: hình thang ghi lại sẽ sai, STOP dùng FE như cũ */
+static bool move_running(void)
+{
+    float T = 0.0f;
+    if (s_ref_src != REF_MOVE) return false;
+    for (uint8_t j = 0; j < NUM_JOINTS; j++) if (s_prof[j].on && s_prof[j].T > T) T = s_prof[j].T;
+    return (float)(now_ms() - s_ref_ms) < T * 1000.0f + 50.0f;
+}
+
+static void prof_j7(int32_t goal_cdeg, uint16_t t_ms)      /* servo: chạy đều cả quãng */
+{
+    if (t_ms == 0) return;
+    float x0 = (float)j7_current_cdeg() / 100.0f, T = (float)t_ms / 1000.0f;
+    s_prof[J7_INDEX] = (StopProf){ true, x0, ((float)goal_cdeg / 100.0f - x0) / T, 0.0f, T };
+}
+
 static RbStatus Robot_MoveJoints_impl(uint8_t mask, const int32_t pos[NUM_JOINTS],
-                          const uint16_t vel[NUM_JOINTS], const uint16_t acc[NUM_STEPPERS])
+                          const uint16_t vel[NUM_JOINTS], const uint16_t acc[NUM_STEPPERS], bool slow)
 {
     for (uint8_t j = 0; j < NUM_JOINTS; j++)
         if ((mask & (1u << j)) && !in_limit(j, pos[j])) return RB_ERR_LIMIT;
-    if (!Robot_DirKnown(mask)) return RB_ERR_OFFLINE;   /* chưa đọc được chiều driver (1A) */
 
+    const bool chained = move_running();
     cancel_motion_streams();                       /* lệnh FD huỷ chế độ stream / quỹ đạo */
     bool ok = true;
     bool any_stepper = false;
+    memset(s_prof, 0, sizeof s_prof);
 
     for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
         if (!(mask & (1u << j))) continue;
         const JointCfg *c = &g_joint_cfg[j];
-        uint16_t v  = (vel[j] == 0 || vel[j] > c->vmax_x10dps) ? c->vmax_x10dps : vel[j];
-        uint16_t a  = (acc[j] == 0) ? c->acc_default_dps2 : acc[j];
+        uint16_t vcap = (uint16_t)slow_cap(c->vmax_x10dps, slow), acap = (uint16_t)slow_cap(c->acc_default_dps2, slow);
+        uint16_t v  = (vel[j] == 0 || vel[j] > vcap) ? vcap : vel[j];
+        uint16_t a  = (acc[j] == 0 || (slow && acc[j] > acap)) ? acap : acc[j];
         uint16_t am = Robot_JointAccToMotor(j, a);
         Zdt_ClearReached(c->addr);
         ok &= Zdt_MoveTrap(c->addr, Robot_JointToMotorCmd(j, pos[j]), am, am,
                            Robot_JointVelToMotor(j, v), ZDT_MODE_ABS, true /* chờ FF */);
+        prof_set(j, pos[j], (float)v / 10.0f, (float)a);
         any_stepper = true;
     }
     if (any_stepper) ok &= Zdt_SyncStart();        /* tất cả khớp bắt đầu cùng lúc */
 
     if (mask & J7_BIT) {
         uint16_t t = j7_time_ms(pos[J7_INDEX], vel[J7_INDEX]);
+        prof_j7(pos[J7_INDEX], t);
         ok &= Servo_Move(g_j7_cfg.id, Robot_J7CdegToPwm(pos[J7_INDEX]), t);
         s_j7_last_cdeg  = pos[J7_INDEX];
         s_j7_last_valid = true;
     }
+    s_ref_src = chained ? REF_NONE : REF_MOVE;
+    s_ref_ms  = now_ms();
     return ok ? RB_OK : RB_ERR_BUSY;
 }
 
 static RbStatus Robot_StreamSetup_impl(const uint16_t vel[NUM_STEPPERS], const uint16_t acc[NUM_STEPPERS])
 {
-    if (!Robot_DirKnown(0x3F)) return RB_ERR_OFFLINE;
     Traj_Abort();
+    s_ref_src = REF_NONE;
     bool ok = true;
     for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
         const JointCfg *c = &g_joint_cfg[j];
         uint16_t v  = (vel[j] == 0 || vel[j] > c->vmax_x10dps) ? c->vmax_x10dps : vel[j];
         uint16_t a  = (acc[j] == 0) ? c->acc_default_dps2 : acc[j];
         uint16_t am = Robot_JointAccToMotor(j, a);
+        s_stream_acc[j] = a;
         /* sync = 1: các lệnh FC sau đó được driver giữ lại, chờ lệnh FF */
         ok &= Zdt_FastSetup(c->addr, am, am, Robot_JointVelToMotor(j, v),
                             ZDT_MODE_ABS, true, c->imax_ma);
     }
     s_stream_ready = ok;
-    return ok ? RB_OK : RB_ERR_BUSY;
-}
-
-static RbStatus Robot_StreamPoint_impl(const int32_t pos[NUM_JOINTS], uint16_t j7_time)
-{
-    if (!s_stream_ready) return RB_ERR_PARAM;
-    for (uint8_t j = 0; j < NUM_JOINTS; j++)
-        if (!in_limit(j, pos[j])) return RB_ERR_LIMIT;
-
-    bool ok = true;
-    for (uint8_t j = 0; j < NUM_STEPPERS; j++)
-        ok &= Zdt_FastPos(g_joint_cfg[j].addr, Robot_JointToMotorCmd(j, pos[j]));
-    ok &= Zdt_SyncStart();
-    s_last_stream_tick = xTaskGetTickCount();
-    if (s_last_stream_tick == 0) s_last_stream_tick = 1;
-    /* J7 qua "hộp thư": chỉ giữ điểm mới nhất, gửi ngay, không hiệu chỉnh giữa chừng */
-    ok &= Servo_StreamTarget(g_j7_cfg.id, Robot_J7CdegToPwm(pos[J7_INDEX]), j7_time);
-    s_j7_last_cdeg  = pos[J7_INDEX];
-    s_j7_last_valid = true;
     return ok ? RB_OK : RB_ERR_BUSY;
 }
 
@@ -246,11 +285,12 @@ static RbStatus Robot_Enable_impl(uint8_t mask, bool en)
     return ok ? RB_OK : RB_ERR_BUSY;
 }
 
-static RbStatus Robot_Stop_impl(uint8_t mask)
+static RbStatus stop_hard(uint8_t mask)
 {
     bool ok = true;
     cancel_motion_streams();                       /* đang giữ mutex: điểm quỹ đạo không thể lọt ra sau FE */
     if ((mask & STEPPER_MASK) == STEPPER_MASK) {
+        s_stopping = false;
         ok &= Zdt_Stop(ZDT_BROADCAST, false);      /* 1 khung, mọi driver dừng cùng lúc */
     } else {
         for (uint8_t j = 0; j < NUM_STEPPERS; j++)
@@ -259,6 +299,87 @@ static RbStatus Robot_Stop_impl(uint8_t mask)
     if (mask & J7_BIT)   ok &= Servo_Stop(SERVO_ID_J7);
     if (mask & GRIP_BIT) ok &= Servo_Stop(SERVO_ID_GRIPPER);
     return ok ? RB_OK : RB_ERR_BUSY;
+}
+
+/* J7: một lệnh move đi quãng v·T/2 trong T, tức nửa tốc độ rồi đứng (servo chỉ biết chạy đều) */
+static bool soft_j7(StopRef r, float T)
+{
+    if (fabsf(r.v) < 1.0f) return Servo_Stop(SERVO_ID_J7);
+    int32_t q = (int32_t)lroundf((r.x + r.v * T * 0.5f) * 100.0f);
+    if (q < g_j7_cfg.min_cdeg) q = g_j7_cfg.min_cdeg;
+    if (q > g_j7_cfg.max_cdeg) q = g_j7_cfg.max_cdeg;
+    s_j7_last_cdeg = q; s_j7_last_valid = true;
+    return Servo_Move(SERVO_ID_J7, Robot_J7CdegToPwm(q), (uint16_t)(T * 1000.0f));
+}
+
+/* v0.34: hãm êm cả tay. false = không có gì để hãm, hoặc không gửi được trọn lệnh: người gọi dừng bằng FE như cũ.
+ *  - Lô FC của nhịp vừa rồi nằm trước trong hàng đợi: FD xếp sau nó, FF của lô nào chạy lô đó.
+ *  - Lệnh FD tới lúc driver đang chạy: driver đổi đích, tốc độ, gia tốc ngay và chuyển tiếp êm (manual 5.1.3).
+ *  - Robot_StopService() luôn kết thúc bằng FE, nên lỡ một driver không nhận được FD thì nó vẫn dừng, muộn nhất ~0.6 s. */
+static bool stop_soft(uint8_t mask)
+{
+    StopRef r[NUM_JOINTS];
+    bool    cmd[NUM_JOINTS], any = false;
+    float   left = 0.0f, own[NUM_JOINTS] = { 0 };      /* own: khớp đang tự giảm tốc, còn chừng này giây thì đứng */
+    const RefSrc src = s_ref_src;
+    const float  t = (float)(now_ms() - s_ref_ms) / 1000.0f;
+
+    if (ROBOT_STOP_DPS2 == 0u || (mask & STEPPER_MASK) != STEPPER_MASK || src == REF_NONE) return false;
+    memcpy(r, s_ref, sizeof r);
+    if (src == REF_TRAJ) {
+        if (!Traj_Active()) return false;
+        /* Hụt điểm: driver ĐANG tự hãm về đích cuối (F1). Đừng đẩy đích ra xa thêm, chỉ chờ nó đứng. */
+        bool coast = t * 1000.0f > 2.0f * (float)s_traj_dt_ms + 5.0f;
+        for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+            cmd[j] = !coast;
+            r[j].x += r[j].v * t;
+            if (coast && j < NUM_STEPPERS && s_stream_acc[j]) {
+                float l = fabsf(r[j].v) / (float)s_stream_acc[j] - t;
+                if (l > left) left = l;
+            }
+        }
+        any = !coast || left > 0.0f;
+        if (coast) memset(r, 0, sizeof r);
+    } else {
+        for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+            r[j] = (StopRef){ 0.0f, 0.0f };
+            cmd[j] = stop_prof_at(&s_prof[j], t, &r[j], &own[j]);
+            any |= cmd[j];
+        }
+    }
+    if (!any) return false;
+
+    float a_max[NUM_STEPPERS];
+    for (uint8_t j = 0; j < NUM_STEPPERS; j++) a_max[j] = fmaxf((float)ROBOT_STOP_DPS2, (float)g_joint_cfg[j].acc_default_dps2);
+    const float T = stop_time_s(r, NUM_STEPPERS, a_max, ROBOT_STOP_MIN_MS / 1000.0f, ROBOT_STOP_MAX_MS / 1000.0f);
+    cancel_motion_streams();                       /* từ đây không điểm quỹ đạo nào ra nữa (đang giữ mutex) */
+    bool ok = true, any_stepper = false;
+    for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
+        if (!cmd[j]) continue;
+        if (own[j] > 0.0f && own[j] <= T) {            /* đang tự dừng nhanh hơn: ra lệnh hãm êm hơn thì nó vượt đích cũ */
+            if (own[j] > left) left = own[j];
+            continue;
+        }
+        const JointCfg *c = &g_joint_cfg[j];
+        StopCmd  k = stop_joint(r[j], T, ROBOT_STOP_LEAD_MS / 1000.0f, (float)c->min_cdeg / 100.0f, (float)c->max_cdeg / 100.0f);
+        uint32_t am = (uint32_t)(k.acc * (float)c->gear / 6.0f + 0.5f), vm = (uint32_t)(k.vel * (float)c->gear * 10.0f / 6.0f + 0.5f);
+        if (vm > ZDT_VEL_MAX_X10) vm = ZDT_VEL_MAX_X10;
+        Zdt_ClearReached(c->addr);
+        ok &= Zdt_MoveTrap(c->addr, mdeg_to_motor(j, (int32_t)lroundf(k.tgt * 1000.0f)), (uint16_t)am, (uint16_t)am, (uint16_t)vm,
+                           ZDT_MODE_ABS, true /* chờ FF */);
+        any_stepper = true;
+    }
+    if (any_stepper) ok &= Zdt_SyncStart();
+    if (!ok) return false;                         /* hàng đợi đầy: FE, nó cũng bỏ hết các lệnh vừa xếp */
+    if (mask & J7_BIT)   ok &= cmd[J7_INDEX] ? soft_j7(r[J7_INDEX], T) : Servo_Stop(SERVO_ID_J7);
+    if (mask & GRIP_BIT) ok &= Servo_Stop(SERVO_ID_GRIPPER);
+    (void)ok;                                      /* hàng đợi servo đầy: J1..J6 đã hãm, J7 đứng ở đích cuối của nó */
+
+    float ms = (any_stepper && T > left ? T : left) * 1000.0f;
+    if (ms > (float)ROBOT_STOP_MAX_MS) ms = (float)ROBOT_STOP_MAX_MS;
+    s_stop_end_ms = now_ms() + (uint32_t)ms + ROBOT_STOP_LOCK_MS;
+    s_stopping = true;
+    return true;
 }
 
 static RbStatus Robot_Home_impl(uint8_t mask, uint8_t mode)
@@ -342,17 +463,11 @@ static float sync_time(const SyncAxis *ax, float ta)
     return T;
 }
 
-static int32_t j7_current_cdeg(void)
-{
-    if (s_j7_last_valid) return s_j7_last_cdeg;
-    uint16_t pwm = Servo_GetPwm(SERVO_ID_J7);
-    return Robot_J7PwmToCdeg(pwm ? pwm : g_j7_cfg.center_us);
-}
-
 static RbStatus Robot_MoveJointsSync_impl(uint8_t mask, const int32_t pos[NUM_JOINTS],
-                                          uint8_t speed_pct, uint16_t min_time_ms, uint32_t *out_ms)
+                                          uint8_t speed_pct, uint16_t min_time_ms, uint32_t *out_ms, bool slow)
 {
     if (speed_pct == 0 || speed_pct > 100) return RB_ERR_PARAM;
+    if (slow && speed_pct > UNHOMED_JOG_PCT) speed_pct = UNHOMED_JOG_PCT;    /* T trả về cho PC là thời gian thật */
     for (uint8_t j = 0; j < NUM_JOINTS; j++)
         if ((mask & (1u << j)) && !in_limit(j, pos[j])) return RB_ERR_LIMIT;
 
@@ -396,8 +511,10 @@ static RbStatus Robot_MoveJointsSync_impl(uint8_t mask, const int32_t pos[NUM_JO
         T   = t_min;
     }
 
+    const bool chained = move_running();
     cancel_motion_streams();
     bool ok = true, any_stepper = false;
+    memset(s_prof, 0, sizeof s_prof);
 
     for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
         if (!(mask & (1u << j)) || ax[j].d <= 0.0f) continue;
@@ -414,275 +531,117 @@ static RbStatus Robot_MoveJointsSync_impl(uint8_t mask, const int32_t pos[NUM_JO
         Zdt_ClearReached(c->addr);
         ok &= Zdt_MoveTrap(c->addr, Robot_JointToMotorCmd(j, pos[j]), (uint16_t)am, (uint16_t)am,
                            (uint16_t)vm, ZDT_MODE_ABS, true /* chờ FF */);
+        prof_set(j, pos[j], v, a);
         any_stepper = true;
     }
     if (any_stepper) ok &= Zdt_SyncStart();
 
     uint32_t t_ms = (uint32_t)(T * 1000.0f + 0.5f);
     if ((mask & J7_BIT) && ax[J7_INDEX].d > 0.0f) {
+        prof_j7(pos[J7_INDEX], (uint16_t)((t_ms > 9999u) ? 9999u : t_ms));
         ok &= Servo_Move(g_j7_cfg.id, Robot_J7CdegToPwm(pos[J7_INDEX]),
                          (uint16_t)((t_ms > 9999u) ? 9999u : t_ms));   /* servo giới hạn T <= 9999 ms */
         s_j7_last_cdeg  = pos[J7_INDEX];
         s_j7_last_valid = true;
     }
+    s_ref_src = chained ? REF_NONE : REF_MOVE;
+    s_ref_ms  = now_ms();
     if (out_ms) *out_ms = t_ms;
     return ok ? RB_OK : RB_ERR_BUSY;
 }
 
 /* ------------------------------ quỹ đạo có bộ đệm (traj.c) ------------------------------
- * Đơn vị trong phần này: "đơn vị lệnh motor" (0.01° trục motor, đã nhân tỉ số truyền).
- * Vị trí ước lượng giữ ở dạng x1000 (milli-đơn vị) để cộng dồn tốc độ không bị sai số làm tròn.
- *
- * Mô hình motor dùng cho ước lượng: nhận FB(đích, v) -> chạy với đúng tốc độ v về phía đích,
- * tới đích thì đứng. Mỗi nhịp:
- *   D  = điểm kế tiếp - vị trí ước lượng (+ phần bù vòng kín đang rải)
- *   v  = |D| / dt (đơn vị 0.1 RPM, làm tròn; phần dư tự sang nhịp sau vì ước lượng cộng đúng v đã gửi)
- *   đích = điểm xa nhất theo chiều của D trong cửa sổ nhìn trước -> motor không tới đích giữa chừng.
- * 0.1 RPM = 0.6 °/s = 60 đơn vị/s -> trong dt ms đi được v*60*dt milli-đơn vị. */
-#define TRAJ_U_PER_V_MS   60          /* milli-đơn vị / (0.1 RPM * ms) */
-
-typedef struct {
-    TickType_t t0;                    /* lúc bắt đầu đoạn (gửi FF) */
-    int64_t    s0;                    /* vị trí ước lượng đầu đoạn (milli) */
-    int32_t    tgt;                   /* đích đã gửi (đơn vị) */
-    int32_t    vel;                   /* tốc độ có dấu, 0.1 RPM */
-} TrajSeg;
-
-typedef struct {
-    int64_t    s;                     /* vị trí ước lượng (milli-đơn vị) */
-    int32_t    last_tgt;              /* lệnh gửi gần nhất (để khỏi gửi trùng) */
-    uint16_t   last_v;
-    bool       sent;
-    int32_t    bucket;                /* phần bù vòng kín còn chờ rải (đơn vị) */
-    TickType_t last_pos_tick;         /* số đọc 0x36 đã dùng gần nhất */
-    TrajSeg    h[TRAJ_HIST_LEN];
-    uint8_t    hn, hi;                /* số đoạn trong lịch sử, vị trí ghi kế tiếp */
-    int32_t    last_q_m;              /* điểm cuối đã phát (đơn vị) */
-    int32_t    m_legacy;              /* chế độ 0: đích đã gửi */
-} TrajAx;
-
-static TrajAx     s_tax[NUM_STEPPERS];
-static TrajParams s_tp;
-static TrajTrack  s_track;
+ * Mỗi nhịp dt: 6 lệnh FC (đích từng khớp, driver giữ lại) + 1 lệnh FF (cả 6 cùng chạy). Tốc độ và gia tốc nằm trong F1 đã đặt bằng
+ * STREAM_SETUP. v0.33: bỏ các cách phát cũ bằng FB / FD (chế độ 0, 1, 2: giật và trễ hơn trên robot thật, không dùng từ v0.16). */
 static uint16_t   s_traj_j7_pwm, s_traj_grip;
 static int32_t    s_j7_ahead;
 static uint16_t   s_j7_t;
-static uint8_t    s_j7_period, s_j7_cnt;
+static uint8_t    s_j7_period = 1, s_j7_cnt;         /* traj.c đặt (>= 1) trước mỗi điểm */
 static bool       s_j7_sent;
 
 void Robot_TrajSetJ7Ahead(int32_t cdeg, uint16_t t_ms, uint8_t period)
 {
-    s_j7_ahead = cdeg; s_j7_t = t_ms; s_j7_period = period;
+    s_j7_ahead = cdeg; s_j7_t = t_ms; s_j7_period = period ? period : 1u;
 }
 static volatile uint32_t s_traj_tx_fail;
 
 bool Robot_InLimit(uint8_t j, int32_t cdeg) { return in_limit(j, cdeg); }
 
-bool Robot_PrepareTraj(uint8_t mode)
-{
-    bool ok = true;
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    if (mode == 3) ok = s_stream_ready;      /* chế độ 3 dùng F1 đã đặt bằng STREAM_SETUP ngay trước đó */
-    else           s_stream_ready = false;   /* chế độ FB/FD không dùng chung với F1/FC */
-    xSemaphoreGive(s_mtx);
-    return ok;
-}
+bool Robot_StreamReady(void) { return s_stream_ready; }
 
-/* vị trí đọc về (0x36) đổi sang đơn vị lệnh motor */
-static int32_t meas_motor(uint8_t j)
-{
-    int64_t raw = Zdt_State(g_joint_cfg[j].addr)->pos_raw;
-    return (int32_t)(raw * ZDT_POS_CMD_SCALE / ZDT_POS_READ_SCALE * read_sign(j));
-}
-
-static int32_t i32abs(int32_t v) { return v < 0 ? -v : v; }
-
-void Robot_TrajStart(const TrajParams *p)
+void Robot_TrajStart(uint16_t dt_ms)
 {
     xSemaphoreTake(s_mtx, portMAX_DELAY);
-    s_tp = *p;
-    if (s_tp.look < 1) s_tp.look = 1;
-    if (s_tp.look > TRAJ_LOOKAHEAD_MAX) s_tp.look = TRAJ_LOOKAHEAD_MAX;
-    memset(&s_track, 0, sizeof s_track);
-    for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
-        TrajAx *a = &s_tax[j];
-        memset(a, 0, sizeof *a);
-        int32_t m = meas_motor(j);                                   /* xuất phát từ vị trí thực */
-        a->s = (int64_t)m * 1000;
-        a->last_q_m = m;
-        a->m_legacy = Robot_JointToMotorCmd(j, Robot_JointCdeg(j));
-        a->last_pos_tick = Zdt_State(g_joint_cfg[j].addr)->pos_tick; /* chỉ dùng số đọc MỚI */
-    }
+    s_traj_dt_ms  = dt_ms;
     s_traj_j7_pwm = 0;
-    s_j7_cnt = 0; s_j7_sent = false; s_j7_period = 0;
+    s_j7_cnt = 0; s_j7_sent = false; s_j7_period = 1;
     s_traj_grip   = 0;
+    s_tgt_valid   = false;                           /* v0.31 */
+    Mon_TrajBegin(dt_ms);                            /* v0.30: đo sai số bám của phiên này */
     xSemaphoreGive(s_mtx);
 }
 
-/* Tốc độ FB (0.1 RPM trục motor) để đi hết d (đơn vị lệnh) trong dt_ms, nhân hệ số gain/100 (chế độ 0) */
-uint16_t Robot_TrajVelX10(uint8_t j, int32_t d, uint16_t dt_ms, uint16_t gain_x100)
+void Robot_TrajSetTarget(const int32_t tgt_mdeg[NUM_STEPPERS])      /* chỉ task traj */
 {
-    uint64_t ad = (uint64_t)((d < 0) ? -(int64_t)d : d);
-    /* độ/s = ad / SCALE * 1000 / dt ; RPM = độ/s / 6 ; x10 ; x gain/100 */
-    uint64_t v = ad * 1000u * 10u * gain_x100 / ((uint64_t)ZDT_POS_CMD_SCALE * dt_ms * 6u * 100u);
-    uint32_t cap = (uint32_t)Robot_JointVelToMotor(j, g_joint_cfg[j].vmax_x10dps) * 2u;
-    if (cap > ZDT_VEL_MAX_X10) cap = ZDT_VEL_MAX_X10;
-    if (v < TRAJ_VMIN_X10) v = TRAJ_VMIN_X10;
-    if (v > cap) v = cap;
-    return (uint16_t)v;
+    memcpy(s_tgt_mdeg, tgt_mdeg, sizeof s_tgt_mdeg);
+    s_tgt_valid = true;
 }
 
-/* Vị trí ước lượng (milli) tại thời điểm t, theo lịch sử các đoạn đã phát. false nếu t quá cũ. */
-static bool est_at(const TrajAx *a, TickType_t t, int64_t *out)
+/* Gọi TRƯỚC khi phiên chuyển sang DONE: Traj_Active() trong mutex bảo đảm không có lệnh chạy nào lọt ra sau STOP */
+void Robot_TrajSettle(const int32_t q[NUM_JOINTS], bool steppers)
 {
-    for (uint8_t k = 0; k < a->hn; k++) {
-        const TrajSeg *g = &a->h[(a->hi + TRAJ_HIST_LEN - 1 - k) % TRAJ_HIST_LEN];   /* mới -> cũ */
-        int32_t dt_tick = (int32_t)(t - g->t0);
-        if (dt_tick < 0) continue;
-        int64_t ms   = (int64_t)dt_tick * 1000 / configTICK_RATE_HZ;
-        int64_t adv  = (int64_t)(g->vel < 0 ? -g->vel : g->vel) * TRAJ_U_PER_V_MS * ms;
-        int64_t room = (int64_t)g->tgt * 1000 - g->s0;
-        int64_t aroom = room < 0 ? -room : room;
-        if (adv > aroom) adv = aroom;
-        *out = g->s0 + (room < 0 ? -adv : adv);
-        return true;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (Traj_Active()) {
+        uint16_t pwm = Robot_J7CdegToPwm(q[J7_INDEX]);
+        if (pwm != s_traj_j7_pwm && Servo_StreamTarget(SERVO_ID_J7, pwm, TRAJ_J7_SETTLE_MS)) s_traj_j7_pwm = pwm;
     }
-    return false;
-}
-
-/* Bù vòng kín: so số đọc 0x36 mới nhất với vị trí ước lượng ở đúng thời điểm đọc */
-static void traj_feedback(uint8_t j, TickType_t now)
-{
-    TrajAx *a = &s_tax[j];
-    const ZdtMotorState *zs = Zdt_State(g_joint_cfg[j].addr);
-    TickType_t pt = zs->pos_tick;
-    if (pt == a->last_pos_tick) return;                       /* chưa có số đọc mới */
-    a->last_pos_tick = pt;
-    if ((int32_t)(now - pt) > (int32_t)pdMS_TO_TICKS(TRAJ_FB_MAX_AGE_MS)) return;
-
-    int64_t est;
-    if (!est_at(a, pt, &est)) return;
-    int32_t err  = (int32_t)((est + (est >= 0 ? 500 : -500)) / 1000) - meas_motor(j);   /* + = motor đang chậm phía + */
-    int32_t gear_u = (int32_t)g_joint_cfg[j].gear;            /* 0.01° khớp = gear đơn vị motor */
-    int32_t err_cdeg = err / gear_u;
-    s_track.last_err_cdeg[j] = (int16_t)((err_cdeg > 32767) ? 32767 : (err_cdeg < -32767 ? -32767 : err_cdeg));
-    int32_t ae = i32abs(err_cdeg);
-    if (ae > s_track.max_err_cdeg) { s_track.max_err_cdeg = (uint16_t)(ae > 65535 ? 65535 : ae); s_track.max_err_joint = j; }
-
-    if (s_tp.fb_pct == 0 || s_tp.mode == 0) return;
-    if (ae < TRAJ_FB_DEADBAND_CDEG || ae > TRAJ_FB_MAX_CDEG) { a->bucket = 0; return; }
-    a->bucket = (int32_t)((int64_t)err * s_tp.fb_pct / 100);  /* thay (không cộng dồn): số đọc đã gồm phần bù trước */
-    s_track.fb_count++;
-}
-
-static bool traj_send_axis(uint8_t j, const int32_t q[NUM_JOINTS], const int32_t wmin[NUM_STEPPERS],
-                           const int32_t wmax[NUM_STEPPERS], TickType_t now)
-{
-    const JointCfg *c = &g_joint_cfg[j];
-    TrajAx *a = &s_tax[j];
-    const uint16_t dt = s_tp.dt_ms;
-
-    if (s_tp.mode == 3) {                                     /* ---- FC như v0.13, MCU canh nhịp ---- */
-        if (!s_stream_ready) return false;
-        bool ok = Zdt_FastPos(c->addr, Robot_JointToMotorCmd(j, q[j]));
+    if (steppers && Traj_Active() && s_stream_ready) {
+        bool ok = true;
+        for (uint8_t j = 0; j < NUM_STEPPERS; j++) ok &= Zdt_FastPos(g_joint_cfg[j].addr, Robot_JointToMotorCmd(j, q[j]));
+        ok &= Zdt_SyncStart();
         if (!ok) s_traj_tx_fail++;
-        return true;                                          /* v0.13 gửi đủ 6 khớp mỗi điểm */
     }
-
-    if (s_tp.mode == 0) {                                     /* ---- v0.14 nguyên bản ---- */
-        int32_t m = Robot_JointToMotorCmd(j, q[j]);
-        int32_t d = m - a->m_legacy;
-        a->last_q_m = m;
-        if (d == 0) return false;
-        bool ok = Zdt_DirectPos(c->addr, m, Robot_TrajVelX10(j, d, dt, s_tp.gain_x100), ZDT_MODE_ABS, true);
-        if (!ok) s_traj_tx_fail++;
-        a->m_legacy = m;
-        return true;
-    }
-
-    traj_feedback(j, now);
-
-    /* rải phần bù: dời vị trí ước lượng về phía vị trí thật */
-    if (a->bucket != 0) {
-        int32_t take = a->bucket / TRAJ_FB_SPREAD;
-        if (take == 0) take = a->bucket;
-        a->bucket -= take;
-        a->s -= (int64_t)take * 1000;
-    }
-
-    int32_t qm = Robot_JointToMotorCmd(j, q[j]);
-    int32_t m1 = Robot_JointToMotorCmd(j, wmin[j]);
-    int32_t m2 = Robot_JointToMotorCmd(j, wmax[j]);
-    int32_t lo = (m1 < m2) ? m1 : m2, hi = (m1 < m2) ? m2 : m1;  /* dir âm làm đảo min/max */
-    a->last_q_m = qm;
-
-    int64_t D  = (int64_t)qm * 1000 - a->s;                   /* milli */
-    int64_t aD = D < 0 ? -D : D;
-    int64_t den = (int64_t)TRAJ_U_PER_V_MS * dt;
-    int64_t v  = (aD + den / 2) / den;
-    uint32_t cap = (uint32_t)Robot_JointVelToMotor(j, c->vmax_x10dps) * 2u;
-    if (cap > ZDT_VEL_MAX_X10) cap = ZDT_VEL_MAX_X10;
-    if (v > (int64_t)cap) { v = cap; s_track.vcap_count++; }
-
-    int32_t tgt;
-    if (v == 0) {                                             /* gần như đứng yên: giữ tại điểm này */
-        v = 1;
-        tgt = qm;
-    } else if (D > 0) {
-        tgt = (hi > qm) ? hi : qm;
-    } else {
-        tgt = (lo < qm) ? lo : qm;
-    }
-
-    /* cập nhật mô hình: chạy v trong dt, không vượt đích */
-    int64_t adv  = v * den;
-    int64_t room = (int64_t)tgt * 1000 - a->s;
-    int64_t aroom = room < 0 ? -room : room;
-    TrajSeg *g = &a->h[a->hi];
-    g->t0 = now; g->s0 = a->s; g->tgt = tgt; g->vel = (int32_t)((room < 0) ? -v : v);
-    a->hi = (uint8_t)((a->hi + 1) % TRAJ_HIST_LEN);
-    if (a->hn < TRAJ_HIST_LEN) a->hn++;
-    if (adv > aroom) adv = aroom;
-    a->s += (room < 0) ? -adv : adv;
-
-    if (a->sent && a->last_tgt == tgt && a->last_v == (uint16_t)v) return false;   /* y hệt lệnh trước */
-    bool ok;
-    if (s_tp.mode == 2) {
-        uint32_t am = (uint32_t)Robot_JointAccToMotor(j, c->acc_default_dps2) * TRAJ_FD_ACC_MULT;
-        if (am > ZDT_ACC_MAX) am = ZDT_ACC_MAX;
-        ok = Zdt_MoveTrap(c->addr, tgt, (uint16_t)am, (uint16_t)am, (uint16_t)v, ZDT_MODE_ABS, true);
-    } else {
-        ok = Zdt_DirectPos(c->addr, tgt, (uint16_t)v, ZDT_MODE_ABS, true);
-    }
-    if (!ok) s_traj_tx_fail++;
-    a->sent = true; a->last_tgt = tgt; a->last_v = (uint16_t)v;
-    return true;
+    xSemaphoreGive(s_mtx);
 }
 
-bool Robot_TrajSendPoint(const int32_t q[NUM_JOINTS], const int32_t wmin[NUM_STEPPERS],
-                         const int32_t wmax[NUM_STEPPERS], uint16_t grip)
+static int32_t s_next_x[NUM_JOINTS], s_next_v[NUM_JOINTS];           /* v0.34: chỉ task traj; có hiệu lực khi lô được gửi */
+void Robot_TrajSetRef(const int32_t x_mdeg[NUM_JOINTS], const int32_t v_mdps[NUM_JOINTS])
+{
+    memcpy(s_next_x, x_mdeg, sizeof s_next_x);
+    memcpy(s_next_v, v_mdps, sizeof s_next_v);
+}
+
+uint16_t Robot_StreamAccDps2(uint8_t j) { return s_stream_acc[j]; }
+
+static uint32_t s_pb_cyc;                           /* v0.26: đếm nhịp để rải lệnh đọc cờ */
+
+bool Robot_TrajSendPoint(const int32_t q[NUM_JOINTS], uint16_t grip, uint32_t t0_cyc)
 {
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     if (!Traj_Active()) { xSemaphoreGive(s_mtx); return false; }   /* bị STOP trong lúc chờ mutex */
 
-    bool ok = true, any = false;
+    bool ok = true;
+    const uint16_t dt = s_traj_dt_ms;
+    const bool f1 = s_stream_ready;                  /* STOP xoá F1 cùng lúc với phiên nên ở đây luôn đúng; vẫn kiểm cho chắc */
     TickType_t now = xTaskGetTickCount();
-    for (uint8_t j = 0; j < NUM_STEPPERS; j++)
-        any |= traj_send_axis(j, q, wmin, wmax, now);
-    if (any) ok &= Zdt_SyncStart();                 /* mọi khớp nhận lệnh mới cùng lúc */
+    for (uint8_t j = 0; f1 && j < NUM_STEPPERS; j++) {
+        int32_t m = s_tgt_valid ? mdeg_to_motor(j, s_tgt_mdeg[j]) : Robot_JointToMotorCmd(j, q[j]);
+        if (!Zdt_FastPos(g_joint_cfg[j].addr, m)) s_traj_tx_fail++;
+    }
+    /* v0.26: lịch đọc vị trí / cờ ngay sau lô (MCU là bên khởi xướng duy nhất trên bus, xem can_sched.h) */
+    uint8_t  pb_pos   = pb_reads_per_cycle(dt, NUM_STEPPERS, ZDT_PB_POS_GAP_MS);
+    uint16_t pb_every = pb_flags_every(dt, NUM_STEPPERS, ZDT_PB_FLAGS_MS);
+    bool     pb_flags = (++s_pb_cyc % pb_every) == 0u;
+    uint8_t  pb_win   = pb_window_ms(dt);
+    if (f1) ok &= Zdt_SyncStartBatch(t0_cyc, pb_pos, pb_flags, pb_win);   /* mọi khớp nhận lệnh mới cùng lúc (v0.25) */
+    else    ok &= Zdt_PostCycleReads(pb_pos, pb_flags, pb_win);
+    for (uint8_t j = 0; j < NUM_JOINTS; j++) s_ref[j] = (StopRef){ (float)s_next_x[j] / 1000.0f, (float)s_next_v[j] / 1000.0f };
+    s_ref_ms  = now_ms();                            /* v0.34 */
+    s_ref_src = REF_TRAJ;
 
-    if (s_j7_period == 0) {                         /* không có thông tin nhìn trước: mỗi điểm một lệnh */
-        uint16_t pwm = Robot_J7CdegToPwm(q[J7_INDEX]);
-        if (pwm != s_traj_j7_pwm) {
-            uint32_t t = (uint32_t)s_tp.dt_ms * TRAJ_J7_TIME_PCT / 100u;
-            ok &= Servo_StreamTarget(SERVO_ID_J7, pwm, (uint16_t)t);
-            s_traj_j7_pwm = pwm;
-        } else {
-            Servo_StreamKeepAlive(SERVO_ID_J7);
-        }
-    } else if (s_j7_cnt == 0) {                     /* v0.19: mỗi PERIOD, đích = điểm ở trước LEAD, T = s_j7_t */
+    if (s_j7_cnt == 0) {                            /* v0.19: mỗi PERIOD, đích = điểm ở trước LEAD, T = s_j7_t */
         uint16_t pwm = Robot_J7CdegToPwm(s_j7_ahead);
-        uint16_t t = (s_j7_t > s_tp.dt_ms) ? s_j7_t : s_tp.dt_ms;
+        uint16_t t = (s_j7_t > dt) ? s_j7_t : dt;
         if (!s_j7_sent || pwm != s_traj_j7_pwm) {
             ok &= Servo_StreamTarget(SERVO_ID_J7, pwm, t);
             s_traj_j7_pwm = pwm;
@@ -691,14 +650,14 @@ bool Robot_TrajSendPoint(const int32_t q[NUM_JOINTS], const int32_t wmin[NUM_STE
             Servo_StreamKeepAlive(SERVO_ID_J7);
         }
         /* bus servo rảnh tới lệnh J7 kế tiếp: cho phép đọc gripper ngay trong khe này */
-        Servo_StreamSlot((uint16_t)(s_tp.dt_ms * s_j7_period));
+        Servo_StreamSlot((uint16_t)(dt * s_j7_period));
     } else {
         /* v0.19 (sửa lỗi): giữ trạng thái "đang quỹ đạo" ở MỌI điểm. Trước đây chỉ làm ở nhịp lệnh;
          * với chu kỳ 200 ms (= SERVO_STREAM_HOLD_MS) task servo có lúc tưởng quỹ đạo đã hết, chen
          * PRAD + lệnh hiệu chỉnh vào giữa các lệnh J7 -> J7 báo đỏ, khựng, nhận lệnh hỏng. */
         Servo_StreamKeepAlive(SERVO_ID_J7);
     }
-    if (s_j7_period) s_j7_cnt = (uint8_t)((s_j7_cnt + 1u) % s_j7_period);
+    s_j7_cnt = (uint8_t)((s_j7_cnt + 1u) % s_j7_period);
     s_j7_last_cdeg  = q[J7_INDEX];
     s_j7_last_valid = true;
     if (grip != 0 && grip != s_traj_grip) {
@@ -706,108 +665,142 @@ bool Robot_TrajSendPoint(const int32_t q[NUM_JOINTS], const int32_t wmin[NUM_STE
         s_traj_grip = grip;
     }
     if (!ok) s_traj_tx_fail++;
+    Mon_TrajPoint(now, q);                          /* v0.30 */
     xSemaphoreGive(s_mtx);
     return true;
 }
 
-/* Phát xong: chốt mọi khớp bước đúng điểm cuối (xoá sai lệch còn lại), J7 hiệu chỉnh một lần */
+/* Phát xong (điểm cuối đã được Robot_TrajSettle chốt): J7 hiệu chỉnh một lần */
 void Robot_TrajFinish(void)
 {
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    if (s_tp.mode == 1 || s_tp.mode == 2) {
-        bool ok = true;
-        for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
-            const JointCfg *c = &g_joint_cfg[j];
-            TrajAx *a = &s_tax[j];
-            uint16_t vs = Robot_JointVelToMotor(j, TRAJ_SETTLE_X10DPS);
-            if (a->sent && a->last_v > vs) vs = a->last_v;          /* không hãm gấp nếu còn đang chạy nhanh */
-            if (vs < 1) vs = 1;
-            Zdt_ClearReached(c->addr);
-            ok &= Zdt_DirectPos(c->addr, a->last_q_m, vs, ZDT_MODE_ABS, true);
-        }
-        ok &= Zdt_SyncStart();
-        if (!ok) s_traj_tx_fail++;
-    }
-    xSemaphoreGive(s_mtx);
     Servo_StreamEnd(SERVO_ID_J7);                  /* hiệu chỉnh J7 một lần ở điểm cuối */
 }
 
 uint32_t Robot_TrajTxFailCount(void) { return s_traj_tx_fail; }
-void     Robot_TrajGetTrack(TrajTrack *t) { *t = s_track; }
 
 /* ------------------------------ API có khoá ------------------------------
- * Lệnh có thể đến từ task pcRx và từ watchdog (task tlm): mutex đảm bảo
- * một lệnh nhiều khớp được đưa vào hàng đợi CAN liền mạch, không xen kẽ. */
+ * Lệnh có thể đến từ task pcRx, home, poll và từ watchdog (task tlm): mutex đảm bảo một lệnh nhiều khớp được đưa vào
+ * hàng đợi CAN liền mạch, không xen kẽ. v0.29: việc xin quyền (Motion_Check, bảng luật ở motion_gate.h) nằm TRONG mutex,
+ * cùng với việc thực hiện: chuỗi homing không thể chiếm quyền vào giữa. */
 RbStatus Robot_MoveJoints(uint8_t mask, const int32_t pos[NUM_JOINTS], const uint16_t vel[NUM_JOINTS], const uint16_t acc[NUM_STEPPERS])
 {
-    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;   /* đang chạy chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_MoveJoints_impl(mask, pos, vel, acc);
-    xSemaphoreGive(s_mtx);
+    bool slow;
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_MOVE, mask, &slow);
+    if (st == RB_OK) st = Robot_MoveJoints_impl(mask, pos, vel, acc, slow);
+    Robot_Unlock();
     return st;
 }
 
 RbStatus Robot_MoveJointsSync(uint8_t mask, const int32_t pos[NUM_JOINTS], uint8_t speed_pct,
                               uint16_t min_time_ms, uint32_t *out_ms)
 {
-    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;   /* đang chạy chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_MoveJointsSync_impl(mask, pos, speed_pct, min_time_ms, out_ms);
-    xSemaphoreGive(s_mtx);
+    bool slow;
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_MOVE, mask, &slow);
+    if (st == RB_OK) st = Robot_MoveJointsSync_impl(mask, pos, speed_pct, min_time_ms, out_ms, slow);
+    Robot_Unlock();
     return st;
 }
 
 RbStatus Robot_StreamSetup(const uint16_t vel[NUM_STEPPERS], const uint16_t acc[NUM_STEPPERS])
 {
-    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;   /* đang chạy chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_StreamSetup_impl(vel, acc);
-    xSemaphoreGive(s_mtx);
-    return st;
-}
-
-RbStatus Robot_StreamPoint(const int32_t pos[NUM_JOINTS], uint16_t j7_time)
-{
-    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;   /* đang chạy chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_StreamPoint_impl(pos, j7_time);
-    xSemaphoreGive(s_mtx);
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_TRAJ, 0x7F, NULL);
+    if (st == RB_OK) st = Robot_StreamSetup_impl(vel, acc);
+    Robot_Unlock();
     return st;
 }
 
 RbStatus Robot_Enable(uint8_t mask, bool en)
 {
-    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;   /* đang chạy chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_Enable_impl(mask, en);
-    xSemaphoreGive(s_mtx);
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_ENABLE, mask, NULL);
+    if (st == RB_OK) st = Robot_Enable_impl(mask, en);
+    Robot_Unlock();
     return st;
 }
 
-RbStatus Robot_Stop(uint8_t mask)
+static RbStatus stop_common(uint8_t mask, bool soft)
 {
-    HomeSeq_Abort();                                   /* STOP luôn huỷ chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_Stop_impl(mask);
-    xSemaphoreGive(s_mtx);
+    if (Traj_Active() || HomeSeq_IsRunning()) Mon_Trigger(REC_STOP, 0);   /* v0.30: dừng khi đang đứng yên thì không có gì để xem */
+    HomeSeq_Abort();                                   /* STOP luôn huỷ chuỗi homing, không cần xin quyền */
+    Robot_Lock();
+    RbStatus st = RB_OK;
+    /* PC gửi STOP hai ba lần cho một lần bấm (bridge + luồng gửi điểm + gửi lại khi mất trả lời): lần sau không được phá lần hãm đang chạy */
+    if (!(soft && s_stopping && (mask & STEPPER_MASK) == STEPPER_MASK) && !(soft && stop_soft(mask))) st = stop_hard(mask);
+    Robot_Unlock();
     return st;
+}
+
+RbStatus Robot_Stop(uint8_t mask)    { return stop_common(mask, true); }
+RbStatus Robot_StopNow(uint8_t mask) { return stop_common(mask, false); }
+bool     Robot_Stopping(void)        { return s_stopping; }
+
+void Robot_StopService(void)
+{
+    if (!s_stopping || (int32_t)(now_ms() - s_stop_end_ms) < 0) return;
+    Robot_Lock();
+    if (s_stopping) {                                  /* có thể vừa bị dừng tức thì / homing vừa nhận quyền */
+        (void)Zdt_Stop(ZDT_BROADCAST, false);
+        s_stopping = false;
+    }
+    Robot_Unlock();
+}
+
+/* Chuỗi homing / về 0 (task home) nhận quyền chuyển động: HomeSeq_IsRunning() đã là true nên mọi lệnh khác bị từ chối kể
+ * từ đây; huỷ quỹ đạo đang chạy và dừng mọi motor trước khi chuỗi gửi lệnh đầu tiên. Trước v0.29 homing không làm việc
+ * này: các điểm còn trong bộ đệm tiếp tục được gửi tới driver đang home. */
+void Robot_ClaimForSequence(void)
+{
+    Robot_Lock();
+    if (Traj_Active()) Motion_NoteStop(MG_R_SEQ, 0);
+    cancel_motion_streams();
+    s_stopping = false;
+    Zdt_Stop(ZDT_BROADCAST, false);
+    Servo_StreamEnd(SERVO_ID_J7);
+    Robot_Unlock();
 }
 
 RbStatus Robot_Home(uint8_t mask, uint8_t mode)
 {
-    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;   /* đang chạy chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_Home_impl(mask, mode);
-    xSemaphoreGive(s_mtx);
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_HOME_ONE, mask, NULL);
+    if (st == RB_OK) {                                 /* v0.35: bị từ chối thì chưa có lệnh nào ra, gốc toạ độ còn nguyên */
+        st = Robot_Home_impl(mask, mode);
+        if (st != RB_ERR_PARAM) Motion_ClearHomed(mask & STEPPER_MASK);      /* 9A đặt lại gốc của driver, chưa có bù lệch */
+    }
+    Robot_Unlock();
     return st;
 }
 
 RbStatus Robot_SetZero(uint8_t mask)
 {
-    if (HomeSeq_IsRunning()) return RB_ERR_HOMING;   /* đang chạy chuỗi homing */
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_SetZero_impl(mask);
-    xSemaphoreGive(s_mtx);
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_SET_ZERO, mask, NULL);
+    if (st == RB_OK) {
+        Motion_ClearHomed(mask & STEPPER_MASK);        /* gốc toạ độ không còn là gốc của homing */
+        st = Robot_SetZero_impl(mask);
+    }
+    Robot_Unlock();
+    return st;
+}
+
+/* Lệnh thô từ PC. Lệnh đọc / dừng: gửi thẳng như trước. Lệnh làm motor chạy hoặc đổi toạ độ: phải xin quyền. */
+RbStatus Robot_ZdtRaw(uint8_t addr, const uint8_t *bytes, uint8_t len)
+{
+    uint8_t cls = mg_raw_class(bytes[0]);
+    if (cls == 0) return Zdt_SendRaw(addr, bytes, len, pdMS_TO_TICKS(10)) ? RB_OK : RB_ERR_BUSY;
+    uint8_t mask = 0;
+    for (uint8_t j = 0; j < NUM_STEPPERS; j++)
+        if (addr == ZDT_BROADCAST || g_joint_cfg[j].addr == addr) mask |= (uint8_t)(1u << j);
+    Robot_Lock();
+    RbStatus st = Motion_Check(MG_A_RAW, mask, NULL);
+    if (st == RB_OK) {
+        if (cls & MG_RAW_COORD) Motion_ClearHomed(mask);
+        st = Zdt_SendRaw(addr, bytes, len, pdMS_TO_TICKS(10)) ? RB_OK : RB_ERR_BUSY;
+    }
+    Robot_Unlock();
     return st;
 }
 
@@ -826,11 +819,22 @@ RbStatus Robot_Gripper(uint8_t state, uint16_t time_ms)
     return Robot_ServoMove(SERVO_ID_GRIPPER, us[state], time_ms ? time_ms : GRIPPER_MOVE_MS);
 }
 
+/* Gripper: luôn được (kể cả khi quỹ đạo / homing chạy), trừ khi E-STOP. J7 là một khớp: chỉ khi không ai khác đang điều khiển nó. */
 RbStatus Robot_ServoMove(uint8_t id, uint16_t pwm_us, uint16_t time_ms)
 {
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    RbStatus st = Robot_ServoMove_impl(id, pwm_us, time_ms);
-    xSemaphoreGive(s_mtx);
+    Robot_Lock();
+    RbStatus st = (id == SERVO_ID_J7) ? Motion_Check(MG_A_SERVO_J7, J7_BIT, NULL) : HomeSeq_EStop() ? RB_ERR_ESTOP : RB_OK;
+    if (st == RB_OK) st = Robot_ServoMove_impl(id, pwm_us, time_ms);
+    Robot_Unlock();
+    return st;
+}
+
+/* Chỉ cho task home, khi chuỗi homing / về 0 đang giữ quyền */
+RbStatus Robot_SeqMoveJ7(int32_t cdeg, uint16_t time_ms)
+{
+    Robot_Lock();
+    RbStatus st = Robot_ServoMove_impl(SERVO_ID_J7, Robot_J7CdegToPwm(cdeg), time_ms);
+    Robot_Unlock();
     return st;
 }
 
@@ -843,23 +847,22 @@ RbStatus Robot_ServoTorque(uint8_t id, bool on)
 }
 
 /* ------------------------------ trạng thái ------------------------------ */
-bool Robot_StreamActive(void) { return s_stream_ready; }
-
-void Robot_CancelStream(void) { cancel_motion_streams(); }
-
-bool Robot_IsStreaming(void)
-{
-    if (Traj_Active()) return true;                /* quỹ đạo có bộ đệm đang chạy */
-    TickType_t t = s_last_stream_tick;
-    return s_stream_ready && t != 0 &&
-           (xTaskGetTickCount() - t) < pdMS_TO_TICKS(ZDT_STREAM_HOLD_MS);
-}
-
 int32_t Robot_JointCdeg(uint8_t j)
 {
     if (j < NUM_STEPPERS) return Robot_MotorReadToJoint(j, Zdt_State(g_joint_cfg[j].addr)->pos_raw);
     uint16_t pwm = Servo_GetPwm(SERVO_ID_J7);
     return pwm ? Robot_J7PwmToCdeg(pwm) : 0;
+}
+
+/* v0.30: góc khớp kèm tuổi của ĐÚNG số đọc đó. J7: vị trí là trung vị các lần đọc / ước lượng khi servo đang chạy (zl_servo.c),
+ * tuổi tính từ lần servo trả lời gần nhất. */
+int32_t Robot_JointSample(uint8_t j, uint32_t *age_ms)
+{
+    if (j >= NUM_STEPPERS) { *age_ms = Servo_PosAgeMs(SERVO_ID_J7); return Robot_JointCdeg(j); }
+    int32_t raw; TickType_t t;
+    bool ok = Zdt_PosSnapshot(g_joint_cfg[j].addr, &raw, &t);
+    *age_ms = ok ? (uint32_t)(xTaskGetTickCount() - t) * portTICK_PERIOD_MS : 0xFFFFFFFFu;
+    return Robot_MotorReadToJoint(j, raw);
 }
 
 uint8_t Robot_ReachedMask(void)
@@ -895,28 +898,34 @@ static uint8_t *w32(uint8_t *p, uint32_t v)
     return p + 4;
 }
 
-/* Telemetry (little-endian), 64 byte:
+/* Telemetry (little-endian), 92 byte (64 + 16 v0.14 + 4 v0.18 + 8 v0.30):
  *  u32 tick_ms | u8 online_mask | u8 sys_flags | u8 reached_mask | u8 homed_mask
  *  6 x { i32 joint_cdeg | u8 motor_flags | u8 org_flags | u8 last_code | u8 last_status }
  *  i32 j7_cdeg | u16 pwm_servo0 | u16 pwm_servo1
  *  sys_flags: bit0 stream sẵn sàng, bit1 đã từng bus-off, bit2 có khung CAN bị bỏ,
- *             bit3 watchdog PC đã kích, bit4 đang stream (polling đã giảm),
+ *             bit3 watchdog PC đã kích, bit4 đang có phiên quỹ đạo,
  *             bit5 đang chạy chuỗi homing/park, bit6 đã homing thành công cả 6 khớp,
  *             bit7 đang về 0 (park)                                              */
 uint8_t Robot_BuildState(uint8_t *out)
 {
-    uint8_t *p = out;
-    p = w32(p, (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
+    uint8_t *p = out, age[NUM_JOINTS];
+    TickType_t t0 = xTaskGetTickCount();
+    p = w32(p, (uint32_t)(t0 * portTICK_PERIOD_MS));
     *p++ = Robot_OnlineMask();
     *p++ = (uint8_t)((s_stream_ready ? 0x01 : 0) | (Zdt_BusOffCount() ? 0x02 : 0) |
                      (Zdt_TxDropCount() ? 0x04 : 0) | (App_PcWatchdogTripped() ? 0x08 : 0) |
-                     (Robot_IsStreaming() ? 0x10 : 0) | (HomeSeq_IsRunning() ? 0x20 : 0) |
-                     (HomeSeq_DoneOk() ? 0x40 : 0) | (HomeSeq_IsParking() ? 0x80 : 0));
+                     (Traj_Active() ? 0x10 : 0) | (HomeSeq_IsRunning() ? 0x20 : 0) |
+                     (Motion_AllHomed() ? 0x40 : 0) | (HomeSeq_IsParking() ? 0x80 : 0));
     *p++ = Robot_ReachedMask();
     *p++ = Robot_HomedMask();
     for (uint8_t j = 0; j < NUM_STEPPERS; j++) {
         const ZdtMotorState *s = Zdt_State(g_joint_cfg[j].addr);
-        p = w32(p, (uint32_t)Robot_JointCdeg(j));
+        /* v0.30: tuổi tính theo ĐÚNG mốc tick của gói này; số đọc vừa tới sau mốc đó thì tuổi = 0 */
+        int32_t raw; TickType_t tp;
+        bool ok = Zdt_PosSnapshot(g_joint_cfg[j].addr, &raw, &tp);
+        int32_t a = (int32_t)(t0 - tp);
+        age[j] = (!ok || a > 255) ? 255u : (uint8_t)(a < 0 ? 0 : a);
+        p = w32(p, (uint32_t)Robot_MotorReadToJoint(j, raw));
         *p++ = s->motor_flags;
         *p++ = s->org_flags;
         *p++ = s->last_code;
@@ -935,10 +944,16 @@ uint8_t Robot_BuildState(uint8_t *out)
     p = w32(p, ts.next_index);
     p = w16(p, Servo_GetCmd(SERVO_ID_J7));          /* xung J7 đã ra lệnh gần nhất */
     *p++ = App_ResetCause();
-    *p++ = (uint8_t)((APP_WATCHDOG_ENABLE ? 0x01 : 0) | (Zdt_State(g_joint_cfg[0].addr)->drv_flags_valid ? 0x02 : 0));
+    *p++ = (uint8_t)((APP_WATCHDOG_ENABLE ? 0x01 : 0) | (Zdt_State(g_joint_cfg[0].addr)->drv_flags_valid ? 0x02 : 0) |
+                     (Mon_FaultPending() ? 0x04 : 0));          /* v0.30: hộp đen đang giữ một sự cố chưa đọc */
     /* ---- phần mở rộng (v0.18, 4 byte): gripper ---- */
     *p++ = Servo_GripState(SERVO_ID_GRIPPER);       /* GRIP_ST_* (zl_servo.h) */
     p = w16(p, Servo_GetCmd(SERVO_ID_GRIPPER));     /* xung gripper đã ra lệnh */
-    *p++ = 0;                                       /* dự phòng */
+    *p++ = Motion_TlmByte();                        /* v0.29: trạng thái chuyển động + vì sao chưa chạy được quỹ đạo */
+    /* ---- phần mở rộng (v0.30, 8 byte): tuổi số đọc J1..J7 (ms, 255 = từ 255 trở lên / chưa có) | ms từ điểm quỹ đạo gần nhất */
+    uint32_t a7 = Servo_PosAgeMs(SERVO_ID_J7);
+    age[J7_INDEX] = (uint8_t)(a7 > 255u ? 255u : a7);
+    memcpy(p, age, NUM_JOINTS); p += NUM_JOINTS;
+    *p++ = Mon_CmdAge();
     return (uint8_t)(p - out);
 }

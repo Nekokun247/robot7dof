@@ -22,6 +22,7 @@ import time
 import traceback
 
 READY_TIMEOUT_S = 40.0
+PREPARED_S = 1.0          # s: cảnh đọc trước lúc chuyển giao còn dùng được trong chừng này
 
 
 # ============================================================ phía tiến trình cha
@@ -62,6 +63,16 @@ class WorkerHandle:
         if not self.ready:
             self.log("  (tiến trình điều khiển riêng chưa sẵn sàng)")
         return self.ready
+
+    def prepare(self):
+        """Báo trước là sắp có việc (vật cản động tới gần, robot đang dừng để chuyển giao): tiến trình con đọc lại cảnh ngay từ bây giờ."""
+        if self.ready and self._lock.acquire(blocking=False):
+            try:
+                self.conn.send(("prepare", None))
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                self._lock.release()
 
     def run(self, job):
         """Chạy một đường. None: chưa bắt đầu được (cha tự chạy trong tiến trình)."""
@@ -111,8 +122,6 @@ def _failed(job, reason):
 class _Runtime:
     """Môi trường chạy của control_loop trong tiến trình con (xem online_exec.control_loop)."""
 
-    SCENE_MAX_AGE_S = 2.0
-
     def __init__(self, node, ex):
         import rclpy
         from moveit_msgs.msg import PlanningScene
@@ -124,7 +133,7 @@ class _Runtime:
 
         self.rclpy = rclpy
         self.node, self.ex = node, ex
-        self.store = ObstacleStore(stale_s=0.5)
+        self.store = ObstacleStore(stale_s=0.5, dynamic_only=True)
         self._state = None
         self.js = None
         self.qlog = os.environ.get("ROBOT7DOF_ONLINE_QLOG")
@@ -168,7 +177,7 @@ class _Runtime:
         except ValueError:
             return
         t = self.now()
-        self.store.update(parse_obstacles_json(data, t, only_moving=True), t)
+        self.store.update(parse_obstacles_json(data, t), t)
 
     def _on_js(self, msg):
         self.js = msg
@@ -237,7 +246,7 @@ class _Runtime:
                 except Exception:                                  # noqa: BLE001
                     m.dirty = True
             return
-        if m.dirty or time.time() - m.t_load > self.SCENE_MAX_AGE_S:
+        if m.stale():
             self._fut = self._request()
 
     def refresh_now(self, timeout=3.0):
@@ -283,7 +292,7 @@ def _main(conn, cfg):
         return
     from robot7dof_bridge.online_exec import control_loop
     ppid = os.getppid()
-    why = "rclpy dừng"
+    why, t_ready = "rclpy dừng", 0.0
     while rclpy.ok():
         if os.getppid() != ppid:                            # cha đã chết
             why = "tiến trình cha đã thoát"
@@ -303,10 +312,19 @@ def _main(conn, cfg):
         if kind == "quit":
             why = "cha yêu cầu dừng"
             break
+        if kind == "prepare":
+            try:
+                rt.refresh_now()
+                t_ready = time.time()
+            except Exception:                                   # noqa: BLE001 - lúc chạy sẽ đọc lại
+                rt.mir.dirty = True
+            continue
         if kind != "run":
             continue
         try:
-            rt.refresh_now()
+            if job.get("t_det") is None or time.time() - t_ready > PREPARED_S:
+                rt.refresh_now()                                # vừa đọc xong lúc chuyển giao thì thôi, vòng điều khiển tự đọc tiếp khi cảnh đổi
+            rt.t_det = job.get("t_det")
             rt.qt = float(job.get("qt", 0.0))
             res = control_loop(rt, job["qs"], job["p"], job["exclude"], job["what"], job["d_plan"], job["timeout"],
                                job["start"], job["q0"], job["T"], job["secondary"], job["cam_prefix"])

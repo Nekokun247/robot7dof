@@ -3,6 +3,10 @@ Khoanh vùng làm việc (chỉ xét vật cản trong vùng này, lưu kèm ả
 
     ros2 run robot7dof_vision capture_background                    # khi camera.launch.py đang chạy
     ros2 run robot7dof_vision capture_background --ros-args -p frames:=90
+    ros2 run robot7dof_vision capture_background --ros-args -p merge:=true    # lần 2, robot ở tư thế KHÁC: gộp với ảnh nền đã có
+
+VÙNG MÙ: chỗ robot che mặt ván lúc chụp nền thì về sau không phát hiện được vật cản ở đó. Cách làm đúng là chụp hai lần: lần đầu
+như thường, rồi đưa robot sang chỗ khác và chụp lại với merge:=true. Công cụ in phần vùng mù còn lại.
 
 Trước khi chụp: dọn hết vật trên ván (chỉ để lại thứ cố định: cột gá, dây, mảng giấy tham chiếu), đưa robot về
 tư thế đỗ sẽ dùng khi quét vật cản, giữ cảnh đứng yên. Mọi thứ có mặt lúc chụp sẽ thành "nền" và không bao giờ
@@ -12,6 +16,7 @@ bị coi là vật cản. Chụp lại khi: đổi chỗ camera, đổi profile 
 Lưu ~/.ros/robot7dof_vision/background_<w>x<h>.npz và ảnh xem trước background_<w>x<h>.png.
 """
 import os
+import shutil
 import sys
 import time
 
@@ -23,8 +28,8 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
 
-from .obstacles import Background, background_from_frames, plane_layers
-from .ros_utils import DATA_DIR, camera_info_KD, depth16_view, spin_in_thread, stop_spin
+from .obstacles import Background, background_from_frames, merge_backgrounds, pixel_rays, plane_layers
+from .ros_utils import DATA_DIR, camera_info_KD, depth16_view, depth_bias_signature, spin_in_thread, stop_spin
 
 
 class Grab(Node):
@@ -33,6 +38,8 @@ class Grab(Node):
         self.declare_parameter("depth_topic", "/camera/depth_filtered/image_raw")
         self.declare_parameter("info_topic", "/camera/depth_filtered/camera_info")
         self.declare_parameter("frames", 60)
+        self.declare_parameter("merge", False)
+        self.merge = bool(self.get_parameter("merge").value)
         self.n = int(self.get_parameter("frames").value)
         self.frames, self.info = [], None
         self.create_subscription(Image, self.get_parameter("depth_topic").value, self.on_depth, qos_profile_sensor_data)
@@ -71,16 +78,36 @@ def main(args=None):
     if bg.plane is None:
         print("không khớp được mặt phẳng ván (quá ít điểm có độ sâu)")
         return 1
-    bg.meta.update({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "size": [w, h]})
+    bg.meta.update({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "size": [w, h], "depth_bias": depth_bias_signature()})
     os.makedirs(DATA_DIR, exist_ok=True)
     path = os.path.join(DATA_DIR, f"background_{w}x{h}.npz")
-    if os.path.isfile(path):                       # giữ vùng làm việc đã khoanh
+    old = None
+    if os.path.isfile(path):
         try:
             old = Background.load(path)
-            if "workspace_roi" in old.meta and old.depth.shape == bg.depth.shape:
-                bg.meta["workspace_roi"] = old.meta["workspace_roi"]
+            if old.depth.shape != bg.depth.shape:
+                old = None
         except Exception:  # noqa: BLE001
-            pass
+            old = None
+    if node.merge:
+        if old is None:
+            print(f"merge:=true nhưng chưa có ảnh nền cùng cỡ ở {path}: chụp lần đầu không có merge trước")
+            return 1
+        if old.meta.get("depth_bias", bg.meta["depth_bias"]) != bg.meta["depth_bias"]:
+            print("ảnh nền cũ chụp với bản đồ hiệu chỉnh độ sâu khác (đã chạy lại depth_flatfield): chụp lại từ đầu, không merge")
+            return 1
+        before = old.depth
+        try:
+            bg = merge_backgrounds(old, bg)
+        except ValueError as e:
+            print(f"không gộp được: {e}")
+            return 1
+        print(f"đã gộp với ảnh nền trước ({bg.meta['merged']} lần chụp, dịch {bg.meta['merge_shift']:+.4f} 1/m); "
+              f"{100.0 * np.mean((before == 0) & (bg.depth > 0)):.1f} % ảnh trước đây không có nền nay đã có")
+    if old is not None and "workspace_roi" in old.meta:          # giữ vùng làm việc đã khoanh
+        bg.meta["workspace_roi"] = old.meta["workspace_roi"]
+    if os.path.isfile(path):
+        shutil.copy2(path, path[:-4] + "_truoc.npz")              # để quay lại được
     bg.save(path)
     n = bg.plane[:3]
     tilt = np.degrees(np.arccos(abs(n[2])))
@@ -95,6 +122,12 @@ def main(args=None):
         print(f"  giữ vùng làm việc đã khoanh: {bg.meta['workspace_roi']} (khoanh lại: pick_workspace)")
     else:
         print("  chưa khoanh vùng làm việc: chạy pick_workspace để bỏ vật ngoài ván")
+    blind = bg.blind_mask(pixel_rays((h, w), K, D))
+    if "workspace_roi" in bg.meta:
+        u0, v0, u1, v1 = bg.meta["workspace_roi"]
+        b = 100.0 * float(np.mean(blind[v0:v1, u0:u1]))
+        print(f"  vùng mù trong vùng làm việc (không phát hiện được vật cản): {b:.1f} %"
+              + ("" if b < 3.0 else "  <- đưa robot sang tư thế khác rồi chụp thêm: -p merge:=true"))
     print(f"  có độ sâu {bg.meta['valid_pct']:.1f} % ảnh; độ nhiễu trung vị {bg.meta['sigma_median_mm']:.2f} mm")
     print(f"  mặt ván cách camera {abs(bg.plane[3]) * 1000:.0f} mm (theo pháp tuyến), nghiêng {tilt:.1f}° so với trục camera")
     _, layers, _ = plane_layers(bg.depth, K, D)

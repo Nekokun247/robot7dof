@@ -157,6 +157,10 @@ header file. */
  * thay vì treo vô hạn chờ watchdog. Đang debug thì dừng tại BKPT. */
 extern void App_OnAssert(const char *file, int line);
 #define configASSERT( x ) if ((x) == 0) { App_OnAssert(__FILE__, __LINE__); }
+/* v0.33: đo tải CPU từng task (App/Inc/cpu_load.h) */
+extern void Cpu_TaskIn(unsigned long tcb_no);
+#define traceTASK_SWITCHED_IN()             Cpu_TaskIn( ( unsigned long ) pxCurrentTCB->uxTCBNumber )
+#define INCLUDE_xTaskGetIdleTaskHandle      1
 /* USER CODE END 1 */
 
 /* Definitions that map the FreeRTOS port interrupt handlers to their CMSIS

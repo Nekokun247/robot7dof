@@ -53,7 +53,8 @@
     <!-- khung camera (camera_frame.xacro) gắn cứng vào world, KHÔNG bao giờ chuyển động: va chạm khung–vật cản trong cảnh
          (tường đặt sát chân khung, vật camera thấy cạnh cột) hay khung–base_link/link0 không phải va chạm của robot,
          nhưng nếu tính thì MỌI trạng thái đều "va chạm" -> tắt mặc định mọi cặp với cam_frame, rồi bật lại đúng các
-         khâu chuyển động (link1..link7, ngón kẹp, tool). Vật đang cầm: kiểm với khung trong geom.py (CBF-QP). -->
+         khâu chuyển động (link1..link7, ngón kẹp, tool). Vật đang cầm: geom.py luôn kiểm với khung; scene.py thêm hàng của vật
+         vào ma trận va chạm lúc gắn để MoveIt cũng kiểm. -->
     <disable_default_collisions link="cam_frame"/>
     <enable_collisions link1="cam_frame" link2="link1"/>
     <enable_collisions link1="cam_frame" link2="link2"/>

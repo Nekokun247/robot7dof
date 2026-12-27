@@ -7,6 +7,10 @@
     output_info: /camera/depth_filtered/camera_info
     # register (căn ảnh bằng phần mềm) do camera.launch.py đặt theo align:=hw|sw, không đặt ở đây
     inv_offset: 0.07700    # 1/m, 1/Z_đúng = 1/Z_đo − inv_offset; camera.launch.py đặt theo profile (hd 0.07700, vga 0.0841)
+    # auto_offset (tự bù trôi theo mặt ván) mặc định bật; mặt ván trong hệ world, mm:
+    board_rect_mm: [0.0, 0.0, 600.0, 500.0]      # x0 y0 x1 y1 (mesh base_link: ván 600 x 500, mặt trên z = 0)
+    board_z_mm: 0.0
+    board_exclude_mm: [70.0, 250.0, 120.0]       # x y r: đế robot, không dùng làm mặt ván
     min_m: 0.30            # gần hơn: bỏ (camera cao ~0.70 m, robot vươn tới ~0.05 m dưới camera)
     max_m: 1.20            # xa hơn mặt ván: bỏ (sàn nhà, tường)
     flying: true

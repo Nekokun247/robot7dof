@@ -9,9 +9,12 @@ Vào: /camera/color_enhanced/image_raw   ảnh màu đã chuẩn hóa (đúng �
 Ra:  /targets/json    std_msgs/String {"stamp", "frame_id", "world_frame", "infer_ms", "targets": [...]}
      /targets/markers visualization_msgs/MarkerArray (cập nhật tăng dần không nháy DELETEALL)
      /targets/debug   bgr8: ảnh màu vẽ viền + số đo (chỉ phát khi có node nhận)
+     /targets/debug/compressed  JPEG của ảnh trên, QoS reliable, tối đa debug_jpeg_hz (chỉ phát khi có node nhận):
+                      cho bản sao số Unity, vì ROS-TCP-Endpoint đăng ký reliable nên không nhận được /targets/debug
 
 obstacle_detector đọc /targets/json để loại trừ vật gắp; pick_place đọc tọa độ world và cờ `stable`.
 """
+import array
 from collections import deque
 import json
 import math
@@ -25,14 +28,15 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import CameraInfo, Image
+from sensor_msgs.msg import CameraInfo, CompressedImage, Image
 from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 
 from .geometry import R_to_quat, R_to_rpy_deg, tf_msg_to_T
 from .obstacles import Background, pixel_rays, plane_basis
 from .ros_utils import DATA_DIR, array_to_msg, camera_info_KD, color_view, depth16_view
-from .targets import Target, TargetMeasurer, TargetParams, TargetSmoother, rasterize, simplify_poly
+from .color_pose import TopFaceFitter
+from .targets import Target, TargetMeasurer, TargetParams, TargetSmoother, rasterize, refine_by_color, simplify_poly
 from .yolo_env import import_yolo
 
 LATEST_ONLY = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -47,6 +51,70 @@ def default_model():
         if os.path.isfile(p):
             return p
     return os.path.join(YOLO_DIR, "best.pt")
+
+
+class FramePairer:
+    """Ghép ảnh màu với độ sâu CHỤP CÙNG LÚC, theo nhịp của độ sâu.
+
+    Độ sâu phải căn + lọc nên tới muộn hơn ảnh màu cùng lúc chụp (25/12: vài chục ms, máy bận thì vài trăm ms). Trước đây node chạy
+    ngay khi ảnh màu tới nên chỉ có độ sâu của khung TRƯỚC; camera 8-10 khung/s thì lệch cả chu kỳ, sát hoặc quá max_dt_s, vật lúc đo
+    được lúc báo "chưa có ảnh độ sâu". Nay giữ lại vài chục ảnh màu gần nhất, độ sâu mới tới thì lấy ảnh màu cùng lúc với nó.
+    Độ sâu tới TRƯỚC ảnh màu của nó thì chờ ảnh màu đó, tối đa grace_s rồi dùng ảnh màu gần nhất đang có.
+    Độ sâu im quá alive_s: trả ảnh màu mới nhất kèm None để vẫn vẽ được viền."""
+
+    def __init__(self, n_color=24, alive_s=0.7, grace_s=0.1, clock=time.monotonic):
+        self.cond = threading.Condition()
+        self.colors = deque(maxlen=n_color)                 # (stamp, msg)
+        self.depths = deque(maxlen=8)                       # (stamp, lúc nhận, msg) chưa dùng
+        self.t_depth = -1e9
+        self.alive_s, self.grace_s, self.clock = float(alive_s), float(grace_s), clock
+        self._last_color = -1.0
+
+    def add_color(self, stamp, msg):
+        with self.cond:
+            if self.colors and stamp < self.colors[-1][0]:   # đồng hồ WSL bị kéo lùi: bỏ các ảnh có nhãn "tương lai"
+                self.colors.clear()
+                self.depths.clear()
+                self._last_color = -1.0
+            self.colors.append((stamp, msg))
+            self.cond.notify_all()
+
+    def add_depth(self, stamp, msg):
+        with self.cond:
+            self.t_depth = self.clock()
+            self.depths.append((stamp, self.t_depth, msg))
+            self.cond.notify_all()
+
+    def _match(self, max_dt_s, now):
+        """Khung độ sâu MỚI NHẤT đã có đủ ảnh màu để ghép: (ảnh màu, độ sâu), bỏ nó và mọi khung cũ hơn."""
+        for i in range(len(self.depths) - 1, -1, -1):
+            td, t_in, dmsg = self.depths[i]
+            if not self.colors or (self.colors[-1][0] < td - 1e-4 and now - t_in < self.grace_s):
+                continue                                    # ảnh màu cùng lúc còn có thể đang tới
+            tc, cmsg = min(self.colors, key=lambda c: abs(c[0] - td))
+            for _ in range(i + 1):
+                self.depths.popleft()
+            if abs(tc - td) <= max_dt_s:
+                self._last_color = max(self._last_color, tc)
+                return cmsg, dmsg
+            return None
+        return None
+
+    def next(self, max_dt_s, timeout_s=0.5):
+        """(ảnh màu, độ sâu | None) để xử lý tiếp, hoặc None nếu hết timeout_s mà chưa có gì mới."""
+        t_end = self.clock() + timeout_s
+        with self.cond:
+            while True:
+                now = self.clock()
+                m = self._match(max_dt_s, now)
+                if m is not None:
+                    return m
+                if now - self.t_depth > self.alive_s and self.colors and self.colors[-1][0] > self._last_color:
+                    self._last_color, cmsg = self.colors[-1]
+                    return cmsg, None
+                if now >= t_end:
+                    return None
+                self.cond.wait(min(t_end - now, 0.05))
 
 
 def stamp_s(h):
@@ -106,6 +174,8 @@ class YoloDetector(Node):
         self.declare_parameter("retina_masks", False)   # False: nhanh hơn 10–25 ms & nhẹ VRAM ở 1280
         self.declare_parameter("poly_eps_px", 1.5)      # nén đa giác mặt nạ (giảm kích thước JSON 5–10x)
         self.declare_parameter("rate_hz", 15.0)         # trần tần số chạy (0 = nhanh nhất có thể)
+        self.declare_parameter("debug_jpeg_hz", 10.0)   # trần tần số /targets/debug/compressed (0 = tắt)
+        self.declare_parameter("debug_jpeg_quality", 80)
         self.declare_parameter("max_dt_s", 0.12)        # lệch thời gian tối đa giữa ảnh màu và độ sâu
         self.declare_parameter("world_frame", "world")
         self.declare_parameter("color_topic", "/camera/color_enhanced/image_raw")
@@ -114,6 +184,9 @@ class YoloDetector(Node):
         self.declare_parameter("background_file", "")   # trống = background_<w>x<h>.npz nếu có
         self.declare_parameter("use_background", True)
         # Tham số lọc ổn định theo thời gian (TargetSmoother)
+        # Tâm ngang + góc theo cạnh mặt trên trên ảnh màu (color_pose.py), chỉ cho vật đúng cỡ này; [0, 0, 0] = tắt, chỉ dùng độ sâu
+        self.declare_parameter("color_box_mm", [28.0, 28.0, 92.0])
+        self.declare_parameter("color_max_per_frame", 2)   # số vật khớp mỗi khung (~10-20 ms/vật), xoay vòng nếu nhiều hơn
         self.declare_parameter("smooth_enabled", True)
         self.declare_parameter("smooth_match_m", 0.025)
         self.declare_parameter("smooth_hold", 3)
@@ -135,13 +208,13 @@ class YoloDetector(Node):
         self.rate_hz = float(p("rate_hz"))
         self.max_dt_s = float(p("max_dt_s"))
         self.smooth_enabled = bool(p("smooth_enabled"))
+        self.color_box = self._box(p("color_box_mm"))
+        self.color_max = max(1, int(p("color_max_per_frame")))
+        self.fitter, self._turn = None, 0
 
-        self.lock = threading.Lock()        # bảo vệ bộ đệm ảnh màu & độ sâu
         self._proc_lock = threading.Lock()  # bảo vệ cấu hình nóng, measurer, smoother, stats
-        self.color = None
-        self.depths = deque(maxlen=16)      # ~530 ms ở 30 Hz, chống rớt ghép khi GPU khựng
+        self.frames = FramePairer()         # bộ đệm ảnh màu & độ sâu, có khóa riêng
         self.info = None
-        self.new_color = threading.Event()
         self.model = None
         self.measurer = None
         self.smoother = TargetSmoother(
@@ -152,13 +225,16 @@ class YoloDetector(Node):
             min_grip_mm=float(p("min_grip_mm")),
             max_grip_mm=float(p("max_grip_mm")),
         )
-        self.stats = {"n": 0, "infer": [], "measure": [], "no_depth": 0, "n_pub": 0}
+        self.stats = {"n": 0, "infer": [], "measure": [], "no_depth": 0, "n_pub": 0, "color_ok": 0, "color_no": 0}
         self._pub_mk_ids = set()
+        self._t_align = 0.0
 
         self.add_post_set_parameters_callback(self._after_set)
         self.pub_json = self.create_publisher(String, "/targets/json", 10)
         self.pub_mk = self.create_publisher(MarkerArray, "/targets/markers", 10)
         self.pub_dbg = self.create_publisher(Image, "/targets/debug", qos_profile_sensor_data)
+        self.pub_jpg = self.create_publisher(CompressedImage, "/targets/debug/compressed", 2)
+        self._t_jpg = 0.0
 
         self.tf_buffer = None
         self._T_wo = None
@@ -201,6 +277,10 @@ class YoloDetector(Node):
                     self.rate_hz = float(val)
                 elif nm == "max_dt_s":
                     self.max_dt_s = float(val)
+                elif nm == "color_box_mm":
+                    self.color_box = self._box(val)
+                elif nm == "color_max_per_frame":
+                    self.color_max = max(1, int(val))
                 elif nm == "smooth_enabled":
                     self.smooth_enabled = bool(val)
                     if not self.smooth_enabled:
@@ -233,6 +313,11 @@ class YoloDetector(Node):
             self.get_logger().error(str(e))
             raise SystemExit(1)
         self.model = YOLO(path, task="segment")
+        try:                                             # ultralytics 8.4.x đổi half=True thành quantize=16 (tên cũ báo cảnh báo mỗi khung)
+            from ultralytics.utils import DEFAULT_CFG_DICT
+            self._fp16_arg = {"quantize": 16} if "quantize" in DEFAULT_CFG_DICT else {"half": True}
+        except ImportError:
+            self._fp16_arg = {"half": True}
         self.model_path = path
         t0 = time.perf_counter()
         warm = np.zeros((720, 1280, 3), np.uint8)
@@ -243,10 +328,10 @@ class YoloDetector(Node):
         )
 
     def predict(self, bgr, imgsz, conf, iou, retina_masks):
-        half = self.half and self.device != "cpu" and self.model_path.endswith(".pt")
+        fp16 = self.half and self.device != "cpu" and self.model_path.endswith(".pt")
         return self.model.predict(
             bgr, imgsz=imgsz, conf=conf, iou=iou,
-            device=self.device, half=half, retina_masks=retina_masks, verbose=False,
+            device=self.device, **(self._fp16_arg if fp16 else {}), retina_masks=retina_masks, verbose=False,
         )[0]
 
     # ------------------------------------------------------------------ TF & ảnh
@@ -271,13 +356,10 @@ class YoloDetector(Node):
         return self._T_wo
 
     def on_color(self, msg):
-        with self.lock:
-            self.color = msg
-        self.new_color.set()
+        self.frames.add_color(stamp_s(msg.header), msg)
 
     def on_depth(self, msg):
-        with self.lock:
-            self.depths.append(msg)
+        self.frames.add_depth(stamp_s(msg.header), msg)
 
     def on_info(self, msg):
         if self.info is None or (self.info.width, self.info.height) != (msg.width, msg.height):
@@ -285,23 +367,15 @@ class YoloDetector(Node):
                 self.info = msg
                 self.measurer = None
 
-    def pair(self, color, max_dt_s):
-        """Ảnh độ sâu gần thời điểm ảnh màu nhất (trong max_dt_s)."""
-        t = stamp_s(color.header)
-        with self.lock:
-            ds = list(self.depths)
-        if not ds:
-            return None
-        best = min(ds, key=lambda d: abs(stamp_s(d.header) - t))
-        if abs(stamp_s(best.header) - t) > max_dt_s:
-            return None
-        if (best.width, best.height) != (color.width, color.height):
+    def same_size(self, color, depth):
+        """depth nếu cùng cỡ với ảnh màu, không thì None (đã báo lỗi)."""
+        if depth is not None and (depth.width, depth.height) != (color.width, color.height):
             self.get_logger().error(
-                f"ảnh độ sâu {best.width}x{best.height} khác ảnh màu {color.width}x{color.height}: "
+                f"ảnh độ sâu {depth.width}x{depth.height} khác ảnh màu {color.width}x{color.height}: "
                 "depth_filter phải căn độ sâu theo ảnh màu", throttle_duration_sec=10.0,
             )
             return None
-        return best
+        return depth
 
     def setup_measurer(self, w, h):
         """Khởi tạo TargetMeasurer (gọi bên trong self._proc_lock)."""
@@ -329,42 +403,37 @@ class YoloDetector(Node):
             setattr(p, k, type(getattr(p, k))(self.get_parameter(k).value))
         self.measurer = TargetMeasurer(K, D, pixel_rays((h, w), K, D), plane, p, bgd)
         self.smoother.set_grip_limits(p.min_grip_mm, p.max_grip_mm)
+        self.fitter = TopFaceFitter(K, D)
         return True
 
     # ------------------------------------------------------------------ vòng xử lý
     def loop(self):
         t_last = 0.0
         while self.running and rclpy.ok():
-            if not self.new_color.wait(0.5):
-                continue
-            self.new_color.clear()
             with self._proc_lock:
-                rate_hz = self.rate_hz
-            if rate_hz > 0.0 and (time.monotonic() - t_last) < (0.85 / rate_hz):
+                rate_hz, max_dt_s = self.rate_hz, self.max_dt_s
+            pair = self.frames.next(max_dt_s)
+            if pair is None or (rate_hz > 0.0 and (time.monotonic() - t_last) < (0.85 / rate_hz)):
                 continue
             t_last = time.monotonic()
-            with self.lock:
-                color = self.color
-            if color is None:
-                continue
             try:
-                self.process(color)
+                self.process(*pair)
             except Exception as e:  # noqa: BLE001 - giữ node sống, báo lỗi
                 self.get_logger().error(f"lỗi xử lý: {e!r}", throttle_duration_sec=5.0)
 
-    def process(self, cmsg):
+    def process(self, cmsg, dmsg):
+        dmsg = self.same_size(cmsg, dmsg)
         img, enc = color_view(cmsg)
         bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR) if enc == "rgb8" else img
 
         with self._proc_lock:
             imgsz, conf, iou = self.imgsz, self.conf, self.iou
-            retina, poly_eps, max_dt_s = self.retina_masks, self.poly_eps_px, self.max_dt_s
+            retina, poly_eps = self.retina_masks, self.poly_eps_px
 
         t0 = time.perf_counter()
         r = self.predict(bgr, imgsz, conf, iou, retina)
         t1 = time.perf_counter()
 
-        dmsg = self.pair(cmsg, max_dt_s)
         names = r.names
         dets = []
         if r.masks is not None and len(r.masks.xy):
@@ -391,7 +460,12 @@ class YoloDetector(Node):
                 ]
             else:
                 depth = depth16_view(dmsg)
-                need_others = (self.measurer.plane is None) and (len(dets) > 1)
+                now = time.monotonic()
+                if now - self._t_align >= 1.0:
+                    self._t_align = now
+                    if self.measurer.track_background(depth):
+                        self.smoother.set_basis(plane_basis(self.measurer.plane))
+                need_others = len(dets) > 1 and self._near_each_other(dets, self.measurer.p)
                 masks = [rasterize(poly, depth.shape) for *_, poly in dets] if need_others else None
                 for i, (c, n, s, poly) in enumerate(dets):
                     others = None
@@ -401,6 +475,7 @@ class YoloDetector(Node):
                             if j != i:
                                 others |= m
                     targets.append(self.measurer.measure(c, n, s, poly, depth, others))
+                self._refine(targets, bgr)
 
             if self.smooth_enabled:
                 targets = self.smoother.update(targets)
@@ -415,8 +490,55 @@ class YoloDetector(Node):
             world_frame = self.world_frame
 
         self.publish(cmsg.header, targets, 1000.0 * (t1 - t0), world_frame)
-        if self.pub_dbg.get_subscription_count():
-            self.pub_dbg.publish(array_to_msg(draw_targets(bgr.copy(), targets), "bgr8", cmsg.header))
+        self._publish_debug(cmsg.header, bgr, targets)
+
+    @staticmethod
+    def _box(v):
+        v = [float(x) for x in (v or [])]
+        return v if len(v) == 3 and min(v) > 0 else None
+
+    def _refine(self, targets, bgr):
+        """Tâm ngang + góc theo ảnh màu (gọi bên trong self._proc_lock)."""
+        ok = [t for t in targets if t.ok]
+        if self.color_box is None or self.fitter is None or not ok:
+            return
+        n = min(self.color_max, len(ok))
+        ok.sort(key=lambda t: float(t.top_center_cam[0]))          # thứ tự ổn định giữa các khung để xoay vòng đủ mọi vật
+        p = self.measurer.p
+        for i in range(n):
+            t = ok[(self._turn + i) % len(ok)]
+            try:
+                good = refine_by_color(t, self.fitter, bgr, self.color_box, p.min_grip_mm, p.max_grip_mm)
+            except (cv2.error, ValueError, np.linalg.LinAlgError) as e:
+                good = False
+                self.get_logger().warn(f"khớp ảnh màu lỗi: {e}", throttle_duration_sec=10.0)
+            self.stats["color_ok" if good else "color_no"] += 1
+        self._turn = (self._turn + n) % len(ok)
+
+    @staticmethod
+    def _near_each_other(dets, p):
+        """Có hai vật sát nhau tới mức phần nở / vành quanh vật chạm nhau không (nếu không thì khỏi dựng mặt nạ cả khung)."""
+        r = p.ring_out_px + 4
+        bb = [(poly[:, 0].min() - r, poly[:, 1].min() - r, poly[:, 0].max() + r, poly[:, 1].max() + r) for *_, poly in dets]
+        return any(a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3] for i, a in enumerate(bb) for b in bb[i + 1:])
+
+    def _publish_debug(self, header, bgr, targets):
+        """Ảnh vẽ kết quả, chỉ tính khi có node nhận. Gọi sau khi đã phát /targets/json nên không làm trễ kết quả."""
+        raw = self.pub_dbg.get_subscription_count() > 0
+        hz = float(self.get_parameter("debug_jpeg_hz").value)
+        now = time.monotonic()
+        jpg = hz > 0 and self.pub_jpg.get_subscription_count() > 0 and now - self._t_jpg >= 1.0 / hz
+        if not (raw or jpg):
+            return
+        img = draw_targets(bgr.copy(), targets)
+        if raw:
+            self.pub_dbg.publish(array_to_msg(img, "bgr8", header))
+        if jpg:
+            self._t_jpg = max(self._t_jpg + 1.0 / hz, now - 1.0 / hz)     # giữ nhịp trung bình: nguồn 15 Hz, trần 10 Hz -> 10 Hz, không tụt còn 7.5
+            q = min(100, max(10, int(self.get_parameter("debug_jpeg_quality").value)))
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q])
+            if ok:
+                self.pub_jpg.publish(CompressedImage(header=header, format="jpeg", data=array.array("B", buf.tobytes())))
 
     # ------------------------------------------------------------------ phát kết quả
     def _publish_markers(self, header, targets):
@@ -485,17 +607,17 @@ class YoloDetector(Node):
                 return
             snap = dict(s)
             wf = self.world_frame
-            self.stats = {"n": 0, "infer": [], "measure": [], "no_depth": 0, "n_pub": s["n_pub"]}
+            self.stats = {"n": 0, "infer": [], "measure": [], "no_depth": 0, "n_pub": s["n_pub"], "color_ok": 0, "color_no": 0}
         tf_state = f"TF {wf} OK" if self._T_wo is not None else "chưa có TF world"
         self.get_logger().info(
             f"{snap['n']} khung / 10 s ({snap['n'] / 10:.1f} fps), YOLO {np.mean(snap['infer']):.1f} ms, "
             f"đo {np.mean(snap['measure']):.1f} ms, {snap['n_pub']} vật gắp ({tf_state})"
+            + (f", góc theo ảnh màu {snap['color_ok']}/{snap['color_ok'] + snap['color_no']}" if self.color_box else "")
             + (f", {snap['no_depth']} khung thiếu độ sâu" if snap["no_depth"] else "")
         )
 
     def destroy_node(self):
         self.running = False
-        self.new_color.set()
         if hasattr(self, "worker") and self.worker.is_alive():
             self.worker.join(timeout=2.0)
         super().destroy_node()

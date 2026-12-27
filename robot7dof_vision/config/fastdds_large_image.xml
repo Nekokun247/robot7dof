@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fast DDS (RMW mặc định của ROS 2 Jazzy): vùng nhớ chung 64 MB để ảnh HD (2–2.8 MB/khung) đi trọn qua bộ nhớ, thay vì vùng mặc định
+     512 KB bị tràn làm rơi khung. TÙY CHỌN, đo trước/sau theo TEST_v0.3.1.md. Bật trong MỌI terminal chạy ROS (thêm vào ~/.bashrc):
+       export FASTRTPS_DEFAULT_PROFILES_FILE=~/ros2_ws/src/robot7dof/robot7dof_vision/config/fastdds_large_image.xml
+     Vẫn giữ UDP nên nói chuyện được với node không bật file này và với máy khác. -->
+<profiles xmlns="http://www.eprosima.com">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>shm_large</transport_id>
+      <type>SHM</type>
+      <segment_size>67108864</segment_size>
+      <maxMessageSize>16777216</maxMessageSize>
+    </transport_descriptor>
+    <transport_descriptor>
+      <transport_id>udp</transport_id>
+      <type>UDPv4</type>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="large_image" is_default_profile="true">
+    <rtps>
+      <userTransports>
+        <transport_id>shm_large</transport_id>
+        <transport_id>udp</transport_id>
+      </userTransports>
+      <useBuiltinTransports>false</useBuiltinTransports>
+    </rtps>
+  </participant>
+</profiles>

@@ -1,0 +1,11 @@
+# Tham số của hmi_gateway (lệnh vận hành từ Unity). Sửa xong thì chạy lại launch.
+hmi_gateway:
+  ros__parameters:
+    # Nút "Chạy" gọi pick_loop với đúng các tham số này. Gắp theo camera thì thay bằng:
+    #   cycle_args: "-n 1 --from-yolo --hmi-confirm --scene R01_ban_trong"      (thiếu --scene thì nạp scene.yaml, có một bức tường ảo)
+    # Thêm --online thì chu trình mới giảm tốc / né vật cản ĐỘNG; không có thì chỉ dừng và lập lại đường khi Planning Scene báo đường bị chắn
+    cycle_args: "-n 1 --scene D01_ban_tinh"
+    speed_manual: 0.2        # FK, IK: Velocity/Accel Scaling
+    speed_home: 0.3          # Home (về góc 0)
+    grip_squeeze_us: 60      # sau khi chạm vật, servo ép thêm ngần này µs (0.08 mm khe mỗi µs)
+    log_dir: "~/robot7dof_logs"

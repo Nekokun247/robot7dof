@@ -11,6 +11,14 @@ robot_bridge:
     driver_vel_factor: 1.3   # vmax = hệ số x đỉnh vận tốc của quỹ đạo   (1.1..1.5)
     driver_acc_factor: 1.0   # gia tốc = hệ số x gia tốc bảng khớp      (1.0..3.0; giảm khi rung ở đoạn chậm)
 
+    # v0.31 (firmware >= v0.31, chỉ chế độ 3): MCU làm mượt điểm rồi gửi đích TRƯỚC đúng quãng hãm v²/2a của driver. Driver hết tụt
+    # lại sau đường nên không cần gia tốc cao, mà rung và ồn tỉ lệ thuận với gia tốc này. Dùng cho cả quỹ đạo nạp trước và
+    # trực tuyến. 0 và 0 = tắt, chạy y như v0.30. Bật mặc định từ 24/12/2026: robot thật êm nhất trong 3 cấu hình, 20/20 lượt,
+    # lệch đường 1.34° -> 0.05°. CẦN firmware >= v0.31.
+    driver_smooth: 4             # 0..4 (nửa cửa sổ, số điểm); bật thì để 4
+    driver_lead_pct: 100         # %; bật thì để 100
+    driver_acc_min_factor: 0.5   # khi gửi trước: gia tốc = 1.5 x đỉnh gia tốc của quỹ đạo, không dưới mức này x bảng khớp, không quá driver_acc_factor x bảng
+
     # Luật thời gian (đường đi luôn là đường MoveIt đã kiểm tra va chạm):
     #   scurve:  (12/12/2026, MẶC ĐỊNH) chọn luật NHANH NHẤT trong ba: chữ S (tăng/giảm tốc dạng sin², chạy đều ở
     #            giữa), bậc 5, và thời gian MoveIt + lọc FIR. Chữ S / bậc 5 giữ đỉnh vận tốc, gia tốc của quỹ đạo gửi
@@ -30,15 +38,18 @@ robot_bridge:
     # Gripper: bảng quy đổi xung servo <-> độ mở MỖI NGÓN (right_joint, mm), nội suy tuyến tính từng đoạn.
     # Đo trên gripper thật: khe hở hai ngón = 2 x giá trị mm.
     #   1500 µs = 30 mm (khe 60, mở hết) | 1800 µs = 25 mm (khe 50, bình thường, lúc khởi động) | 2300 µs = 5 mm (khe 10, đóng hết)
-    # Thêm điểm đo để chính xác hơn (ví dụ 2000 µs = ? mm), hai danh sách phải cùng số phần tử.
-    gripper_map_us: [1500, 1800, 2300]
-    gripper_map_mm: [30.0, 25.0, 5.0]
-    gripper_time_ms: 400
+    #   2020 µs = 14 mm: đo 27/12/2026 với vật thật rộng 28 mm, ở xung này đã kẹp chặt (bảng cũ nội suy ra 16.2 mm nên siết quá tay).
+    # Kẹp vật 28 mm với pick.squeeze = 0 -> đúng 2020 µs. Thêm điểm đo với vật bề rộng khác: hai danh sách phải cùng số phần tử.
+    gripper_map_us: [1500, 1800, 2020, 2300]
+    gripper_map_mm: [30.0, 25.0, 14.0, 5.0]
+    # 22/12/2026: 400 -> 800. Cả hai lần servo treo có log đều xảy ra ngay lúc gripper bắt đầu chạy; chạy chậm một nửa để
+    # giảm dòng khởi động. MoveIt cần allowed_goal_duration_margin >= 3.0 (moveit_controllers.yaml), nếu không sẽ báo hết giờ.
+    gripper_time_ms: 800
 
     # Đối chiếu vị trí thật sau khi chạy xong quỹ đạo
     goal_tol_deg: 1.0        # J1..J6
     goal_tol_j7_deg: 2.5     # J7 servo (vị trí đọc về nhiễu khoảng ±1°)
-    settle_timeout_s: 0.4
+    settle_timeout_s: 1.0    # s: chờ tối đa để vào dung sai rồi mới báo lỗi; vào là đi tiếp ngay, không chậm hơn
     stale_s: 0.5             # telemetry cũ hơn mức này = mất liên lạc, từ chối goal
     j7_deadband_deg: 1.5     # J7 đứng yên: giữ giá trị, chỉ cập nhật khi lệch quá mức nhiễu servo
     require_homed: true      # robot thật: từ chối quỹ đạo khi chưa homing
@@ -48,7 +59,7 @@ robot_bridge:
     online_dt_ms: 10
     online_prefill: 2
     online_idle_s: 0.25
-    # Tốc độ trần F1 của driver ZDT (chế độ 3, % vmax từng khớp) cho mọi lệnh FC trong phiên trực tuyến. Chế độ cũ đặt
+    # Tốc độ trần F1 của driver ZDT (% vmax từng khớp) cho mọi lệnh FC trong phiên trực tuyến. Chế độ cũ đặt
     # 1.3 × đỉnh vận tốc của quỹ đạo; trực tuyến không biết trước đỉnh. Trần cao hơn nhiều so với tốc độ thật -> driver
     # tới đích từng điểm sớm rồi hãm, robot tăng/hãm tốc mỗi nhịp (giật). Bộ điều khiển tự giới hạn vận tốc khớp
     # ≤ online_f1_vel_pct / 1.3 để robot không tụt sau lệnh. Thử 40–60 nếu giật; online_dt_ms: 20 nếu vẫn giật.
@@ -56,26 +67,23 @@ robot_bridge:
     # Gia tốc F1 (× gia tốc bảng khớp) trong phiên trực tuyến. Thấp hơn -> driver không kịp hãm hẳn giữa hai lệnh FC
     # 10 ms, chuyển động liền hơn; quá thấp -> robot tụt sau lệnh. Thử 1.5 nếu vẫn tăng/hãm từng nhịp.
     online_f1_acc_factor: 3.0
-    # Chế độ phát của firmware cho phiên trực tuyến. 3 = F1/FC (trần tốc độ F1 cố định cả phiên: driver tới điểm sớm
-    # rồi hãm khi tốc độ thật thấp hơn trần nhiều, nhất là lúc tăng/giảm tốc ở hai đầu đoạn). 1 = FB nhìn trước: tốc độ
-    # driver tính lại cho TỪNG điểm (= quãng tới điểm kế / dt) + bù theo vị trí đọc về, không cần trần F1.
-    online_mode: 3
+    # v0.31: > 0 thì dùng MỘT gia tốc F1 (°/s²) cho J1..J6 thay cho hệ số trên (đi cùng driver_lead_pct 100). 120 = vừa trên giới
+    # hạn gia tốc của bộ điều khiển trực tuyến (2 rad/s² = 115 °/s²). Hệ số 3.0 cho J5, J6 tới 540 °/s²: nguồn rung chính ở cổ tay.
+    online_f1_acc_dps2: 120.0
     # ---- Chế độ lai (pick_place --online, firmware ≥ v0.22): quỹ đạo nạp trước chạy bình thường, vật cản động tới gần
     # -> TRAJ_TRIM cắt bộ đệm MCU còn handoff_keep_s rồi CBF-QP trực tuyến chạy nốt.
-    # traj_mode: chế độ phát của QUỸ ĐẠO NẠP TRƯỚC. 3 = F1/FC (như cũ). Với 3, F1 cả phiên = 1.3 × đỉnh vận tốc quỹ đạo
-    # (khớp ít chạy có trần ~1 °/s) nên CBF-QP không nối tiếp được trong cùng phiên -> robot DỪNG ÊM dọc đường sau
-    # handoff_keep_s rồi mở phiên trực tuyến mới. traj_mode: 1 (FB nhìn trước) -> NỐI TIẾP, robot không dừng.
-    traj_mode: 3
+    # F1 cả phiên = 1.3 × đỉnh vận tốc quỹ đạo (khớp ít chạy có trần ~1 °/s) nên CBF-QP không nối tiếp được trong cùng phiên -> robot
+    # DỪNG ÊM dọc đường sau handoff_keep_s rồi mở phiên trực tuyến mới. (v0.33: bỏ traj_mode, online_mode; chỉ còn một cách phát F1/FC)
     handoff_keep_s: 0.1      # s quỹ đạo MCU còn giữ lúc chuyển giao: ngắn = phản ứng sớm; quá ngắn -> MCU hết điểm trước điểm trực tuyến đầu (đứng yên chốc lát)
     scale_ramp_ms: 250       # v0.23 TRAJ_SCALE: dốc 1000 <-> 0 ‰ của vùng chậm (vật cản động tới gần); 0 = tắt hệ số thời gian
     scale_stop_ms: 100       # dốc khi chuyển giao kiểu dừng êm: dừng TRÊN đường ngay (gia tốc thật còn bị trần F1 của driver)
-    handoff_seamless_mode3: false   # true: nối tiếp cả ở chế độ 3 (CBF-QP bị trần F1 của quỹ đạo cũ giới hạn)
+    handoff_seamless_mode3: false   # true: nối tiếp, không dừng (CBF-QP bị trần F1 của quỹ đạo cũ giới hạn)
     # SSM theo ISO 10218-2:2025 (đã gộp ISO/TS 15066): S_p = v_h(T_r + T_s) + v_r T_r + S_s + C + Z_d + Z_r.
     # Camera / PC / firmware KHÔNG phải thiết bị an toàn được chứng nhận: đây là kiểm chứng thuật toán, không thay
     # nút dừng khẩn cứng và đánh giá rủi ro theo ISO 12100 khi có người làm việc cạnh robot.
     ssm_enable: true
-    ssm_T_r: 0.15            # s: camera (~33 ms) + phát hiện + chu kỳ 10 ms + bộ đệm MCU 40 ms + driver. ĐO LẠI.
-    ssm_a_stop: 1.0          # m/s²: gia tốc dừng Descartes (stop_test). ĐO LẠI.
+    ssm_T_r: 0.15            # s: mức SÀN. Lúc chạy lấy max với số đo từ luồng camera: chu kỳ + tuổi của tin + 0.10 s chấp hành (9.4 Hz -> ~0.3 s)
+    ssm_a_stop: 0.5          # m/s²: gia tốc dừng Descartes; suy từ trần driver 120 °/s² (trung vị 0.46-0.71 tuỳ tư thế). ĐO bằng stop_test.
     ssm_t_s0: 0.02
     ssm_Z_d: 0.010           # m: bất định vị trí vật cản (ngân sách sai số camera)
     ssm_Z_r: 0.005           # m: bất định vị trí robot (sai số bám + độ rơ)
@@ -83,8 +91,8 @@ robot_bridge:
     ssm_resume_s: 0.5        # s: khoảng cách đủ lớn liên tục bao lâu mới tự chạy lại sau dừng bảo vệ
     ssm_entering_is_human: true   # vật đi vào từ mép ảnh: hồ sơ NGƯỜI (K = 2.0 m/s, ISO 13855:2024)
     ssm_human_speed: 2.0
-    ssm_a_brake: 4.0         # rad/s²: giảm tốc khớp khi dừng bảo vệ loại 2
+    ssm_a_brake: 4.0         # rad/s²: giảm tốc khớp khi dừng bảo vệ loại 2; bridge tự hạ xuống trần driver online_f1_acc_dps2 (120 °/s² = 2.09)
     obstacles_topic: /obstacles/json
     obstacles_stale_s: 0.5
-    base_xyz_m: [0.07, 0.25, 0.0]
+    base_xyz_m: [0.07, 0.25, -0.002]   # = BASE_X/Y/Z của properties.xacro (z -2 mm: bù robot thật đứng thấp hơn lệnh, 27/12)
     base_yaw_deg: 0.0

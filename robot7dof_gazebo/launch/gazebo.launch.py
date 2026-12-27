@@ -106,6 +106,11 @@ def setup(context):
             Node(package="robot7dof_scene_tools", executable="scene_tools", name="scene_tools", output="screen",
                  parameters=[mc.robot_description, mc.robot_description_semantic, mc.robot_description_kinematics,
                              mc.joint_limits, sim_time]),
+            Node(package="robot7dof_bridge", executable="hmi_monitor", name="hmi_monitor", output="screen",
+                 parameters=[sim_time]),
+            Node(package="robot7dof_bridge", executable="hmi_gateway", output="screen",
+                 parameters=[os.path.join(get_package_share_directory("robot7dof_bridge"), "config", "hmi.yaml"), sim_time]),
+            Node(package="robot7dof_bridge", executable="twin_recorder", name="twin_recorder", output="screen"),
         ]
         if on("grasp_assist"):
             nodes.append(Node(package="robot7dof_gazebo", executable="grasp_assist", output="screen",

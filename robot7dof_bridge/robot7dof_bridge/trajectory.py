@@ -23,7 +23,7 @@ cuối đoạn. Nhờ vậy vị trí, vận tốc VÀ gia tốc liên tục qua
     điểm giữa, cho tới khi mọi khớp nằm trong giới hạn.
 
 Kết quả được lấy mẫu đều (mặc định dt = 20 ms = 50 Hz) để stream xuống STM32
-bằng lệnh STREAM_POINT: đó là các "điểm trung gian" làm mượt chuyển động.
+qua bộ đệm quỹ đạo (TRAJ_POINTS): đó là các "điểm trung gian" làm mượt chuyển động.
 
 Dùng độc lập:
     python trajectory.py demo               # lập quỹ đạo mẫu và vẽ đồ thị
@@ -39,14 +39,19 @@ from typing import List, Optional, Sequence
 
 import numpy as np
 
+if __package__:                                      # luôn lấy file CÙNG THƯ MỤC, không lẫn với bản đã cài cũ hơn
+    from . import robot_const as rc
+else:
+    import robot_const as rc
+
 NUM_JOINTS = 7
 JOINT_NAMES = [f"J{i + 1}" for i in range(NUM_JOINTS)]
 
-# ---- Giới hạn mặc định: khớp với firmware v0.8 (robot.c, app_config.h) ----
-DEFAULT_VMAX = [40, 40, 50, 60, 90, 90, 90]          # °/s
-DEFAULT_AMAX = [60, 60, 90, 120, 180, 180, 360]      # °/s²  (J7 servo: chọn mềm)
-DEFAULT_QMIN = [-90, -20, -40, -120, -120, -180, -125]
-DEFAULT_QMAX = [90, 115, 120, 65, 120, 65, 125]
+# ---- Giới hạn mặc định = bảng khớp của firmware (robot.c), lấy qua robot_const.py ----
+DEFAULT_VMAX = list(rc.VMAX_DPS)                     # °/s
+DEFAULT_AMAX = [*rc.ACC_DPS2, 360]                   # °/s²  (J7 servo: chọn mềm, firmware không có số này)
+DEFAULT_QMIN = list(rc.QMIN_DEG)
+DEFAULT_QMAX = list(rc.QMAX_DEG)
 
 # Hệ số của đa thức bậc 5 nghỉ-nghỉ: v_peak = K_V Δq/T, a_peak = K_A Δq/T²
 K_V = 1.875

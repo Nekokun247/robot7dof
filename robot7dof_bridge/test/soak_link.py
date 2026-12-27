@@ -43,11 +43,12 @@ def fw_tuple(s: str):
     return int(a), int(b)
 
 
-def snapshot(link):
+def snapshot(link, page2=False):
     _, d0 = link.link_diag(0)
     _, d1 = link.link_diag(1)
+    d2 = link.link_diag(2)[1] if page2 else None      # v0.25: bus CAN, lô lệnh, driver tự gửi vị trí
     _, dg = link.diag()
-    return d0, d1, dg
+    return d0, d1, d2, dg
 
 
 def main() -> int:
@@ -75,10 +76,18 @@ def main() -> int:
         link.close()
         return 2
 
+    gap_run = 0
+    page2 = fw_tuple(info["fw"]) >= (0, 25)
     csv_path = Path(a.csv or time.strftime("soak_%Y%m%d_%H%M%S.csv"))
     link.telemetry(a.tlm_ms)
     link.link_diag(0, clear=True)
     link.link_diag(1, clear=True)
+    if page2:
+        link.link_diag(2, clear=True)
+        link.link_diag(3, clear=True)        # v0.25.1; firmware v0.25 trả ERR_PARAM -> bỏ qua
+        link.link_diag(4, clear=True)        # v0.26
+        if fw_tuple(info["fw"]) >= (0, 28):
+            link.link_diag(6, clear=True)    # bus servo
     time.sleep(0.2)
     link.tlm.reset()
     _, dg0 = link.diag()
@@ -98,11 +107,11 @@ def main() -> int:
         print("Giữ tư thế (độ):", " ".join(f"{v:.2f}" for v in hold_q))
         st = link.stream_setup([HOLD_VEL_DPS] * 6, [HOLD_ACC_DPS2] * 6)[0]
         if st != "OK":
-            print(f"STREAM_SETUP bị từ chối: {st}")
+            print(f"STREAM_SETUP bị từ chối: {st}{pc.why_rejected(link)}")
             return 2
-        st, _ = link.traj_begin(HOLD_DT_MS, 4, 0, 3, 0, 0)
+        st, _ = link.traj_begin(HOLD_DT_MS, 4)
         if st != "OK":
-            print(f"TRAJ_BEGIN bị từ chối: {st} (robot đã enable / homing chưa?)")
+            print(f"TRAJ_BEGIN bị từ chối: {st} {pc.why_rejected(link)}")
             return 2
         st, _ = link.safety_cfg(HOLD_WD_MS, 100, 1)
         if st != "OK":
@@ -119,7 +128,8 @@ def main() -> int:
             w = csv.writer(fcsv)
             w.writerow(["t_s", "tlm_rx", "tlm_lost", "crc_err", "fe", "ore", "ne", "dup", "stale", "timeouts",
                         "cyc_n", "cyc_min_us", "cyc_mean_us", "cyc_max_us", "cyc_late", "work_max_us",
-                        "can_lat_max_us", "can_late", "gap_max_ms", "traj_fill", "underruns"])
+                        "can_lat_max_us", "can_late", "gap_max_ms", "traj_fill", "underruns",
+                        "batch_max_us", "batch_late", "auto_mask", "can_err", "tec_max"])
             t0 = time.perf_counter()
             while time.perf_counter() < t_end:
                 now = time.perf_counter()
@@ -154,12 +164,18 @@ def main() -> int:
                         timeouts += 1
                 if now >= next_row:
                     next_row += 1.0
-                    d0, d1, _ = snapshot(link)
+                    d0, d1, d2, _ = snapshot(link, page2)
+                    gap_run = max(d1["pos_gap_max_ms"])       # tới lúc này quỹ đạo vẫn đang chạy
                     fr, ua, cy, cc = d0["pc_frame"], d0["pc_uart"], d1["cycle"], d1["can_ctl"]
                     row = [round(now - t0, 1), link.tlm.received, link.tlm.lost, fr["crc_err"], ua["fe"], ua["ore"],
                            ua["ne"], fr["dup_dropped"], fr["stale"], timeouts, cy["n"], cy["min_us"], cy["mean_us"],
                            cy["max_us"], cy["late"], cy["work_max_us"], cc["lat_max_us"], cc["late"],
                            max(d1["pos_gap_max_ms"]), idx - played, underruns]
+                    if d2 is not None:
+                        row += [d2["batch"]["max_us"], d2["batch"]["late"], d2["auto"]["alive_mask"],
+                                d2["can_bus"]["err_total"], d2["can_bus"]["tec_max"]]
+                    else:
+                        row += [""] * 5
                     w.writerow(row)
                     fcsv.flush()
                     rows.append(row)
@@ -176,7 +192,7 @@ def main() -> int:
                 pass
     print()
     time.sleep(0.3)
-    d0, d1, dg1 = snapshot(link)
+    d0, d1, d2, dg1 = snapshot(link, page2)
     try:
         link.telemetry(50)
     except Exception:                                                # noqa: BLE001
@@ -201,6 +217,16 @@ def main() -> int:
         ("CAN khung phát bị bỏ (tăng thêm)", dg1["can_txdrop"] - dg0["can_txdrop"], "== 0"),
         ("Lỗi UART servo (ore+fe+ne)", sv["ore"] + sv["fe"] + sv["ne"], "info"),
     ]
+    if d2 is not None:
+        au, cb = d2["auto"], d2["can_bus"]
+        crit += [
+            ("Driver đang tự gửi vị trí (mask)", au["alive_mask"],
+             "== 0" if fw_tuple(info["fw"]) >= (0, 26) else "info"),
+            ("Lỗi giao thức CAN (trong lần chạy)", cb["err_total"],
+             "== 0" if fw_tuple(info["fw"]) >= (0, 26) else "info"),
+            ("CAN TEC / REC max", f"{cb['tec_max']} / {cb['rec_max']}", "info"),
+            ("CAN vào Error Passive", int(cb["passive"]), "== 0"),
+        ]
     if hold_q is not None:
         crit += [
             ("Số chu kỳ 10 ms đã đo", cy["n"], "info"),
@@ -212,8 +238,15 @@ def main() -> int:
             ("Lỗi gửi CAN của quỹ đạo (tăng thêm)", dg1["traj_txfail"] - dg0["traj_txfail"], "== 0"),
             ("CAN lệnh điều khiển trễ max (µs)", cc["lat_max_us"], "info"),
             ("CAN lệnh điều khiển trễ > 2 ms", cc["late"], "info"),
-            ("Khoảng đọc vị trí max (ms) J1..J6", max(d1["pos_gap_max_ms"]), f"<= {a.max_gap_ms}"),
+            ("Khoảng đọc vị trí max khi đang chạy (ms)", gap_run, f"<= {a.max_gap_ms}"),
+            ("... tính cả lúc vừa dừng (ms)", max(d1["pos_gap_max_ms"]), f"<= {a.max_gap_ms}"),
         ]
+        if d2 is not None:
+            b = d2["batch"]
+            crit += [
+                ("Lô lệnh: trễ max / trung bình (µs)", f"{b['max_us']} / {b['mean_us']}", "info"),
+                ("Lô lệnh trễ > ngưỡng (2.5 ms)", b["late"], "info"),
+            ]
 
     def passed(v, rule):
         if rule == "info":
@@ -231,6 +264,32 @@ def main() -> int:
         ok = passed(v, rule)
         all_ok &= ok
         print(f"{name:<42} {str(v):>14}  {rule:<12} {'—' if rule == 'info' else ('ĐẠT' if ok else 'KHÔNG ĐẠT')}")
+    d4 = link.link_diag(4)[1] if page2 else None  # v0.26: lập lịch bus
+    if d4 is not None:
+        print(f"Lập lịch CAN: chờ khoá {d4['defer_n']} (max {d4['defer_max_us']} µs), hết giờ đọc "
+              f"{d4['timeout_read']} / điều khiển {d4['timeout_ctl']}, trả lời max {d4['reply_max_us']} µs, "
+              f"khung tự phát {d4['unsol_n']}, đọc sau lô {d4['pb_reads']} lệnh / {d4['pb_cycles']} lịch (bỏ dở {d4['pb_drop']})")
+    if page2:                                     # v0.25.1: lỗi CAN đầu tiên / gần nhất kèm khung gây lỗi
+        d3 = link.link_diag(3)[1]
+        if d3 is not None and d3["first"] is not None:
+            cnt = ", ".join(f"{k} {v}" for k, v in d3["lec_count"].items() if v)
+            print(f"Nhật ký lỗi CAN: {d3['irq_total']} lỗi ({cnt})")
+            print("  đầu tiên :", pc.describe_can_err(d3["first"]))
+            print("  gần nhất :", pc.describe_can_err(d3["last"]))
+    d6 = link.link_diag(6)[1] if fw_tuple(info["fw"]) >= (0, 28) else None
+    if d6 is not None:                            # v0.28: servo chết trong lần chạy = KHÔNG ĐẠT
+        lvl, txt = pc.servo_verdict(d6)
+        all_ok &= (lvl == "ok")
+        print(f"Bus servo ({'ĐẠT' if lvl == 'ok' else 'KHÔNG ĐẠT'}):", txt)
+        for n, s in zip(pc.SERVO_NAMES, d6["servos"]):
+            print(f"  {n}: đọc được {s['reads_ok']}, không trả lời {s['reads_miss']}, trả lời max {s['reply_max_us']} µs")
+    d5 = link.link_diag(5)[1] if fw_tuple(info["fw"]) >= (0, 27) else None
+    if d5 is not None:                            # v0.27: chế độ Response của driver (thông tin, không chấm điểm)
+        print("Response driver:", " ".join(f"J{i + 1}={'?' if r['resp'] is None else pc.ZDT_RESPONSE[r['resp']]}"
+                                           for i, r in enumerate(d5["drives"])))
+        print("  ->", pc.response_verdict(d5["drives"])[1])
+        if hold_q is not None:
+            print("  Lưu ý: --hold không làm motor di chuyển nên không lộ va chạm do 9F. Kiểm bằng quỹ đạo thật + linkdiag.")
     print(f"CSV: {csv_path}")
     print("KẾT LUẬN:", "ĐẠT" if all_ok else "KHÔNG ĐẠT")
     link.close()

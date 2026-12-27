@@ -6,7 +6,7 @@ package_name = "robot7dof_vision"
 
 setup(
     name=package_name,
-    version="0.1.0",
+    version="0.3.9",
     packages=find_packages(exclude=["test"]),
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
@@ -26,6 +26,7 @@ setup(
             "check_depth = robot7dof_vision.check_depth:main",
             "camera_calib = robot7dof_vision.camera_calib:main",
             "verify_calib = robot7dof_vision.verify_calib:main",
+            "shift_calib = robot7dof_vision.shift_calib:main",
             "depth_filter = robot7dof_vision.depth_filter:main",
             "color_enhance = robot7dof_vision.color_enhance:main",
             "image_quality = robot7dof_vision.image_quality:main",
@@ -41,6 +42,7 @@ setup(
             "check_labels = robot7dof_vision.dataset_tools:main_check",
             "split_dataset = robot7dof_vision.dataset_tools:main_split",
             "yolo_detector = robot7dof_vision.yolo_detector:main",
+            "camera_rate = robot7dof_vision.camera_rate:main",
         ],
     },
 )

@@ -8,8 +8,11 @@
 
 #include <stdint.h>
 
-#define FW_VERSION_MAJOR        0
-#define FW_VERSION_MINOR        24
+#define FW_VERSION_MAJOR        1
+#define FW_VERSION_MINOR        0       /* < 64 */
+#define FW_VERSION_PATCH        2       /* PING chỉ báo major.minor; patch nằm trong LINK_DIAG trang 3 */
+/* MOTION_STATUS và LINK_DIAG chỉ có một byte cho phần đầu (thiết kế thời 0.x): 2 bit cao = major, 6 bit thấp = minor */
+#define FW_VERSION_WIRE         ((uint8_t)((FW_VERSION_MAJOR << 6) | FW_VERSION_MINOR))
 
 /* ============================== Số lượng ================================= */
 #define NUM_STEPPERS            6       /* J1..J6, driver ZDT_X42S, ID CAN 1..6 */
@@ -37,54 +40,60 @@
 #define ZDT_ACC_MAX             65535   /* RPM/s */
 
 #define ZDT_POLL_PERIOD_MS      50      /* chu kỳ đọc vị trí + cờ của cả 6 khớp (bình thường) */
-#define ZDT_POLL_PERIOD_STREAM_MS 200   /* chu kỳ khi đang stream quỹ đạo (giảm tải bus) */
-#define ZDT_POLL_PERIOD_TRAJ_MS 60      /* khi phát quỹ đạo có bộ đệm (TRAJ): đọc vị trí mỗi khớp 60 ms (~17 Hz) */
-#define ZDT_POLL_PERIOD_ONLINE_MS 30    /* v0.21: phiên TRỰC TUYẾN (SAFETY_CFG cờ ONLINE): đọc vị trí mỗi khớp 30 ms
-                                           thay cho 200 ms khi stream -> vị trí đọc về mới hơn cho tầng giám sát.
-                                           Tải CAN 500 kbps: điểm 10 ms ~35 %, đọc 30 ms ~10 % -> còn dư ~55 % */
-#define ZDT_POLL_FLAGS_DIV_STREAM 4     /* khi stream: cờ 0x3C chỉ đọc 1 trong 4 vòng */
-#define ZDT_STREAM_HOLD_MS      300     /* sau điểm stream cuối cùng bao lâu thì coi là hết stream */
+#define ZDT_POLL_PERIOD_ONLINE_MS 30    /* trong phiên quỹ đạo, khi KHÔNG có lô lệnh (đang nạp / hụt điểm; v0.26.1). Lúc có
+                                           lô thì vị trí do lịch sau lô đọc (ZDT_PB_*), PollTask nghỉ */
+#define ZDT_POLL_FLAGS_DIV_TRAJ 4       /* trong phiên quỹ đạo, lúc không có lô: cờ 0x3C chỉ đọc 1 trong 4 vòng */
+#define ZDT_CFG_READ_DIV        5       /* v0.27: đọc cấu hình driver (0x42): xét 1 driver mỗi 5 vòng poll, khi rảnh */
 #define ZDT_ONLINE_TIMEOUT_MS   1000    /* quá thời gian này không có phản hồi => offline
                                            (phải lớn hơn chu kỳ poll khi stream) */
 #define ZDT_BOOT_DELAY_MS       1500    /* chờ driver khởi động sau khi cấp nguồn */
 
+/* Driver có chế độ TỰ GỬI vị trí định kỳ (lệnh 0x11 "periodic report"). KHÔNG dùng: driver trả lời bằng đúng ID mà MCU dùng để ra
+ * lệnh cho nó, nên báo cáo tự gửi va chạm với lệnh của MCU (đo 22/12/2026: 16 lỗi bit1, khung 0x400, MCU vào Error Passive).
+ * v0.33: bỏ phần bật / tự tắt của v0.25; chỉ còn phần TẮT: một lần cho mỗi driver lúc khởi động (chưa rõ driver có nhớ cấu hình
+ * qua tắt nguồn không), và gửi lại nếu thấy driver nào vẫn đang tự gửi (Zdt_AutoOffService). */
+#define ZDT_AUTO_STALE_MS       60      /* có khung vị trí không ai hỏi trong chừng này gần nhất = driver đang tự gửi */
+#define ZDT_AUTO_RETRY_MS       1000
+
+/* v0.25: đo độ trễ của cả LÔ lệnh mỗi nhịp quỹ đạo: từ lúc task traj thức dậy tới khi khung FF (đồng bộ) cuối lô
+ * đã vào FIFO phát. Lô trễ hơn mức này được đếm (LINK_DIAG trang 2). */
+/* v0.25.1: 2500 (v0.25: 1500). Một lô = 6 khung FC (6 byte) + 1 khung FF (3 byte), ID mở rộng: ≈ 780 bit
+ * ≈ 1.56 ms truyền ở 500 kbit/s, chưa kể bit stuffing; đo trên robot: max 1.64 ms. Ngưỡng 1.5 ms đếm gần như mọi lô
+ * nên vô nghĩa; 2500 µs chỉ đếm lô bị kẹt thật (hàng đợi, phân xử, phát lại do lỗi). */
+#define ZDT_BATCH_LATE_US       2500u
+
+/* v0.26: MCU là bên khởi xướng duy nhất trên bus CAN (xem App/Inc/can_sched.h).
+ * ZDT_REPLY_LOCK_MS: sau khi gửi một lệnh tới driver k, chờ tối đa chừng này để k trả lời trước khi gửi lệnh kế
+ *   tới k (nhận được khung từ k thì mở khoá ngay). Lệnh broadcast khoá cả 6 driver. Thực tế chờ 3..4 ms (tick 1 ms).
+ * ZDT_PB_*: đọc theo lịch ngay sau mỗi lô lệnh quỹ đạo (FF), trễ ZDT_PB_DELAY_MS để mọi phản hồi của lô đã xong;
+ *   số khớp đọc vị trí mỗi nhịp = ceil(6 / floor(ZDT_PB_POS_GAP_MS / dt)) (pb_reads_per_cycle): dt 10 ms -> 3
+ *   khớp/nhịp (mỗi khớp 20 ms), dt 11..100 ms -> cả 6 (mỗi khớp mỗi nhịp). Thêm 1 khớp đọc cờ 0x3C sao cho mỗi khớp có cờ mới sau ~ZDT_PB_FLAGS_MS.
+ *   Tải thêm ở dt 10 ms: 3 x (lệnh đọc ~0.19 ms + trả lời ~0.27 ms) ≈ 1.4 ms / 10 ms. Trong lúc quỹ đạo chạy
+ *   (có lô trong 2 nhịp + 5 ms gần nhất, pb_window_ms) PollTask không đọc gì để khỏi chen vào giữa các lô. Khi
+ *   phiên quỹ đạo kết thúc, MCU đọc ngay vị trí cả 6 khớp rồi trả việc đọc cho PollTask (Zdt_PostCycleEnd). */
+#define ZDT_REPLY_LOCK_MS       3u
+#define ZDT_PB_DELAY_MS         3u
+#define ZDT_PB_POS_GAP_MS       20u
+#define ZDT_PB_FLAGS_MS         120u
 /* ---------------- Quỹ đạo có bộ đệm trên MCU (traj.c, lệnh TRAJ_*) ---------------- */
 #define TRAJ_BUF_LEN            64      /* số điểm đệm (64 x 20 ms = 1.28 s) */
 #define TRAJ_DT_MIN_MS          10
 #define TRAJ_DT_MAX_MS          100
-#define TRAJ_VEL_GAIN_X100      110     /* CHỈ chế độ 0 (v0.14): tốc độ FB = quãng đường / dt x 1.10 */
-#define TRAJ_VMIN_X10           5       /* CHỈ chế độ 0: tốc độ FB tối thiểu 0.5 RPM trục motor */
-
-/* Chế độ phát (v0.15). 1 là mặc định, 0 và 2 để so sánh trên robot thật.
- *  0 = FB v0.14: đích = điểm kế tiếp, tốc độ = quãng đường/dt x gain -> motor tới đích sớm,
- *      vòng vị trí của driver hãm lại rồi phanh ở MỖI điểm (rung 50 Hz) và chỉ dư 10% tốc độ
- *      để đuổi theo khi bị chậm (trễ tích luỹ).
- *  1 = FB nhìn trước: đích = điểm xa nhất theo chiều chuyển động trong cửa sổ LOOKAHEAD điểm,
- *      tốc độ = tích phân chính xác (có mang phần dư) để motor tới đúng điểm kế tiếp đúng lúc dt.
- *      Motor không bao giờ "tới đích" giữa chừng -> chạy liền mạch, chỉ đổi tốc độ từng chút.
- *  2 = FD hình thang nhìn trước: như 1 nhưng có dốc tăng/giảm tốc của driver (thử nghiệm).
- *  3 = F1 + FC y như v0.13 (PC gửi STREAM_SETUP trước), chỉ khác: MCU canh nhịp thay cho Windows.
- *      Trên robot thật, 0/1/2 (dùng FB) giật và trễ hơn hẳn -> 3 là mặc định từ v0.16. */
-#define TRAJ_MODE_DEFAULT       3       /* v0.16: mặc định = F1/FC như v0.13 (đã kiểm chứng mượt trên robot) */
-#define TRAJ_LOOKAHEAD_DEFAULT  0       /* số điểm nhìn trước (1 = không nhìn trước); 0 = tự tính theo TRAJ_LOOK_MS */
-#define TRAJ_LOOK_MS            100     /* nhìn trước 100 ms: dài hơn hằng số thời gian vòng vị trí của driver,
-                                           nên driver luôn chạy đúng bằng tốc độ đặt (không "hãm gần đích").
-                                           Đích luôn là một điểm CÓ THẬT trên quỹ đạo -> không bao giờ ra ngoài đường đã lập */
-#define TRAJ_LOOKAHEAD_MAX      16
-#define TRAJ_FB_PCT_DEFAULT     60      /* bù vòng kín theo vị trí đọc (0x36): % sai lệch được bù mỗi lần đọc (0 = tắt) */
-#ifndef TRAJ_FB_SPREAD
-#define TRAJ_FB_SPREAD          4       /* rải phần bù ra 4 nhịp (tránh giật) */
-#endif
-#define TRAJ_FB_DEADBAND_CDEG   3       /* sai lệch khớp < 0.03° thì bỏ qua */
-#define TRAJ_FB_MAX_CDEG        500     /* sai lệch > 5° khớp: coi là đọc sai, không bù */
-#define TRAJ_FB_MAX_AGE_MS      150     /* chỉ dùng số đọc vị trí mới hơn 150 ms */
-#define TRAJ_HIST_LEN           12      /* lịch sử các đoạn đã phát (để nội suy vị trí kỳ vọng lúc đọc) */
-#define TRAJ_SETTLE_X10DPS      100     /* sau điểm cuối: FB về đúng đích với >= 10°/s khớp */
-#define TRAJ_FD_ACC_MULT        8       /* chế độ 2: gia tốc driver = 8 x gia tốc mặc định của khớp */
+#define TRAJ_J7_SETTLE_MS       100     /* v0.31.1: J7 về đúng điểm cuối trong ngần này ms */
+#define TRAJ_LEAD_MAX_PCT       120     /* v0.31: trần hệ số gửi đích trước (100 = đúng quãng hãm v²/2a) */
+/* v0.34: STOP êm. Trước đây STOP = FE: driver dừng tức thì (đo 24/12/2026: robot đứng sau 20..40 ms), quá gắt với khung nhựa PETG.
+ * Nay mọi khớp cùng hãm trong T = max(|v| / a), kẹp trong [MIN, MAX], rồi FE để chốt; a = số lớn hơn giữa mức dưới đây và gia tốc
+ * trong bảng khớp (J5, J6: 180). 120 °/s² = gia tốc F1 mà chế độ
+ * trực tuyến đang dùng hằng ngày trên robot này. Tăng = dừng nhanh hơn, gắt hơn. 0 = dừng tức thì như trước v0.34. */
+#define ROBOT_STOP_DPS2         120u    /* °/s² khớp */
+#define ROBOT_STOP_MIN_MS       150u
+#define ROBOT_STOP_MAX_MS       500u    /* nhanh tới mức cần lâu hơn (J1..J4 quá 60, J5..J6 quá 90 °/s) thì hãm gắt hơn */
+#define ROBOT_STOP_LEAD_MS      10u     /* đích hãm dư ra chừng này x tốc độ: đích quá gần thì driver vượt qua rồi quay đầu */
+#define ROBOT_STOP_LOCK_MS      100u    /* hết T thêm chừng này thì gửi FE */
+#define TRAJ_SHAPE_DEV_MAX      100     /* v0.31: điểm đã làm mượt không lệch điểm gốc quá 0.1° (0.001°) */
 #define TRAJ_VEL_CHECK_X100     150     /* từ chối điểm nhảy xa hơn 1.5 x vmax x dt so với điểm trước */
 #define TRAJ_START_TOL_CDEG     300     /* điểm đầu phải cách vị trí hiện tại <= 3° (bước) */
 #define TRAJ_START_TOL_J7_CDEG  500     /*                                     <= 5° (J7) */
-#define TRAJ_J7_TIME_PCT        150     /* lệnh servo J7 mỗi điểm: T = 1.5 x dt -> chuyển động liền mạch */
 #define TRAJ_GRIP_TIME_MS       400     /* thời gian đóng/mở gripper khi điểm có lệnh gripper */
 
 /* ---------------- v0.21 (giai đoạn 3): an toàn cho điều khiển trực tuyến (lệnh SAFETY_CFG 0x28) ----------------
@@ -104,15 +113,33 @@
 #define SERVO_US_MAX            2500
 #define SERVO_POLL_PERIOD_MS    50      /* chu kỳ đọc vị trí (#iiiPRAD!) mỗi servo */
 #define SERVO_REPLY_TIMEOUT_MS  20      /* chờ phản hồi của servo */
+/* v0.28: kỷ luật bus 1 dây. Trước đây MCU phát khung kế tiếp ~0.15 ms sau byte cuối của servo (đo bằng mô phỏng
+ * tests/test_servo_bus_sim.c), lúc servo có thể chưa kịp chuyển từ phát sang nhận, và có lúc phát đè lên câu trả lời.
+ * SERVO_BUS_GAP_MS: bus phải yên ít nhất chừng này trước MỌI khung MCU phát. 3 ms cũng dài hơn xung PWM lớn nhất
+ * (2.5 ms): servo ZP nhận cả PWM lẫn UART trên cùng dây (manual, chương 6), nên tránh tạo khoảng mức cao 0.5-2.5 ms. */
+#define SERVO_BUS_GAP_MS        3
+#define SERVO_LOST_MISSES       5       /* chừng này lần đọc liền không trả lời: coi như servo đã CHẾT */
+/* v0.28.1: PRAD gửi ngay sau lệnh di chuyển thì servo vừa nhận lệnh không trả lời (robot 22/12: J7 chạy đúng từ 1486 tới
+ * 1658 nhưng không trả lời câu nào suốt 3.9 s quỹ đạo; PRAD khi đó cách lệnh < 1 ms). Chờ chừng này rồi mới đọc. */
+#define SERVO_READ_AFTER_MOVE_MS 20
+/* v0.28.2: gripper đang chạy thì KHÔNG phát gì khác lên bus servo (không đọc vị trí, không bù J7), tới T + chừng này ms.
+ * Cả 3 lần treo có log (22/12) đều xảy ra khi gripper chạy trong lúc MCU vẫn đọc hai servo mỗi ~40 ms. 0 = tắt. */
+#define SERVO_GRIP_QUIET_MS     100
+#define SERVO_MOVE_RESEND       2       /* servo không nhúc nhích sau lệnh: gửi lại tối đa chừng này lần */
+#define SERVO_NOMOVE_US         15      /* dịch chưa tới mức này = không nhúc nhích (nhiễu PRAD ±7 us) */
+#define SERVO_LOST_POLL_MS      500     /* servo đã chết: chỉ thăm dò thưa, để bus yên cho servo có dịp tự hồi phục */
+#define SERVO_BUS_FAIL_N        3       /* chừng này khung liền không thấy echo của chính MCU: khởi tạo lại USART2 */
+#define SERVO_REINIT_MIN_MS     500     /* giãn cách tối thiểu giữa 2 lần khởi tạo lại (gấp đôi sau mỗi lần, tối đa 8 s) */
+#define SERVO_RESTORE_MAX_MS    3000    /* servo sống lại sau khi mất lâu hơn mức này: KHÔNG tự chạy về lệnh cũ */
+#define TRAJ_REQUIRE_J7         1       /* 1: J7 đã chết (không trả lời khi RẢNH) thì từ chối quỹ đạo mới */
 #define SERVO_ONLINE_TIMEOUT_MS 300
 
 /* Gripper (servo ID 1): 3 trạng thái. Đóng = TĂNG xung (1500 -> 2300). */
 #define GRIPPER_OPEN_US         1500    /* mở hoàn toàn */
 #define GRIPPER_CLOSE_US        2300    /* đóng hoàn toàn (khi không có vật) */
-#define GRIPPER_NORMAL_US       1800    /* bình thường (vị trí khởi động) */
+#define GRIPPER_NORMAL_US       1800    /* bình thường (servo tự về đây khi được cấp nguồn; MCU không ra lệnh lúc khởi động) */
 #define GRIPPER_MIN_US          GRIPPER_OPEN_US     /* lệnh gripper ngoài khoảng này bị từ chối */
 #define GRIPPER_MAX_US          GRIPPER_CLOSE_US
-#define GRIPPER_INIT_US         GRIPPER_NORMAL_US   /* gửi 1 lần sau khi khởi động; 0 = không gửi */
 #define GRIPPER_MOVE_MS         400     /* thời gian chuyển trạng thái của lệnh GRIPPER (0x25) mặc định */
 /* Nhận biết trạng thái gripper từ vị trí đọc về (PRAD) */
 #define GRIPPER_TOL_US          25      /* lệch <= 25 us so với lệnh: đã tới vị trí */
@@ -133,11 +160,11 @@
  * Nếu sau này hiệu chỉnh gốc bằng PSCK (vị trí 0 thật đọc về 1500) thì đổi lại thành 1500.          */
 #define J7_CENTER_US            1485
 
-/* Khi khởi động, servo tự chạy về "vị trí khởi động" lưu trong servo (PCSD, 设置初始), có thể khác
- * J7_CENTER_US vài us. Bật mục này để firmware chủ động đưa J7 về đúng góc 0 (J7_CENTER_US) sau khi
- * khởi động; vòng hiệu chỉnh (trung vị 7 lần đọc) sẽ bù phần lệch còn lại.                        */
-#define J7_INIT_AT_BOOT         1
-#define J7_INIT_TIME_MS         1000    /* chạy chậm về 0 trong 1 s */
+/* Khi được cấp nguồn, servo tự chạy về "vị trí khởi động" lưu trong servo (PCSD, 设置初始), có thể khác J7_CENTER_US vài us.
+ * v0.29: MCU KHÔNG ra lệnh cho J7 lúc khởi động nữa. Bước đầu của homing đưa J7 về đúng góc 0 (J7_CENTER_US), vòng hiệu
+ * chỉnh (trung vị 7 lần đọc) bù phần lệch còn lại.                                                                        */
+#define HOME_J7_FIRST           1       /* 1: homing bắt đầu bằng J7 về 0°, trước các khớp bước */
+#define HOME_J7_MIN_MS          1000    /* không nhanh hơn chừng này (như lúc khởi động trước v0.29) */
 
 /* Hiệu chỉnh vòng ngoài (manual servo KHÔNG có lệnh này - do firmware tự làm):
  * sau khi servo chạy xong, đọc lại vị trí (trung vị của SERVO_TRIM_READS lần đọc để lọc nhiễu);
@@ -163,7 +190,10 @@
  * được gửi lại ngay, tối đa SERVO_TX_RETRY lần. Servo không có checksum, nên đây là cách duy nhất
  * để phát hiện lệnh hỏng (vd. "P1500" thành "P1900") trước khi servo chạy sai xa.
  * Mạch không có echo: sau SERVO_ECHO_AUTO_OFF lần không thấy echo nào, tự tắt kiểm tra.       */
-#define SERVO_ECHO_VERIFY       1
+/* v0.28.1: TẮT. Sơ đồ mạch 1 dây đang dùng: cổng nhận (S2) bị khoá khi TX = 0, nên MCU KHÔNG BAO GIỜ thấy echo (robot
+ * 22/12: echo đúng 0 / 8). Khi còn bật, mỗi lệnh sau khởi động bị hiểu là hỏng và gửi lại 3 lần liền. Thay bằng kiểm tra
+ * vị trí đọc về: lệnh mà servo không nhúc nhích thì gửi lại (SERVO_MOVE_RESEND). */
+#define SERVO_ECHO_VERIFY       0
 #define SERVO_ECHO_WAIT_MS      3       /* chờ thêm sau thời gian phát khung */
 #define SERVO_TX_RETRY          2
 #define SERVO_ECHO_AUTO_OFF     8
@@ -206,7 +236,9 @@
  * Băng thông cần ở 100 Hz ~15 kB/s mỗi chiều, 460800 cho ~46 kB/s. Phía PC: pc_tool.DEFAULT_BAUD.     */
 #define PC_UART_BAUD            460800u
 
-/* v0.24: bỏ khung lệnh thay đổi trạng thái trùng hệt (cmd, seq, nội dung) một khung đã nhận trong 32 khung
+/* v0.32: khung PC gửi lại (trùng hệt) không được thực thi lần hai, MCU gửi lại câu trả lời cũ (pc_frame.h). PC phải gửi lại
+ * trong PC_DUP_WINDOW_MS và trước khi gửi thêm 32 khung khác (pc_tool.RobotLink: RETRY_WINDOW_S, RETRY_FRAMES).
+ * v0.24: bỏ khung lệnh thay đổi trạng thái trùng hệt (cmd, seq, nội dung) một khung đã nhận trong 32 khung
  * và PC_DUP_WINDOW_MS gần nhất (phòng vệ thứ hai cho lỗi phát lại bộ đệm UART; xem pc_frame.h).
  * Lệnh đọc, PING, STOP không bao giờ bị lọc. PING xoá lịch sử (PC mở kết nối mới). 0 = tắt.          */
 #define PC_DUP_GUARD            1
@@ -214,6 +246,13 @@
 
 #define PC_TELEMETRY_DEFAULT_MS 50      /* 0 = tắt gửi telemetry định kỳ */
 #define PC_WATCHDOG_MS          0       /* >0: mất liên lạc PC quá thời gian này -> dừng tất cả */
+
+/* v0.30: đo và ghi việc thực hiện lệnh (monitor.h). Không giá trị nào ở đây làm robot dừng.
+ * Hộp đen: MON_REC_LEN bản ghi 46 byte = 11.8 KB RAM, 256 x 20 ms = 5.1 s. */
+#define MON_REC_MS              20
+#define MON_REC_LEN             256u
+#define MON_POST_MS             1000    /* ghi thêm chừng này sau sự cố rồi mới đóng băng */
+#define MON_TAIL_MS             300     /* phát hết điểm rồi còn theo dõi chừng này (robot đi nốt phần trễ) */
 
 /* ---------------- Chạy lâu dài ổn định ----------------
  * IWDG (watchdog độc lập, ~2 s): defaultTask chỉ "cho ăn" khi MỌI task được theo dõi (servo, poll,
@@ -224,16 +263,23 @@
 #define APP_HB_TIMEOUT_MS       1000
 
 /* ============================== Công tắc Start + homing + park ============ */
-/* Công tắc tự giữ NO, tiếp điểm khô, nối giữa chân START_BTN và GND.
- * BẬT liên tục START_HOLD_MS -> chờ HOME_START_DELAY_MS -> homing lần lượt theo HOME_ORDER
- *   (mỗi khớp: về home, chờ HOME_SETTLE_MS, chạy bù lệch, chờ HOME_ZERO_DELAY_MS, đặt lại vị trí 0).
- * TẮT liên tục START_RELEASE_MS -> các khớp lần lượt về góc 0 (park).          */
+/* Nút tự giữ NO, tiếp điểm khô, nối giữa chân START_BTN và GND. v0.35: vừa là START vừa là E-STOP (bảng ở home_seq.h).
+ * Nhả ra (hoặc đứt dây) liên tục ESTOP_OPEN_MS -> dừng và khoá mọi chuyển động. Nhấn vào liên tục START_HOLD_MS -> mở khoá; chưa homing
+ * thì chờ HOME_START_DELAY_MS rồi homing lần lượt theo HOME_ORDER (mỗi khớp: về home, chờ HOME_SETTLE_MS, chạy bù lệch, chờ
+ * HOME_ZERO_DELAY_MS, đặt lại vị trí 0). Nút KHÔNG còn làm robot về 0: dùng /robot/park. */
 #define START_HOLD_MS           1000    /* công tắc phải đóng bao lâu mới tính là BẬT */
-#define START_RELEASE_MS        500     /* công tắc phải mở bao lâu mới tính là TẮT */
+#define ESTOP_OPEN_MS           30      /* mở liên tục chừng này là E-STOP: lọc dội tiếp điểm và nhiễu, đọc mỗi 10 ms */
+#define BTN_MOVE_CDEG           30      /* trục motor xoay hơn 0.3° trong 100 ms là đang chạy (jog bằng lệnh thô không để lại dấu vết nào khác) */
 #define HOME_ORDER              { 3, 5, 1, 0, 2, 4 }   /* thứ tự homing: J4, J6, J2 (trục ngang) rồi J1, J3, J5 */
 #define PARK_SPEED_PCT          30      /* tốc độ về 0: % của vmax / acc trong bảng khớp */
 #define PARK_ORDER              { 0, 1, 2, 3, 4, 5 }   /* thứ tự về 0: J1..J6 (chỉ số 0..5) */
 #define PARK_J7                 1       /* 1: sau J6, đưa J7 về 0°. Gripper không bị điều khiển */
+/* v0.29: chỉ mở quỹ đạo khi vị trí của cả 6 khớp được đọc trong chừng này gần nhất. ZDT_ONLINE_TIMEOUT_MS (1 s) quá dài cho
+ * việc này: driver vừa mất điện vẫn được coi là "còn đó" suốt 1 s. Lúc rảnh mỗi khớp được đọc mỗi 50 ms, stream kiểu cũ 200 ms. */
+#define MOTION_POS_FRESH_MS     500u
+/* v0.29: khớp CHƯA homing vẫn chạy được bằng MOVE_JOINTS / MOVE_SYNC (để đưa tay ra khỏi chỗ vướng trước khi homing),
+ * nhưng chỉ ở chừng này % của vmax và gia tốc trong bảng khớp: J1/J2 6 °/s = tốc độ mặc định của homing_tool. */
+#define UNHOMED_JOG_PCT         15
 #define PARK_TOL_CDEG           10      /* khớp lệch <= 0.10° coi như đã ở 0 */
 #define HOME_START_DELAY_MS     2000    /* chờ thêm trước khi chạy (người vận hành lùi ra) */
 #define HOME_OFFSET_RPM_X10     10      /* tốc độ khi chạy bù lệch sau homing: 1.0 RPM (đơn vị 0.1 RPM) */

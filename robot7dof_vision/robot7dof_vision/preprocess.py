@@ -268,6 +268,9 @@ class DepthFilter:
         self._lut = None
         self._lut_key = None
 
+    def reset(self):
+        self.temporal.reset()
+
     def sync_params(self):
         t = self.temporal
         t.alpha, t.delta, t.persist = (
@@ -340,6 +343,11 @@ class BandedDepthFilter:
     def sync_params(self):
         for f in self.subs:
             f.sync_params()
+
+    def reset(self):
+        """Quên trạng thái lọc thời gian (gọi khi luồng vừa nghỉ một lúc: khung cũ không còn liên quan)."""
+        for f in self.subs:
+            f.reset()
 
     def _one(self, i, d16):
         r0, r1 = self.cuts[i]
@@ -565,7 +573,9 @@ class DepthRegistrarFast:
         self.tz = np.float32(t[2])
         w = np.zeros(65536, np.float32)
         w[1:] = 1.0 / np.arange(1, 65536, dtype=np.float32)
+        self._wlut0 = w
         self.wlut = w
+        self.offset = 0.0
         self.size_d = (wd, hd)
         self.bands = max(1, int(bands))
         self.outs = [
@@ -582,10 +592,21 @@ class DepthRegistrarFast:
             else np.ascontiguousarray(cmap_per_mm, np.float32).reshape(-1)
         )
 
+    def set_offset(self, inv_offset_per_m):
+        """Bù lệch chung 1/z_đúng = 1/z_đo − o (o theo 1/m) NGAY TRONG phép chiếu. Trước v0.3.1 phần bù này áp sau khi đã chiếu,
+        nên điểm ảnh rơi lệch t_x·fx·o (~0.7 px ngang ở camera này)."""
+        o = float(inv_offset_per_m)
+        if o == self.offset:
+            return
+        w = self._wlut0 - np.float32(o / 1000.0)
+        w[0] = 0.0
+        self.wlut, self.offset = (w if o != 0.0 else self._wlut0), o
+
     def _band(self, z, sl, out):
         w = self.wlut[z[sl]]
-        if self.cmap is not None:
-            w -= self.cmap[sl]
+        if self.cmap is not None or self.offset != 0.0:
+            if self.cmap is not None:
+                w -= self.cmap[sl]
             np.maximum(w, 1e-6, out=w)
             zz = np.reciprocal(w)
         else:

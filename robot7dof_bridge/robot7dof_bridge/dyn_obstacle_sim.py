@@ -36,8 +36,9 @@ from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 
 from robot7dof_bridge import kin
+from robot7dof_bridge.arm_const import BASE_XYZ_M
 
-BASE = np.array([70.0, 250.0, 0.0])          # mm, world -> base_link
+BASE = np.array(BASE_XYZ_M) * 1000.0         # mm, world -> base_link
 SCEN = {
     "cross": "khối đi ngang qua vùng làm việc qua --via (mặc định giữa chỗ gắp và chỗ thả), ra khỏi vùng",
     "stopmid": "như cross, dừng giữa đường --hold giây rồi đi tiếp",
@@ -199,8 +200,11 @@ class DynObstacleSim(Node):
         a = self.a
         edge = a.scenario == "hand"
         motion = "entering" if (edge and moving) else ("moving" if moving else "static")
+        # camera nhìn từ trên xuống: chỉ biết mặt trên, coi vật là cột đặc tới mặt ván (như obstacle_detector), kể cả khi vật lơ lửng
+        top = float(c[2]) + self.size[2] / 2.0
+        size, c = [self.size[0], self.size[1], top], [c[0], c[1], top / 2.0]
         return {"id": a.oid, "center_world_mm": [round(float(x), 1) for x in c],
-                "size_mm": [round(float(x), 1) for x in self.size], "yaw_world_deg": 0.0,
+                "size_mm": [round(float(x), 1) for x in size], "yaw_world_deg": 0.0,
                 "vel_world_mps": [round(float(x), 4) for x in vel], "vel_std_mps": round(float(vstd), 4),
                 "is_moving": bool(moving), "motion": motion, "touches_edge": edge, "occluded": False}
 

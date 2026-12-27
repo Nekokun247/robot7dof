@@ -10,12 +10,15 @@ Cải tiến v4:
   5. TargetSmoother: luôn tính grasp_width theo min(L, W) và không phát trùng mục ok=False tại track đang giữ.
 """
 from collections import deque
+import dataclasses
 from dataclasses import dataclass, field
 import math
 
 import cv2
 import numpy as np
 
+from .board_ref import OffsetEstimator, background_reference, shift_depth, shift_plane
+from .color_pose import nominal_faces
 from .obstacles import largest_blob, local_height, plane_basis, trim_edge
 
 
@@ -60,6 +63,8 @@ class TargetParams:
     ring_out_px: int = 30
     max_grip_mm: float = 50.0     # bề rộng chỗ kẹp tối đa (tay kẹp mở 60, chừa 10)
     min_grip_mm: float = 12.0     # tay kẹp khép tối thiểu 10, chừa 2
+    grow_px: int = 4              # nở mặt nạ YOLO trước khi lấy MẶT TRÊN: viền YOLO hụt 2 px làm đo thiếu ~4 mm; phần nở thừa
+                                  # rơi xuống mặt ván nên bị loại theo độ cao (vật bên cạnh thì trừ theo mặt nạ của nó)
 
 
 @dataclass
@@ -80,6 +85,7 @@ class Target:
     poly_px: list = field(default_factory=list)   # viền mặt nạ YOLO trên ảnh màu
     area_px: int = 0
     stable: bool = False                          # True khi đã qua lọc ổn định đủ khung cho pick_place
+    pose_src: str = "depth"                       # tâm ngang + góc lấy từ: "color" (cạnh trên ảnh màu, color_pose.py) | "depth"
 
     def to_dict(self):
         d = {
@@ -103,8 +109,32 @@ class Target:
                 "R_cam": [[round(float(v), 5) for v in r] for r in self.R_cam],
                 "round": self.round,
                 "graspable": self.graspable,
+                "pose_src": self.pose_src,
             })
         return d
+
+
+def refine_by_color(t: Target, fitter, bgr, nominal_mm, min_grip_mm=12.0, max_grip_mm=50.0) -> bool:
+    """Thay tâm ngang, góc xoay và cạnh của t bằng kết quả khớp cạnh mặt trên trên ảnh màu; độ cao giữ theo độ sâu.
+    False (t giữ nguyên) nếu vật không đúng cỡ danh định hoặc không khớp được đủ rõ."""
+    if not t.ok or t.R_cam is None:
+        return False
+    lw = nominal_faces(t.size_mm, nominal_mm)
+    f = None if lw is None else fitter.fit(bgr, t.top_center_cam, t.R_cam, lw, t.size_mm[2], t.poly_px)
+    if f is None:
+        return False
+    R = t.R_cam
+    t.top_center_cam = t.top_center_cam + (f.dx_mm * R[:, 0] + f.dy_mm * R[:, 1]) / 1000.0
+    t.center_cam = t.top_center_cam - R[:, 2] * (t.size_mm[2] / 2000.0)
+    t.R_cam = _rot_around_n(R, f.dyaw_rad)
+    t.yaw_rad = _wrap_half_pi(t.yaw_rad + f.dyaw_rad)
+    t.size_mm = (float(lw[0]), float(lw[1]), t.size_mm[2])
+    t.round = False
+    t.graspable = min_grip_mm <= lw[1] <= max_grip_mm
+    if t.graspable:
+        t.reason = ""
+    t.pose_src = "color"
+    return True
 
 
 def rasterize(poly_px, shape):
@@ -148,6 +178,32 @@ class TargetMeasurer:
         self._basis = plane_basis(self.plane) if self.plane is not None else None
         self.p = params or TargetParams()
         self._ker_cache = {}
+        if self.plane is not None and self.bg_depth is not None:
+            # chỗ robot / đồ vật che mặt ván lúc chụp nền: nền ở đó không phải mặt ván -> bỏ, đo theo mặt phẳng ván
+            n, d0 = self.plane[:3], float(self.plane[3])
+            zp = (-d0 * 1000.0) / (self.rx * n[0] + self.ry * n[1] + n[2])
+            self.bg_depth = np.where(self.bg_depth.astype(np.float32) < zp - 15.0, 0, self.bg_depth).astype(np.uint16)
+        self._base = (self.plane, self.bg_depth)      # nền lúc chụp, chưa dịch
+        self._align = None
+        self.shift = 0.0
+
+    def track_background(self, depth16):
+        """So mặt ván đang thấy với ảnh nền, dịch ảnh nền theo độ trôi độ sâu (gọi ~1 lần/giây). True nếu vừa đổi."""
+        if self._base[0] is None or self._base[1] is None:
+            return False
+        if self._align is None:
+            ref = background_reference(self._base[1], self._base[0], (self.rx, self.ry))
+            self._align = OffsetEstimator(ref, max_abs=0.025, max_step=0.01) if ref is not None else False
+        if not self._align:
+            return False
+        v = self._align.update(np.asarray(depth16, np.uint16))
+        if v is None or abs(v - self.shift) < 0.0008:
+            return False
+        self.shift = float(v)
+        self.plane = shift_plane(self._base[0], self.shift)
+        self.bg_depth = shift_depth(self._base[1], self.shift)
+        self._basis = plane_basis(self.plane)
+        return True
 
     def _get_ker(self, key, fn):
         k = self._ker_cache.get(key)
@@ -205,7 +261,7 @@ class TargetMeasurer:
             t.reason = "mặt nạ rỗng"
             return t
 
-        pad = (p.ring_out_px + 2) if self.plane is None else (p.erode_px + 4)
+        pad = (p.ring_out_px + 2) if self.plane is None else (max(p.erode_px, p.grow_px) + 4)
         x0 = max(int(math.floor(float(poly[:, 0].min()))) - pad, 0)
         y0 = max(int(math.floor(float(poly[:, 1].min()))) - pad, 0)
         x1 = min(int(math.ceil(float(poly[:, 0].max()))) + pad + 1, W)
@@ -255,7 +311,13 @@ class TargetMeasurer:
             return t
 
         tol = max(p.top_tol_mm, min(p.top_tol_rel * top, p.top_tol_max_mm))
-        Pf, okf = self._points(m, z, rx, ry)
+        mg = m
+        if p.grow_px > 0:
+            g = int(p.grow_px)
+            mg = cv2.dilate(m_u8, self._get_ker(("rect", g), lambda: np.ones((2 * g + 1,) * 2, np.uint8))) > 0
+            if other_masks is not None:
+                mg &= ~other_masks[sl] | m
+        Pf, okf = self._points(mg, z, rx, ry)
         hf = self._height(Pf, okf, z, bgz, n, d0)
         sel = largest_blob(okf, (hf > top - tol) & (hf < top + tol))
         pad_mm = 0.0
@@ -342,6 +404,7 @@ class TargetSmoother:
         self.max_grip_mm = float(max_grip_mm)
         self.basis = basis
         self.tracks = []
+        self.color_hold = 15      # số khung giữ kết quả ảnh màu khi khung mới chỉ có độ sâu (thoáng che, chưa tới lượt khớp)
 
     def set_basis(self, basis):
         self.basis = None if basis is None else tuple(np.asarray(v, float) for v in basis)
@@ -407,7 +470,16 @@ class TargetSmoother:
             seen = tr["seen"] + 1
 
             dp = float(np.linalg.norm(raw.top_center_cam - tr["top"]))
+            color, was_color = raw.pose_src == "color", prev.pose_src == "color"
+            tr["blind"] = 0 if color else tr.get("blind", 0) + 1
+            if was_color and not color and dp < 0.010 and tr["blind"] <= self.color_hold:
+                # khung này chỉ có độ sâu và vật chưa dời: giữ tâm, góc, cạnh từ ảnh màu, không kéo về số đo độ sâu lệch vài mm
+                raw = dataclasses.replace(raw, top_center_cam=tr["top"].copy(), yaw_rad=prev.yaw_rad, size_mm=tuple(prev.size_mm[:2]) + (raw.size_mm[2],),
+                                          round=False, pose_src="color")
+                dp = 0.0
+            snap = raw.pose_src != prev.pose_src                 # đổi nguồn: nhận ngay, không trộn dần hai số đo lệch nhau
             ap = 0.12 if dp <= self.pos_deadband_m else (0.75 if dp > 0.010 else self.alpha_pos)
+            ap = 1.0 if snap else ap
             top_new = ap * raw.top_center_cam + (1.0 - ap) * tr["top"]
 
             sz_raw = [float(v) for v in raw.size_mm]
@@ -424,9 +496,13 @@ class TargetSmoother:
                     sz_raw[0], sz_raw[1] = sz_raw[1], sz_raw[0]
                     dyaw = _wrap_half_pi(_wrap_half_pi(raw.yaw_rad + math.pi / 2.0) - prev.yaw_rad)
                 ay = 0.12 if abs(dyaw) <= self.yaw_deadband_rad else 0.40
-                step_yaw = ay * dyaw
+                step_yaw = (1.0 if snap else ay) * dyaw
                 yaw_new = _wrap_half_pi(prev.yaw_rad + step_yaw)
 
+            if snap:
+                for key in ("l_hist", "w_hist"):
+                    tr[key].clear()
+                sz_prev = (sz_raw[0], sz_raw[1], sz_prev[2])
             for key, rv in (("l_hist", sz_raw[0]), ("w_hist", sz_raw[1]), ("h_hist", sz_raw[2])):
                 dq = tr[key]
                 if dq.maxlen != self.median_win:
@@ -473,6 +549,7 @@ class TargetSmoother:
                 poly_px=raw.poly_px,
                 area_px=raw.area_px,
                 stable=(seen >= self.confirm_stable),
+                pose_src=raw.pose_src,
             )
             tr.update({"t": t_out, "top": top_new, "seen": seen, "miss": 0})
 
@@ -485,7 +562,7 @@ class TargetSmoother:
                     size_mm=(l0, w0, h0), yaw_rad=float(raw.yaw_rad), R_cam=raw.R_cam.copy(),
                     round=bool(raw.round), graspable=bool(raw.graspable), valid_pct=raw.valid_pct,
                     poly_px=list(raw.poly_px), area_px=int(raw.area_px),
-                    stable=(self.confirm_stable <= 1),
+                    stable=(self.confirm_stable <= 1), pose_src=raw.pose_src,
                 )
                 self.tracks.append({
                     "t": t0, "top": t0.top_center_cam.copy(), "seen": 1, "miss": 0,
@@ -559,6 +636,34 @@ def write_yolo_seg(path, items, w, h):
             if len(p) < 3:
                 continue
             f.write(f"{int(c)} " + " ".join(f"{x:.6f}" for x in p.ravel()) + "\n")
+
+
+def read_xlabel_json(path, names):
+    """Nhãn X-AnyLabeling (.json cạnh ảnh) -> ([(cls, đa giác N x 2 điểm ảnh)], [mô tả lỗi]). names: tên lớp theo đúng thứ tự số lớp."""
+    import json
+    with open(path, encoding="utf-8") as f:
+        d = json.load(f)
+    items, bad = [], []
+    for s in d.get("shapes") or []:
+        lb, kind = str(s.get("label", "")).strip(), s.get("shape_type", "polygon")
+        if kind != "polygon":
+            bad.append(f"vật '{lb}' vẽ kiểu {kind}, phải là đa giác (polygon)")
+        elif lb not in names:
+            bad.append(f"tên lớp '{lb}' không có trong danh sách {list(names)}")
+        else:
+            items.append((list(names).index(lb), np.asarray(s.get("points") or [], float).reshape(-1, 2)))
+    return items, bad
+
+
+def write_xlabel_json(path, items, names, w, h, image_name):
+    """[(cls, đa giác điểm ảnh)] -> file nhãn X-AnyLabeling: mở thư mục ảnh là thấy và sửa được ngay, không phải nhập (import)."""
+    import json
+    shapes = [{"label": str(names[int(c)]), "score": None, "points": [[round(float(x), 2), round(float(y), 2)] for x, y in poly],
+               "group_id": None, "description": "", "difficult": False, "shape_type": "polygon", "flags": {}, "attributes": {},
+               "kie_linking": []} for c, poly in items if len(poly) >= 3]
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"version": "4.0.0", "flags": {}, "checked": False, "shapes": shapes, "imagePath": image_name, "imageData": None,
+                   "imageHeight": int(h), "imageWidth": int(w)}, f, ensure_ascii=False, indent=2)
 
 
 def simplify_poly(poly, eps_px=1.0):

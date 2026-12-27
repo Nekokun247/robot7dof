@@ -29,13 +29,18 @@ from typing import Callable, Optional
 
 import numpy as np
 
+if __package__:                                      # luôn lấy file CÙNG THƯ MỤC, không lẫn với bản đã cài cũ hơn
+    from . import robot_const as rc
+else:
+    import robot_const as rc
+
 # ---------------------------------------------------------------- tham số robot
 # alpha(i-1) [deg], a(i-1) [mm], d(i) [mm], offset θ [deg]
 DH = np.array([[0, 0, 135, 0], [-90, 46, -98.5, 0], [90, 0, 200, 0], [-90, 0, 98.5, 90],
                [90, 0, 176, 0], [-90, 0, 0, -90], [-90, 50, 0, 0]], float)
 D_TOOL = 0.1382                       # m: hệ {7} -> đầu ngón (tool_link)
-Q_MIN = np.radians([-90, -20, -40, -120, -120, -180, -125])
-Q_MAX = np.radians([90, 115, 120, 65, 120, 65, 125])
+Q_MIN = np.radians(rc.QMIN_DEG)        # = bảng khớp của firmware
+Q_MAX = np.radians(rc.QMAX_DEG)
 N = 7
 _CA, _SA = np.cos(np.radians(DH[:, 0])), np.sin(np.radians(DH[:, 0]))
 _A, _D, _OFF = DH[:, 1] / 1000.0, DH[:, 2] / 1000.0, np.radians(DH[:, 3])
@@ -351,6 +356,39 @@ def grasp_penalty(dpsi_deg):
     return A_GRASP * min(1.0, dpsi_deg / GRASP_REF_DEG)
 
 
+A_COM, COM_REF_MM = 1.0, 25.0   # phạt A_com·min(1, đòn/25 mm); 25 mm = chiều dài má ngón tì lên vật (grasp_depth mặc định)
+BRAKE_G = 0.15                  # gia tốc đầu công cụ / g khi hãm gấp: J1..J4 cùng hãm hết bảng ACC_DPS2 ở tầm 0.45 m ~ 1.5 m/s²
+FINGER_LEN_MM = 47.0            # đầu ngón -> thân gripper
+
+
+def grasp_lever_mm(R_tool, tip_mm, center_mm, size_mm, yaw_deg):
+    """Cánh tay đòn hiệu dụng (mm) làm vật xoay quanh trục kẹp (trục y của tool), với mô-men = khối lượng·g·đòn:
+        đòn = |((c − p) × ẑ)·y|  +  BRAKE_G·|(c − p) vuông góc y|
+              (trọng lực, luôn có)     (hãm gấp, theo hướng xấu nhất)
+    p = giữa đoạn ngón nằm trong vật, c = trọng tâm (coi vật đồng chất). Trụ đứng: size = [đường kính, đường kính, cao]."""
+    R = np.asarray(R_tool, float)
+    c, tip = np.asarray(center_mm, float), np.asarray(tip_mm, float)
+    a = math.radians(yaw_deg)
+    Ro = np.array([[math.cos(a), -math.sin(a), 0.0], [math.sin(a), math.cos(a), 0.0], [0.0, 0.0, 1.0]])
+    o, d, h = Ro.T @ (tip - c), -(Ro.T @ R[:, 2]), np.asarray(size_mm, float) / 2.0
+    lo, hi = 0.0, FINGER_LEN_MM                          # đoạn ngón, tính từ đầu ngón ngược về gripper, cắt với hình hộp
+    for i in range(3):
+        if abs(d[i]) < 1e-9:
+            if abs(o[i]) > h[i]:
+                hi = -1.0
+            continue
+        t0, t1 = sorted(((-h[i] - o[i]) / d[i], (h[i] - o[i]) / d[i]))
+        lo, hi = max(lo, t0), min(hi, t1)
+    p = tip - R[:, 2] * (0.5 * (lo + hi) if hi >= lo else 0.0)
+    r, y = c - p, R[:, 1]
+    return abs(float(np.cross(r, [0.0, 0.0, 1.0]) @ y)) + BRAKE_G * float(np.linalg.norm(r - (r @ y) * y))
+
+
+def com_penalty(lever_mm):
+    """Thành phần trọng tâm của điểm phạt khi so các kiểu gắp (--grasp auto)."""
+    return A_COM * min(1.0, lever_mm / COM_REF_MM)
+
+
 # ---------------------------------------------------------------- một bước DLS có tập hoạt động
 def dls_step(q, J, e, lam2):
     """Δq = J_fᵀ (J_f J_fᵀ + λ² I)⁻¹ e; khoá các khớp đang ở giới hạn mà bước muốn vượt ra ngoài."""
@@ -391,9 +429,11 @@ class LineResult:
 
     def clear_text(self):
         """", thân tay gần vật cản nhất X mm (cặp)" — chỉ có khi một cặp lọt vào vùng ảnh hưởng của dist_fn."""
+        b = self.info.get("back_deg")
+        back = "" if b is None else f", khớp quay lui {float(sum(b[:6])):.1f}°"
         if self.min_clear is None:
-            return ""
-        return f", thân tay gần vật cản nhất {self.min_clear * 1000:.0f} mm ({self.min_clear_pair})"
+            return back
+        return back + f", thân tay gần vật cản nhất {self.min_clear * 1000:.0f} mm ({self.min_clear_pair})"
 
 
 def follow_line(q0, T_goal, *, step=0.002, ang_step=1.0 * DEG, iters=30,

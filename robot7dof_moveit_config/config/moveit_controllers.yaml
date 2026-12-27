@@ -19,5 +19,5 @@ moveit_simple_controller_manager:
 
 trajectory_execution:
   allowed_execution_duration_scaling: 2.0
-  allowed_goal_duration_margin: 1.0
+  allowed_goal_duration_margin: 3.0   # gripper chạy 0.8 s + chờ xác nhận vị trí (tới 3 s khi phải gửi lại lệnh)
   allowed_start_tolerance: 0.05

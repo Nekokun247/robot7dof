@@ -6,9 +6,14 @@
     ros2 run robot7dof_vision split_dataset --ros-args -p root:=$HOME/datasets/vat_gap \\
         -p val:="[s07]" -p test:="[s08]" -p names:="[tru_tron, hop_vuong]"
 
-Cấu trúc: <root>/raw/<phiên>/<ảnh>.png + <ảnh>.txt (nhãn YOLO-seg cạnh ảnh). Ảnh nền (không có vật gắp) cần
-file .txt rỗng; ảnh không có file .txt là "chưa gán nhãn" và không được đưa vào tập huấn luyện.
+Cấu trúc: <root>/raw/<phiên>/<ảnh>.png + nhãn cạnh ảnh, là một trong hai loại:
+  <ảnh>.json  X-AnyLabeling tự lưu khi gán (đọc thẳng, KHÔNG cần xuất ra YOLO; X-AnyLabeling 4 cũng không cho xuất vào thư mục ảnh)
+  <ảnh>.txt   nhãn YOLO-seg
+Có cả hai thì dùng .json. Tên lớp lấy từ -p names hoặc <root>/raw/classes.txt (mỗi dòng một tên, đúng thứ tự).
+Ảnh nền (không có vật gắp) cần nhãn rỗng: phím n của capture_dataset, hoặc file .txt rỗng, hoặc .json không còn hình nào. Ảnh không
+có file nhãn là "chưa gán nhãn" và không được đưa vào tập huấn luyện.
 """
+import json
 import os
 import shutil
 import sys
@@ -17,7 +22,7 @@ from collections import Counter, defaultdict
 import cv2
 import numpy as np
 
-from .targets import read_yolo_seg, simplify_poly, write_yolo_seg
+from .targets import read_xlabel_json, read_yolo_seg, simplify_poly, write_xlabel_json, write_yolo_seg
 
 IMG_EXT = (".png", ".jpg", ".jpeg", ".bmp")
 PALETTE = [(80, 200, 255), (255, 170, 40), (120, 255, 120), (255, 90, 200), (90, 90, 255), (255, 255, 90)]
@@ -34,6 +39,41 @@ def list_images(root):
 
 def label_path(img):
     return os.path.splitext(img)[0] + ".txt"
+
+
+def json_path(img):
+    return os.path.splitext(img)[0] + ".json"
+
+
+def has_label(img):
+    return os.path.isfile(json_path(img)) or os.path.isfile(label_path(img))
+
+
+def json_labels(root):
+    """Các tên lớp xuất hiện trong nhãn X-AnyLabeling dưới root (đã sắp xếp)."""
+    out = set()
+    for img in list_images(root):
+        try:
+            with open(json_path(img), encoding="utf-8") as f:
+                out |= {str(s.get("label", "")).strip() for s in json.load(f).get("shapes") or []}
+        except (OSError, ValueError):
+            pass
+    return sorted(out)
+
+
+def read_label(img, names, w, h):
+    """Nhãn của một ảnh: (danh sách [(lớp, đa giác điểm ảnh)], [lỗi]); (None, []) nếu chưa gán."""
+    jp, tp = json_path(img), label_path(img)
+    if os.path.isfile(jp):
+        try:
+            return read_xlabel_json(jp, names or [])
+        except (ValueError, TypeError, AttributeError) as e:
+            return [], [f"file nhãn .json hỏng: {e}"]
+    if not os.path.isfile(tp):
+        return None, []
+    items = read_yolo_seg(tp, w, h)
+    bad = ["dòng nhãn lỗi (không đọc được số)" for c, _ in items if c < 0]
+    return [it for it in items if it[0] >= 0], bad
 
 
 def session_of(img, raw_root):
@@ -73,19 +113,19 @@ def check_dataset(raw_root, names=None, min_side_px=10, max_side_px=250, preview
     for img in list_images(raw_root):
         s = session_of(img, raw_root)
         images_per[s] += 1
-        lp = label_path(img)
-        if not os.path.isfile(lp):
+        if not has_label(img):
             unlabeled.append(img)
             continue
-        im = cv2.imread(img, cv2.IMREAD_COLOR) if preview_dir else None
-        h, w = (im.shape[:2] if im is not None else _img_size(img))
-        items = read_yolo_seg(lp, w, h)
-        if not items:
+        im = cv2.imread(img, cv2.IMREAD_COLOR)
+        if im is None:
+            problems.append((img, "không mở được ảnh"))
+            continue
+        h, w = im.shape[:2]
+        items, bad = read_label(img, names, w, h)
+        problems += [(img, m) for m in bad]
+        if not items and not bad:
             background.append(img)
         for c, poly in items:
-            if c < 0:
-                problems.append((img, "dòng nhãn lỗi (không đọc được số)"))
-                continue
             if nc is not None and c >= nc:
                 problems.append((img, f"số lớp {c} ngoài phạm vi 0..{nc - 1}"))
             if len(poly) < 3:
@@ -98,9 +138,9 @@ def check_dataset(raw_root, names=None, min_side_px=10, max_side_px=250, preview
             elif side > max_side_px:
                 problems.append((img, f"vật lớp {c} quá lớn ({side} px) - viền vẽ nhầm?"))
             counts[s][c] += 1
-        if im is not None:
+        if preview_dir:
             for c, poly in items:
-                if c < 0 or len(poly) < 3:
+                if len(poly) < 3:
                     continue
                 col = PALETTE[c % len(PALETTE)]
                 pts = np.round(poly).astype(np.int32)
@@ -134,6 +174,9 @@ def format_report(rep, names=None):
     few = [nm(c) for c in classes if tot[c] < 150]
     if few:
         lines.append(f"lớp ít hơn 150 vật (nên chụp/gán thêm): {', '.join(few)}")
+    if rep["unlabeled"]:
+        lines.append("  chưa gán: " + ", ".join(os.path.basename(i) for i in rep["unlabeled"][:10])
+                     + (" ..." if len(rep["unlabeled"]) > 10 else ""))
     if rep["problems"]:
         lines.append(f"{len(rep['problems'])} lỗi:")
         lines += [f"  {os.path.basename(i)}: {m}" for i, m in rep["problems"][:50]]
@@ -143,7 +186,8 @@ def format_report(rep, names=None):
 
 
 def split_dataset(root, val, test, names, link=True):
-    """raw/<phiên> -> images|labels/{train,val,test} theo phiên + data.yaml. Trả về dict đếm số ảnh."""
+    """raw/<phiên> -> images|labels/{train,val,test} theo phiên + data.yaml. Trả về dict đếm số ảnh.
+    Nhãn hỏng ở bất kỳ ảnh nào thì báo lỗi và không đụng tới tập đang có."""
     raw = os.path.join(root, "raw")
     val, test = set(val), set(test)
     if val & test:
@@ -152,6 +196,19 @@ def split_dataset(root, val, test, names, link=True):
     missing = (val | test) - set(sessions)
     if missing:
         raise ValueError(f"không có phiên {sorted(missing)} trong {raw} (có: {sessions})")
+    todo, skipped, bad = [], 0, []
+    for s in sessions:
+        for img in list_images(os.path.join(raw, s)):
+            if not has_label(img):
+                skipped += 1
+                continue
+            h, w = _img_size(img)
+            items, errs = read_label(img, names, w, h)
+            errs += [f"số lớp {c} ngoài phạm vi 0..{len(names) - 1}" for c, _ in items if c >= len(names)]
+            bad += [f"{os.path.basename(img)}: {m}" for m in errs]
+            todo.append((s, img, items, w, h))
+    if bad:
+        raise ValueError(f"{len(bad)} nhãn hỏng, sửa rồi chạy lại (xem bằng check_labels):\n  " + "\n  ".join(bad[:10]))
     for part in ("images", "labels"):
         for sp in ("train", "val", "test"):
             d = os.path.join(root, part, sp)
@@ -159,23 +216,16 @@ def split_dataset(root, val, test, names, link=True):
                 shutil.rmtree(d)
             os.makedirs(d)
     n = Counter()
-    skipped = 0
-    for s in sessions:
+    for s, img, items, w, h in todo:
         sp = "val" if s in val else "test" if s in test else "train"
-        for img in list_images(os.path.join(raw, s)):
-            lp = label_path(img)
-            if not os.path.isfile(lp):
-                skipped += 1
-                continue
-            base = f"{s}_{os.path.basename(img)}" if not os.path.basename(img).startswith(s) else os.path.basename(img)
-            dst_i = os.path.join(root, "images", sp, base)
-            dst_l = os.path.join(root, "labels", sp, os.path.splitext(base)[0] + ".txt")
-            if link:
-                os.symlink(os.path.abspath(img), dst_i)
-            else:
-                shutil.copy2(img, dst_i)
-            shutil.copy2(lp, dst_l)
-            n[sp] += 1
+        base = f"{s}_{os.path.basename(img)}" if not os.path.basename(img).startswith(s) else os.path.basename(img)
+        dst_i = os.path.join(root, "images", sp, base)
+        if link:
+            os.symlink(os.path.abspath(img), dst_i)
+        else:
+            shutil.copy2(img, dst_i)
+        write_yolo_seg(os.path.join(root, "labels", sp, os.path.splitext(base)[0] + ".txt"), items, w, h)
+        n[sp] += 1
     with open(os.path.join(root, "data.yaml"), "w", encoding="utf-8") as f:
         f.write(f"path: {os.path.abspath(root)}\ntrain: images/train\nval: images/val\ntest: images/test\nnames:\n")
         for i, nm in enumerate(names):
@@ -229,14 +279,14 @@ def main_prelabel(args=None):
     model = YOLO(_expand(p["model"]), task="segment")
     root = _expand(p["images"])
     imgs = list_images(root)
-    todo = [i for i in imgs if p["overwrite"] or not os.path.isfile(label_path(i))]
+    todo = [i for i in imgs if p["overwrite"] or not has_label(i)]
     print(f"{len(imgs)} ảnh, {len(todo)} ảnh cần gán trước (bỏ qua ảnh đã có nhãn)", flush=True)
     n_obj = 0
     for k, img in enumerate(todo, 1):
         items = prelabel_image(model, img, float(p["conf"]), int(p["imgsz"]), str(p["device"]))
         if items:                                        # không thấy gì: để trống cho người gán
             h, w = _img_size(img)
-            write_yolo_seg(label_path(img), items, w, h)
+            write_xlabel_json(json_path(img), items, model.names, w, h, os.path.basename(img))
             n_obj += len(items)
         if k % 50 == 0:
             print(f"  {k}/{len(todo)}", flush=True)
@@ -244,7 +294,7 @@ def main_prelabel(args=None):
     if not os.path.isfile(cls_file):
         with open(cls_file, "w", encoding="utf-8") as f:
             f.write("\n".join(model.names[i] for i in sorted(model.names)) + "\n")
-    print(f"xong: {n_obj} vật được gán trước. Mở lại bằng X-AnyLabeling để sửa (lớp: {cls_file})")
+    print(f"xong: {n_obj} vật được gán trước. Mở thư mục ảnh bằng X-AnyLabeling để SOÁT TỪNG ẢNH rồi mới huấn luyện")
     return 0
 
 
@@ -252,8 +302,12 @@ def main_check(args=None):
     p = ros_params("check_labels", {"root": os.path.expanduser("~/datasets/vat_gap/raw"), "names": [""],
                                     "min_side_px": 10, "max_side_px": 250, "preview": True})
     root = _expand(p["root"])
-    names = [n for n in p["names"] if n] or read_names(os.path.join(root, "..", "data.yaml"),
-                                                       os.path.join(root, "classes.txt"))
+    names = [n for n in p["names"] if n] or read_names(os.path.join(root, "classes.txt"),
+                                                       os.path.join(root, "..", "data.yaml"))
+    found = json_labels(root)
+    if not names and found:
+        names = found
+        print(f"CHÚ Ý: chưa có {os.path.join(root, 'classes.txt')}; tạm dùng các tên thấy trong nhãn: {found}")
     prev = os.path.join(root, "_preview") if p["preview"] else None
     rep = check_dataset(root, names, int(p["min_side_px"]), int(p["max_side_px"]), prev)
     print(format_report(rep, names))
