@@ -32,6 +32,19 @@ unset OUT SYNC SIMX EXTRA
 
 ✓ Cả ba: có dòng `>> vật cản động tới gần`, `"collision": false`, kết thúc `XONG`, tay không giật. Dòng `lệnh [28/12-1 ...]` ghi gia tốc lớn nhất khoảng 40-60 °/s², không có `LỆNH GIẬT` (bản trước 28/12: 114). Robot ảo cách vật 84-153 mm ở cùng các lệnh này.
 
+### Thêm: vật tới lúc tay đang cúi gắp
+
+Chạy sau khi ba lệnh trên đạt, cùng cách chuẩn bị (camera tắt, vật ở (470, 400)). Tay phải rút **thẳng lên** khỏi vật rồi mới né, không quệt đổ vật.
+
+```bash
+export OUT=~/ketqua_dong/luc_gap SYNC=0 SIMX="--rate 9.4" EXTRA="--speed 0.3 --vision-gate off" DIST=410
+STEP="[3]" DELAY=1 bash test/exp_dynamic.sh pick_phai online 0.1      # đang hạ
+mkdir -p $OUT/nhac; STEP="[6]" OUT=$OUT/nhac bash test/exp_dynamic.sh pick_phai online 0.1      # đang nhấc
+unset OUT SYNC SIMX EXTRA DIST
+```
+
+✓ Vật thật không đổ, `"collision": false`, kết thúc `XONG`.
+
 ## 2. Tạm coi vật vào từ mép ảnh là đồ vật
 
 Mặc định vật đi vào từ mép ảnh bị coi là **người**: robot đứng yên chứ không né. Muốn thấy né thì trong `robot7dof_bridge/config/bridge.yaml` sửa:

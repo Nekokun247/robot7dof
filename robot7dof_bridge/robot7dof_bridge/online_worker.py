@@ -327,7 +327,7 @@ def _main(conn, cfg):
             rt.t_det = job.get("t_det")
             rt.qt = float(job.get("qt", 0.0))
             res = control_loop(rt, job["qs"], job["p"], job["exclude"], job["what"], job["d_plan"], job["timeout"],
-                               job["start"], job["q0"], job["T"], job["secondary"], job["cam_prefix"])
+                               job["start"], job["q0"], job["T"], job["secondary"], job["cam_prefix"], job.get("rail"))
             res[3]["where"] = f", tiến trình riêng (đọc cảnh {rt.n_load} lần)"
             conn.send(("done", res))
         except Exception as e:                                  # noqa: BLE001

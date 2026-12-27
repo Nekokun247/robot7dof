@@ -69,6 +69,9 @@ DEF_PICK = dict(
 
 LINE_NAME = {"own": "IK vi phân tự viết", "cbf": "CBF-QP", "paper": "luật bài báo ICMT2025"}
 RELEASE_MM = 4.0
+GRIP_AHEAD_S = 2.5                    # đóng / mở kẹp không ngắt được (~1.5 s): vật động sẽ tới sát trong ngần này giây thì rút lên, chưa kẹp
+OFF_LINE_MM = 5.0                     # đã né lệch khỏi đường hạ hơn mức này: phải về lại điểm chờ phía trên, không đi chéo vào vật
+RAIL_MARGIN_MM = 15.0                 # khoảng chỉ được đi dọc đường thẳng = phần ngón ôm vật + mức này; tay đang cầm vật: chỉ mức này
 MAX_LINE_REPLANS = 5                  # số lần lập lại phần còn lại của một đoạn thẳng khi vật cản mới chắn; từ lần 2 chờ cảnh yên trước
 GHOST_WAIT_S = 1.0                    # s: chờ camera gỡ khối của vật vừa nhấc lên
 CLEAR_WAIT_S = 45.0                   # s: chờ vật cản mới rời đi trước khi bỏ chu trình (tính cả thời gian lập lại)
@@ -433,6 +436,20 @@ class PickPlace(GraspCandidates, PickAccess):
                   f"({100 * (d['elapsed'] / d['est0'] - 1):+.0f} %)")
         return out
 
+    def _rail(self, v):
+        """(away, keep m) của đoạn thẳng vào / ra chỗ gắp thả, cho chế độ né trực tuyến (online_cbf.Rail)."""
+        keep = RAIL_MARGIN_MM + (0.0 if getattr(self, "attached_now", False) else float(self.p.get("grasp_depth", 25)))
+        return (1 if v[2] > 0 else -1), keep / 1000.0
+
+    def _flee_before_grip(self, v_down, what):
+        """Vừa hạ xong, sắp đóng / mở kẹp: có vật động sắp tới sát thì rút thẳng lên rồi ném Fail để vòng gọi làm lại từ điểm chờ."""
+        on = self.mp.online
+        if on is None or self.line == "moveit" or not on.coming(self.mp.arm_q(), GRIP_AHEAD_S):
+            return
+        print(f"  >> vật cản động sẽ tới sát trong {GRIP_AHEAD_S:g} s: rút lên, chưa {what}")
+        self.straight(-np.asarray(v_down, float), self.p["speed_slow"], min_mm=10.0)
+        raise Fail(f"vật cản động tới lúc sắp {what}")
+
     def straight(self, v_mm, speed, min_mm=None, on_path=None, precise=False):
         """Đi thẳng v_mm. precise (đoạn hạ gắp / hạ thả): khi phải lập lại đường vẫn giữ J1 khoá và đã lấy rơ."""
         self.vision.require("đi thẳng")
@@ -466,6 +483,26 @@ class PickPlace(GraspCandidates, PickAccess):
             print("    (lập lại, J1 phải đổi chiều khi hạ: đầu công cụ có thể lệch thêm khoảng 2 mm do độ rơ)")
         return r
 
+    def _line_up_blocked(self, r, p_g, R_g, min_mm):
+        """Đang ở đầu thấp, đường lên bị vật cản mới chắn. Vật còn đang được theo dõi: lập đường bỏ qua nó, vòng trực tuyến sẽ rút lên và né.
+        Vật đã đứng yên sát tay: chờ nó đi."""
+        ids = self.mp.online.tracked()
+        if ids:
+            r2 = self.mp.line_own(FRAME, p_g, R_g, exclude=self.excl + ids, partial=min_mm is not None)
+            if r2.ok:
+                return r2
+        t_end = time.time() + CLEAR_WAIT_S
+        while not r.ok and self._newcomers():
+            if self.mp._wait_scene(t_end - time.time(), need_change=True) is None:
+                break
+            r = self.mp.line_own(FRAME, p_g, R_g, exclude=self.excl, partial=min_mm is not None)
+        return r
+
+    def _off_line(self, path):
+        """Đầu công cụ đang lệch khỏi đường path bao nhiêu mm."""
+        P = np.array([kin.fk(np.asarray(q, float))[:3, 3] for q in path])
+        return 1000.0 * float(np.min(np.linalg.norm(P - kin.fk(self.mp.arm_q())[:3, 3], axis=1)))
+
     def _straight(self, v, p0, R0, speed, what, min_mm=None, on_path=None, precise=False):
         L = float(np.linalg.norm(v))
         if self.line == "moveit":
@@ -485,7 +522,7 @@ class PickPlace(GraspCandidates, PickAccess):
                 )
         if path is not None and np.all(np.abs(np.asarray(path[0]) - q_now) <= REUSE_TOL):
             _d, coll, why = self.mp.path_risk(np.asarray([q_now] + list(path[1:]), float), self.excl)
-            if coll:
+            if coll and not (v[2] > 0 and self.mp.online is not None and self.mp.online.tracked()):     # vật động tới lúc ở đầu thấp: chạy luôn để rút lên
                 print(f"  đường đã lập trước va chạm ({why}) -> lập lại đường đi thẳng")
                 path = None
         if path is not None and np.all(np.abs(np.asarray(path[0]) - q_now) <= REUSE_TOL):
@@ -504,6 +541,8 @@ class PickPlace(GraspCandidates, PickAccess):
         else:
             p_g, R_g = goal if goal is not None else (p0 + v / 1000.0, R0)
             r = self._replan_line(p_g, R_g, min_mm is not None, precise, q_pre)
+            if v[2] > 0 and self.mp.online is not None and (not r.ok and r.fraction * L < (min_mm or L)):
+                r = self._line_up_blocked(r, p_g, R_g, min_mm)
             print(
                 f"  đường thẳng ({LINE_NAME[self.line]}): {r.fraction * 100:.1f} %, bước khớp lớn nhất "
                 f"{math.degrees(r.max_jump):.2f}°, J7 cách giới hạn ≥ {r.min_j7_margin_deg:.0f}°"
@@ -525,7 +564,7 @@ class PickPlace(GraspCandidates, PickAccess):
             code = self.mp.exec_joint_path(
                 path,
                 speed,
-                monitor={"exclude": self.excl, "what": what, "d_plan": (rinfo or {}).get("d_min")},
+                monitor={"exclude": self.excl, "what": what, "d_plan": (rinfo or {}).get("d_min"), "rail": self._rail(v)},
             )
             if code != MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE:
                 break
@@ -534,11 +573,26 @@ class PickPlace(GraspCandidates, PickAccess):
                 print(f"    -> bỏ qua bóng mờ vừa phát sinh tại chân vật: {', '.join(added_ghosts)}")
             if rep >= 1:                                   # bị chắn lại lần nữa: vật còn đang qua lại, chờ cảnh yên
                 self.mp._wait_scene(LINE_WAIT_S)
+            up = v[2] > 0 and self.line != "moveit"
+            rise = 1000.0 * float((self.mp.pose(FRAME)[0] - p0) @ v) / L if up else 0.0             # mm đã lên được
+            if up and self.mp.online is not None and rise >= max(min_mm or 0.0, RAIL_MARGIN_MM + self.p.get("grasp_depth", 25)):
+                print(f"    -> đã lên {rise:.0f} mm, đủ cao: bỏ phần còn lại của đoạn thẳng, đi tiếp từ đây")
+                return min(rise, L)
+            if v[2] < 0 and self.line != "moveit" and self._off_line(path) > OFF_LINE_MM:
+                raise Fail(f"{what}: đã né ra khỏi đường hạ {self._off_line(path):.0f} mm")
             r = self._replan_line(p_goal, R_goal, False, precise, q_pre)
             if r.ok:
                 print(f"    -> lập lại phần còn lại của đoạn thẳng (lần {rep + 1}): {len(r.qs)} điểm" + r.clear_text())
                 path = r.qs
                 continue
+            if up and self.mp.online is not None:           # đang nhấc / rút lên: quay xuống chỗ thấp là sai hướng, chờ vật đi rồi lên tiếp
+                print(f"    -> phần còn lại bị chặn ({r.reason}); đứng chờ vật cản đi")
+                if self.mp._wait_scene(CLEAR_WAIT_S, need_change=True) is not None:
+                    r = self._replan_line(p_goal, R_goal, False, precise, q_pre)
+                    if r.ok:
+                        path = r.qs
+                        continue
+                raise Fail(f"{what}: vật cản mới chắn đường ({r.reason}); robot đứng yên ở độ cao đã lên được")
             print(f"    -> phần còn lại bị chặn ({r.reason}); lùi về đầu đoạn")
             p_s = np.linalg.inv(self.mp.T_base(FRAME)) @ kin.fk(q_start)
             back = self.mp.line_own(FRAME, p_s[:3, 3], p_s[:3, :3], exclude=self.excl, partial=True)
@@ -641,6 +695,7 @@ class PickPlace(GraspCandidates, PickAccess):
             for att in range(3):
                 try:
                     self.straight(p_dn - p_up, P["speed_slow"], precise=True)
+                    self._flee_before_grip(p_dn - p_up, "đóng kẹp")
                     break
                 except Fail as e:
                     if att == 2 or self.line == "moveit":
@@ -711,6 +766,7 @@ class PickPlace(GraspCandidates, PickAccess):
             for att in range(3):
                 try:
                     self.straight(pl_dn - pl_up, P["speed_slow"], precise=True)
+                    self._flee_before_grip(pl_dn - pl_up, "nhả vật")
                     break
                 except Fail as e:
                     if att == 2 or self.line == "moveit":

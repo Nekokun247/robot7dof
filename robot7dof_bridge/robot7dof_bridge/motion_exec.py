@@ -57,6 +57,7 @@ class _Watch:
     base: float                           # ngưỡng khoảng cách của phần đường còn lại (m)
     d_plan: float | None
     dynamic: bool                         # chế độ lai: canh cả vật cản động
+    rail: tuple | None = None             # (away, keep): đoạn thẳng quanh vật gắp, xem online_cbf.Rail
     t0: float = field(default_factory=time.time)
     t_prev: float = field(default_factory=time.time)
     t_change: float = -1e9                # lúc cảnh đổi gần nhất
@@ -258,12 +259,14 @@ class MotionExec:
         ts = np.array([pt.time_from_start.sec + pt.time_from_start.nanosec * 1e-9 for pt in jt.points])
         excl = monitor.get("exclude", ())
         d0, coll, pair = self.path_risk(qs, excl)
-        if coll:
+        rail = monitor.get("rail")
+        flee = coll and rail is not None and rail[0] > 0 and bool(self.online.tracked())    # đang ở đầu thấp mà vật động tới: rút lên ngay, đừng đứng lập lại đường
+        if coll and not flee:
             print(f"  !! Planning Scene đã đổi sau khi lập đường: đường va chạm ({pair}) -> không chạy, lập lại")
             return monitor, REPLAN
         d_plan = min((d for d in (monitor.get("d_plan"), d0) if d is not None), default=None)
-        if not self.online.auto or len(qs) < 2 or self.online.threat([(0.0, self.arm_q())]):
-            return monitor, self.online.run(qs, excl, monitor.get("what", ""), d_plan)
+        if not self.online.auto or len(qs) < 2 or flee or self.online.threat([(0.0, self.arm_q())]):
+            return monitor, self.online.run(qs, excl, monitor.get("what", ""), d_plan, rail=None if rail is None else (qs, *rail))
         return dict(monitor, qs=qs, ts=ts, d_plan=d_plan, dynamic=True), None
 
     # ------------------------------------------------ canh trong lúc chạy
@@ -279,7 +282,7 @@ class MotionExec:
                   + ("va chạm" if coll else f"chỉ cách vật cản {d0 * 1000:.0f} mm") + f" ({pair}) -> không chạy, lập lại")
             return None
         return _Watch(what, excl, PathProgress(qs), np.asarray(monitor["ts"], float), monitor_base(d_s, None, d0), d_plan,
-                      bool(monitor.get("dynamic")), sig=sig)
+                      bool(monitor.get("dynamic")), monitor.get("rail"), sig=sig)
 
     def _watch(self, gh, fut, w, duration):
         """Vòng canh. None: quỹ đạo tự chạy xong; khác None: đã dừng hoặc đã chuyển sang trực tuyến, trả luôn mã này."""
@@ -449,7 +452,8 @@ class MotionExec:
         print(f"  >> vật cản động tới gần ở giây {t_det - w.t0:.1f} của đoạn ({100 * w.path.fraction:.0f} % đường): "
               f"{how} sau {1000 * (time.time() - t_det):.0f} ms, chạy nốt bằng CBF-QP trực tuyến")
         rest = w.path.qs[w.path.k + 1:]
-        return self.online.run(rest if len(rest) else w.path.qs[-1:], w.exclude, w.what, w.d_plan, start=start, t_det=t_det)
+        return self.online.run(rest if len(rest) else w.path.qs[-1:], w.exclude, w.what, w.d_plan, start=start, t_det=t_det,
+                               rail=None if w.rail is None else (w.path.qs, *w.rail))
 
     def _request_handoff(self):
         """Trả lời của /robot/handoff (dict), hoặc None khi không có dịch vụ / bị từ chối."""

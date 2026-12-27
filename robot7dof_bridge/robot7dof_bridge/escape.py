@@ -33,6 +33,7 @@ W_DV = 0.03                # m trên rad/s: phạt đổi vận tốc khớp
 W_V = 0.02                 # m trên rad/s: phạt tốc độ, để vật chậm thì né chậm
 SCALES = (0.2, 0.4, 0.7)   # các mức chậm hơn được thử cho N_SLOW hướng tốt nhất
 N_SLOW = 8
+SOON_S = 1.4               # s: sẽ tới sát (< D_HURRY) trong ngần này giây thì phải gấp
 CLEAR_N = 10               # số lần chọn liên tiếp (30 ms) thấy đường trống mới thôi né: tránh chạy - dừng - chạy
 W_MOVE = 0.010             # m trên rad: phạt quãng khớp phải đi
 W_GOAL = 0.015             # m trên rad: phạt rời xa đích, để còn đường quay lại
@@ -100,7 +101,16 @@ class Smoother:
         self.j, self.dt = np.asarray(j_max, float), float(dt)
         self.a = np.zeros(kin.N)
 
-    def step(self, v, v_goal, a_max):
+    def step(self, v, v_goal, a_max, together=False):
+        """together: mọi khớp cùng tỉ lệ (hướng chuyển động giữ nguyên), dùng khi phải đi đúng một đường thẳng."""
+        if together:
+            dv = v_goal - v
+            m, j = float(np.max(np.abs(dv))), float(np.min(self.j))
+            if m > 1e-12:
+                jd = j * self.dt
+                a = dv / m * min(float(np.min(a_max)), math.sqrt(jd * jd / 4.0 + 2.0 * j * m) - jd / 2.0)
+                da = a - self.a
+                return v + (self.a + da * min(1.0, jd / max(float(np.max(np.abs(da))), 1e-12))) * self.dt
         dv, jd = v_goal - v, self.j * self.dt
         # sqrt(2 j |dv|) có bù rời rạc nửa chu kỳ
         a = np.sign(dv) * np.minimum(a_max, np.sqrt(jd * jd / 4.0 + 2.0 * self.j * np.abs(dv)) - jd / 2.0)
@@ -141,6 +151,12 @@ class EscapePlanner:
             d = np.linalg.norm(np.maximum(P, 0.0), axis=-1) + np.minimum(P.max(axis=-1), 0.0) - r
             best = np.minimum(best, d.min(axis=(1, 2)))
         return best
+
+    def idle_distance(self, q, qd, v_path, boxes):
+        """Khoảng cách nhỏ nhất dự đoán nếu đứng yên, hoặc cứ đi theo v_path: lấy cái nhỏ hơn. Trả về (trên cả tầm nhìn, trong SOON_S giây tới)."""
+        V = np.vstack([np.zeros(kin.N), v_path])
+        Q, k = rollout(q, qd, V, self.a_soft, self.times), int(np.sum(HORIZON <= SOON_S))
+        return float(np.min(self.distance(Q, boxes))), float(np.min(self.distance(Q[:, :k], [(c[:k], h[:k], R) for c, h, R in boxes])))
 
     def step(self, q, qd, boxes, static=None, v_path=None, goal=None, rows=None):
         """static(q) -> khoảng cách tĩnh / tự va chạm (m). v_path: vận tốc khớp nếu đi tiếp theo đường (None: đang bị giữ, không được đi tiếp).

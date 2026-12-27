@@ -34,11 +34,12 @@ import numpy as np
 
 from robot7dof_bridge import kin
 from robot7dof_bridge.cbf_qp import CBFParams, _stuck_reason, barrier_rows, solve_qp, update_planes, velocity_bounds
-from robot7dof_bridge.escape import HORIZON, EscapePlanner, Smoother
+from robot7dof_bridge.escape import CLEAR_N, D_HURRY, D_OK, D_ON, HORIZON, EscapePlanner, Smoother
 from robot7dof_bridge.safety import SSMConfig, approach_speed, max_approach_speed
 
 
 ESCAPE_EVERY = 3     # chu kỳ giữa hai lần chọn hướng né (escape.py tốn ~2 ms mỗi lần)
+RAIL_SPEED, RAIL_CALM = 1.0, 0.5     # × trần vận tốc: tốc độ rút dọc ray lúc kẹp còn quanh vật, khi gấp / khi còn kịp
 SOFT_LIMIT_ACC = 0.5 # vận tốc đích giảm dần từ xa hơn khi tới gần giới hạn khớp, để không chạm trần trên một cách đột ngột
 HURRY_JERK = 3.0     # x độ giật thường, khi ràng buộc vật cản động đang bị thiếu nhiều (HURRY_SLACK)
 HURRY_SLACK = 0.03   # m/s
@@ -251,7 +252,7 @@ def online_qp(q, qd_prev, v_ref, prox_static, prox_dyn, p: OnlineParams, planes=
 
 
 # In ra lúc khởi động và ở mỗi đoạn: biết chắc robot đang chạy mã nào. Đổi mỗi khi sửa cách sinh điểm.
-CONTROLLER_REV = "28/12-1"
+CONTROLLER_REV = "28/12-2"
 
 JOIN_TOL = np.radians([0.3] * 6 + [3.0])     # J7: servo đọc về nhiễu ±1°
 
@@ -278,6 +279,30 @@ def join_start(qs, q_meas, q_cmd):
     return q0, qs + (1.0 - c / c[-1])[:, None] * d
 
 
+class Rail:
+    """Đường thẳng vào / ra chỗ gắp hoặc thả. Trong khoảng keep (m) tính từ đầu thấp, ngón kẹp đang ôm quanh vật (hoặc vật đang sát ván): né ngang
+    là hất đổ vật, nên chỉ được rút dọc chính đường này về đầu cao. away = +1: đường đi từ thấp lên cao (nhấc, rút); -1: từ cao xuống thấp (hạ)."""
+    OFF = math.radians(3.0)                               # lệch khỏi đường hơn mức này: không còn ở trên ray
+
+    def __init__(self, qs, away, keep):
+        Q = np.asarray(qs, float)
+        self.Q = Q if away > 0 else Q[::-1]               # điểm 0 = đầu thấp
+        P = np.array([kin.fk(q)[:3, 3] for q in self.Q])
+        self.h = np.linalg.norm(P - P[0], axis=1)
+        self.keep, self.away = float(keep), away
+
+    def locate(self, q):
+        """(điểm trên ray gần q nhất, hướng khớp đi lên đã chuẩn hoá, khoảng cách tới đầu thấp), hoặc None khi q không ở trên ray."""
+        A, D = self.Q[:-1], np.diff(self.Q, axis=0)
+        L2 = np.maximum(np.sum(D * D, axis=1), 1e-18)
+        u = np.clip(np.sum((q - A) * D, axis=1) / L2, 0.0, 1.0)
+        X = A + u[:, None] * D
+        i = int(np.argmin(np.sum((X - q) ** 2, axis=1)))
+        if np.max(np.abs(X[i] - q)) > self.OFF:
+            return None
+        return X[i], D[i] / math.sqrt(L2[i]), float(self.h[i] + u[i] * (self.h[i + 1] - self.h[i]))
+
+
 class OnlineTracker:
     """Bám đường trong không gian khớp, mỗi lần gọi step() là MỘT chu kỳ thời gian thực.
 
@@ -287,13 +312,16 @@ class OnlineTracker:
     | "done"."""
 
     def __init__(self, path, params: OnlineParams | None = None, static_fn=None, dyn_fn=None,
-                 secondary: kin.NullWeights | None = None, q0=None, qd0=None, boxes_fn=None):
+                 secondary: kin.NullWeights | None = None, q0=None, qd0=None, boxes_fn=None, rail: Rail | None = None):
         self.p = params or OnlineParams()
         self.static_fn, self.dyn_fn, self.secondary = static_fn, dyn_fn, secondary
         self.q = np.asarray(q0 if q0 is not None else path[0], float).copy()
         self.qd = np.zeros(kin.N) if qd0 is None else np.asarray(qd0, float).copy()
         self.set_path(path)
         self.k = 0
+        self.rail, self._pull, self._pull_clear = rail, False, 0       # _pull: đang rút dọc ray
+        self._rush = False                                # đang rút gấp
+        self.fleeing = False                              # chu kỳ trước đang né tự do
         self.state = "run"
         self._esc, self._rows = None, None
         self.boxes_fn = boxes_fn                          # (các mốc thời gian) -> hộp vật cản động dự đoán; None: không chọn hướng né trước
@@ -321,6 +349,15 @@ class OnlineTracker:
         self.best, self.t_best = math.inf, 0.0
         self.t_wait = 0.0
         self.state = "run"
+
+    def _arc(self, q):
+        """Quãng đường (theo cum) của điểm trên đường gần q nhất."""
+        if len(self.seg) == 0:
+            return 0.0
+        A, D = self.P[:-1], np.diff(self.P, axis=0)
+        u = np.clip(np.sum((q - A) * D, axis=1) / self.seg ** 2, 0.0, 1.0)
+        i = int(np.argmin(np.sum((A + u[:, None] * D - q) ** 2, axis=1)))
+        return float(self.cum[i] + u[i] * self.seg[i])
 
     def _ref(self, sv):
         if len(self.seg) == 0:
@@ -360,6 +397,27 @@ class OnlineTracker:
             return self._esc
         self._esc = self._choose_escape(q, t, v_ref)
         return self._esc
+
+    def _rail_ref(self, q, t, v_ref):
+        """Đang trong khoảng chỉ được đi dọc ray: (vận tốc tham chiếu, có đang rút không). None: né tự do được."""
+        at = None if self.rail is None else self.rail.locate(q)
+        if at is None or at[2] >= self.rail.keep:
+            self._pull = False
+            return None
+        if self.escape is None:
+            return v_ref, False
+        x, up, _h = at
+        if self.k % ESCAPE_EVERY == 0:
+            boxes = self.boxes_fn(t + HORIZON)
+            d, soon = self.escape.idle_distance(q, self.qd, v_ref, boxes) if boxes else (math.inf, math.inf)
+            near = d < (D_OK if self._pull else D_ON)
+            self._rush = soon < D_HURRY or (self._pull and self._rush)          # đã gấp thì gấp tới hết lượt rút
+            self._pull_clear = 0 if near else self._pull_clear + 1
+            self._pull = near or (self._pull and self._pull_clear < CLEAR_N)
+        if not self._pull:
+            return v_ref, False
+        v = up * (RAIL_SPEED if self._rush else RAIL_CALM) / float(np.max(np.abs(up) / (self.p.cbf.qd_scale * self.p.cbf.qd_max)))
+        return v + self.p.k_q * (x - q), True
 
     def _choose_escape(self, q, t, v_ref):
         boxes = self.boxes_fn(t + HORIZON)
@@ -415,8 +473,16 @@ class OnlineTracker:
             v_ref = v_ref / over
         a_lim = p.a_max if hold and not calm else np.minimum(p.a_soft, p.a_max)
         if self.smooth is not None:
-            self._set_pace(any(x.moving and x.v_o is not None and float(np.linalg.norm(x.v_o)) > p.v_fast for x in pd))
-        esc = self._escape(q, t_now + p.cbf.tau, None if hold else v_ref)
+            self._set_pace((self._pull and self._rush) or any(x.moving and x.v_o is not None and float(np.linalg.norm(x.v_o)) > p.v_fast for x in pd))
+        on_rail = self._rail_ref(q, t_now + p.cbf.tau, v_ref)
+        if on_rail is not None:
+            pd = []                                       # ràng buộc với vật động đẩy ngang: ở đây chỉ rút dọc ray, không né ngang
+        esc = self._escape(q, t_now + p.cbf.tau, None if hold else v_ref) if on_rail is None else None
+        self.fleeing = esc is not None
+        if on_rail is not None and on_rail[1]:
+            v_ref, a_lim = on_rail[0], p.a_max if self._rush else np.minimum(p.a_soft, p.a_max)
+            self.s = s_old if self.rail.away < 0 else max(s_old, self._arc(q))      # đang rút lên theo đúng chiều đường: điểm bám đi cùng robot
+            st["n_rail"] = st.get("n_rail", 0) + 1
         if esc is not None:                               # vật sắp tới chỗ này: đi theo hướng né đã chọn, tạm bỏ đường
             self.s, v_ref, a_lim = s_old, esc[1], esc[2]
             st["n_escape"] = st.get("n_escape", 0) + 1
@@ -435,7 +501,8 @@ class OnlineTracker:
                 g *= p.sec_cap / gn
             v_ref = v_ref + self.sec_w * g
         if self.smooth is not None:
-            v_ref = self.smooth.step(self.qd, np.clip(v_ref, *velocity_bounds(q, dt, p.cbf, acc=SOFT_LIMIT_ACC * p.a_max)), a_lim)
+            v_ref = self.smooth.step(self.qd, np.clip(v_ref, *velocity_bounds(q, dt, p.cbf, acc=SOFT_LIMIT_ACC * p.a_max)), a_lim,
+                                     together=on_rail is not None)
         qd, info = online_qp(q, self.qd, v_ref, ps, pd, p, self.planes, F=F, qdd_prev=None if self.smooth is None else self.smooth.a,
                              jerk=None if self.smooth is None else self.smooth.j)
         self._rows = info["dyn_rows"]

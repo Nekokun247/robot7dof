@@ -132,6 +132,21 @@ Robot thật (01:13-01:16, 28/12) né được vật ảo nhưng giật mạnh: 
 - Đổi lại, né chậm hơn: ở 0.1 m/s có 77/100 ca tới đích trong 16 s (trước: 93).
 - Các biến thể khác ở mục 4 và 5 **chưa đo lại** với bộ điều khiển mới.
 
+## 5c. Vật cản động lúc tay đang cúi gắp / thả (28/12/2026, mỗi ca 1 lượt, robot ảo, 0.1 m/s)
+
+Lúc ngón kẹp còn quanh vật, robot chỉ rút dọc đường vừa đi; lên khỏi vật mới né ngang. Lệnh: `STEP="[3]" DIST=410 bash test/exp_dynamic.sh pick_phai online 0.1`.
+
+| Vật cản | Lúc | Cách gần nhất, mm | Kết thúc |
+|---|---|---|---|
+| đi từ ngoài mép phải vào chỗ gắp (thấy trước ~4 s) | hạ xuống | 157 | XONG |
+| như trên | đóng kẹp | 122 | XONG |
+| như trên | nhấc lên | 82 | XONG |
+| hiện ra cách tay ~80 mm (thấy trước ~0.8 s), chỗ gắp, bên trái | bắt đầu hạ | 8 | XONG |
+| như trên, chỗ thả | bắt đầu hạ | 7 | XONG |
+| như trên, chỗ thả | nhả vật | **-32 (chạm, robot đứng yên)** | XONG |
+
+- Thấy vật dưới khoảng 1 s thì không kịp: riêng từ lúc thấy tới lúc bắt đầu rút đã mất khoảng 0.7 s. Chỗ thả (175, 25) sát mép ván nên dễ gặp nhất.
+
 ## Giới hạn của các số trên
 
 - Tất cả là robot ảo. Phần né vật cản động **chưa chạy lần nào trên robot thật** (`TEST_vat_can_dong.md`).

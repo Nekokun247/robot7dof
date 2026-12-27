@@ -10,6 +10,8 @@
 #   hand     cẳng tay người 80×300×120 thò vào từ mép ảnh (motion=entering), giữ 2 s, rút ra: tầng SSM coi là NGƯỜI
 #            (K = 2 m/s, ISO 13855) ⇒ dừng bảo vệ loại 2, tự chạy lại khi tay đã rút
 #   charge   khối 50 mm lao thẳng vào khuỷu tay, dừng cách tâm khuỷu 90 mm, giữ 2 s, rút ra
+#   pick     khối 60×60×200 tới sát chỗ gắp (470, 400) lúc tay đang cúi, đứng 2.5 s rồi rút ra: STEP="[3]" (mặc định) hạ xuống, "[5]" đang kẹp, "[6]" nhấc lên
+#   place_phai   như pick_phai nhưng ở chỗ thả (175, 25): STEP="[8]" (mặc định) hạ, "[9]" nhả, "[11]" rút lên
 #   static   khối 60×60×200 bất ngờ xuất hiện và ĐỨNG YÊN trên cuối đường mang vật, (430, 160) (đối chứng: bán tĩnh; không có phía)
 # online  = pick_place --online (CBF-QP trực tuyến 100 Hz + SSM)                         [giai đoạn 3]
 # offline = vision_scene_sync -> Planning Scene + tầng giám sát bán tĩnh (dừng rồi lập lại) [giai đoạn 5, đối chứng]
@@ -17,14 +19,19 @@
 # RUN_DIR=<thư mục lib của gói> để gọi thẳng file chạy (khi ros2 CLI thiếu).
 bin() { if [ -n "$RUN_DIR" ]; then echo "$RUN_DIR/$1"; else echo "ros2 run robot7dof_bridge $1"; fi; }
 CASE=${1:-cross_phai}; M=${2:-online}; V=${3:-0.2}
-case $CASE in *_trai) STEP="[2]"; DIR=-90; FROM=90;  X=420; Y=330; HY=480; DELAY=${DELAY:-0} ;;
-              *)      STEP="[7]"; DIR=90;  FROM=270; X=410; Y=170; HY=20;  DELAY=${DELAY:-0} ;; esac
+case $CASE in *_trai) STEP=${STEP:-"[2]"}; DIR=-90; FROM=90;  X=420; Y=330; HY=480; DELAY=${DELAY:-0} ;;
+              *)      STEP=${STEP:-"[7]"}; DIR=90;  FROM=270; X=410; Y=170; HY=20;  DELAY=${DELAY:-0} ;; esac
+case $CASE in pick_*) [ "$STEP" = "[7]" ] || [ "$STEP" = "[2]" ] && STEP="[3]" ;; esac
+case $CASE in place_*) [ "$STEP" = "[7]" ] && STEP="[8]" ;; esac
+NOW=; case $STEP in "[5]"|"[9]") NOW=now ;; esac                     # đang đóng kẹp: tay đứng yên, không chờ khớp chạy
 D=230                                                  # mm: từ ngoài mép ván tới điểm giữa đường tay
 case $CASE in
   cross_phai|cross_trai)     SIM="--scenario cross --via $X $Y --dir $DIR --dist $D --size 60 60 200" ;;
   stopmid_phai|stopmid_trai) SIM="--scenario stopmid --back --via $X $Y --dir $DIR --dist $D --size 60 60 200 --hold 2.5" ;;
   hand_phai|hand_trai)       SIM="--scenario hand --via $X $HY --dir $DIR --dist 180 --size 80 300 120 --hold 2.0" ;;
   charge_phai|charge_trai)   SIM="--scenario charge --target elbow --dir $FROM --dist 340 --stop-at 90 --size 50 50 50 --hold 2.0" ;;
+  pick_phai|pick_trai)       SIM="--scenario stopmid --back --via 470 $((400 - DIR * 5 / 9)) --dir $DIR --dist ${DIST:-110} --size 60 60 200 --hold 2.5" ;;
+  place_phai)                SIM="--scenario stopmid --back --via 175 -25 --dir 90 --dist ${DIST:-110} --size 60 60 200 --hold 2.5" ;;
   static)  SIM="--scenario stopmid --via 430 160 --dir 180 --dist 1 --size 60 60 200 --hold 8"; DELAY=0.6 ;;
   *) echo "cross | stopmid | hand | charge, kèm _phai hoặc _trai (ví dụ cross_phai); hoặc static"; exit 2 ;;
 esac
@@ -47,7 +54,7 @@ RSTOP=/tmp/stop_rec_$$; rm -f $RSTOP
 python3 "$HERE/record_traj.py" "$OUT/${TAG}_q.csv" $RSTOP > /dev/null 2>&1 &
 RPID=$!
 for i in $(seq 1 100); do grep -q "sẵn sàng" "$OUT/${TAG}_sim.log" 2>/dev/null && break; sleep 0.1; done
-rm -f "$LOG"; python3 "$HERE/trigger_on_motion.py" "$LOG" "$STEP" $DELAY $TRIG > /dev/null 2>&1 &
+rm -f "$LOG"; python3 "$HERE/trigger_on_motion.py" "$LOG" "$STEP" $DELAY $TRIG $NOW > /dev/null 2>&1 &
 TPID=$!
 sleep 1.5
 VG=""; [ -n "$VPID" ] && VG="--vision-gate off"

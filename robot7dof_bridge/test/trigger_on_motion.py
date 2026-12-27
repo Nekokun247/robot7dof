@@ -30,7 +30,7 @@ while time.time() < t_end and not seen:
     except OSError:
         pass
 q0 = q()
-while time.time() < t_end:
+while time.time() < t_end and len(sys.argv) < 6:                # tham số thứ 5 "now": tính từ lúc in dòng STEP
     x = q()
     if q0 is None:
         q0 = x
