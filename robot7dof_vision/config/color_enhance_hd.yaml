@@ -13,7 +13,7 @@ color_enhance:
     ref_dark_level: 20.0
     ref_wb_only: false
     ref_max_std: 18.0
-    ref_max_chroma_ratio: 5.0
+    ref_max_chroma_ratio: 8.0   # tỉ lệ kênh lớn/nhỏ (tuyến tính) còn coi là thẻ trắng. 27/12: thẻ nhận ánh sáng trời xanh đo 5.36, mức 5.0 làm ngừng cân màu; vật đỏ/cam/xanh thường > 15
     ref_scene_guard: true
     ref_relock_frames: 90
     denoise_mode: ycrcb         # none | ycrcb | bilateral | median

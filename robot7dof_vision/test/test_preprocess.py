@@ -252,3 +252,26 @@ def test_fast_registrar_matches_exact():
     assert abs((a > 0).mean() - (b > 0).mean()) < 0.002
     with pytest.raises(ValueError):
         DepthRegistrarFast(np.zeros((3, 3)), Dd, (1280, 800), Kc, Dc, (1280, 720), R, t)
+
+
+def test_card_in_blue_skylight_is_still_balanced():
+    """27/12: thẻ trắng nhận ánh sáng trời xanh (BGR gốc 139, 99, 62; tỉ lệ 5.36) phải được cân màu; vật màu che thẻ thì không."""
+    import os
+    import yaml
+
+    from robot7dof_vision.preprocess import ReferenceNormalizer
+    p = os.path.join(os.path.dirname(__file__), "..", "config", "color_enhance_hd.yaml")
+    with open(p, encoding="utf-8") as f:
+        c = yaml.safe_load(f)["color_enhance"]["ros__parameters"]
+
+    def run(bgr):
+        r = ReferenceNormalizer(c["ref_roi"], target=c["ref_target"], alpha=1.0, k_min=c["ref_k_min"], k_max=c["ref_k_max"],
+                                sat_level=c["ref_sat_level"], dark_level=c["ref_dark_level"], gamma=c["gamma"],
+                                max_chroma_ratio=c["ref_max_chroma_ratio"], scene_guard=True)
+        im = np.full((720, 1280, 3), bgr, np.uint8)
+        return r.update(im), r.apply_lut(im)[0, 0]
+
+    st, out = run((139, 99, 62))
+    assert st == "ok" and np.all(np.abs(out.astype(int) - 170) <= 2)
+    for bgr in ((45, 40, 170), (40, 110, 220), (190, 110, 40)):
+        assert run(bgr)[0] == "colored_occluded"
