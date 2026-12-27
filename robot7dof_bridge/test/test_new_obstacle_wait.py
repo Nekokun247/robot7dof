@@ -33,20 +33,21 @@ def runner(moves_after, use_scale=True):
                                has_moving=lambda: moves_after is not None and time.time() - t0 > moves_after)
     x = object.__new__(motion_exec.MotionExec)
     x.online, x.scales = on, []
+    x._stop_ms = lambda w: 100
     x._traj_scale = lambda r, ramp=None: x.scales.append(r)
     return x
 
 
 def test_new_object_that_moves_is_evaded_after_stopping():
     x = runner(0.05)
-    assert x._moving_or_wait() and x.scales == [0]
+    assert x._moving_or_wait(None) and x.scales == [0]
 
 
 def test_new_object_that_stays_is_static():
     x = runner(None)
-    assert not x._moving_or_wait() and x.scales == [0]
+    assert not x._moving_or_wait(None) and x.scales == [0]
 
 
 def test_old_firmware_without_scale_does_not_wait():
     x = runner(0.05, use_scale=False)
-    assert not x._moving_or_wait() and x.scales == []
+    assert not x._moving_or_wait(None) and x.scales == []

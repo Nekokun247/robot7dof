@@ -52,6 +52,7 @@ LEAD_TARGET = int(os.environ.get("ROBOT7DOF_ONLINE_LEAD", "8"))
 # tham số /robot_bridge mà bộ điều khiển trực tuyến phải theo; SSM_PARAMS: tên tham số -> thuộc tính của safety.SSMConfig
 SSM_PARAMS = {"ssm_T_r": "T_r", "ssm_a_stop": "a_stop", "ssm_t_s0": "t_s0", "ssm_Z_d": "Z_d", "ssm_Z_r": "Z_r",
               "ssm_v_reduced": "v_reduced", "ssm_entering_is_human": "entering_is_human"}
+STOP_ACC, STOP_MAX_MS, STOP_SLOW_MPS = 80.0, 300, 0.15      # °/s², ms, m/s: xem stop_ramp_ms
 BRIDGE_PARAMS = ("online_dt_ms", "online_f1_vel_pct", "online_f1_acc_dps2", "handoff_seamless_mode3", "scale_ramp_ms", "scale_stop_ms",
                  "ssm_human_speed", *SSM_PARAMS)
 
@@ -434,6 +435,14 @@ class McuLink:
         return n
 
 
+def stop_ramp_ms(speed_dps, obs, base_ms):
+    """Thời gian dừng trên đường lúc chuyển giao (ms). base_ms cố định làm tay đang chạy 30 °/s bị hãm 300 °/s². Mọi vật đều chậm thì kéo dài để
+    gia tốc hãm quanh STOP_ACC; có vật nhanh hoặc là người thì giữ base_ms: chậm thêm 0.2 s làm tăng số ca chạm ở 0.2-0.3 m/s (dyn_bench, slowho)."""
+    if any(float(np.linalg.norm(o.vel)) > STOP_SLOW_MPS or o.motion in ("entering", "human") for o in obs):
+        return int(base_ms)
+    return int(min(max(1000.0 * speed_dps / STOP_ACC, base_ms), STOP_MAX_MS))
+
+
 class ClearWait:
     """Bị kẹt vì vật cản động: vẫn chạy QP giữ yên hoặc lùi, chờ vật cách xa đủ 0.5 s (hoặc quá CLEAR_WAIT_S) rồi mới
     trả về để lập lại đường trên cảnh sạch."""
@@ -527,7 +536,7 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
         n_make = link.to_make(lead)
         for _ in range(n_make):
             # vật cản dự đoán tới lúc MCU thật sự phát điểm này (sau ~lead điểm), không phải lúc tính
-            q_cmd, info = tr.step(t + max(lead, 0.0) * dt, hold=hold or blind or wait.active)
+            q_cmd, info = tr.step(t + max(lead, 0.0) * dt, hold=hold or blind or wait.active, calm=not (hold or blind))
             lead += 1
             seq = link.push(q_cmd)
             rt.publish(q_cmd, seq)

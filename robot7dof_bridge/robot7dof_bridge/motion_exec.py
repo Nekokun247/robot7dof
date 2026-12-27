@@ -28,6 +28,7 @@ from std_srvs.srv import Trigger
 
 from robot7dof_bridge import kin
 from robot7dof_bridge.arm_const import ARM_JOINTS, REACH_QUIET_S, REACH_TIMEOUT_S, REACH_TOL
+from robot7dof_bridge.online_exec import stop_ramp_ms
 from robot7dof_bridge.path_monitor import PathProgress, monitor_base, path_invalid
 from robot7dof_bridge.pick_safety import STOP_TAG, Stopped
 from robot7dof_bridge.path_timing import run_law
@@ -318,7 +319,7 @@ class MotionExec:
         forced = FORCE_HANDOFF_S and self.online.n_handoff == 0 and time.time() - w.t0 > FORCE_HANDOFF_S
         if self.online.threat(ahead) or forced:
             if self.online.use_scale:                       # dừng TRÊN đường ngay (1 khung UART), rồi mới chuyển giao
-                self._traj_scale(0, self.online.scale_stop_ms)
+                self._traj_scale(0, self._stop_ms(w))
             return self._handoff_online(gh, fut, w)
         if self.online.use_scale:
             tgt = self.online.slow_scale(self.online.clearance(ahead))
@@ -342,20 +343,26 @@ class MotionExec:
                   f"kiểm mất {1000 * (time.time() - t_check):.0f} ms")
         if not path_invalid(coll, d_rem, w.base):
             return None
-        if w.dynamic and self._moving_or_wait():
+        if w.dynamic and self._moving_or_wait(w):
             # cảnh đổi vì vật cản ĐỘNG: né trực tuyến thay vì dừng rồi lập lại (đường lập trên ảnh chụp của vật đang chạy sẽ sai ngay)
             return self._handoff_online(gh, fut, w)
         self._stop_for_change(gh, fut, w, d_rem, coll, pair)
         return REPLAN
 
-    def _moving_or_wait(self):
+    def _stop_ms(self, w):
+        """Thời gian dừng trên đường, theo tốc độ khớp đang chạy và vật cản đang thấy."""
+        k = min(max(w.path.k, 1), len(w.ts) - 1)
+        v = np.abs(w.path.qs[k] - w.path.qs[k - 1]) / max(w.ts[k] - w.ts[k - 1], 1e-3)
+        return stop_ramp_ms(math.degrees(float(np.max(v))) * w.scale, self.online.store.snapshot()[0], self.online.scale_stop_ms)
+
+    def _moving_or_wait(self, w):
         """Vật chắn đường có đang chuyển động không. Vật vừa hiện ra thì khung đầu chưa có vận tốc: dừng trên đường rồi chờ camera đo, vì coi nhầm
         là vật đứng yên thì robot đứng lập lại đường cả chục giây, không né (vật lao vào khuỷu tay, robot ảo, 27/12/2026)."""
         if self.online.has_moving():
             return True
         if not (self.online.use_scale and self.online.just_seen()):
             return False
-        self._traj_scale(0, self.online.scale_stop_ms)
+        self._traj_scale(0, self._stop_ms(w))
         while self.online.just_seen() and not self.online.has_moving():
             time.sleep(0.01)
         return self.online.has_moving()

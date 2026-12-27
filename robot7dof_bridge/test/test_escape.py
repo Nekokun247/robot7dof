@@ -79,9 +79,9 @@ def test_handoff_does_not_wait_for_the_noisy_j7():
     assert time.time() - t >= 0.4
 
 
-@pytest.mark.parametrize("seed, v", [(16, 0.1), (16, 0.2)])
+@pytest.mark.parametrize("seed, v", [(28, 0.1), (43, 0.2)])
 def test_slow_obstacle_no_longer_hits_the_arm(seed, v):
-    """Vật vào từ bên phải: chỉ có CBF-QP thì bị chạm (-20 mm và -68 mm), thêm phần chọn hướng né thì cách trên 20 mm."""
+    """Vật vào từ bên phải: chỉ có CBF-QP thì bị chạm (-10 mm và -16 mm), thêm phần chọn hướng né thì cách trên 20 mm."""
     pytest.importorskip("coal")
     pytest.importorskip("xacro")
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

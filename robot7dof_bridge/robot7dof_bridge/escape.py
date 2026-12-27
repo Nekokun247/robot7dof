@@ -7,7 +7,11 @@ Muốn thoát phải chọn SỚM một hướng đi hẳn ra ngoài, ví dụ n
     với mỗi mẫu u (đứng yên, chạy nhanh về đích, mọi tổ hợp -1 / 0 / +1 của J1..J4):
         cho robot chạy theo u với đúng trần vận tốc và gia tốc trong HORIZON giây, vật cản đi thẳng đều
         điểm(u) = min(khoảng cách nhỏ nhất trên cả đoạn, D_OK) - phạt quãng đi - phạt xa đích - phạt sát giới hạn khớp
-Mẫu tốt nhất cho vận tốc tham chiếu của QP. QP vẫn giữ mọi ràng buộc CBF, SSM, tự va chạm và giới hạn khớp: chọn sai mẫu chỉ làm né kém đi.
+Né ÊM (28/12/2026): robot thật giật mạnh vì mẫu nào cũng chạy hết tốc độ và 30 ms lại có thể đổi hướng. Nay:
+    1. chọn hướng, có phạt đổi vận tốc so với vận tốc đang có (W_DV) nên không đổi hướng khi hướng cũ vẫn dùng được;
+    2. với vài hướng tốt nhất, thử thêm các mức chậm hơn (SCALES) và lấy mức chậm vẫn giữ đủ khoảng cách: vật chậm thì né chậm;
+    3. thử với gia tốc êm (a_soft) trước, dự đoán không kịp (< D_HURRY) mới dùng gia tốc lớn nhất.
+Mẫu tốt nhất cho vận tốc tham chiếu của QP, qua bộ làm êm Smoother. QP vẫn giữ mọi ràng buộc CBF, SSM, tự va chạm và giới hạn khớp: chọn sai mẫu chỉ làm né kém đi.
 
 Khoảng cách ở đây dùng chuỗi mặt cầu của safety.py (bao ngoài mesh, thiên về an toàn), tính cả 82 mẫu x 5 mốc trong một lần: ~2 ms."""
 from __future__ import annotations
@@ -20,10 +24,16 @@ import numpy as np
 from robot7dof_bridge import kin
 from robot7dof_bridge.safety import SPHERE_CHAIN, _n_spheres
 
-HORIZON = np.array([0.15, 0.35, 0.6, 0.9, 1.3])     # s: các mốc kiểm khoảng cách của mỗi mẫu
+HORIZON = np.array([0.2, 0.5, 0.9, 1.4, 2.0, 2.6])     # s: các mốc kiểm khoảng cách của mỗi mẫu. Tới 27/12 là 1.3 s: né chậm thì nhìn vậy quá gần
 D_OK = 0.12                # m: xa hơn mức này là đủ, không cần xa thêm
 D_ON = 0.08                # m: đứng yên / đi tiếp mà dự đoán còn gần hơn mức này thì mới né
 D_KEEP = 0.012             # m: mẫu khác phải tốt hơn mẫu đang chạy chừng này mới đổi, tránh lắc qua lại
+D_HURRY = 0.05             # m: chạy êm mà dự đoán còn gần hơn mức này thì dùng hết gia tốc
+W_DV = 0.03                # m trên rad/s: phạt đổi vận tốc khớp
+W_V = 0.02                 # m trên rad/s: phạt tốc độ, để vật chậm thì né chậm
+SCALES = (0.2, 0.4, 0.7)   # các mức chậm hơn được thử cho N_SLOW hướng tốt nhất
+N_SLOW = 8
+CLEAR_N = 10               # số lần chọn liên tiếp (30 ms) thấy đường trống mới thôi né: tránh chạy - dừng - chạy
 W_MOVE = 0.010             # m trên rad: phạt quãng khớp phải đi
 W_GOAL = 0.015             # m trên rad: phạt rời xa đích, để còn đường quay lại
 LIM_RAD, W_LIM = 0.35, 0.10     # còn cách giới hạn khớp dưới LIM_RAD thì phạt W_LIM (m trên rad): chạy vào góc cùng là hết đường né
@@ -82,19 +92,45 @@ def batch_spheres(Q, chain):
     return (1.0 - u) * O[..., a, :] + u * O[..., b, :]
 
 
+class Smoother:
+    """Đưa vận tốc khớp tới vận tốc đích với gia tốc <= a và độ giật <= j, không vọt lố: gia tốc cho phép giảm dần theo căn của phần vận tốc
+    còn thiếu nên về 0 đúng lúc tới đích (chữ S). Mỗi khớp một trạng thái (gia tốc đang có)."""
+
+    def __init__(self, j_max, dt):
+        self.j, self.dt = np.asarray(j_max, float), float(dt)
+        self.a = np.zeros(kin.N)
+
+    def step(self, v, v_goal, a_max):
+        dv, jd = v_goal - v, self.j * self.dt
+        # sqrt(2 j |dv|) có bù rời rạc nửa chu kỳ
+        a = np.sign(dv) * np.minimum(a_max, np.sqrt(jd * jd / 4.0 + 2.0 * self.j * np.abs(dv)) - jd / 2.0)
+        a = np.clip(a, self.a - jd, self.a + jd)
+        return v + a * self.dt
+
+    def accept(self, a):
+        """Gia tốc thật sự đã ra lệnh (QP có thể đã sửa)."""
+        self.a = np.asarray(a, float)
+
+
 class EscapePlanner:
-    """step() trả về (tên mẫu, vận tốc khớp tham chiếu) khi cần né, None khi đi tiếp hoặc đứng yên đều ổn.
+    """step() trả về (tên mẫu, vận tốc khớp tham chiếu, gia tốc cho phép) khi cần né, None khi đi tiếp hoặc đứng yên đều ổn.
 
     boxes(times) -> [(tâm (mốc, 3), nửa cạnh (mốc, 3), R)] các vật cản động dự đoán, hệ base."""
 
-    def __init__(self, v_max, a_max, d_static=0.012):
+    def __init__(self, v_max, a_max, d_static=0.012, a_soft=None, t_jerk=0.0):
         self.v_max, self.a_max, self.d_static = np.asarray(v_max, float), np.asarray(a_max, float), d_static
+        self.set_pace(self.a_max if a_soft is None else a_soft, t_jerk)
         self.names, self.U = primitives()
         self.chain = _chain()
         self.cur = None                    # chỉ số mẫu đang chạy
+        self.n_clear = 0
+
+    def set_pace(self, a_soft, t_jerk):
+        self.a_soft = np.minimum(a_soft, self.a_max)
+        self.times = np.maximum(HORIZON - 0.5 * t_jerk, 0.0)      # độ giật có hạn làm robot chậm hơn mô hình gia tốc bậc thang nửa t_jerk
 
     def reset(self):
-        self.cur = None
+        self.cur, self.n_clear = None, 0
 
     def distance(self, Q, boxes):
         """Khoảng cách nhỏ nhất theo thời gian của từng mẫu. Q (n, mốc, 7) -> (n,)."""
@@ -115,27 +151,51 @@ class EscapePlanner:
             u = (goal - q) / self.v_max
             U[GO] = u / max(float(np.max(np.abs(u))), 1.0)
         V = U * self.v_max
-        if v_path is not None:
-            V = np.vstack([V, v_path])
-        Q = rollout(q, qd, V, self.a_max, HORIZON)
+        idle = np.zeros(kin.N) if v_path is None else np.asarray(v_path, float)      # nếu không né thì làm gì: đi tiếp hoặc đứng yên
+        d_idle = self.distance(rollout(q, qd, idle, self.a_soft, self.times), boxes)[0]
+        if d_idle >= (D_ON if self.cur is None else D_OK):
+            self.n_clear += 1
+            if self.cur is None or self.n_clear >= CLEAR_N:
+                self.reset()
+                return None
+        else:
+            self.n_clear = 0
+        for acc in (self.a_soft, self.a_max):
+            pick, v, d = self._best(q, qd, V, acc, boxes, static, goal, rows, 1.0 if acc is self.a_soft else 0.3)
+            if d >= D_HURRY:
+                break
+        self.cur = pick
+        return self.names[pick], v, acc
+
+    def _best(self, q, qd, V, acc, boxes, static, goal, rows, calm):
+        """(chỉ số hướng, vận tốc, khoảng cách dự đoán) tốt nhất khi chạy với gia tốc acc."""
+        Q = rollout(q, qd, V, acc, self.times)
         d = self.distance(Q, boxes)
-        limit = D_ON if self.cur is None else D_OK
-        if (d[-1] if v_path is not None else d[STAND]) >= limit:
-            self.reset()
-            return None
-        d, Q = d[:len(U)], Q[:len(U)]
+        s = self._score(q, qd, V, Q, d, goal, rows, calm)
+        if self.cur is not None:
+            s[self.cur] += D_KEEP
+        order = np.argsort(-s)
+        top = [k for k in order[:N_SLOW] if k != STAND]
+        idx = np.concatenate([np.arange(len(V)), np.repeat(top, len(SCALES)).astype(int)])
+        if top:                                                # các mức chậm hơn của những hướng tốt nhất
+            Vs = (V[top][:, None, :] * np.asarray(SCALES)[None, :, None]).reshape(-1, kin.N)
+            Qs = rollout(q, qd, Vs, acc, self.times)
+            ds = self.distance(Qs, boxes)
+            ss = self._score(q, qd, Vs, Qs, ds, goal, rows, calm) + np.where(idx[len(V):] == self.cur, D_KEEP, 0.0)
+            V, Q, d, s = np.vstack([V, Vs]), np.concatenate([Q, Qs]), np.concatenate([d, ds]), np.concatenate([s, ss])
+            order = np.argsort(-s)
+        pick = order[0]
+        if static is not None:                                # đi hướng đó mà vướng vật tĩnh / tự va chạm thì QP sẽ chặn: lấy mẫu kế tiếp
+            pick = next((k for k in order[:N_STATIC] if k == STAND or static(Q[k, 2]) >= self.d_static), order[0])
+        return int(idx[pick]), V[pick], float(d[pick])
+
+    def _score(self, q, qd, V, Q, d, goal, rows, calm):
         end = Q[:, -1]
-        s = np.minimum(d, D_OK) - W_MOVE * np.linalg.norm(end - q, axis=1)
+        s = np.minimum(d, D_OK) - W_MOVE * np.linalg.norm(end - q, axis=1) \
+            - calm * (W_DV * np.linalg.norm(V - qd, axis=1) + W_V * np.linalg.norm(V, axis=1))
         if goal is not None:
             s = s - W_GOAL * np.linalg.norm(end - goal, axis=1)
         s = s - W_LIM * np.sum(np.maximum(LIM_RAD - np.minimum(end - kin.Q_MIN, kin.Q_MAX - end)[:, :4], 0.0), axis=1)
         if rows is not None and len(rows[1]):
-            s = s - W_CBF * np.max(np.maximum(rows[1][None] - V[:len(U)] @ rows[0].T, 0.0), axis=1)
-        if self.cur is not None:
-            s[self.cur] += D_KEEP
-        order = np.argsort(-s)
-        pick = order[0]
-        if static is not None:                                # đi hướng đó mà vướng vật tĩnh / tự va chạm thì QP sẽ chặn: lấy mẫu kế tiếp
-            pick = next((k for k in order[:N_STATIC] if k == STAND or static(Q[k, 2]) >= self.d_static), order[0])
-        self.cur = int(pick)
-        return self.names[pick], V[pick]
+            s = s - W_CBF * np.max(np.maximum(rows[1][None] - V @ rows[0].T, 0.0), axis=1)
+        return s

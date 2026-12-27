@@ -117,6 +117,21 @@ Mô hình nhanh không qua ROS (`test/dyn_bench.py`): cùng 100 ca cho mọi bi�
 - Ở 0.1 m/s, 7/100 ca chưa tới đích trong 16 s; với camera 30 Hz là 51/100, vì trong mô hình sai số vận tốc tăng theo nhịp khung nên robot giữ khoảng cách lớn hơn. Tăng nhịp camera thì phải lọc vận tốc lại.
 - Vẫn còn chạm 2/300 ca (cả hai từ bên trái), nên không được viết là "luôn tránh được".
 
+## 5b. Né êm (28/12/2026)
+
+Robot thật (01:13-01:16, 28/12) né được vật ảo nhưng giật mạnh: vận tốc khớp vọt lên 31-46 °/s rồi phanh ở trần 114 °/s², đổi hướng sau mỗi 0.4-0.6 s. Đã sửa bộ chọn hướng né, giới hạn độ giật và một lỗi hội tụ của bộ giải QP. So trên cùng 100 ca của mục 5 (seed 11), chỉ biến thể đủ `--online`; độ êm là trung vị, đo trên 40 ca seed 5:
+
+| | 0.1 m/s cũ | mới | 0.2 cũ | mới | 0.3 cũ | mới |
+|---|---|---|---|---|---|---|
+| số ca chạm / 100 | 0 | **0** | 1 | **1** | 1 | **2** |
+| gia tốc lớn nhất, °/s² | 114 | **59** | 114 | 114 | 114 | 114 |
+| độ giật lớn nhất, °/s³ | 22 800 | **456** | 22 800 | **1 270** | 22 800 | **3 840** |
+| số lần khớp đổi chiều | 18 | **2** | 12 | **3** | 14 | **6** |
+
+- Độ êm cột "mới" của 0.2 và 0.3 m/s đo trên seed 11. Trên seed 7 (60 ca) hai bản chạm bằng nhau: 2 và 3 ca.
+- Đổi lại, né chậm hơn: ở 0.1 m/s có 77/100 ca tới đích trong 16 s (trước: 93).
+- Các biến thể khác ở mục 4 và 5 **chưa đo lại** với bộ điều khiển mới.
+
 ## Giới hạn của các số trên
 
 - Tất cả là robot ảo. Phần né vật cản động **chưa chạy lần nào trên robot thật** (`TEST_vat_can_dong.md`).

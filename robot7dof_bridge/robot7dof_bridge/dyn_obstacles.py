@@ -233,10 +233,10 @@ def dyn_proximities(sg, q, obstacles, t_eval, T_base_world, max_distance=0.15, z
 
 
 def predicted_boxes(obstacles, times, T_base_world):
-    """Hộp của từng vật cản động tại các mốc times, hệ base: [(tâm (k, 3), nửa cạnh (k, 3), R)]. Dự đoán xa tới 1.5 s để CHỌN HƯỚNG né (escape.py),
+    """Hộp của từng vật cản động tại các mốc times, hệ base: [(tâm (k, 3), nửa cạnh (k, 3), R)]. Dự đoán xa tới 2.6 s để CHỌN HƯỚNG né (escape.py),
     nên bất định vận tốc chỉ cộng một nửa độ lệch chuẩn: cộng đủ 2 lần thì sau 1 s hướng nào cũng như va chạm."""
     Rb, tb = T_base_world[:3, :3], T_base_world[:3, 3]
-    return [(np.array([Rb @ o.center_at(t, 1.5) + tb for t in times]),
+    return [(np.array([Rb @ o.center_at(t, 2.7) + tb for t in times]),
              np.array([o.size / 2.0 + o.pad_at(t, 0.0, 0.5, 1.5) for t in times]), Rb @ o.R()) for o in obstacles]
 
 

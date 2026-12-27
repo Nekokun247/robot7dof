@@ -30,7 +30,7 @@ bash test/exp_dynamic.sh stopmid_phai online 0.1
 unset OUT SYNC SIMX EXTRA
 ```
 
-✓ Cả ba: có dòng `>> vật cản động tới gần`, `"collision": false`, kết thúc `XONG`, tay không giật. Robot ảo cách vật 136-150 mm ở cùng các lệnh này.
+✓ Cả ba: có dòng `>> vật cản động tới gần`, `"collision": false`, kết thúc `XONG`, tay không giật. Dòng `lệnh [28/12-1 ...]` ghi gia tốc lớn nhất khoảng 40-60 °/s², không có `LỆNH GIẬT` (bản trước 28/12: 114). Robot ảo cách vật 84-153 mm ở cùng các lệnh này.
 
 ## 2. Tạm coi vật vào từ mép ảnh là đồ vật
 

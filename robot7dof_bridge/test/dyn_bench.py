@@ -27,7 +27,7 @@ from robot7dof_bridge import geom, kin                                        # 
 from robot7dof_bridge.dyn_obstacles import (DynObstacle, ObstacleStore, dyn_proximities,  # noqa: E402
                                             parse_obstacles_json, predicted_boxes)
 from robot7dof_bridge.online_cbf import OnlineParams, OnlineTracker           # noqa: E402
-from robot7dof_bridge.online_exec import LEAD_TARGET, MAX_BURST, ClearWait, OnlineExec   # noqa: E402
+from robot7dof_bridge.online_exec import LEAD_TARGET, MAX_BURST, ClearWait, OnlineExec, stop_ramp_ms   # noqa: E402
 from robot7dof_bridge.path_timing import run_law                              # noqa: E402
 from robot7dof_bridge.servo_guard import ServoGuard                           # noqa: E402
 from robot7dof_bridge.vision_scene_sync import box_from_obstacle              # noqa: E402
@@ -134,13 +134,14 @@ def run_case(sg, ob, mode, rate, latency, noise, seed, handoff_s, speed=0.5, t_m
     qs = Q_A + np.linspace(0, 1, 80)[:, None] * (Q_B - Q_A)
     ts, _, _ = run_law(qs, speed)
     at = lambda s: np.array([np.interp(s, ts, qs[:, j]) for j in range(7)])      # noqa: E731
-    s_path, scale, target = 0.0, 1.0, 1.0
+    s_path, scale, target, ramp = 0.0, 1.0, 1.0, STOP_RAMP_S
     phase, t_go, tr, guard, buf = "pre", 0.0, None, None, []
     q = Q_A.copy()
     hist = [(0.0, q.copy())]                                                      # lệnh khớp theo thời gian; robot trễ DRIVER_S
     d_min, pair, v_contact, n_ho, t_det, t_clear, d_det = 9.0, "", None, 0, None, None, None
     scene_box, t_watch, done, hold, shift = None, 0.0, False, False, None
-    k = 0
+    k, Qon = 0, []
+
     def static_fn(x):
         out = [kin.Proximity(d, int(kk), pp + T_BW[:3, 3], n, int(ko), po + T_BW[:3, 3], body, oth)
                for d, body, _l, kk, oth, ko, pp, po, n in sg.distances(x, ox.p.cbf.d_act, True, ())]
@@ -168,7 +169,9 @@ def run_case(sg, ob, mode, rate, latency, noise, seed, handoff_s, speed=0.5, t_m
             if mode == "online":
                 ahead = [(h, at(min(s_path + h * scale, ts[-1]))) for h in AHEAD]
                 if ox.threat(ahead):
-                    phase, t_go, target, n_ho, t_det = "hand", t + handoff_s, 0.0, n_ho + 1, t
+                    v_now = math.degrees(float(np.max(np.abs(at(min(s_path + DT, ts[-1])) - at(s_path))))) / DT * scale
+                    ramp = stop_ramp_ms(v_now, ox.store.snapshot()[0], 1000 * STOP_RAMP_S) / 1000.0
+                    phase, t_go, target, n_ho, t_det = "hand", t + handoff_s + ramp - STOP_RAMP_S, 0.0, n_ho + 1, t
                 else:
                     target = ox.slow_scale(ox.clearance(ahead))
             elif scene_box is not None:
@@ -180,7 +183,7 @@ def run_case(sg, ob, mode, rate, latency, noise, seed, handoff_s, speed=0.5, t_m
                         target = 1.0
         # --- robot
         if phase in ("pre", "hand"):
-            r = DT / (STOP_RAMP_S if target == 0.0 else 0.25)
+            r = DT / (ramp if target == 0.0 else 0.25)
             scale = max(target, scale - r) if scale > target else min(target, scale + r)
             s_path = min(s_path + scale * DT, ts[-1])
             q = at(s_path)
@@ -216,6 +219,7 @@ def run_case(sg, ob, mode, rate, latency, noise, seed, handoff_s, speed=0.5, t_m
                     shift = qo - qc
                 buf.append(qo)
             q = buf.pop(0)
+            Qon.append(q.copy())
             done = tr.state == "done"
         hist.append((t, q.copy()))
         hist = hist[-4:]
@@ -238,7 +242,27 @@ def run_case(sg, ob, mode, rate, latency, noise, seed, handoff_s, speed=0.5, t_m
         if done and (gone or mode == "none") or (done and t > ob.t0 + 2 * ob.D0 / ob.v + ob.hold):
             break
     return {"d_min_mm": 1000 * d_min, "pair": pair, "v_contact": v_contact, "done": bool(done), "t": clk[0],
-            "handoff": n_ho, "t_det": t_det, "d_det_mm": None if d_det is None else 1000 * d_det}
+            "handoff": n_ho, "t_det": t_det, "d_det_mm": None if d_det is None else 1000 * d_det, **smoothness(Qon)}
+
+
+def smoothness(Q):
+    """Độ êm của lệnh khớp J1..J6 (100 Hz) lúc chạy trực tuyến: gia tốc và độ giật lớn nhất, số lần khớp đổi chiều, số lần tay đứng rồi chạy lại."""
+    if len(Q) < 5:
+        return dict(a_max=0.0, j_max=0.0, flips=0, starts=0)
+    V = np.degrees(np.diff(np.asarray(Q)[:, :6], axis=0)) / DT
+    A = np.diff(V, axis=0) / DT
+    J = np.diff(A, axis=0) / DT
+    flips = 0
+    for v in V.T:
+        s = np.sign(v[np.abs(v) > 2.0])
+        flips += int(np.sum(np.diff(s) != 0))
+    n, run, starts = np.linalg.norm(V, axis=1), False, 0
+    for x in n:
+        if not run and x > 3.0:
+            run, starts = True, starts + 1
+        elif run and x < 1.0:
+            run = False
+    return dict(a_max=float(np.abs(A).max()), j_max=float(np.abs(J).max()), flips=flips, starts=starts)
 
 
 def sample(rng, v, speed=0.5):
@@ -289,13 +313,14 @@ def main():
                 rows.append(dict(v=v, case=i, kind=ob.kind, side="phai" if ob.u[1] > 0 else "trai", target=tgt, mode=m, **r))
                 line += f" | {m} {r['d_min_mm']:6.1f} {r['pair'][:10]:10s}" + ("" if r["done"] else " chưa xong")
             print(line, flush=True)
-    print("\nv m/s | cách | số ca | chạm | chạm khi robot còn tiến > 1 cm/s | d_min mm: nhỏ nhất / trung vị | tới đích")
+    print("\nv m/s | cách | số ca | chạm | chạm khi robot còn tiến > 1 cm/s | d_min mm: nhỏ nhất / trung vị | tới đích | trung vị: gia tốc °/s², giật °/s³, đổi chiều, chạy lại")
     for v in a.speeds:
         for m in a.modes:
             R = [r for r in rows if r["v"] == v and r["mode"] == m]
             d = np.array([r["d_min_mm"] for r in R])
             bad = sum(r["v_contact"] is not None and r["v_contact"] > 0.01 for r in R)
-            print(f"{v:.2f} | {m} | {len(R)} | {int(np.sum(d <= 0))} | {bad} | {d.min():.0f} / {np.median(d):.0f} | {sum(r['done'] for r in R)}/{len(R)}")
+            print(f"{v:.2f} | {m} | {len(R)} | {int(np.sum(d <= 0))} | {bad} | {d.min():.0f} / {np.median(d):.0f} | {sum(r['done'] for r in R)}/{len(R)} | "
+                  + ", ".join(f"{np.median([r[c] for r in R if r['handoff']] or [0]):.0f}" for c in ('a_max', 'j_max', 'flips', 'starts')))
     if a.csv:
         with open(a.csv, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, list(rows[0]))
