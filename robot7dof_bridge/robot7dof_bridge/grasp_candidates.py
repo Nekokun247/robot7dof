@@ -20,6 +20,7 @@ from robot7dof_bridge.scene import obj_pose_mm
 GRASP_MODES = ("top", "side", "auto")
 KIND_NAME = {"top": "trên", "side": "hông"}
 PLACE_ALIGN_MM = 60.0
+SQUARE_TOL_MM = 3.0        # hai cạnh đáy lệch nhau không quá mức này thì coi là đáy vuông: quay 90° vẫn song song
 SKEW_MAX_DEG = 10.0     # trục đóng ngón lệch mặt vật quá mức này = kẹp lệch (vật hộp 28 mm, ngón tì lên cạnh, dễ xoay vật)
 
 
@@ -36,7 +37,7 @@ class GraspRef:
     center: tuple
     size: tuple
     yaw: float
-    auto: bool = False                          # so gắp trên với gắp hông: tính điểm trọng tâm, kiểm tra trước chỗ thả
+    auto: bool = False                          # so gắp trên với gắp hông: tính điểm trọng tâm
     place_ok: Optional[Callable] = None         # place_ok(R, đầu ngón mm) -> có nghiệm IK ở chỗ thả hay không
 
     def kind(self, R):
@@ -269,6 +270,13 @@ class GraspCandidates:
                 out[oid] = (oc, oyaw, osz)
         return out
 
+    def _place_turns(self, size):
+        """Các góc quay thêm (rad) quanh trục đứng mà cạnh vật vẫn song song với hướng chỗ thả. None = trụ tròn, góc nào cũng được."""
+        if getattr(self, "round", False):
+            return None
+        half = (0.0, math.pi)
+        return half + (math.pi / 2, -math.pi / 2) if abs(size[0] - size[1]) <= SQUARE_TOL_MM else half
+
     def place_candidates(self, R_used, off, c, size, yaw, place, place_rpy=None, world=None):
         P = self.p
         px, py, pyaw = place
@@ -293,29 +301,35 @@ class GraspCandidates:
         if place_rpy is None:
             dth = th_pl - math.atan2(c[1] - by, c[0] - bx) - math.radians(pyaw - yaw)
             variants = []
-            h_used = math.atan2(R_used[1, 0], R_used[0, 0])
-            seen = []
-            for oid, (oc, oyaw, osz) in self.near_obstacles(px, py, PLACE_ALIGN_MM, world=world).items():
-                for k in range(4):
-                    h = math.radians(oyaw + 90.0 * k)
-                    a_ = (h - h_used - math.radians(pyaw - yaw) + math.pi) % (2 * math.pi) - math.pi
-                    if any(abs((a_ - x + math.pi) % (2 * math.pi) - math.pi) < math.radians(5) for x in seen):
-                        continue
-                    seen.append(a_)
-                    variants.append(
-                        (f"thẳng hàng cạnh {oid}, tay {math.degrees(h) % 360:.0f}° ({math.degrees(a_):+.0f}°)", a_)
-                    )
-            variants += [("như lúc gắp", 0.0), ("như lúc gắp, xoay 180°", math.pi)]
-            for o in (0, 30, -30, 60, -60):
-                for e in (0.0, math.pi):
-                    a_ = dth + math.radians(o) + e
-                    variants.append(
-                        (
-                            f"xoay theo hướng đế robot{', lệch %+d°' % o if o else ''}"
-                            f"{', +180°' if e else ''} ({math.degrees(a_):+.0f}°)",
-                            a_,
+            turns = self._place_turns(size)
+            if turns is not None:
+                # cạnh vật luôn song song với hướng chỗ thả (yaw 0: trục X của vật // trục X world); thử trước góc ít phải xoay cổ tay nhất
+                for a_ in sorted(turns, key=lambda t: abs((t - dth + math.pi) % (2 * math.pi) - math.pi)):
+                    variants.append((f"cạnh vật song song hướng chỗ thả {pyaw:.0f}°, quay {math.degrees(a_):+.0f}°", a_))
+            else:
+                h_used = math.atan2(R_used[1, 0], R_used[0, 0])
+                seen = []
+                for oid, (oc, oyaw, osz) in self.near_obstacles(px, py, PLACE_ALIGN_MM, world=world).items():
+                    for k in range(4):
+                        h = math.radians(oyaw + 90.0 * k)
+                        a_ = (h - h_used - math.radians(pyaw - yaw) + math.pi) % (2 * math.pi) - math.pi
+                        if any(abs((a_ - x + math.pi) % (2 * math.pi) - math.pi) < math.radians(5) for x in seen):
+                            continue
+                        seen.append(a_)
+                        variants.append(
+                            (f"thẳng hàng cạnh {oid}, tay {math.degrees(h) % 360:.0f}° ({math.degrees(a_):+.0f}°)", a_)
                         )
-                    )
+                variants += [("như lúc gắp", 0.0), ("như lúc gắp, xoay 180°", math.pi)]
+                for o in (0, 30, -30, 60, -60):
+                    for e in (0.0, math.pi):
+                        a_ = dth + math.radians(o) + e
+                        variants.append(
+                            (
+                                f"xoay theo hướng đế robot{', lệch %+d°' % o if o else ''}"
+                                f"{', +180°' if e else ''} ({math.degrees(a_):+.0f}°)",
+                                a_,
+                            )
+                        )
             for name, extra in variants:
                 cnd, _ = make(name, rpy_to_mat(0, 0, math.radians(pyaw - yaw) + extra) @ R_used)
                 if cnd is not None:
@@ -333,7 +347,14 @@ class GraspCandidates:
                     return abs((math.atan2(z[1], z[0]) - th_pl + math.pi) % (2 * math.pi) - math.pi)
                 return 0.0
 
-            yaws = sorted(range(-180, 180, 15), key=score)
+            turns = self._place_turns(size)
+            if turns is None:
+                yaws = sorted(range(-180, 180, 15), key=score)
+            else:                                    # yaw tay nào đưa cạnh vật về song song với hướng chỗ thả
+                Ro = rpy_to_mat(r, p_, 0.0) @ R_used.T @ R_obj
+                k = 0 if abs(Ro[2, 0]) < 0.7 else 1
+                h0 = math.degrees(math.atan2(Ro[1, k], Ro[0, k])) - 90.0 * k
+                yaws = sorted(((pyaw - h0 + math.degrees(t) + 180.0) % 360.0 - 180.0 for t in turns), key=score)
         worst = 0.0
         for yd in yaws:
             cnd, tilt = make(

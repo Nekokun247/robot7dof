@@ -438,7 +438,7 @@ class PickAccess:
                                 weak.append((dm * 1000 - 500.0, opt, ""))
                                 polish(q_dn, polished)
                                 continue
-                    if auto and grasp.place_ok is not None and not grasp.place_ok(Rc, p_dn_mm):
+                    if grasp is not None and grasp.place_ok is not None and not grasp.place_ok(Rc, p_dn_mm):
                         print(f"  tư thế thứ {cnt.tried} ({label}): cầm kiểu này không với tới chỗ thả -> để dành")
                         weak.append((-2000.0, opt, ""))
                         break

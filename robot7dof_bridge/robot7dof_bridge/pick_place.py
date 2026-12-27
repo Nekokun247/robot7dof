@@ -622,7 +622,7 @@ class PickPlace(GraspCandidates, PickAccess):
             axes = None if self.round else ((ca, sa, 0.0), (-sa, ca, 0.0), (0.0, 0.0, 1.0))
             ref = GraspRef(
                 axes, tuple(c), tuple(size), float(yaw), auto=mode == "auto",
-                place_ok=self.place_checker(c, size, yaw, place_xy_yaw, place_rpy, world) if mode == "auto" else None,
+                place_ok=self.place_checker(c, size, yaw, place_xy_yaw, place_rpy, world),
             )
             pre = self.prefetch(
                 cands, "vật", [0, 0, P["lift"]], self.mp.arm_q(), P["open"],
