@@ -33,6 +33,7 @@ setup(
             "measure_tau = robot7dof_bridge.measure_tau:main",
             "track_report = robot7dof_bridge.track_log:main",
             "pause_test = robot7dof_bridge.pause_test:main",
+            "repeat_test = robot7dof_bridge.repeat_test:main",
             "stop_test = robot7dof_bridge.stop_test:main",
             "stop_online = robot7dof_bridge.stop_online:main",
             "vision_scene_sync = robot7dof_bridge.vision_scene_sync:main",

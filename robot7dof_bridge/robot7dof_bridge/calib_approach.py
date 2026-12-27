@@ -427,9 +427,10 @@ def j1_summary(r):
                            spread_mm=max(max(v) - min(v) for v in pos.values()))
 
 
-def run(marks, width=28.0, session=None, ask=input, j1_takeup=None, j1_test=False):
+def run(marks, width=28.0, session=None, ask=input, j1_takeup=None, j1_test=False, fixed=None):
     """marks: {id: (x, y) tâm marker do camera đo, mm world}. Trả về [SimpleNamespace(id, cam, tcp, shift, err)]; shift = vật − TCP.
-    j1_test: đo riêng độ rơ J1 (mode:=j1), trả về [SimpleNamespace(id, cam, j1, sum)]."""
+    j1_test: đo riêng độ rơ J1 (mode:=j1), trả về [SimpleNamespace(id, cam, j1, sum)].
+    fixed: (cao, rộng) mm của vật đặt đúng vạch kẻ sẵn trên ván, không dùng marker / camera (repeat_test): marks là tọa độ gửi cho robot."""
     from .pick_safety import Fail, Stopped
     if j1_takeup is not None and not abs(j1_takeup) <= 3.0:
         print(f"j1_takeup_deg = {j1_takeup}: phải trong -3..3 độ")
@@ -442,8 +443,15 @@ def run(marks, width=28.0, session=None, ask=input, j1_takeup=None, j1_test=Fals
         if bad:
             print(f"DỪNG: {bad}")
             return out
-        print("\nVật thử: hộp vuông hoặc trụ đứng, đáy phẳng, HẸP hơn marker để còn thấy viền marker quanh đáy vật.")
+        if fixed is None:
+            print("\nVật thử: hộp vuông hoặc trụ đứng, đáy phẳng, HẸP hơn marker để còn thấy viền marker quanh đáy vật.")
         while True:
+            if fixed is not None:
+                (h, w), why = fixed, check_object(*fixed)
+                if why:
+                    print(f"DỪNG: {why}")
+                    return out
+                break
             h = ask_numbers("  chiều cao vật (mm): ", 1, ask=ask)
             w = ask_numbers(f"  bề rộng vật (mm, Enter = {width:g}): ", 1, (width,), ask=ask)
             if h is None or w is None:
@@ -455,9 +463,10 @@ def run(marks, width=28.0, session=None, ask=input, j1_takeup=None, j1_test=Fals
             print(f"  {why}")
         print(f"  TCP sẽ dừng ở z = {grasp_z(h):.0f} mm, sâu {h - grasp_z(h):.0f} mm dưới mặt trên vật, kẹp để mở.")
         for i, xy in sorted(marks.items()):
-            print(f"\n--- marker id {i}: camera đo tâm ở ({xy[0]:.1f}, {xy[1]:.1f}) mm")
+            print(f"\n--- marker id {i}: camera đo tâm ở ({xy[0]:.1f}, {xy[1]:.1f}) mm" if fixed is None else
+                  f"\n--- vị trí cố định: robot tới ({xy[0]:.1f}, {xy[1]:.1f}) mm")
             if ask(("    đặt vật GẦN tâm marker (không cần chính xác), dán chặt để KHÔNG XÊ DỊCH suốt 4 lần đo" if j1_test else
-                    "    đặt vật ĐÚNG TÂM marker") + ", cạnh vật song song mép ván, RÚT TAY RA rồi Enter (robot sẽ chạy), 's' = bỏ qua: "
+                    "    đặt vật ĐÚNG TÂM marker" if fixed is None else "    đặt vật ĐÚNG VẠCH kẻ") + ", cạnh vật song song mép ván, RÚT TAY RA rồi Enter (robot sẽ chạy), 's' = bỏ qua: "
                    ).strip().lower() == "s":
                 continue
             if not s.clear_above(xy, h, w, ask):
@@ -500,7 +509,7 @@ def run(marks, width=28.0, session=None, ask=input, j1_takeup=None, j1_test=Fals
             elif tcp:
                 e = marker_error(tcp, off, xy)
                 out.append(SimpleNamespace(id=i, cam=tuple(xy), tcp=tcp, shift=off, err=e))
-                print("    robot − camera: " + "  ".join(
+                print(f"    robot − {'camera' if fixed is None else 'vạch'}: " + "  ".join(
                     f"d{n} = {v:+.1f} mm" if math.isfinite(v) else f"d{n}: không đo được" for n, v in zip("xy", e)))
             else:
                 print("    không có số đo ở marker này (lý do ở trên; nếu không tiếp cận được thì thường là ngoài tầm với)")
