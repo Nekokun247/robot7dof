@@ -1,10 +1,10 @@
-# Thử né vật cản động trên robot thật (26/12/2026)
+# Thử né vật cản động trên robot thật (28/12/2026)
 
-Khoảng 40 phút, không nạp lại firmware. Dừng lại ngay ở bước nào không đạt và gửi log.
+Khoảng 50 phút, không nạp lại firmware. Dừng lại ngay ở bước nào không đạt và gửi log.
 
 Chế độ `--online`: robot chạy bình thường; khi camera thấy vật **đang di chuyển** tới gần thì chuyển sang né trực tuyến. Không có `--online` thì robot chỉ dừng rồi lập lại đường, vật lao vào vẫn chạm được. Phần chọn hướng né là mã mới, **mới chạy trên robot ảo**.
 
-**Chuẩn bị:** khối xốp nhẹ khoảng 60 x 60 x 150 mm trên que dài ít nhất 50 cm. Tay kia luôn ở nút E-STOP. Chỉ đưa que vào vùng robot, không đưa tay. Làm xong `TEST_vat_can_that.md` bước 1–3 trước (cập nhật, nhịp camera, gia tốc dừng).
+**Chuẩn bị:** khối xốp nhẹ khoảng 60 x 60 x 200 mm (cao 150 mm thì tay lướt ngay phía trên) trên que dài ít nhất 50 cm. Tay kia luôn ở nút E-STOP. Chỉ đưa que vào vùng robot, không đưa tay. Làm xong `TEST_vat_can_that.md` bước 1–3 trước (cập nhật, nhịp camera, gia tốc dừng).
 
 ## 1. Chuyển giao khi không có vật cản (5 phút)
 
@@ -12,10 +12,25 @@ Chế độ `--online`: robot chạy bình thường; khi camera thấy vật **
 
 ```bash
 mkdir -p ~/ketqua_dong
-ROBOT7DOF_FORCE_HANDOFF_S=1.0 ros2 run robot7dof_bridge pick_place --scene R01_ban_trong --online --speed 0.3 2>&1 | tee ~/ketqua_dong/chuyen_giao.txt
+ROBOT7DOF_FORCE_HANDOFF_S=1.0 ros2 run robot7dof_bridge pick_place --scene R01_ban_trong --online --speed 0.3 --vision-gate off 2>&1 | tee ~/ketqua_dong/chuyen_giao.txt
 ```
 
 ✓ Có dòng `>> vật cản động tới gần`, robot dừng êm rồi đi tiếp tới `XONG`, không giật. Không có chữ `LỆNH GIẬT`.
+
+## 1b. Robot thật né vật cản ẢO (10 phút)
+
+Chưa có vật thật nào nên không thể đâm: chỉ kiểm robot thật có né êm không. **Tắt camera.launch.py** (hai nguồn vật cản sẽ lẫn nhau). Bàn trống, vật gắp ở **(470, 400)**, đặt lại sau mỗi lệnh. Script tự đưa tay về home rồi chạy ngay, không hỏi trước.
+
+```bash
+cd ~/ros2_ws/src/robot7dof/robot7dof_bridge
+export OUT=~/ketqua_dong/vat_ao SYNC=0 SIMX="--rate 9.4" EXTRA="--speed 0.3 --vision-gate off"
+bash test/exp_dynamic.sh cross_phai online 0.1
+bash test/exp_dynamic.sh cross_trai online 0.1
+bash test/exp_dynamic.sh stopmid_phai online 0.1
+unset OUT SYNC SIMX EXTRA
+```
+
+✓ Cả ba: có dòng `>> vật cản động tới gần`, `"collision": false`, kết thúc `XONG`, tay không giật. Robot ảo cách vật 136-150 mm ở cùng các lệnh này.
 
 ## 2. Tạm coi vật vào từ mép ảnh là đồ vật
 
