@@ -58,6 +58,7 @@ class VisionGate:
         self.last = None           # dict status gần nhất
         self.t_last = 0.0          # time.monotonic() lúc nhận
         self.n_blocked = 0
+        self.wait_since = None    # time.time() lúc require() bắt đầu chờ; None = không chờ (để hiển thị)
 
     def setup(self, node, mode="auto", wait_s=3.0):
         import json
@@ -111,10 +112,14 @@ class VisionGate:
         self.n_blocked += 1
         print(f"  CHỜ thị giác trước '{what}': {why} ...")
         t_end = time.monotonic() + self.wait_s
-        while time.monotonic() < t_end:
-            time.sleep(0.05)
-            ok, why = self.state()
-            if ok:
-                print("  thị giác đã tươi lại, đi tiếp")
-                return
+        self.wait_since = time.time()
+        try:
+            while time.monotonic() < t_end:
+                time.sleep(0.05)
+                ok, why = self.state()
+                if ok:
+                    print("  thị giác đã tươi lại, đi tiếp")
+                    return
+        finally:
+            self.wait_since = None
         raise Fail(f"dừng vì thị giác không sẵn sàng ({why}) trước bước '{what}'")

@@ -141,7 +141,8 @@ class MotionExec:
         self._show_path(goal.trajectory.joint_trajectory)
         code = self._execute_timed(goal, duration, monitor)
         if code == REPLAN and self.wait_since is None:
-            self.wait_since = time.time()                        # vật cản mới chắn đường: từ đây robot đứng yên
+            self.wait_since = time.time()                        # vật cản mới chắn đường hoặc mất camera (wait_cam): từ đây robot đứng yên
+        self._wait0 = None
         return code
 
     def _execute_timed(self, goal, duration, monitor):
@@ -157,7 +158,7 @@ class MotionExec:
     def _pause_gate(self):
         """Đang tạm dừng thì chờ ở đây. STOP trong lúc chờ: robot_problem ném Stopped như mọi chỗ khác. Đường đã lập trước khi chờ vẫn
         được kiểm lại với cảnh hiện tại ngay trước khi chạy (path_risk trong _execute)."""
-        self.wait_since = None                                   # sắp chuyển động: hết đứng vì vật cản
+        self.wait_since, self.wait_cam = None, False             # sắp chuyển động: hết đứng vì vật cản / camera
         if not self.paused:
             return
         print("  (tạm dừng theo lệnh từ màn hình vận hành)", flush=True)
@@ -306,6 +307,7 @@ class MotionExec:
             return None
         print(f"  !! mất luồng camera ({why}) ở {100 * w.path.fraction:.0f} % đường -> DỪNG, chờ camera rồi lập lại")
         self._stop_and_wait(gh, fut)
+        self.wait_cam = True
         return REPLAN
 
     def _watch_moving(self, gh, fut, w):

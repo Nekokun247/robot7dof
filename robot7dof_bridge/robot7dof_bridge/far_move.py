@@ -31,13 +31,19 @@ class FarMove:
     """Mixin của MovePose: cần arm_q(), dist_fn(), plan_joints(), path_risk(), exec_joint_path(), mirror, cbf_params."""
 
     # Chỉ để hiển thị. wait_since: time.time() lúc robot phải đứng lại vì vật cản mới; đặt ở execute() và _wait_scene, chuyển động kế tiếp xoá.
-    # wait_leave: đang chờ vật rời đi (True) hay đang tìm đường / tư thế khác (False).
-    wait_since, wait_leave = None, False
+    # wait_leave: đang chờ vật rời đi (True) hay đang tìm đường / tư thế khác (False). wait_cam: đứng lại vì mất camera, không phải vì vật cản.
+    # _wait0: wait_since ngay trước chuyển động đang gửi.
+    wait_since, wait_leave, wait_cam, _wait0, vision_gate = None, False, False, None, None
 
     def blocked(self):
-        """dict(wait, wait_leave): đã đứng vì vật cản bao lâu (s), -1 = không."""
-        t = self.wait_since                         # luồng khác có thể xoá giữa chừng
-        return dict(wait=-1.0 if t is None else round(max(0.0, time.time() - t), 1), wait_leave=t is not None and self.wait_leave)
+        """dict(wait, wait_leave, wait_cam): đã đứng vì vật cản hoặc vì mất camera bao lâu (s), -1 = không."""
+        t, cam = self.wait_since, self.wait_cam     # luồng khác có thể xoá giữa chừng
+        gate = getattr(self.vision_gate, "wait_since", None)
+        if gate is not None:                        # đang chờ camera trước khi chuyển động; đã đứng từ trước thì đếm tiếp
+            t, cam = min(x for x in (gate, t, self._wait0) if x is not None), True
+        if t is None:
+            return dict(wait=-1.0, wait_leave=False, wait_cam=False)
+        return dict(wait=round(max(0.0, time.time() - t), 1), wait_leave=self.wait_leave and not cam, wait_cam=cam)
 
     def go_joints_cbf(self, q, speed, mode, exclude=(), params=None, tries=3, log=print):
         """Tới bộ góc q bằng đường đã qua CBF-QP (cbf_qp.follow_path), chạy bằng exec_joint_path.

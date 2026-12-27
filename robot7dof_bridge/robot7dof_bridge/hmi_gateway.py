@@ -19,8 +19,8 @@ Topic (std_msgs/String chứa JSON):
        PICK_OK | PICK_SKIP (ref)     trả lời yêu cầu xác nhận gắp (pick_place --hmi-confirm)
   /hmi/reply    -> {"id", "cmd", "state": "ACCEPTED" | "DONE" | "REJECTED" | "FAILED", "code", "why", "detail", "quiet"}
        REJECTED: chưa làm gì. FAILED: đã bắt đầu nhưng không xong. code: hmi_reason.py. quiet: lỗi đã được /task/state báo rồi
-  /hmi/status   -> 5 Hz: {"mode", "job", "job_id", "cycle", "paused", "wait", "wait_leave", "last_id", "last_cmd", "last_state", ...}
-       wait: lệnh FK / IK / Home đang đứng lại vì vật cản bao lâu (s), -1 = không; wait_leave: chờ vật rời đi (true) hay tìm đường khác; của chu trình thì ở /task/state
+  /hmi/status   -> 5 Hz: {"mode", "job", "job_id", "cycle", "paused", "wait", "wait_leave", "wait_cam", "last_id", "last_cmd", "last_state", ...}
+       wait: lệnh FK / IK / Home đang đứng lại vì vật cản bao lâu (s), -1 = không; wait_leave: chờ vật rời đi (true) hay tìm đường khác; wait_cam: đứng lại vì mất camera; của chu trình thì ở /task/state
        vừa là nhịp sống, vừa để Unity lấy lại kết quả nếu câu trả lời bị mất lúc rớt mạng
   /hmi/preview, /hmi/preview_reply: xem trước tư thế đích, robot không chuyển động (hmi_preview.py)
   /hmi/pause    -> std_msgs/Bool (transient local): pick_place đọc để tạm dừng
@@ -115,7 +115,7 @@ class Core:
             if self.paused and not cyc:                          # chu trình đã hết: không để lệnh tạm dừng cũ chặn chu trình sau
                 self.set_pause(False)
             return dict(mode=self.mode, job=self.job, job_id=self.job_id, cycle=cyc, paused=self.paused,
-                        **(self.robot.blocked() if self.job else dict(wait=-1.0, wait_leave=False)),
+                        **(self.robot.blocked() if self.job else dict(wait=-1.0, wait_leave=False, wait_cam=False)),
                         last_id=la.get("id", ""), last_cmd=la.get("cmd", ""), last_state=la.get("state", ""),
                         last_code=la.get("code", ""), last_why=la.get("why", ""), last_detail=la.get("detail", ""), last_quiet=la.get("quiet", False))
 

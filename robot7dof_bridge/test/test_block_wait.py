@@ -170,11 +170,59 @@ def test_time_counts_from_the_stop_not_from_the_wait(monkeypatch):
             return self.res.pop(0)
     m, goal = M(), types.SimpleNamespace(trajectory=types.SimpleNamespace(joint_trajectory=None))
     m._unless_stopped = lambda code: code
-    assert m.execute(goal, 1.0) == BLOCK and m.blocked() == dict(wait=0.0, wait_leave=False)
+    assert m.execute(goal, 1.0) == BLOCK and m.blocked() == dict(wait=0.0, wait_leave=False, wait_cam=False)
     c.t += 12.0
     assert m.blocked()["wait"] == 12.0
     assert m.execute(goal, 1.0) == BLOCK and m.blocked()["wait"] == 0.0       # đã đi được một đoạn rồi mới dừng lại
     assert m.execute(goal, 1.0) == OK and m.blocked()["wait"] == -1.0
+
+
+def test_camera_loss_is_not_reported_as_an_obstacle(monkeypatch):
+    """Mất camera giữa đường cũng trả về "lập lại", nhưng màn hình phải nói đúng lý do."""
+    from robot7dof_bridge import motion_exec as me
+    from robot7dof_bridge.pick_safety import VisionGate
+    c = Clock()
+    monkeypatch.setattr(me, "time", c)
+    monkeypatch.setattr(far_move, "time", c)
+
+    class M(me.MotionExec, far_move.FarMove):
+        paused, motion_cb, _stop_and_wait = False, None, lambda *_a: None
+        res = ["cam", BLOCK, OK]
+
+        def _show_path(self, *_a):
+            pass
+
+        def _execute(self, *_a):
+            r = self.res.pop(0)
+            if r != "cam":
+                return r
+            w = types.SimpleNamespace(t_blind=c.time() - 9.0, path=types.SimpleNamespace(fraction=0.5))
+            return self._watch_vision(None, None, w)
+    m, goal = M.__new__(M), types.SimpleNamespace(trajectory=types.SimpleNamespace(joint_trajectory=None))
+    m._unless_stopped = lambda code: code
+    m.vision_gate = VisionGate()
+    m.vision_gate.state = lambda: (False, "thử")
+    assert m.execute(goal, 1.0) == BLOCK
+    c.t += 3.0
+    m.wait_leave = True                                                   # đoạn thẳng gọi _wait_scene cả khi lý do là camera
+    assert m.blocked() == dict(wait=3.0, wait_leave=False, wait_cam=True)
+    m.wait_leave = False
+    m.vision_gate.wait_since = c.time() + 2.0                             # chờ camera trước bước kế: đếm tiếp, không về 0
+    c.t += 4.0
+    assert m.blocked() == dict(wait=7.0, wait_leave=False, wait_cam=True)
+    m.vision_gate.wait_since = None
+    assert m.execute(goal, 1.0) == BLOCK and m.blocked() == dict(wait=0.0, wait_leave=False, wait_cam=False)
+    assert m.execute(goal, 1.0) == OK and m.blocked()["wait"] == -1.0
+
+
+def test_vision_gate_marks_only_while_waiting():
+    from robot7dof_bridge.pick_safety import Fail, VisionGate
+    g, seen = VisionGate(), []
+    g.wait_s = 0.2
+    g.state = lambda: (seen.append(g.wait_since), (False, "thử"))[1]
+    with pytest.raises(Fail):
+        g.require("bước")
+    assert seen[0] is None and seen[-1] is not None and g.wait_since is None
 
 
 def test_stop_while_waiting(clk):

@@ -164,7 +164,8 @@ class HmiConfirm:
 
     def ask(self, tgt) -> bool:
         d = dict(id=self.id, show=True, name=str(tgt.name), conf=round(float(tgt.conf), 2), xyz=[round(float(v), 1) for v in tgt.center_mm],
-                 size=[round(float(v), 1) for v in tgt.size_mm], yaw=round(float(tgt.yaw_deg), 1))
+                 size=[round(float(v), 1) for v in tgt.size_mm], yaw=round(float(tgt.yaw_deg), 1),
+                 rough=getattr(tgt, "pose_src", "") == "depth")     # tâm và góc chỉ lấy từ độ sâu: có thể lệch vài mm và 5-15°
         print("  chờ xác nhận gắp trên màn hình vận hành ...", flush=True)
         try:
             while self.ans is None:
@@ -210,7 +211,7 @@ class TaskPublisher:
             d = self.pp.timer.snapshot()
             if d is not None:
                 d["excl"] = list(self.pp.excl)
-                d.update(self.pp.mp.blocked() if d["state"] == "RUN" else dict(wait=-1.0, wait_leave=False))    # đứng lại vì vật cản
+                d.update(self.pp.mp.blocked() if d["state"] == "RUN" else dict(wait=-1.0, wait_leave=False, wait_cam=False))    # đứng lại vì vật cản / mất camera
                 if d["wait"] >= 1.0:
                     self.pp.timer.blocked()
                 d["online"] = self.pp.mp.online is not None      # có né vật cản động
