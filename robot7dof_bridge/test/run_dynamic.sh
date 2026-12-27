@@ -1,10 +1,10 @@
 #!/bin/bash
 # So các cách xử lý vật cản ĐỘNG trên robot ảo, lặp N lần. Kết quả: $OUT/<cách>_<lần>/, bảng: python3 test/summarize_dynamic.py $OUT
 #   bash test/run_dynamic.sh 2
-#   METHODS="online offline" CASES="cross charge" SPEEDS="0.1 0.2" bash test/run_dynamic.sh 3
+#   METHODS="online offline" CASES="cross_phai cross_trai" SPEEDS="0.1 0.2" bash test/run_dynamic.sh 3
 # online  = cbf+plan, --online (né trực tuyến)              noesc  = như online, bỏ chọn hướng né trước
 # offline = cbf+plan, mặc định (dừng rồi lập lại)           moveit = MoveIt thuần
-N=${1:-2}; METHODS=${METHODS:-"online noesc offline moveit"}; CASES=${CASES:-"cross stopmid charge"}; SPEEDS=${SPEEDS:-"0.1 0.2"}
+N=${1:-2}; METHODS=${METHODS:-"online noesc offline moveit"}; CASES=${CASES:-"cross_phai cross_trai stopmid_phai stopmid_trai charge_phai charge_trai"}; SPEEDS=${SPEEDS:-"0.1 0.2"}
 OUT=${OUT:-/tmp/run_dyn}; HERE=$(cd "$(dirname "$0")" && pwd); export SIMX=${SIMX:-"--rate 9.4"}
 for k in $(seq 1 $N); do for c in $CASES; do for v in $SPEEDS; do for m in $METHODS; do
   case $m in

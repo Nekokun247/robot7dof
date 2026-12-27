@@ -2,7 +2,8 @@
 
     python3 test/dyn_bench.py -n 40 --speeds 0.1 0.2 0.3 --modes none stop online --csv kq.csv
 
-Mỗi ca: tay đi đường khớp A -> B (đoạn mang vật của cảnh D01); một cột vuông 50..80 mm đi thẳng ngang, nhắm đúng chỗ một khâu (khuỷu, cổ tay, đầu
+Mỗi ca: tay đi đường khớp A -> B (đoạn mang vật của cảnh D01); một cột vuông 50..80 mm vào từ bên trái hoặc bên phải (lệch
+tối đa 15° so với trục y; trước là cột nhôm, sau là đế robot nên không có vật vào), nhắm đúng chỗ một khâu (khuỷu, cổ tay, đầu
 công cụ) sẽ có mặt. Ba kiểu: cross (đi xuyên qua), stopmid (đứng lại 2.5 s ngay đó rồi đi tiếp), charge (dừng cách tâm khâu 90 mm, giữ 2 s, rút ra).
 Cách phản ứng:
   none    không phản ứng (mốc so sánh: nếu cứ đi thì có đâm không)
@@ -41,6 +42,8 @@ Q_B = np.array([-0.39, 0.38, -0.09, 0.14, -0.10, -0.76, 0.50])
 T_BW = np.eye(4)                  # world -> base_link, đặt trong setup()
 FRAMES = {"elbow": 4, "wrist": 6, "tool": 8}
 KINDS = ("cross", "stopmid", "charge")
+SKEW = math.radians(15.0)
+COLUMN = np.array([0.52, 0.0])     # cột nhôm khung camera, hệ base (world (590, 250) mm)
 
 
 def setup():
@@ -246,12 +249,14 @@ def sample(rng, v, speed=0.5):
         t_hit = rng.uniform(0.25, 0.85) * ts[-1]
         F = kin.fk_frames(np.array([np.interp(t_hit, ts, qs[:, j]) for j in range(7)]))
         p = F[FRAMES[tgt]][:3, 3]                              # hệ base
-        a = rng.uniform(-math.pi, math.pi)
+        a = rng.choice([-1.0, 1.0]) * math.pi / 2 + rng.uniform(-SKEW, SKEW)      # +y: vào từ bên phải, -y: từ bên trái
         u = np.array([math.cos(a), math.sin(a), 0.0])
         D0 = max(rng.uniform(0.35, 0.50), v * (t_hit + 0.3))   # vật đã đang đi từ trước khi tay bắt đầu, không tự nhiên bật dậy cạnh tay
         # cột không đi qua sát đế (robot không né được bằng khâu 1) và lúc bắt đầu chưa ở cạnh tay
         s = np.linspace(-D0, D0 if kind != "charge" else -0.09, 60)[:, None]
         if np.min(np.linalg.norm(p[:2] + s * u[:2], axis=1)) < 0.20:
+            continue
+        if np.min(np.linalg.norm(p[:2] + s * u[:2] - COLUMN, axis=1)) < 0.08:      # vật không đi xuyên cột nhôm
             continue
         return tgt, Obstacle(kind, p - T_BW[:3, 3], u, v, t_hit, D0, rng.uniform(0.05, 0.08), min(p[2] + 0.05, 0.45))
 
@@ -277,11 +282,11 @@ def main():
                 tgt, ob = sample(rng, v)
                 if truth(sg, Q_A, ob, 0.0).d > 0.12:
                     break
-            line = f"v {v:.2f} ca {i:2d} {ob.kind:7s} {tgt:5s}"
+            line = f"v {v:.2f} ca {i:2d} {ob.kind:7s} {'phải' if ob.u[1] > 0 else 'trái'} {tgt:5s}"
             for m in a.modes:
                 r = run_case(sg, ob, m.split("-")[0], 30.0 if "30hz" in m else a.rate, a.latency, a.noise_mm / 1000, 100 + i,
                              0.43 if "slowho" in m else a.handoff, escape="noesc" not in m, ssm="nossm" not in m, predict="nopred" not in m)
-                rows.append(dict(v=v, case=i, kind=ob.kind, target=tgt, mode=m, **r))
+                rows.append(dict(v=v, case=i, kind=ob.kind, side="phai" if ob.u[1] > 0 else "trai", target=tgt, mode=m, **r))
                 line += f" | {m} {r['d_min_mm']:6.1f} {r['pair'][:10]:10s}" + ("" if r["done"] else " chưa xong")
             print(line, flush=True)
     print("\nv m/s | cách | số ca | chạm | chạm khi robot còn tiến > 1 cm/s | d_min mm: nhỏ nhất / trung vị | tới đích")

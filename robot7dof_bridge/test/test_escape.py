@@ -79,18 +79,15 @@ def test_handoff_does_not_wait_for_the_noisy_j7():
     assert time.time() - t >= 0.4
 
 
-@pytest.mark.parametrize("case, v", [(13, 0.1), (11, 0.2)])
-def test_slow_obstacle_no_longer_hits_the_arm(case, v):
-    """Hai ca của dyn_bench --seed 3: chỉ có CBF-QP thì bị chạm (-21 mm và -36 mm), thêm phần chọn hướng né thì cách trên 20 mm."""
+@pytest.mark.parametrize("seed, v", [(16, 0.1), (16, 0.2)])
+def test_slow_obstacle_no_longer_hits_the_arm(seed, v):
+    """Vật vào từ bên phải: chỉ có CBF-QP thì bị chạm (-20 mm và -68 mm), thêm phần chọn hướng né thì cách trên 20 mm."""
     pytest.importorskip("coal")
     pytest.importorskip("xacro")
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     db = pytest.importorskip("dyn_bench")
-    sg, rng = db.setup(), np.random.default_rng(3)
-    for _ in range(case + 1):
-        while True:
-            _, ob = db.sample(rng, v)
-            if db.truth(sg, db.Q_A, ob, 0.0).d > 0.12:
-                break
-    d = [db.run_case(sg, ob, "online", 9.4, 0.06, 0.002, 100 + case, 0.24, escape=e)["d_min_mm"] for e in (False, True)]
+    sg = db.setup()
+    _, ob = db.sample(np.random.default_rng(seed), v)
+    assert db.truth(sg, db.Q_A, ob, 0.0).d > 0.12
+    d = [db.run_case(sg, ob, "online", 9.4, 0.06, 0.002, seed, 0.24, escape=e)["d_min_mm"] for e in (False, True)]
     assert d[0] < 0.0 < 20.0 < d[1]

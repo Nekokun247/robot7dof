@@ -29,7 +29,10 @@ Tắt rồi chạy lại `robot.launch.py`. **Thử xong phải sửa lại thà
 
 ## 3. Vật cắt ngang, chậm (3 lượt)
 
-Bật `camera.launch.py obstacles:=true` như bước 2 của `TEST_vat_can_that.md`. Khi màn hình hiện `[7] mang vật`, đẩy khối xốp ngang qua đường tay sẽ đi, khoảng 10 cm mỗi giây.
+Bật `camera.launch.py obstacles:=true` như bước 2 của `TEST_vat_can_that.md`. Chỉ đẩy khối từ hai bên (trước là cột nhôm, sau là đế robot), khoảng 10 cm mỗi giây:
+
+- **từ bên phải** (phía y = 0): đẩy khi màn hình hiện `[7] mang vật`, qua khoảng x = 410;
+- **từ bên trái** (phía y = 500): đẩy khi hiện `[2] tới điểm chờ`, qua khoảng x = 420.
 
 ```bash
 ros2 run robot7dof_bridge pick_loop -n 3 --confirm --note --log-dir ~/ketqua_dong/ngang --scene R01_ban_trong --vision-gate on --online --speed 0.3

@@ -342,11 +342,23 @@ class MotionExec:
                   f"kiểm mất {1000 * (time.time() - t_check):.0f} ms")
         if not path_invalid(coll, d_rem, w.base):
             return None
-        if w.dynamic and self.online.has_moving():
+        if w.dynamic and self._moving_or_wait():
             # cảnh đổi vì vật cản ĐỘNG: né trực tuyến thay vì dừng rồi lập lại (đường lập trên ảnh chụp của vật đang chạy sẽ sai ngay)
             return self._handoff_online(gh, fut, w)
         self._stop_for_change(gh, fut, w, d_rem, coll, pair)
         return REPLAN
+
+    def _moving_or_wait(self):
+        """Vật chắn đường có đang chuyển động không. Vật vừa hiện ra thì khung đầu chưa có vận tốc: dừng trên đường rồi chờ camera đo, vì coi nhầm
+        là vật đứng yên thì robot đứng lập lại đường cả chục giây, không né (vật lao vào khuỷu tay, robot ảo, 27/12/2026)."""
+        if self.online.has_moving():
+            return True
+        if not (self.online.use_scale and self.online.just_seen()):
+            return False
+        self._traj_scale(0, self.online.scale_stop_ms)
+        while self.online.just_seen() and not self.online.has_moving():
+            time.sleep(0.01)
+        return self.online.has_moving()
 
     def _detect_change(self, w):
         """Hai nguồn: tin trên /monitored_planning_scene (trễ vài ms), và dự phòng là hỏi chữ ký cảnh mỗi SIG_PERIOD_S."""

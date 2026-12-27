@@ -88,7 +88,7 @@ Biến môi trường ghi dữ liệu:
 | `online_*`, `dyn_obstacles`, `safety`, `servo_guard` | `python3 -m pytest -q test/test_online.py test/test_escape.py test/test_mcu_link.py` |
 | `motion_exec`, `path_monitor`, `far_move` | `python3 -m pytest -q test/test_monitor.py test/test_phase2.py test/test_stop_hold.py test/test_block_wait.py` |
 | chọn hướng gắp | `python3 -m pytest -q test/test_grasp_auto.py` |
-| cả hệ, có robot ảo | `bash test/exp_semistatic.sh approach cbfplan`, `bash test/exp_dynamic.sh cross online 0.2` |
+| cả hệ, có robot ảo | `bash test/exp_semistatic.sh approach cbfplan`, `bash test/exp_dynamic.sh cross_phai online 0.2` |
 
 ## 6. Lấy số liệu
 

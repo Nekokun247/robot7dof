@@ -156,6 +156,10 @@ class OnlineExec:
         obs, _ = self.store.snapshot()
         return any(o.moving for o in obs) and not self.store.stale(self.now())
 
+    def just_seen(self):
+        """Có vật vừa hiện ra, camera chưa kịp đo vận tốc."""
+        return self.store.just_seen(self.now())
+
     # ---------------- chế độ lai: có cần chuyển sang trực tuyến không
     def threat(self, poses):
         """poses = [(h giây tới, q)]: robot (mô hình cầu) tại các tư thế sắp tới so với vật cản động dự đoán tới cùng lúc.

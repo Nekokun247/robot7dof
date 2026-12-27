@@ -97,6 +97,7 @@ def parse_obstacles_json(data: dict, t_recv: float, clock_offset: float = 0.0, m
     return out
 
 
+NEW_S = 0.6          # s: vật mới thấy chưa lâu hơn mức này thì vận tốc chưa đáng tin (camera cần 2-3 khung), chưa kết luận được là đứng yên
 LINGER_S = 1.0       # s: vật vừa đứng lại vẫn được coi là vật cản động (vận tốc 0) thêm ngần này
 T_ACT_S = 0.10       # s: từ lúc tính xong điểm đặt tới lúc khớp chuyển động: 8 điểm chờ trong MCU x 10 ms + trễ driver đo được 10-20 ms
 REACT_MAX_S = 0.6    # s: trần của thời gian phản ứng ước lượng
@@ -114,6 +115,7 @@ class ObstacleStore:
         self._lock = threading.Lock()
         self._obs: list[DynObstacle] = []
         self._t_moving = {}               # oid -> lần cuối thấy vật chuyển động
+        self._t_first = {}                # oid -> lần đầu thấy vật (kể cả vật đứng yên)
         self._period = self._age = None   # s, trung bình trượt
         self.t_recv = 0.0
         self.stale_s = stale_s
@@ -123,6 +125,7 @@ class ObstacleStore:
     def update(self, obs, t_recv):
         obs = list(obs)
         with self._lock:
+            self._t_first = {o.oid: self._t_first.get(o.oid, t_recv) for o in obs}
             if self.dynamic_only:
                 self._t_moving.update({o.oid: t_recv for o in obs if o.moving})
                 self._t_moving = {k: t for k, t in self._t_moving.items() if t_recv - t <= LINGER_S}
@@ -153,6 +156,11 @@ class ObstacleStore:
     def snapshot(self):
         with self._lock:
             return list(self._obs), self.t_recv
+
+    def just_seen(self, t_now):
+        """Có vật mới thấy chưa quá NEW_S: chưa biết nó đứng yên hay đang chạy."""
+        with self._lock:
+            return any(t_now - t < NEW_S for t in self._t_first.values())
 
     def stale(self, t_now):
         return self.t_recv <= 0.0 or (t_now - self.t_recv) > self.stale_s
