@@ -4,6 +4,7 @@ No network fetch, no automatic engine generation during ROS operation.
 Run with the camera/robot launch stopped to free VRAM.
 """
 import argparse
+from collections import Counter
 import gc
 import json
 import math
@@ -20,8 +21,10 @@ from .engine_contract import (
     precision_kwargs, sha256, shape_hw, validate_header,
 )
 from .engine_parity import compare_frame
+from .engine_diagnostics import diagnose_frame, threshold_probe
 from .yolo_env import import_yolo
 
+PATCH_VERSION = "0.4.4a"
 DIRECTORY = Path.home() / ".ros/robot7dof_vision/yolo"
 
 
@@ -154,6 +157,41 @@ def _instances(result, hw):
     return out
 
 
+def _failure_image(img, ref, cand, detail, out):
+    """Save original-threshold masks and confidence; never used for acceptance."""
+    import cv2
+    panels = []
+    for title, instances, unmatched in (("PyTorch", ref, detail["unmatched_pt"]),
+                                         ("TensorRT", cand, detail["unmatched_trt"])):
+        panel = img.copy()
+        for i, inst in enumerate(instances):
+            mask = inst["mask"].astype(bool)
+            color = (30, 30, 240) if i in unmatched else (30, 200, 30)
+            panel[mask] = (panel[mask].astype(np.float32) * .6 + np.array(color) * .4).astype(np.uint8)
+            y, x = np.nonzero(mask)
+            if len(x):
+                label = f'{i}:c{inst["cls"]} {inst["conf"]:.3f}'
+                cv2.putText(panel, label, (int(x.min()), max(18, int(y.min())-3)),
+                            cv2.FONT_HERSHEY_SIMPLEX, .55, color, 2, cv2.LINE_AA)
+        cv2.rectangle(panel, (0, 0), (panel.shape[1]-1, 32), (0, 0, 0), -1)
+        cv2.putText(panel, f"{title}: {len(instances)} detections", (10, 23),
+                    cv2.FONT_HERSHEY_SIMPLEX, .65, (255,255,255), 2, cv2.LINE_AA)
+        panels.append(panel)
+    if not cv2.imwrite(str(out), np.concatenate(panels, axis=1)):
+        raise OSError(f"cannot write diagnostic image: {out}")
+
+
+def _backend_details(model):
+    predictor = getattr(model, "predictor", None)
+    backend = getattr(predictor, "model", None)
+    args = getattr(predictor, "args", None)
+    return dict(backend=type(backend).__name__,
+                fp16=bool(getattr(backend, "fp16", False)),
+                end2end=bool(getattr(backend, "end2end", False)),
+                max_det=getattr(args, "max_det", None),
+                agnostic_nms=getattr(args, "agnostic_nms", None))
+
+
 def validate(a):
     import cv2
     engine = Path(a.engine).expanduser().resolve()
@@ -164,6 +202,13 @@ def validate(a):
     paths = _images(a.images, a.limit)
     if not (0 <= a.conf <= 1 and 0 <= a.iou <= 1):
         raise ValueError("invalid conf/iou")
+    if not 0 <= a.probe_margin <= .25:
+        raise ValueError("probe-margin must be between 0 and 0.25")
+    image_output = None
+    if a.diagnostic_dir:
+        parent = Path(a.diagnostic_dir).expanduser().resolve()
+        parent.mkdir(parents=True, exist_ok=True)
+        image_output = Path(tempfile.mkdtemp(prefix="vision-parity-", dir=parent))
     # Invalidate a previously passed report before a new validation run.
     data["validation"] = {"passed": False, "reason": "validation in progress"}
     _json_atomic(manifest_path(engine), data)
@@ -171,10 +216,13 @@ def validate(a):
     args = dict(imgsz=list(hw), rect=False, conf=a.conf, iou=a.iou,
                 retina_masks=False, device=int(a.device), verbose=False)
     raw_hw = (a.camera_height, a.camera_width)
-    def run(model, img, kwargs):
+    def run(model, img, kwargs, confidence=None):
         torch.cuda.synchronize(int(a.device))
         t = time.perf_counter()
-        r = model.predict(img, **args, **kwargs)[0]
+        call_args = dict(args)
+        if confidence is not None:
+            call_args["conf"] = confidence
+        r = model.predict(img, **call_args, **kwargs)[0]
         torch.cuda.synchronize(int(a.device))
         return r, (time.perf_counter()-t)*1000
     warm = np.zeros((*raw_hw, 3), np.uint8)
@@ -182,6 +230,11 @@ def validate(a):
         run(pt, warm, fp)
         run(trt, warm, {})
     failures, pairs, times_pt, times_trt, positive = [], [], [], [], 0
+    failed_details, failed_paths = [], []
+    candidate_positive = 0
+    count_hist = Counter()
+    input_root = Path(a.images).expanduser()
+    # Time only the normal-threshold pass; probe runs later, never mixed into timing.
     for i, path in enumerate(paths):
         img = cv2.imread(str(path), cv2.IMREAD_COLOR)
         if img is None or img.shape[:2] != raw_hw:
@@ -196,16 +249,57 @@ def validate(a):
         ref, cand = _instances(r0, raw_hw), _instances(r1, raw_hw)
         positive += bool(ref)
         ok, metrics = compare_frame(ref, cand)
+        candidate_positive += bool(cand)
+        count_hist[(len(ref), len(cand))] += 1
         if not ok:
-            failures.append(str(path.relative_to(Path(a.images).expanduser())))
+            relative = str(path.relative_to(input_root))
+            failures.append(relative)
+            detail = diagnose_frame(ref, cand)
+            detail["frame"] = relative
+            failed_details.append(detail)
+            failed_paths.append(path)
         pairs.extend(metrics)
         times_pt.append(dt0)
         times_trt.append(dt1)
+    backend_details = dict(pt=_backend_details(pt), trt=_backend_details(trt))
+    # Repeat failed frames at deployment and lower confidence only after timing.
+    # A probe PASS NEVER promotes a failed strict validation.
+    probe_conf = max(0.0, a.conf - a.probe_margin)
+    if probe_conf < a.conf or image_output is not None:
+        for index, (path, detail) in enumerate(zip(failed_paths, failed_details)):
+            img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+            if img is None or img.shape[:2] != raw_hw:
+                detail["probe_error"] = "image unavailable or shape changed"
+                continue
+            try:
+                r0, _ = run(pt, img, fp)
+                r1, _ = run(trt, img, {})
+                ref, cand = _instances(r0, raw_hw), _instances(r1, raw_hw)
+                recheck_ok, _ = compare_frame(ref, cand)
+                detail["deployment_recheck_passed"] = recheck_ok
+                if image_output is not None:
+                    out = image_output / f"failure_{index:04d}.png"
+                    try:
+                        _failure_image(img, ref, cand, diagnose_frame(ref, cand), out)
+                        detail["comparison_image"] = str(out)
+                        detail["comparison_image_scope"] = "deployment confidence recheck"
+                    except (OSError, cv2.error) as exc:
+                        detail["comparison_image_error"] = str(exc)
+                if probe_conf < a.conf:
+                    low0, _ = run(pt, img, fp, probe_conf)
+                    low1, _ = run(trt, img, {}, probe_conf)
+                    detail["confidence_probe"] = threshold_probe(
+                        ref, cand, _instances(low0, raw_hw), _instances(low1, raw_hw),
+                        a.conf, probe_conf)
+            except Exception as exc:
+                detail["probe_error"] = f"{type(exc).__name__}: {exc}"
     # Reject class-name mapping changes even when instance IDs match.
     names_ok = pt.names == trt.names
     passed = names_ok and positive >= 10 and not failures
     def latency(samples):
-        return dict(mean_ms=float(np.mean(samples)), p95_ms=float(np.percentile(samples,95)))
+        return dict(mean_ms=float(np.mean(samples)), p50_ms=float(np.percentile(samples,50)),
+                    p95_ms=float(np.percentile(samples,95)), p99_ms=float(np.percentile(samples,99)),
+                    max_ms=float(np.max(samples)))
     report = dict(passed=bool(passed), images=len(paths), positive_images=positive,
                   failed_frames=failures, class_names_match=names_ok, matched_instances=len(pairs),
                   min_mask_iou=min((p["iou"] for p in pairs), default=None),
@@ -213,17 +307,37 @@ def validate(a):
                   max_conf_delta=max((p["conf_delta"] for p in pairs), default=None),
                   pt=latency(times_pt), trt=latency(times_trt), camera_shape=list(raw_hw),
                   conf=a.conf, iou=a.iou, retina_masks=False, min_iou=.90,
-                  center_limit_px=2.0, conf_delta_limit=.10)
+                  center_limit_px=2.0, conf_delta_limit=.10,
+                  validator_version=PATCH_VERSION,
+                  trt_positive_images=candidate_positive,
+                  passed_frames=len(paths)-len(failures),
+                  metric_scope="fully matched strict frames only",
+                  diagnostics=dict(
+                      backend_details=backend_details,
+                      count_pairs=[dict(pt_count=p, trt_count=t, frames=n)
+                                   for (p,t), n in sorted(count_hist.items())],
+                      failure_reason_counts=dict(Counter(r for d in failed_details for r in d["reasons"])),
+                      probe_conf=probe_conf if probe_conf < a.conf else None,
+                      recheck_failures_reproduced=sum(d.get("deployment_recheck_passed") is False for d in failed_details),
+                      probe_lower_pass_frames=sum(d.get("confidence_probe", {}).get("probe_passed") is True for d in failed_details),
+                      probe_threshold_crossing_frames=sum(bool(d.get("confidence_probe", {}).get("threshold_crossing_candidates")) for d in failed_details),
+                      failure_details=failed_details,
+                      image_directory=str(image_output) if image_output else None))
     if sha256(src) != data["source_sha256"] or sha256(engine) != data["engine_sha256"]:
         raise RuntimeError("model changed during validation")
     data["validation"] = report
     _json_atomic(manifest_path(engine), data)
-    print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    # Keep the full diagnostics in the manifest instead of flooding terminal.
+    brief = {k: v for k, v in report.items() if k != "diagnostics"}
+    brief["diagnostics_summary"] = {k: v for k, v in report["diagnostics"].items() if k != "failure_details"}
+    print(json.dumps(brief, ensure_ascii=False, indent=2, allow_nan=False))
+    print(f"Full validation and failure details: {manifest_path(engine)}")
     return 0 if passed else 2
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--version", action="version", version=PATCH_VERSION)
     sub = p.add_subparsers(dest="action", required=True)
     for action in ("export", "validate"):
         q = sub.add_parser(action)
@@ -240,6 +354,9 @@ def main(argv=None):
             q.add_argument("--camera-width", type=int, default=1280)
             q.add_argument("--conf", type=float, default=.5)
             q.add_argument("--iou", type=float, default=.5)
+            q.add_argument("--probe-margin", type=float, default=.10,
+                           help="repeat failed frames below deployment confidence (0 disables; diagnostic only)")
+            q.add_argument("--diagnostic-dir", help="optional parent directory for side-by-side failed-frame overlays")
     a = p.parse_args(argv)
     try:
         return (export(a) or 0) if a.action == "export" else validate(a)
