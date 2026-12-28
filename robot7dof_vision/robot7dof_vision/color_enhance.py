@@ -191,6 +191,16 @@ class ColorEnhance(Node):
         return ok
 
     def on_img(self, msg):
+        """Một khung hỏng (USB rớt gói, ảnh thiếu byte) chỉ mất khung đó. Trước 28/12 lỗi ở đây làm node thoát, YOLO phía sau ngừng theo mà không báo."""
+        try:
+            self._on_img(msg)
+        except Exception as e:  # noqa: BLE001
+            self.get_logger().error(
+                f"bỏ khung ảnh lỗi ({msg.width}x{msg.height} {msg.encoding}, {len(msg.data)} byte): {type(e).__name__}: {e}",
+                throttle_duration_sec=5.0,
+            )
+
+    def _on_img(self, msg):
         has_sub = self.pub.get_subscription_count() > 0
         if not has_sub and self.mode != "reference":
             return

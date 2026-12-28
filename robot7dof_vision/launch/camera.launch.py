@@ -146,7 +146,7 @@ def setup(context):
     if lc("enhance") == "true":
         ep = lc("enhance_params") or os.path.join(here, "config", f"color_enhance_{profile}.yaml")
         actions.append(Node(package="robot7dof_vision", executable="color_enhance", name="color_enhance",
-                            parameters=[ep]))
+                            parameters=[ep], respawn=True, respawn_delay=1.0))      # node này chết là YOLO mất ảnh
 
     # ---- phát hiện vật cản (cần ảnh nền: capture_background)
     if lc("obstacles") == "true":
