@@ -7,11 +7,13 @@
 
 Kịch bản (toạ độ world, mm; đế robot ở (70, 250, 0)):
   cross    khối đi NGANG qua vùng làm việc (song song trục y) qua điểm --via, rồi ra khỏi vùng.
-  stopmid  như cross nhưng DỪNG giữa đường --hold giây (chắn đường robot), rồi đi tiếp.
+  stopmid  như cross nhưng DỪNG giữa đường --hold giây (chắn đường robot), rồi đi tiếp (--back: rút lại phía đã vào).
   charge   khối lao THẲNG vào một khâu của robot (--target elbow | wrist | tool, đo lúc kích hoạt từ /joint_states),
            xuất phát cách --dist mm theo hướng --dir, dừng cách tâm khâu --stop-at mm, giữ --hold giây rồi rút ra.
   hand     tay người: đi vào TỪ MÉP ẢNH (motion = "entering", touches_edge) tới --via, giữ --hold giây rồi rút ra;
            tầng SSM coi là người (K = 2 m/s, ISO 13855) ⇒ dừng bảo vệ, tự chạy lại khi tay đã rút.
+Trên mô hình thật vật chỉ vào được từ bên PHẢI (y < 0, --dir 90) hoặc bên TRÁI (y > 500, --dir -90): phía sau là đế robot,
+phía trước là cột nhôm của khung camera ở (590, 250). Các ca dựng sẵn: test/exp_dynamic.sh.
 Đo cảm biến như camera thật: --rate (Hz), --latency (s) giữa lúc đo và lúc phát, nhiễu vị trí --noise-mm, vận tốc ước
 lượng bằng sai phân có lọc (vel_std ước lượng). Ghi trạng thái THẬT (không nhiễu, không trễ) vào --log CSV để đánh giá.
 
@@ -137,6 +139,7 @@ class DynObstacleSim(Node):
         self.size = np.array(a.size, float)
         self.path = None
         self.t0 = None
+        self.t_gone = None                      # lúc vật ra khỏi vùng
         self.queue = []                         # (t_phát, bản tin) để mô phỏng trễ
         self.prev_meas = None
         self.v_est = np.zeros(3)
@@ -172,7 +175,7 @@ class DynObstacleSim(Node):
             if a.scenario == "stopmid":
                 t = P.add_move(p0, via, v, t)
                 t = P.add_hold(via, a.hold, t)
-                P.add_move(via, p2, v, t)
+                P.add_move(via, p0 if a.back else p2, v, t)
             elif a.scenario == "hand":                  # tay người: thò vào tới --via, giữ --hold giây, rút ra
                 t = P.add_move(p0, via, v, t)
                 t = P.add_hold(via, a.hold, t)
@@ -211,6 +214,12 @@ class DynObstacleSim(Node):
     def _tick(self):
         a = self.a
         t = self.now()
+        if self.t_gone is not None:                  # vật đã ra khỏi vùng: camera vẫn phát ảnh trống, vision_scene_sync mới xoá khối
+            if not a.no_json:
+                self.pub.publish(String(data=json.dumps({"stamp": t, "world_frame": "world", "obstacles": []})))
+            if t - self.t_gone > a.empty:
+                raise SystemExit
+            return
         if self.path is None:
             if a.trigger and not os.path.exists(a.trigger):
                 return
@@ -253,16 +262,14 @@ class DynObstacleSim(Node):
         if t > self.path.t_end + a.linger and not a.loop:
             self.get_logger().info("kịch bản xong")
             print("xong", flush=True)
+            self.t_gone = t
             if self.log:
                 self.log.close()
                 self.log = None
-            self.timer.cancel()
-            if not a.no_json:
-                self.pub.publish(String(data=json.dumps({"stamp": t, "world_frame": "world", "obstacles": []})))
+            self.pub_m.publish(MarkerArray(markers=[Marker(ns="dyn_obstacle", id=0, action=Marker.DELETE)]))
             if self.gz is not None:
                 self.gz.remove()
-                time.sleep(0.3)
-            raise SystemExit
+            return
         if a.loop and t > self.path.t_end + a.linger:
             self.path = self._build(t + a.delay)
 
@@ -293,6 +300,8 @@ def parser():
     ap.add_argument("--hold", type=float, default=2.0, help="s")
     ap.add_argument("--delay", type=float, default=0.0, help="s sau khi kích hoạt")
     ap.add_argument("--linger", type=float, default=0.5, help="s phát tiếp sau khi xong")
+    ap.add_argument("--back", action="store_true", help="stopmid: sau khi dừng thì rút lại phía đã vào")
+    ap.add_argument("--empty", type=float, default=5.0, help="s phát tiếp ảnh trống sau khi vật ra khỏi vùng")
     ap.add_argument("--rate", type=float, default=30.0, help="Hz (camera)")
     ap.add_argument("--latency", type=float, default=0.06, help="s: trễ đo -> phát (camera + xử lý)")
     ap.add_argument("--noise-mm", type=float, default=2.0)

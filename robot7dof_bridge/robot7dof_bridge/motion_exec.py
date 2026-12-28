@@ -28,6 +28,7 @@ from std_srvs.srv import Trigger
 
 from robot7dof_bridge import kin
 from robot7dof_bridge.arm_const import ARM_JOINTS, REACH_QUIET_S, REACH_TIMEOUT_S, REACH_TOL
+from robot7dof_bridge.online_exec import stop_ramp_ms
 from robot7dof_bridge.path_monitor import PathProgress, monitor_base, path_invalid
 from robot7dof_bridge.pick_safety import STOP_TAG, Stopped
 from robot7dof_bridge.path_timing import run_law
@@ -56,6 +57,7 @@ class _Watch:
     base: float                           # ngưỡng khoảng cách của phần đường còn lại (m)
     d_plan: float | None
     dynamic: bool                         # chế độ lai: canh cả vật cản động
+    rail: tuple | None = None             # (away, keep): đoạn thẳng quanh vật gắp, xem online_cbf.Rail
     t0: float = field(default_factory=time.time)
     t_prev: float = field(default_factory=time.time)
     t_change: float = -1e9                # lúc cảnh đổi gần nhất
@@ -257,12 +259,14 @@ class MotionExec:
         ts = np.array([pt.time_from_start.sec + pt.time_from_start.nanosec * 1e-9 for pt in jt.points])
         excl = monitor.get("exclude", ())
         d0, coll, pair = self.path_risk(qs, excl)
-        if coll:
+        rail = monitor.get("rail")
+        flee = coll and rail is not None and rail[0] > 0 and bool(self.online.tracked())    # đang ở đầu thấp mà vật động tới: rút lên ngay, đừng đứng lập lại đường
+        if coll and not flee:
             print(f"  !! Planning Scene đã đổi sau khi lập đường: đường va chạm ({pair}) -> không chạy, lập lại")
             return monitor, REPLAN
         d_plan = min((d for d in (monitor.get("d_plan"), d0) if d is not None), default=None)
-        if not self.online.auto or len(qs) < 2 or self.online.threat([(0.0, self.arm_q())]):
-            return monitor, self.online.run(qs, excl, monitor.get("what", ""), d_plan)
+        if not self.online.auto or len(qs) < 2 or flee or self.online.threat([(0.0, self.arm_q())]):
+            return monitor, self.online.run(qs, excl, monitor.get("what", ""), d_plan, rail=None if rail is None else (qs, *rail))
         return dict(monitor, qs=qs, ts=ts, d_plan=d_plan, dynamic=True), None
 
     # ------------------------------------------------ canh trong lúc chạy
@@ -278,7 +282,7 @@ class MotionExec:
                   + ("va chạm" if coll else f"chỉ cách vật cản {d0 * 1000:.0f} mm") + f" ({pair}) -> không chạy, lập lại")
             return None
         return _Watch(what, excl, PathProgress(qs), np.asarray(monitor["ts"], float), monitor_base(d_s, None, d0), d_plan,
-                      bool(monitor.get("dynamic")), sig=sig)
+                      bool(monitor.get("dynamic")), monitor.get("rail"), sig=sig)
 
     def _watch(self, gh, fut, w, duration):
         """Vòng canh. None: quỹ đạo tự chạy xong; khác None: đã dừng hoặc đã chuyển sang trực tuyến, trả luôn mã này."""
@@ -318,7 +322,7 @@ class MotionExec:
         forced = FORCE_HANDOFF_S and self.online.n_handoff == 0 and time.time() - w.t0 > FORCE_HANDOFF_S
         if self.online.threat(ahead) or forced:
             if self.online.use_scale:                       # dừng TRÊN đường ngay (1 khung UART), rồi mới chuyển giao
-                self._traj_scale(0, self.online.scale_stop_ms)
+                self._traj_scale(0, self._stop_ms(w))
             return self._handoff_online(gh, fut, w)
         if self.online.use_scale:
             tgt = self.online.slow_scale(self.online.clearance(ahead))
@@ -342,11 +346,29 @@ class MotionExec:
                   f"kiểm mất {1000 * (time.time() - t_check):.0f} ms")
         if not path_invalid(coll, d_rem, w.base):
             return None
-        if w.dynamic and self.online.has_moving():
+        if w.dynamic and self._moving_or_wait(w):
             # cảnh đổi vì vật cản ĐỘNG: né trực tuyến thay vì dừng rồi lập lại (đường lập trên ảnh chụp của vật đang chạy sẽ sai ngay)
             return self._handoff_online(gh, fut, w)
         self._stop_for_change(gh, fut, w, d_rem, coll, pair)
         return REPLAN
+
+    def _stop_ms(self, w):
+        """Thời gian dừng trên đường, theo tốc độ khớp đang chạy và vật cản đang thấy."""
+        k = min(max(w.path.k, 1), len(w.ts) - 1)
+        v = np.abs(w.path.qs[k] - w.path.qs[k - 1]) / max(w.ts[k] - w.ts[k - 1], 1e-3)
+        return stop_ramp_ms(math.degrees(float(np.max(v))) * w.scale, self.online.store.snapshot()[0], self.online.scale_stop_ms)
+
+    def _moving_or_wait(self, w):
+        """Vật chắn đường có đang chuyển động không. Vật vừa hiện ra thì khung đầu chưa có vận tốc: dừng trên đường rồi chờ camera đo, vì coi nhầm
+        là vật đứng yên thì robot đứng lập lại đường cả chục giây, không né (vật lao vào khuỷu tay, robot ảo, 27/12/2026)."""
+        if self.online.has_moving():
+            return True
+        if not (self.online.use_scale and self.online.just_seen()):
+            return False
+        self._traj_scale(0, self._stop_ms(w))
+        while self.online.just_seen() and not self.online.has_moving():
+            time.sleep(0.01)
+        return self.online.has_moving()
 
     def _detect_change(self, w):
         """Hai nguồn: tin trên /monitored_planning_scene (trễ vài ms), và dự phòng là hỏi chữ ký cảnh mỗi SIG_PERIOD_S."""
@@ -430,7 +452,8 @@ class MotionExec:
         print(f"  >> vật cản động tới gần ở giây {t_det - w.t0:.1f} của đoạn ({100 * w.path.fraction:.0f} % đường): "
               f"{how} sau {1000 * (time.time() - t_det):.0f} ms, chạy nốt bằng CBF-QP trực tuyến")
         rest = w.path.qs[w.path.k + 1:]
-        return self.online.run(rest if len(rest) else w.path.qs[-1:], w.exclude, w.what, w.d_plan, start=start, t_det=t_det)
+        return self.online.run(rest if len(rest) else w.path.qs[-1:], w.exclude, w.what, w.d_plan, start=start, t_det=t_det,
+                               rail=None if w.rail is None else (w.path.qs, *w.rail))
 
     def _request_handoff(self):
         """Trả lời của /robot/handoff (dict), hoặc None khi không có dịch vụ / bị từ chối."""

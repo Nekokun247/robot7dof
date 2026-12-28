@@ -2,6 +2,7 @@
 
     ros2 run robot7dof_bridge repeat_test --xy 364 54              # đo một lần
     ros2 run robot7dof_bridge repeat_test --xy 364 54 --homing     # đo, và ghi rằng robot VỪA homing lại trước lần này
+    ros2 run robot7dof_bridge repeat_test --xy 364 54 --yaw-x 90   # ép hướng kẹp ở lượt đo dọc x (90 hoặc -90); --yaw-y 0 hoặc 180
     ros2 run robot7dof_bridge repeat_test --show                   # chỉ xem bảng
     ros2 run robot7dof_bridge repeat_test --new                    # cất bảng cũ, bắt đầu đợt mới
 
@@ -19,7 +20,7 @@ import numpy as np
 from . import calib_approach, kin
 
 PATH = os.path.expanduser("~/.ros/robot7dof_bridge/repeat_test.csv")
-HEAD = ["time", "homing", "x", "y", "dx", "dy"] + [f"q{i}" for i in range(1, 8)]
+HEAD = ["time", "homing", "x", "y", "dx", "dy"] + [f"q{i}" for i in range(1, 8)] + ["yaw_x", "yaw_y"]      # yaw tay (°) lúc đo dọc x / y
 SAME_MM = 1.0        # hai lần cách nhau không quá mức này: trong sai số đọc khe
 DIFF_MM = 2.0        # cách nhau từ mức này: khác thật
 FIT_MM = 0.8         # một khớp giải thích được độ dời nếu phần dư không quá mức này
@@ -29,12 +30,21 @@ def load(path=PATH):
     if not os.path.isfile(path):
         return []
     with open(path, newline="", encoding="utf-8") as f:
-        return [{"time": r["time"], **{k: float(r[k]) for k in HEAD[1:]}} for r in csv.DictReader(f)]
+        return [{"time": r["time"], **{k: float(r.get(k) or "nan") for k in HEAD[1:]}} for r in csv.DictReader(f)]
 
 
 def append(row, path=PATH):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     new = not os.path.isfile(path)
+    if not new:
+        with open(path, newline="", encoding="utf-8") as f:
+            r = csv.DictReader(f)
+            old = list(r) if r.fieldnames != HEAD else None
+        if old is not None:                                # file của bản cũ, thiếu cột: ghi lại cho đủ
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, HEAD, restval="")
+                w.writeheader()
+                w.writerows(old)
     with open(path, "a", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, HEAD)
         if new:
@@ -77,12 +87,13 @@ def report(rows):
     """Các dòng chữ của bảng và kết luận."""
     if not rows:
         return ["chưa có lần đo nào"]
-    G, L = groups(rows), ["  lần  giờ       nhóm homing    dx      dy"]
+    G, L = groups(rows), ["  lần  giờ       nhóm homing    dx      dy    yaw kẹp x / y"]
+    yw = lambda v: f"{v:+.0f}°" if math.isfinite(v) else "?"  # noqa: E731
     n = 0
     for i, g in enumerate(G):
         for r in g:
             n += 1
-            L.append(f"  {n:3d}  {r['time'][11:19]}  {i + 1:6d}      {r['dx']:+6.1f}  {r['dy']:+6.1f}")
+            L.append(f"  {n:3d}  {r['time'][11:19]}  {i + 1:6d}      {r['dx']:+6.1f}  {r['dy']:+6.1f}    {yw(r.get('yaw_x', math.nan))} / {yw(r.get('yaw_y', math.nan))}")
     pts = [[(r["dx"], r["dy"]) for r in g] for g in G]
     inside = max(spread(p) for p in pts)
     mean = [np.mean(p, axis=0) for p in pts]
@@ -117,6 +128,8 @@ def main(args=None):
     ap.add_argument("--xy", type=float, nargs=2, metavar=("X", "Y"), help="tâm hộp trên ván (mm, hệ world); giữ nguyên ở mọi lần")
     ap.add_argument("--size", type=float, nargs=2, default=[28.0, 92.0], metavar=("RỘNG", "CAO"), help="hộp vuông (mm)")
     ap.add_argument("--homing", action="store_true", help="robot vừa homing lại trước lần đo này")
+    ap.add_argument("--yaw-x", type=float, choices=(90.0, -90.0), help="hướng kẹp ở lượt đo dọc x (mặc định: tự chọn)")
+    ap.add_argument("--yaw-y", type=float, choices=(0.0, 180.0), help="hướng kẹp ở lượt đo dọc y")
     ap.add_argument("--show", action="store_true", help="chỉ in bảng")
     ap.add_argument("--new", action="store_true", help="cất bảng cũ, bắt đầu đợt mới")
     a = ap.parse_args(args)
@@ -139,12 +152,14 @@ def main(args=None):
     from rclpy.signals import SignalHandlerOptions
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)     # Ctrl+C: phải còn gửi được lệnh dừng robot
     try:
-        s = calib_approach.ApproachSession()
-        q = []
+        s = calib_approach.ApproachSession(yaws={k: v for k, v in (("x", a.yaw_x), ("y", a.yaw_y)) if v is not None})
+        q, yaw = [], {}
 
         def ask(prompt):
             if "Đo khe" in prompt:
                 q.append(np.degrees(s.mp.arm_q()))
+                T = kin.fk(np.radians(q[-1]))
+                yaw["x" if "trục x" in prompt else "y"] = round(math.degrees(math.atan2(T[1, 0], T[0, 0])), 1)
             return input(prompt)
         try:
             got = calib_approach.run({0: tuple(a.xy)}, session=s, ask=ask, fixed=(a.size[1], a.size[0]))
@@ -157,7 +172,7 @@ def main(args=None):
         print("\nthiếu số đo ở một trục: KHÔNG ghi lần này, chạy lại")
         return 1
     append(dict(zip(HEAD, [datetime.datetime.now().isoformat(timespec="seconds"), int(a.homing), *a.xy,
-                           *(round(float(v), 2) for v in got[0].err), *(round(float(v), 3) for v in q[-1])])))
+                           *(round(float(v), 2) for v in got[0].err), *(round(float(v), 3) for v in q[-1]), yaw.get("x", ""), yaw.get("y", "")])))
     print(f"\nĐã ghi vào {PATH}")
     print("\n".join(report(load())))
     return 0

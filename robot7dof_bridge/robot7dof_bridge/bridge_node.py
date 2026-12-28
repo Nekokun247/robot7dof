@@ -516,6 +516,8 @@ class RobotBridgeNode(Node):
             ramp = int(d.get("ramp_ms", self.scale_ramp_ms))
         except (ValueError, TypeError, AttributeError):
             return
+        if pm == 0:
+            self._stop_ramp = (time.time(), ramp)                    # /robot/handoff ngay sau đó hãm tiếp theo đúng dốc này
         st, info = self.br.traj_scale(pm, ramp)
         if st == "ERR_UNKNOWN" and not getattr(self, "_scale_warned", False):
             self._scale_warned = True
@@ -530,6 +532,9 @@ class RobotBridgeNode(Node):
         seamless = self.ho_seam3
         ramp = (int(self.get_parameter("scale_stop_ms").value)     # đọc lại mỗi lần (đổi được lúc chạy; 0 = tắt)
                 if int(self.get_parameter("scale_ramp_ms").value) > 0 else 0)
+        t_stop, asked = getattr(self, "_stop_ramp", (0.0, 0))
+        if ramp > 0 and time.time() - t_stop < 0.5:
+            ramp = max(ramp, asked)
         ok, why, info = self.br.handoff(self.ho_keep, seamless, ramp)
         res.success = bool(ok)
         if ok:

@@ -42,3 +42,5 @@ Từ firmware v0.34, STOP hãm êm trong 0.15 - 0.5 s thay vì khựng tức th�
 Từ firmware v0.35, **nhả nút trên robot là E-STOP** (dừng và khoá, không cần PC); nhấn lại để mở khoá. Nhả nút không còn đưa robot về 0: dùng
 `/robot/park` trước. Bảng đầy đủ: `firmware/history/CHANGES_v0.35.md`.
 Thử STOP lúc đang chạy trực tuyến: `ros2 run robot7dof_bridge stop_online` (tự canh lúc bấm và chấm điểm).
+
+Cổng nối Unity: `ros2 run robot7dof_bridge unity_endpoint` (thay `ros_tcp_endpoint default_server_endpoint`: bản gốc cắt kết nối khi đổi kênh ảnh và có thể sập khi Unity nối lại).

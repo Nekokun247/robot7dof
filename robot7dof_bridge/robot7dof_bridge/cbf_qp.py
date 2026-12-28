@@ -41,7 +41,7 @@ def solve_qp(H, f, A, b, x0=None, max_iter=100, tol=1e-10):
     x = np.zeros(n) if x0 is None else np.asarray(x0, float).copy()
     m = A.shape[0]
     W = [i for i in range(m) if abs(A[i] @ x - b[i]) <= 1e-12]
-    lam = np.zeros(m)
+    lam, full = np.zeros(m), False
     for it in range(max_iter):
         g = H @ x + f
         Aw = A[W] if W else np.zeros((0, n))
@@ -57,7 +57,10 @@ def solve_qp(H, f, A, b, x0=None, max_iter=100, tol=1e-10):
         except np.linalg.LinAlgError:                          # ràng buộc hoạt động phụ thuộc tuyến tính
             sol = np.linalg.lstsq(K, rhs, rcond=None)[0]
         p, mu = sol[:n], sol[n:]
-        if np.linalg.norm(p) <= 1e-12 * max(1.0, np.linalg.norm(x)) + 1e-14:
+        # Đã ở nghiệm của bài toán con: p = 0, hoặc vừa đi trọn bước tới đó mà tập hoạt động không đổi. Chỉ xét p = 0 thì không đủ: trọng số
+        # chênh nhau 1e6 làm p dao động quanh 1e-10, hết max_iter mà trả về nghiệm sai (28/12/2026: gia tốc lệnh vượt trần 10 lần).
+        if full or np.linalg.norm(p) <= 1e-12 * max(1.0, np.linalg.norm(x)) + 1e-14:
+            full = False
             lam[:] = 0.0
             if k == 0:
                 return x, lam, it, W
@@ -82,6 +85,7 @@ def solve_qp(H, f, A, b, x0=None, max_iter=100, tol=1e-10):
         x = x + step * p
         if block >= 0:
             W.append(block)
+        full = block < 0
     return x, lam, max_iter, W
 
 
