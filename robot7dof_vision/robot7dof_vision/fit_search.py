@@ -35,3 +35,8 @@ def polish_peaks(seeds, score):
         step[stationary] *= 0.5
         active = active[step[active, 0] >= 0.08]
     return result
+
+
+def rotate_points(rotations, points):
+    """Apply each 2x2 rotation to row-vector points; batched small matmul."""
+    return np.matmul(points, np.swapaxes(rotations, -1, -2))

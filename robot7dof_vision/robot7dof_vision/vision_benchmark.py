@@ -277,6 +277,7 @@ def main(args=None):
     deadline = begin+a.seconds
     log = (out/"events.jsonl").open("w", encoding="utf-8")
     errors = Counter()
+    node_metadata = {}
     nominals = {"/color_enhance":30, "/depth_filter_fast":30, "/yolo_detector":15,
                 "/obstacle_detector":30, "/targets/json":15, "/obstacles/json":30}
     def active(t):
@@ -292,6 +293,8 @@ def main(args=None):
             d = json.loads(msg.data)
             name = d["node"]
             counters.observe(name,d["session"],int(d["seq"]),d["counts"])
+            if d.get("metadata"):
+                node_metadata[name] = d["metadata"]
             emit(name,d,t)
             if d["kind"] == "frame":
                 m = dict(d["metrics"])
@@ -331,6 +334,12 @@ def main(args=None):
                     m["occluded"]=sum(bool(x.get("occluded")) for x in items)
                     m["moving"]=sum(bool(x.get("is_moving")) for x in items)
                 stamp=int(float(d.get("stamp",0))*1e9)
+                if "capture_stamp" in d:
+                    oldest_ns = int(float(d["capture_stamp"])*1e9)
+                    if oldest_ns > 0:
+                        age = (node.get_clock().now().nanoseconds-oldest_ns)/1e6
+                        if 0 <= age <= 60000:
+                            m["oldest_capture_age_ms"] = age
             emit(topic,d,t)
             if stamp is None:
                 streams[topic].event(t, m)
@@ -392,7 +401,7 @@ def main(args=None):
                 "active_image_probe":a.images,"errors":dict(errors),
                 "missing_expected":[s for s in expected if streams[s].n==0],
                 "streams":{k:v.summary(duration,end,nominals.get(k)) for k,v in streams.items()},
-                "node_counters":counters.summary(),
+                "node_counters":counters.summary(),"node_metadata":node_metadata,
                 "process_probe":a.processes, "linux_logical_cpus":os.cpu_count(),
                 "processes":process_stats.summary()}
         (out/"summary.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False)+"\n",encoding="utf-8")

@@ -47,6 +47,7 @@ from .ros_utils import array_to_msg, camera_info_KD, depth16_view, fixed_camera_
 
 
 from .perf_probe import PerfProbe
+from .frame_schedule import CaptureRateGate
 
 
 class DepthFilterNode(Node):
@@ -87,8 +88,11 @@ class DepthFilterNode(Node):
         self.drift = None                # OffsetEstimator khi đã có TF world và ảnh
         self._t_drift = self._t_drift_try = 0.0
         self._drift_warned = False
-        self._t_in = self._t_idle = 0.0
+        self._t_idle = 0.0
+        self._rate_gate = CaptureRateGate()
+        self._filt_lock = threading.RLock()
         self._t_last_out = 0.0
+        self._last_filtered_stamp = None
         self.filt = BandedDepthFilter(self._params(), int(self.get_parameter("threads").value))
         self.add_on_set_parameters_callback(self._on_set)
         self.register = bool(self.get_parameter("register").value)
@@ -135,6 +139,10 @@ class DepthFilterNode(Node):
         return p
 
     def _on_set(self, params):
+        with self._filt_lock:
+            return self._set_filter_params(params)
+
+    def _set_filter_params(self, params):
         names = set(DepthFilterParams().__dict__)
         for prm in params:
             if prm.name == "median_ksize" and prm.value not in (3, 5):
@@ -168,8 +176,10 @@ class DepthFilterNode(Node):
         if self.register:
             if self.reg is not None and abs(o - self.reg.offset) > 2e-4:       # < 0.1 mm: khỏi dựng lại bảng
                 self.reg.set_offset(o)
-        elif abs(o - self.filt.p.inv_offset) > 2e-4:
-            self.filt.p.inv_offset = o
+        else:
+            with self._filt_lock:
+                if abs(o - self.filt.p.inv_offset) > 2e-4:
+                    self.filt.p.inv_offset = o
 
     def _drift_ready(self, shape):
         """Dựng chuẩn mặt ván khi có TF world <- ảnh màu và camera_info. Thử lại mỗi 1 s."""
@@ -297,8 +307,10 @@ class DepthFilterNode(Node):
         self.perf.count("input")
         t0 = time.perf_counter()
         now = time.monotonic()
-        if self.max_hz > 0.0 and now - self._t_in < 0.85 / self.max_hz:
-            self.perf.count("rate_skip")
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        reason = self._rate_gate.check(stamp, now, self.max_hz)
+        if reason:
+            self.perf.count(reason)
             return
         busy = self.pub.get_subscription_count() > 0 or (
             self.pub_aligned is not None and self.pub_aligned.get_subscription_count() > 0)
@@ -308,7 +320,6 @@ class DepthFilterNode(Node):
             if not self.auto_offset or now - self._t_idle < 1.0:
                 return
             self._t_idle = now
-        self._t_in = now
         d = depth16_view(msg)
         if self.k > 1:
             d = decimate_min(d, self.k)
@@ -366,10 +377,15 @@ class DepthFilterNode(Node):
                 d, header, t0, queued = self.slot
                 self.slot = None
             t1 = time.perf_counter()
-            if t1 - self._t_last_out > 0.5:            # vừa nghỉ: trạng thái lọc thời gian đã cũ
-                self.filt.reset()
-            self._t_last_out = t1
-            out = self.filt.apply_mm(d)
+            with self._filt_lock:
+                stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
+                prev = self._last_filtered_stamp
+                if (t1 - self._t_last_out > 0.5 or
+                        (prev is not None and (stamp <= prev or stamp - prev > 0.5))):
+                    self.filt.reset()
+                self._t_last_out = t1
+                self._last_filtered_stamp = stamp
+                out = self.filt.apply_mm(d)
             t2 = time.perf_counter()
             self.pub.publish(array_to_msg(out, "16UC1", header))
             self.times["lọc"].append((t2 - t1) * 1000)

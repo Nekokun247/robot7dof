@@ -20,6 +20,7 @@ class PerfProbe:
         self.session = uuid4().hex
         self.lock = Lock()
         self.counts = Counter()
+        self.metadata = {}
         self.seq = 0
         self.timer = node.create_timer(1.0, self.heartbeat)
 
@@ -38,7 +39,7 @@ class PerfProbe:
             with self.lock:
                 self.seq += 1
                 data.update(node=self.node.get_fully_qualified_name(), session=self.session,
-                            seq=self.seq, counts=dict(self.counts))
+                            seq=self.seq, counts=dict(self.counts), metadata=dict(self.metadata))
             self.pub.publish(self.msg(data=json.dumps(data, separators=(",", ":"), allow_nan=False)))
         except Exception:
             pass

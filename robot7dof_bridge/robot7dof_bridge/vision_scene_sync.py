@@ -29,6 +29,8 @@ from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import String
 
 from robot7dof_bridge.scene import FRAME, make_object
+from robot7dof_bridge.vision_freshness import (fresh_age, result_capture_stamp, newer_capture,
+                                               age_since_receive, SCENE_INPUT_MAX_AGE_S)
 
 # (tên_param_ros, tên_thuộc_tính, giá_trị_mặc_định, hàm_ép_kiểu)
 _PARAM_SPECS = (
@@ -55,6 +57,7 @@ _PARAM_SPECS = (
     ("srv_timeout_s", "srv_timeout", 2.0, float),
     ("clear_on_exit", "clear_on_exit", True, bool),
     ("fresh_s", "fresh_s", 0.5, float),
+    ("capture_max_age_s", "capture_max_age_s", SCENE_INPUT_MAX_AGE_S, float),
 )
 
 
@@ -215,6 +218,10 @@ class VisionSceneSync(Node):
         self._last_raw = []   # lưu mẫu thô gần nhất để tính lại ngay khi đổi tham số lúc chạy
         self._last_lat = 0.0
         self.t_msg = 0.0
+        self._capture_at_rx = None
+        self._last_capture_stamp = None
+        self._applied_at_rx = None
+        self._applied_recv = 0.0
         self.has_moving = False
         self.n_occluded = 0
         self.dirty = False
@@ -265,10 +272,11 @@ class VisionSceneSync(Node):
         changed = {p.name for p in params}
         with self.lock:
             self._load_params()
-            if self.t_msg > 0.0 and (changed & {
+            if (age_since_receive(self._capture_at_rx, self.t_msg, time.monotonic()) <= self.fresh_s
+                    and (changed & {
                 "prefix", "inflate_xy_mm", "inflate_z_mm", "snap_to_board", "board_z_mm",
                 "vel_pad_s", "max_vel_pad_mm", "k_vel_std", "skip_edge",
-            }):
+            })):
                 self._rebuild_seen_locked(self.t_msg)
             self.dirty = True
         self.wake.set()
@@ -309,6 +317,8 @@ class VisionSceneSync(Node):
             data = json.loads(msg.data)
         except ValueError:
             return
+        if not isinstance(data, dict):
+            return
         wf = data.get("world_frame", "")
         if not wf:
             self.get_logger().warn(
@@ -326,17 +336,18 @@ class VisionSceneSync(Node):
             max_vpad, k_vstd = self.max_vel_pad_mm, self.k_vel_std
             comp_lat, skip_edge = self.comp_latency, self.skip_edge
 
-        lat_s = 0.0
-        if comp_lat:
-            st = float(data.get("stamp", 0.0))
-            if st > 0.0:
-                now_ros = self.get_clock().now().nanoseconds * 1e-9
-                dt_clk = now_ros - st
-                if 0.0 <= dt_clk <= 2.0:
-                    lat_s = min(dt_clk, 0.15)
-
-        raw_obs = data.get("obstacles", [])
         now = time.monotonic()
+        now_ros = self.get_clock().now().nanoseconds * 1e-9
+        stamp = result_capture_stamp(data)
+        age = fresh_age(stamp, now_ros, self.capture_max_age_s)
+        if age is None or not newer_capture(stamp, self._last_capture_stamp, now_ros):
+            self.get_logger().warn("bỏ bản tin vật cản cũ/trùng timestamp hoặc sai đồng hồ",
+                                   throttle_duration_sec=5.0)
+            return
+        lat_s = min(age, 0.15) if comp_lat else 0.0
+        raw_obs = data.get("obstacles")
+        if not isinstance(raw_obs, list) or any(not isinstance(o, dict) for o in raw_obs):
+            return
         any_mov = False
         n_occ = sum(1 for o in raw_obs if o.get("occluded"))
         parsed = []
@@ -347,14 +358,20 @@ class VisionSceneSync(Node):
                 o, prefix, inf_xy, inf_z, snap_b, bz, vpad, max_vpad,
                 latency_s=lat_s, k_vel_std=k_vstd,
             )
-            if item is not None:
-                parsed.append(item)
-                any_mov |= item[4]
+            if item is None:
+                # Malformed obstacle geometry is not evidence of free space.
+                return
+            parsed.append(item)
+            any_mov |= item[4]
 
         with self.lock:
+            if self.t_msg > 0 and age_since_receive(self._capture_at_rx, self.t_msg, now) > self.fresh_s:
+                self.seen = {oid: (*v[:4], now) for oid, v in self.seen.items()}
             self._last_raw = raw_obs
             self._last_lat = lat_s
             self.t_msg = now
+            self._capture_at_rx = age
+            self._last_capture_stamp = stamp
             self.has_moving = any_mov
             self.n_occluded = n_occ
             self.dirty = True
@@ -409,14 +426,22 @@ class VisionSceneSync(Node):
             n_obj = len(self.seen)
             n_mov = sum(1 for v in self.seen.values() if v[3])
             n_occ = self.n_occluded
-        age = (now - t_msg) if t_msg > 0.0 else float("inf")
-        ok = bool(t_msg > 0.0 and age <= fresh_s and self.scene_ok)
-        return {"ok": ok, "age_s": round(age, 3) if math.isfinite(age) else -1.0, "scene_ok": bool(self.scene_ok),
+            age_at_rx, applied_age_at_rx, applied_recv = self._capture_at_rx, self._applied_at_rx, self._applied_recv
+            scene_ok = bool(self.scene_ok)
+        age = age_since_receive(age_at_rx, t_msg, now)
+        applied_age = age_since_receive(applied_age_at_rx, applied_recv, now)
+        rx_age = (now - t_msg) if t_msg > 0 else float("inf")
+        ok = bool(age <= fresh_s and applied_age <= fresh_s and scene_ok)
+        return {"ok": ok, "age_s": round(age, 3) if math.isfinite(age) else -1.0,
+                "applied_capture_age_s": round(applied_age, 3) if math.isfinite(applied_age) else -1.0,
+                "receive_age_s": round(rx_age, 3) if math.isfinite(rx_age) else -1.0,
+                "fresh_s": fresh_s, "scene_ok": scene_ok,
                 "n_obj": n_obj, "n_moving": n_mov, "n_occluded": n_occ}
 
     def _publish_status(self):
         self._t_status = time.monotonic()
         st = self.status(self._t_status)
+        st["status_stamp"] = self.get_clock().now().nanoseconds * 1e-9
         self.pub_status.publish(String(data=json.dumps(st, ensure_ascii=False)))
 
     def _sync_once(self, now):
@@ -424,10 +449,11 @@ class VisionSceneSync(Node):
             t_msg = self.t_msg
             if t_msg == 0.0:
                 return
-            if now - t_msg > self.stale_warn_s:
+            capture_at_rx = self._capture_at_rx
+            if age_since_receive(capture_at_rx, t_msg, now) > self.fresh_s:
                 self.has_moving = False
                 self.get_logger().warn(
-                    f"không nhận được /obstacles/json trong {now - t_msg:.1f} s (giữ nguyên vật cản hiện tại)",
+                    "luồng /obstacles/json không còn tươi (giữ nguyên vật cản hiện tại)",
                     throttle_duration_sec=5.0,
                 )
                 return
@@ -462,7 +488,10 @@ class VisionSceneSync(Node):
             del next_sent[oid]
 
         if not ops:
-            self.scene_ok = self.apply_cli.service_is_ready() or self.scene_ok
+            with self.lock:
+                self.scene_ok = self.apply_cli.service_is_ready() or self.scene_ok
+                if self.scene_ok:
+                    self._applied_at_rx, self._applied_recv = capture_at_rx, t_msg
             return
         try:
             ok = self._apply_ops(ops)
@@ -471,7 +500,9 @@ class VisionSceneSync(Node):
                 self.get_logger().info("đang chờ move_group (apply_planning_scene)...", throttle_duration_sec=5.0)
                 return
             self.sent = next_sent
-            self.scene_ok = True
+            with self.lock:
+                self.scene_ok = True
+                self._applied_at_rx, self._applied_recv = capture_at_rx, t_msg
             for s in log:
                 self.get_logger().info(s)
         except Exception as e:  # noqa: BLE001
@@ -500,7 +531,7 @@ class VisionSceneSync(Node):
 
         with self.lock:
             active = set(self.seen.keys())
-            have_stream = self.t_msg > 0.0
+            have_stream = age_since_receive(self._capture_at_rx, self.t_msg, time.monotonic()) <= self.fresh_s
             prefix = self.prefix
         if not have_stream:
             return

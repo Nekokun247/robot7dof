@@ -23,6 +23,7 @@ from moveit_msgs.msg import CollisionObject
 from std_msgs.msg import String
 
 from robot7dof_bridge.scene import FRAME, SceneClient, make_object
+from robot7dof_bridge.vision_freshness import fresh_age, result_capture_stamp, newer_capture, TARGET_MAX_AGE_S
 
 
 @dataclass(frozen=True)
@@ -155,7 +156,7 @@ def match_nominal_size(
 class YoloTargetClient:
     """Lắng nghe /targets/json bằng lazy-parsing + threading.Condition."""
 
-    def __init__(self, node, topic: str = "/targets/json", max_age_s: float = 0.6):
+    def __init__(self, node, topic: str = "/targets/json", max_age_s: float = TARGET_MAX_AGE_S):
         self.node = node
         self.topic = topic
         self.max_age_s = float(max_age_s)
@@ -213,6 +214,11 @@ class YoloTargetClient:
         cfg: TargetFilterConfig,
         ignore_xy: Sequence[Tuple[float, float, float]],
     ) -> Tuple[List[DetectedTarget], str]:
+        if not isinstance(data, dict):
+            return [], "JSON không hợp lệ"
+        stamp_capture = result_capture_stamp(data)
+        if fresh_age(stamp_capture, self.node.get_clock().now().nanoseconds * 1e-9, self.max_age_s) is None:
+            return [], "ảnh camera đã cũ hoặc timestamp không hợp lệ"
         wf = str(data.get("world_frame") or "").lstrip("/")
         if wf != FRAME:
             return [], f"thiếu TF sang '{FRAME}' (world_frame='{wf}')"
@@ -220,14 +226,14 @@ class YoloTargetClient:
         if not raw_list:
             return [], "không có vật nào trong khung hình"
 
-        stamp_ros = float(data.get("stamp") or 0.0)
+        stamp_ros = stamp_capture
         bx, by = cfg.base_xy_mm
         r_min, r_max = cfg.reach_mm
         counts = {"not_ok": 0, "unstable": 0, "conf": 0, "cls": 0, "ignore": 0, "reach": 0, "size": 0}
         out: List[DetectedTarget] = []
 
         for t in raw_list:
-            if not t.get("ok") or not t.get("graspable"):
+            if not isinstance(t, dict) or not t.get("observed", True) or not t.get("ok") or not t.get("graspable"):
                 counts["not_ok"] += 1
                 continue
             if cfg.require_stable and not t.get("stable", False):
@@ -311,6 +317,8 @@ class YoloTargetClient:
         if cfg.settle_s > 0.0:
             time.sleep(float(cfg.settle_s))
         min_recv = time.monotonic()
+        capture_barrier = self.node.get_clock().now().nanoseconds * 1e-9
+        last_capture_stamp = None
         deadline = min_recv + max(0.2, float(timeout_s))
         bx, by = cfg.base_xy_mm
         need_n = max(1, int(cfg.lock_frames))
@@ -328,6 +336,25 @@ class YoloTargetClient:
                 if err:
                     self.last_diag = err
                 break
+
+            stamp = result_capture_stamp(data)
+            now_ros = self.node.get_clock().now().nanoseconds * 1e-9
+            if now_ros + 0.03 < capture_barrier:
+                self.last_diag = "đồng hồ ROS đổi epoch trong khi khóa mục tiêu"
+                return None
+            if (fresh_age(stamp, now_ros, self.max_age_s) is None
+                    or stamp < capture_barrier
+                    or not newer_capture(stamp, last_capture_stamp, now_ros)):
+                self.last_diag = "ảnh cũ/trùng hoặc chụp trước khi robot ổn định"
+                samples.clear()
+                anchor_xy = None
+                jitter_fails = 0
+                continue
+            if last_capture_stamp is not None and stamp <= last_capture_stamp:
+                samples.clear()
+                anchor_xy = None
+                jitter_fails = 0
+            last_capture_stamp = stamp
 
             all_ignore = list(ignore_xy) + local_reject
             cands, diag = self._filter_frame(data, cfg, all_ignore)

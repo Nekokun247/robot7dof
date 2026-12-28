@@ -169,6 +169,8 @@ def setup(context):
     # ---- nhận dạng vật gắp (YOLO-seg + độ sâu)
     if lc("yolo") == "true":
         yp = {"model": lc("yolo_model")} if lc("yolo_model") else {}
+        if lc("yolo_overlap"):
+            yp["pipeline_overlap"] = lc("yolo_overlap") == "true"
         if lc("enhance") != "true":                              # không có ảnh đã chuẩn hóa thì nhận dạng trên ảnh gốc
             yp["color_topic"] = "/camera/color/image_raw"
         actions.append(Node(package="robot7dof_vision", executable="yolo_detector", name="yolo_detector",
@@ -198,6 +200,8 @@ def generate_launch_description():
                                description="làn nhanh cho vật cản: giảm mẫu độ sâu k lần (1 = đọc luồng HD như cũ)"),
          DeclareLaunchArgument("yolo", default_value="false"),
          DeclareLaunchArgument("yolo_model", default_value="", description="trống = yolo/best.engine|best.pt"),
+         DeclareLaunchArgument("yolo_overlap", default_value="",
+                               description="true/false override; trống = YAML/mặc định true"),
          DeclareLaunchArgument("yolo_params", default_value="",
                                description="file yaml tham số yolo_detector (conf, round_circ, min_grip_mm ...)"),
          DeclareLaunchArgument("auto_offset", default_value="true", description="tự bù trôi độ sâu theo mặt ván"),

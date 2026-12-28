@@ -79,3 +79,13 @@ def test_gate_require_recovers():
 
     threading.Thread(target=recover).start()
     g.require("đi thẳng")                       # không ném lỗi
+
+
+def test_gate_rejects_latched_or_expired_capture_even_with_ok():
+    from types import SimpleNamespace
+    g = _gate({"ok": True, "age_s": .38, "applied_capture_age_s": .40,
+               "fresh_s": .5, "scene_ok": True, "status_stamp": 100.0})
+    g.node = SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=100_050_000_000)))
+    assert g.state()[0]
+    g.node = SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=100_200_000_000)))
+    assert not g.state()[0]

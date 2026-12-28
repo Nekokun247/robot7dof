@@ -13,7 +13,7 @@ import math
 import cv2
 import numpy as np
 
-from .fit_search import polish_peaks
+from .fit_search import polish_peaks, rotate_points
 
 
 @dataclass
@@ -75,18 +75,19 @@ class TopFaceFitter:
         """Q: M x 4 (x, y mm; góc rad; phình mm) -> M x 4 điểm mỗi cạnh, 0..1."""
         R, M = self._rot(Q), len(Q)
         dim = k["lw"][None] + Q[:, 3:4]
-        w = np.einsum("mij,menj->meni", R, self._e[None] * dim[:, None, None]) + Q[:, None, None, :2]
+        local = (self._e[None] * dim[:, None, None]).reshape(M, -1, 2)
+        w = rotate_points(R, local).reshape(M, 4, self.N, 2) + Q[:, None, None, :2]
         uv = (w @ k["J"].T + k["p0"]).astype(np.float32)
-        n = np.einsum("mij,ej->mei", R, self._n) @ k["Jn"].T                                           # pháp tuyến trên ảnh
+        n = rotate_points(R, self._n) @ k["Jn"].T                                           # pháp tuyến trên ảnh
         n /= np.linalg.norm(n, axis=2, keepdims=True)
-        g = cv2.remap(k["g"], uv[..., 0].reshape(M, -1), uv[..., 1].reshape(M, -1), cv2.INTER_LINEAR,
+        g = cv2.remap(k["g"], uv.reshape(M, -1, 2), None, cv2.INTER_LINEAR,
                       borderMode=cv2.BORDER_CONSTANT).reshape(M, 4, self.N, 6)
         d = g[..., :3] * n[:, :, None, None, 0] + g[..., 3:] * n[:, :, None, None, 1]
         return np.minimum(np.sqrt((d * d).sum(-1)) / k["clip"], 1.0).mean(-1)
 
     def _mask_px(self, Q, k):
         """Lệch (px) giữa bóng hộp và viền mặt nạ, đo bằng hàm tựa theo 24 hướng."""
-        c = np.einsum("mij,cj->mci", self._rot(Q), self._c * k["lw"]) + Q[:, None, :2]                 # M x 4 x 2 (mm)
+        c = rotate_points(self._rot(Q), self._c * k["lw"]) + Q[:, None, :2]                 # M x 4 x 2 (mm)
         h = np.maximum((c @ k["J"].T + k["p0"]) @ self._dir.T, (c @ k["Jb"].T + k["pb"]) @ self._dir.T).max(1)
         return np.minimum(np.abs(h - k["hm"]), self.CAP_PX).mean(1)
 
@@ -119,7 +120,7 @@ class TopFaceFitter:
         # The original candidate grid depends only on the search radius and
         # whether the face is square; cache it (not image-dependent scores).
         U, yaws, rotations = self._grid(square)
-        c = np.einsum("mij,cj->mci", rotations, self._c * lw)
+        c = rotate_points(rotations, self._c * lw)
         J2 = 0.5 * (J + Jb)
         h0 = np.maximum((c @ J.T + k["p0"]) @ self._dir.T, (c @ Jb.T + k["pb"]) @ self._dir.T).max(1)      # góc x 24
         r = np.abs(((U @ J2.T) @ self._dir.T)[:, None] + (h0 - k["hm"])[None])                             # dời x góc x 24

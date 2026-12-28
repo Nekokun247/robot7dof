@@ -126,7 +126,8 @@ def test_box_equivalent_handles_90deg_swap():
 
 def _status_self(t_msg, scene_ok, seen=None, n_occ=0, fresh_s=0.5):
     return types.SimpleNamespace(lock=threading.Lock(), t_msg=t_msg, fresh_s=fresh_s, scene_ok=scene_ok,
-                                 seen=seen or {}, n_occluded=n_occ)
+                                 seen=seen or {}, n_occluded=n_occ, _capture_at_rx=0.0,
+                                 _applied_at_rx=0.0, _applied_recv=t_msg)
 
 
 def test_status_ok_only_when_fresh_and_scene_applied():
@@ -137,3 +138,14 @@ def test_status_ok_only_when_fresh_and_scene_applied():
     assert not vss.VisionSceneSync.status(_status_self(10.0, False), now=10.1)["ok"]     # scene chưa áp dụng
     st0 = vss.VisionSceneSync.status(_status_self(0.0, True), now=5.0)                  # chưa từng nhận
     assert not st0["ok"] and st0["age_s"] == -1.0 and math.isfinite(st0["age_s"])
+
+
+def test_status_rejects_old_capture_and_old_applied_scene():
+    obj = _status_self(10.0, True)
+    obj._capture_at_rx = .24
+    obj._applied_at_rx = .24
+    assert vss.VisionSceneSync.status(obj, now=10.1)["ok"]
+    assert not vss.VisionSceneSync.status(obj, now=10.3)["ok"]
+    obj._capture_at_rx = .01
+    obj._applied_recv = 9.
+    assert not vss.VisionSceneSync.status(obj, now=10.1)["ok"]

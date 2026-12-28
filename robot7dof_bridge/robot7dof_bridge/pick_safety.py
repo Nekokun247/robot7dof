@@ -65,6 +65,7 @@ class VisionGate:
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
         self.mode, self.wait_s = mode, float(wait_s)
+        self.node = node
         if mode == "off":
             return
 
@@ -93,7 +94,7 @@ class VisionGate:
         """(ok, lý do)."""
         if not self.enabled:
             return True, ""
-        if self.last is None:
+        if not isinstance(self.last, dict):
             return False, "chưa nhận được trạng thái từ vision_scene_sync"
         age = time.monotonic() - self.t_last
         if age > self.max_age_s:
@@ -103,6 +104,18 @@ class VisionGate:
             why = "Planning Scene chưa áp dụng được" if not self.last.get("scene_ok", False) else (
                 f"luồng /obstacles/json cũ {a:.1f} s" if a >= 0 else "chưa có /obstacles/json")
             return False, why
+        if "status_stamp" in self.last:
+            from robot7dof_bridge.vision_freshness import capture_age_s
+            status_age = capture_age_s(self.last["status_stamp"], self.node.get_clock().now().nanoseconds * 1e-9)
+            try:
+                ages = (float(self.last["age_s"]), float(self.last["applied_capture_age_s"]))
+                reported = max(ages)
+                limit = float(self.last["fresh_s"])
+                if (status_age is None or not all(math.isfinite(a) and a >= 0 for a in ages) or not math.isfinite(limit)
+                        or reported < 0.0 or limit <= 0.0 or reported + max(status_age, age) > limit):
+                    return False, "trạng thái Planning Scene/ảnh đã quá hạn"
+            except (KeyError, TypeError, ValueError):
+                return False, "trạng thái freshness không hợp lệ"
         return True, ""
 
     def require(self, what=""):

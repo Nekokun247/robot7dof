@@ -157,3 +157,35 @@ class FramePairer:
                 if now >= t_end:
                     return None
                 self.cond.wait(min(t_end - now, 0.05))
+
+
+class LatestSlot:
+    """Bounded (one pending item) handoff; exactly one consumer owns work."""
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.item = None
+        self.closed = False
+
+    def put(self, item):
+        """Return True if older pending work was replaced."""
+        with self.cond:
+            if self.closed:
+                return False
+            replaced = self.item is not None
+            self.item = item
+            self.cond.notify()
+            return replaced
+
+    def get(self, timeout=0.5):
+        with self.cond:
+            self.cond.wait_for(lambda: self.closed or self.item is not None, timeout)
+            if self.closed:
+                return None
+            item, self.item = self.item, None
+            return item
+
+    def close(self):
+        with self.cond:
+            self.closed = True
+            self.item = None
+            self.cond.notify_all()

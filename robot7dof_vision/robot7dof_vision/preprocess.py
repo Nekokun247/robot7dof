@@ -230,18 +230,19 @@ class TemporalFilterMM:
     def reset(self):
         self.state = None
 
-    def apply(self, d16):
+    def apply(self, d16, copy_output=True):
         x = d16.astype(np.float32)
         if self.state is None or self.state.shape != x.shape:
             self.state = x
             self.age = np.zeros(x.shape, np.uint8)
-            return x.copy()
+            return x.copy() if copy_output else x
         s = self.state
         cur = cv2.compare(x, 0, cv2.CMP_GT)
         prev = cv2.compare(s, 0, cv2.CMP_GT)
         close = cv2.compare(cv2.absdiff(x, s), self.delta, cv2.CMP_LE)
         smooth = cv2.bitwise_and(cv2.bitwise_and(cur, prev), close)
-        out = x.copy()
+        # x is a newly allocated float image; reuse it after masks have been computed.
+        out = x
         cv2.copyTo(
             cv2.addWeighted(x, self.alpha, s, 1.0 - self.alpha, 0.0), smooth, out
         )
@@ -250,7 +251,7 @@ class TemporalFilterMM:
         cv2.copyTo(s, keep, out)
         self.age = cv2.bitwise_and(cv2.add(self.age, 1), cv2.bitwise_not(cur))
         self.state = out
-        return out.copy()
+        return out.copy() if copy_output else out
 
 
 class DepthFilter:
@@ -286,10 +287,10 @@ class DepthFilter:
             self._lut, self._lut_key = depth_lut(*key), key
         return self._lut
 
-    def _run(self, d16):
+    def _run(self, d16, shared_lut=None):
         p = self.p
         st = {}
-        x = self.lut()[d16]
+        x = (self.lut() if shared_lut is None else shared_lut)[d16]
         if p.flying:
             m = flying_mask_mm(x, p.flying_abs_m * 1000.0, p.flying_rel)
             st["flying"] = int(np.count_nonzero(m))
@@ -301,7 +302,7 @@ class DepthFilter:
             x, st["filled"] = fill_small_holes_mm(
                 x, int(p.fill_ksize), p.fill_min_valid, p.fill_max_range_m * 1000.0
             )
-        xf = self.temporal.apply(x) if p.temporal else x.astype(np.float32)
+        xf = self.temporal.apply(x, copy_output=False) if p.temporal else x.astype(np.float32)
         self.last_stats = st
         return xf
 
@@ -328,6 +329,8 @@ class BandedDepthFilter:
         self.shape = None
         self.pool = None
         self.last_stats = {}
+        self._shared_lut = None
+        self._shared_lut_key = None
 
     def _setup(self, shape):
         from concurrent.futures import ThreadPoolExecutor
@@ -349,22 +352,30 @@ class BandedDepthFilter:
         for f in self.subs:
             f.reset()
 
-    def _one(self, i, d16):
+    def _one(self, i, d16, lut):
         r0, r1 = self.cuts[i]
         a, b = max(0, r0 - self.PAD), min(d16.shape[0], r1 + self.PAD)
-        out = self.subs[i]._run(d16[a:b])
+        out = self.subs[i]._run(d16[a:b], shared_lut=lut)
         return i, out[r0 - a : r0 - a + (r1 - r0)], self.subs[i].last_stats
 
     def _apply_bands(self, d16, output_mm):
         d16 = np.ascontiguousarray(d16, dtype=np.uint16)
         if self.shape != d16.shape:
             self._setup(d16.shape)
+        # All bands share identical threshold/calibration parameters. Build
+        # the read-only LUT once per lane/parameter revision, not per band.
+        key = (self.p.inv_offset, self.p.min_m, self.p.max_m)
+        if key != self._shared_lut_key:
+            self._shared_lut = depth_lut(*key)
+            self._shared_lut.flags.writeable = False
+            self._shared_lut_key = key
+        lut = self._shared_lut
         out = np.empty(d16.shape, np.uint16 if output_mm else np.float32)
         st = {}
         res = (
-            self.pool.map(lambda i: self._one(i, d16), range(len(self.cuts)))
+            self.pool.map(lambda i: self._one(i, d16, lut), range(len(self.cuts)))
             if self.pool
-            else [self._one(i, d16) for i in range(len(self.cuts))]
+            else [self._one(i, d16, lut) for i in range(len(self.cuts))]
         )
         for i, band, s in res:
             r0, r1 = self.cuts[i]

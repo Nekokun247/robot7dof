@@ -35,7 +35,8 @@ from .geometry import R_to_quat, R_to_rpy_deg, tf_msg_to_T
 from .obstacles import Background, pixel_rays, plane_basis
 from .ros_utils import DATA_DIR, array_to_msg, camera_info_KD, color_view, depth16_view
 from .color_pose import TopFaceFitter
-from .frame_schedule import FramePairer
+from .frame_schedule import FramePairer, LatestSlot
+from robot7dof_bridge.vision_freshness import fresh_age, TARGET_MAX_AGE_S
 from .targets import Target, TargetMeasurer, TargetParams, TargetSmoother, rasterize, refine_by_color, simplify_poly
 from .yolo_env import import_yolo
 
@@ -115,6 +116,8 @@ class YoloDetector(Node):
         self.declare_parameter("half", True)            # FP16 trên GPU (.pt); .engine đã tự mang
         self.declare_parameter("retina_masks", False)   # False: nhanh hơn 10–25 ms & nhẹ VRAM ở 1280
         self.declare_parameter("poly_eps_px", 1.5)      # nén đa giác mặt nạ (giảm kích thước JSON 5–10x)
+        self.declare_parameter("pipeline_overlap", True)  # startup: GPU inference + CPU measurement
+        self.declare_parameter("capture_max_age_s", TARGET_MAX_AGE_S)
         self.declare_parameter("rate_hz", 15.0)         # trần tần số chạy (0 = nhanh nhất có thể)
         self.declare_parameter("debug_jpeg_hz", 10.0)   # trần tần số /targets/debug/compressed (0 = tắt)
         self.declare_parameter("debug_jpeg_quality", 80)
@@ -147,7 +150,12 @@ class YoloDetector(Node):
         self.half = bool(p("half"))
         self.retina_masks = bool(p("retina_masks"))
         self.poly_eps_px = float(p("poly_eps_px"))
+        self._infer_config = (self.imgsz, self.conf, self.iou, self.retina_masks, self.poly_eps_px)
         self.rate_hz = float(p("rate_hz"))
+        self.pipeline_overlap = bool(p("pipeline_overlap"))
+        self.capture_max_age_s = float(p("capture_max_age_s"))
+        self._measurement_slot = LatestSlot()
+        self._last_processed_stamp = None
         self.max_dt_s = float(p("max_dt_s"))
         self.smooth_enabled = bool(p("smooth_enabled"))
         self.color_box = self._box(p("color_box_mm"))
@@ -196,6 +204,10 @@ class YoloDetector(Node):
         self.create_timer(10.0, self.report)
         self.load_model()
         self.running = True
+        self.measure_worker = None
+        if self.pipeline_overlap:
+            self.measure_worker = threading.Thread(target=self.measure_loop, daemon=True, name="yolo_measure")
+            self.measure_worker.start()
         self.worker = threading.Thread(target=self.loop, daemon=True, name="yolo_worker")
         self.worker.start()
 
@@ -218,10 +230,13 @@ class YoloDetector(Node):
                     self.poly_eps_px = max(0.0, float(val))
                 elif nm == "rate_hz":
                     self.rate_hz = float(val)
+                elif nm == "capture_max_age_s":
+                    self.capture_max_age_s = float(val)
                 elif nm == "max_dt_s":
                     self.max_dt_s = float(val)
                 elif nm == "color_box_mm":
                     self.color_box = self._box(val)
+                    self.smoother.reset()
                 elif nm == "color_max_per_frame":
                     self.color_max = max(1, int(val))
                 elif nm == "smooth_enabled":
@@ -244,6 +259,8 @@ class YoloDetector(Node):
                     elif nm == "max_grip_mm":
                         self.smoother.max_grip_mm = float(val)
 
+            self._infer_config = (self.imgsz, self.conf, self.iou, self.retina_masks, self.poly_eps_px)
+
     # ------------------------------------------------------------------ nạp mô hình
     def load_model(self):
         path = self.get_parameter("model").value or default_model()
@@ -265,6 +282,17 @@ class YoloDetector(Node):
         t0 = time.perf_counter()
         warm = np.zeros((720, 1280, 3), np.uint8)
         self.predict(warm, self.imgsz, self.conf, self.iou, self.retina_masks)
+        backend = getattr(getattr(self.model, "predictor", None), "model", None)
+        self.perf.metadata.update(
+            model_format=os.path.splitext(path)[1].lower(),
+            backend=type(backend).__name__ if backend is not None else "unknown",
+            backend_engine=bool(getattr(backend, "engine", False)),
+            backend_pt=bool(getattr(backend, "pt", False)),
+            backend_onnx=bool(getattr(backend, "onnx", False)),
+            backend_fp16=bool(getattr(backend, "fp16", False)),
+            device=str(getattr(backend, "device", self.device)),
+            imgsz=self.imgsz, pipeline_overlap=self.pipeline_overlap,
+            capture_max_age_s=self.capture_max_age_s)
         self.get_logger().info(
             f"mô hình {path}, lớp {self.model.names}, imgsz {self.imgsz}, thiết bị {self.device}, "
             f"retina_masks={self.retina_masks}; khởi động {1000 * (time.perf_counter() - t0):.0f} ms"
@@ -352,14 +380,16 @@ class YoloDetector(Node):
         return True
 
     # ------------------------------------------------------------------ vòng xử lý
+    def _pair_age(self, cmsg, dmsg):
+        now = self.get_clock().now().nanoseconds * 1e-9
+        ages = [fresh_age(stamp_s(m.header), now, self.capture_max_age_s)
+                for m in (cmsg, dmsg) if m is not None]
+        return max(ages) if ages and all(v is not None for v in ages) else None
+
     def loop(self):
         t_last = 0.0
-        last_stamp = None
         while self.running and rclpy.ok():
-            with self._proc_lock:
-                rate_hz, max_dt_s = self.rate_hz, self.max_dt_s
-            # Wait BEFORE selecting the newest pair, instead of consuming a
-            # pair and throwing it away because the rate deadline is early.
+            rate_hz, max_dt_s = self.rate_hz, self.max_dt_s
             if rate_hz > 0.0:
                 remaining = 1.0 / rate_hz - (time.monotonic() - t_last)
                 if remaining > 0:
@@ -368,29 +398,40 @@ class YoloDetector(Node):
             pair = self.frames.next(max_dt_s)
             if pair is None:
                 continue
+            if self._pair_age(*pair) is None:
+                self.perf.count("stale_input_skip")
+                continue
             t_last = time.monotonic()
             try:
-                stamp = stamp_s(pair[0].header)
-                if last_stamp is not None and (stamp < last_stamp or stamp - last_stamp > 0.5):
-                    with self._proc_lock:
-                        self.smoother.reset()
-                last_stamp = stamp
-                self.process(*pair)
-            except Exception as e:  # noqa: BLE001 - giữ node sống, báo lỗi
+                job = self.infer_pair(*pair)
+                if self.pipeline_overlap:
+                    if self._measurement_slot.put(job):
+                        self.perf.count("measurement_slot_overwrite")
+                else:
+                    self.measure_pair(job)
+            except Exception as e:  # noqa: BLE001
                 self.perf.count("error")
                 self.get_logger().error(f"lỗi xử lý: {e!r}", throttle_duration_sec=5.0)
 
-    def process(self, cmsg, dmsg):
+    def measure_loop(self):
+        while self.running and rclpy.ok():
+            job = self._measurement_slot.get()
+            if job is None:
+                continue
+            try:
+                self.measure_pair(job)
+            except Exception as e:  # noqa: BLE001
+                self.perf.count("error")
+                self.get_logger().error(f"lỗi đo 3D: {e!r}", throttle_duration_sec=5.0)
+
+    def infer_pair(self, cmsg, dmsg):
+        """Only this worker accesses the model / GPU result objects."""
         start = time.perf_counter()
         dmsg = self.same_size(cmsg, dmsg)
-        color_ms = 0.0
-        measured = 0
+        pair_wait_ms = self.frames.last_wait_ms
         img, enc = color_view(cmsg)
         bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR) if enc == "rgb8" else img
-
-        with self._proc_lock:
-            imgsz, conf, iou = self.imgsz, self.conf, self.iou
-            retina, poly_eps = self.retina_masks, self.poly_eps_px
+        imgsz, conf, iou, retina, poly_eps = self._infer_config
 
         t0 = time.perf_counter()
         r = self.predict(bgr, imgsz, conf, iou, retina)
@@ -398,20 +439,44 @@ class YoloDetector(Node):
 
         names = r.names
         dets = []
-        if r.masks is not None and len(r.masks.xy):
+        polys = r.masks.xy if r.masks is not None else ()
+        if len(polys):
             cls_arr = r.boxes.cls.cpu().numpy().astype(int)
             conf_arr = r.boxes.conf.cpu().numpy()
-            for c, s, poly in zip(cls_arr, conf_arr, r.masks.xy):
+            for c, s, poly in zip(cls_arr, conf_arr, polys):
                 if len(poly) < 3:
                     continue
-                p_arr = np.asarray(poly, np.float32)
+                p_arr = np.array(poly, dtype=np.float32, copy=True)
                 if poly_eps > 0.0:
                     p_arr = simplify_poly(p_arr, eps_px=poly_eps)
                 if len(p_arr) >= 3:
                     dets.append((int(c), names[int(c)], float(s), p_arr))
 
         postprocess_done = time.perf_counter()
+        # Do not pass the backend Result/tensors to the measurement thread.
+        speed = getattr(r, "speed", {}) or {}
+        backend_metrics = {}
+        for key in ("preprocess", "inference", "postprocess"):
+            value = speed.get(key)
+            if isinstance(value, (int, float)) and math.isfinite(value):
+                backend_metrics["model_" + key + "_ms"] = float(value)
+        self.perf.count("inference_done")
+        return (cmsg, dmsg, bgr, dets, start, t0, t1, postprocess_done, pair_wait_ms, backend_metrics)
+
+    def measure_pair(self, job):
+        cmsg, dmsg, bgr, dets, start, t0, t1, postprocess_done, pair_wait_ms, backend_metrics = job
+        measure_start = time.perf_counter()
+        if self._pair_age(cmsg, dmsg) is None:
+            self.perf.count("stale_measure_skip")
+            return
+        color_ms = 0.0
+        measured = 0
+        stamp = stamp_s(cmsg.header)
         with self._proc_lock:
+            if self._last_processed_stamp is not None and (
+                    stamp <= self._last_processed_stamp or stamp - self._last_processed_stamp > 0.5):
+                self.smoother.reset()
+            self._last_processed_stamp = stamp
             if self.measurer is None and dmsg is not None:
                 self.setup_measurer(cmsg.width, cmsg.height)
             targets = []
@@ -455,20 +520,32 @@ class YoloDetector(Node):
             t2 = time.perf_counter()
             self.stats["n"] += 1
             self.stats["infer"].append(1000.0 * (t1 - t0))
-            self.stats["measure"].append(1000.0 * (t2 - t1))
+            self.stats["measure"].append(1000.0 * (t2 - measure_start + postprocess_done - t1))
             self.stats["n_pub"] = len(targets)
             world_frame = self.world_frame
 
-        self.publish(cmsg.header, targets, 1000.0 * (t1 - t0), world_frame)
+        if self._pair_age(cmsg, dmsg) is None:
+            self.perf.count("stale_output_skip")
+            with self._proc_lock:
+                self.smoother.reset()
+            return
+        capture_stamp = min(stamp_s(m.header) for m in (cmsg, dmsg) if m is not None)
+        if not self.publish(cmsg.header, targets, 1000.0 * (t1 - t0), world_frame, capture_stamp=capture_stamp):
+            self.perf.count("stale_output_skip")
+            with self._proc_lock:
+                self.smoother.reset()
+            return
         debug_start = time.perf_counter()
         self._publish_debug(cmsg.header, bgr, targets)
         end = time.perf_counter()
-        self.perf.frame(cmsg.header, infer_ms=(t1-t0)*1000, measure_ms=(t2-t1)*1000,
+        self.perf.frame(cmsg.header, infer_ms=(t1-t0)*1000, measure_ms=(t2-measure_start+postprocess_done-t1)*1000,
+                        measurement_cpu_ms=(t2-measure_start)*1000,
                         color_refine_ms=color_ms, postprocess_ms=(postprocess_done-t1)*1000,
-                        pair_wait_ms=self.frames.last_wait_ms, publication_ms=(debug_start-t2)*1000,
+                        pair_wait_ms=pair_wait_ms, measurement_queue_ms=(measure_start-postprocess_done)*1000,
+                        publication_ms=(debug_start-t2)*1000,
                         debug_ms=(end-debug_start)*1000, total_ms=(end-start)*1000,
                         rgb_depth_dt_ms=abs(stamp_ns(cmsg.header)-stamp_ns(dmsg.header))/1e6 if dmsg is not None else None,
-                        depth_available=dmsg is not None, detections=len(dets), color_measured=measured)
+                        depth_available=dmsg is not None, detections=len(dets), color_measured=measured, **backend_metrics)
 
     @staticmethod
     def _box(v):
@@ -556,7 +633,7 @@ class YoloDetector(Node):
             self.pub_mk.publish(ma)
         self._pub_mk_ids = cur_ids
 
-    def publish(self, header, targets, infer_ms, world_frame):
+    def publish(self, header, targets, infer_ms, world_frame, capture_stamp=None):
         T_wo = self.lookup_world_T(header.frame_id, world_frame)
         items = []
         for i, t in enumerate(targets):
@@ -566,17 +643,23 @@ class YoloDetector(Node):
             items.append(d)
         out = {
             "stamp": stamp_s(header),
+            "capture_stamp": stamp_s(header) if capture_stamp is None else capture_stamp,
             "frame_id": header.frame_id,
             "world_frame": world_frame if T_wo is not None else "",
             "infer_ms": round(infer_ms, 1),
             "targets": items,
         }
-        self.pub_json.publish(String(data=json.dumps(out, ensure_ascii=False, separators=(",", ":"))))
+        payload = String(data=json.dumps(out, ensure_ascii=False, separators=(",", ":")))
+        if fresh_age(out["capture_stamp"], self.get_clock().now().nanoseconds * 1e-9,
+                     self.capture_max_age_s) is None:
+            return False
+        self.pub_json.publish(payload)
 
         if self.pub_mk.get_subscription_count():
             self._publish_markers(header, targets)
         else:
             self._pub_mk_ids.clear()
+        return True
 
     def report(self):
         with self._proc_lock:
@@ -596,8 +679,11 @@ class YoloDetector(Node):
 
     def destroy_node(self):
         self.running = False
+        self._measurement_slot.close()
         if hasattr(self, "worker") and self.worker.is_alive():
             self.worker.join(timeout=2.0)
+        if self.measure_worker is not None and self.measure_worker.is_alive():
+            self.measure_worker.join(timeout=2.0)
         super().destroy_node()
 
 

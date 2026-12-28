@@ -290,3 +290,35 @@ def test_banded_uint16_matches_float_frame_rounding(bands):
         b = optimized.apply_mm(d16)
         np.testing.assert_array_equal(a, b)
         assert ref.last_stats == optimized.last_stats
+
+
+def test_temporal_private_output_matches_original_and_no_alias_public():
+    from robot7dof_vision.preprocess import TemporalFilterMM
+    rng = np.random.default_rng(7)
+    a, b = TemporalFilterMM(.3, 15, 3), TemporalFilterMM(.3, 15, 3)
+    for _ in range(8):
+        d = np.rint(scene(rng) * 1000).astype(np.uint16)
+        x = a.apply(d)
+        y = b.apply(d, copy_output=False)
+        assert not np.shares_memory(x, a.state)
+        np.testing.assert_array_equal(x, y)
+        np.testing.assert_array_equal(a.age, b.age)
+
+
+def test_shared_band_lut_updates_without_changing_result():
+    from robot7dof_vision.preprocess import BandedDepthFilter
+    rng = np.random.default_rng(42)
+    a = BandedDepthFilter(DepthFilterParams(), 4)
+    b = BandedDepthFilter(DepthFilterParams(), 4)
+    for offset in (0., .01, .03):
+        a.p.inv_offset = b.p.inv_offset = offset
+        d = np.rint(scene(rng) * 1000).astype(np.uint16)
+        result = a.apply_mm(d)
+        # Independent per-band LUT reference, same padding and temporal state.
+        if b.shape != d.shape:
+            b._setup(d.shape)
+        ref = np.empty_like(d)
+        for i,(r0,r1) in enumerate(b.cuts):
+            lo,hi=max(0,r0-b.PAD),min(d.shape[0],r1+b.PAD)
+            ref[r0:r1] = np.rint(b.subs[i]._run(d[lo:hi])[r0-lo:r1-lo])
+        np.testing.assert_array_equal(result, ref)

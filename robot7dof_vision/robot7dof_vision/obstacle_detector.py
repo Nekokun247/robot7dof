@@ -146,6 +146,8 @@ def _del_marker(header, ns, mid):
 
 from .perf_probe import PerfProbe
 from .frame_schedule import CaptureRateGate
+from robot7dof_bridge.vision_freshness import (fresh_age, result_capture_stamp, newer_capture,
+                                              OBSTACLE_MAX_AGE_S)
 
 
 class ObstacleDetectorNode(Node):
@@ -192,6 +194,7 @@ class ObstacleDetectorNode(Node):
         # Loại trừ vật gắp từ YOLO
         self.declare_parameter("exclude_targets", True)
         self.declare_parameter("targets_max_age_s", 0.5)
+        self.declare_parameter("capture_max_age_s", OBSTACLE_MAX_AGE_S)
         self.declare_parameter("exclude_dilate_px", 6)
         self.declare_parameter("exclude_all_targets", False)   # true = cách cũ: bỏ qua MỌI vật YOLO thấy
         self.declare_parameter("known_max_age_s", 1.5)
@@ -220,6 +223,7 @@ class ObstacleDetectorNode(Node):
         self.rate_hz = float(p("rate_hz"))
         self.predict_s = float(p("predict_s"))
         self.targets_max_age_s = float(p("targets_max_age_s"))
+        self.capture_max_age_s = float(p("capture_max_age_s"))
         self.exclude_dilate_px = int(p("exclude_dilate_px"))
         self.exclude_robot = bool(p("exclude_robot"))
         self.robot_package = str(p("robot_package"))
@@ -309,6 +313,8 @@ class ObstacleDetectorNode(Node):
             self.get_logger().warn("không nạp được tf2_ros: chỉ phát tọa độ trong hệ camera và tắt lọc robot")
 
         self.targets, self.t_targets = [], 0.0
+        self._target_capture_stamp = None
+        self._target_last_stamp = None
         self.known, self.held, self.t_known = [], None, 0.0
 
         self.create_subscription(Image, str(p("depth_topic")), self.on_depth, LATEST_ONLY)
@@ -328,6 +334,8 @@ class ObstacleDetectorNode(Node):
                 self.tracker.default_dt = 1.0 / max(self.rate_hz, 1.0)
             elif nm == "predict_s":
                 self.predict_s = float(val)
+            elif nm == "capture_max_age_s":
+                self.capture_max_age_s = float(val)
             elif nm == "targets_max_age_s":
                 self.targets_max_age_s = float(val)
             elif nm == "exclude_dilate_px":
@@ -585,10 +593,21 @@ class ObstacleDetectorNode(Node):
     def on_targets(self, msg):
         try:
             d = json.loads(msg.data)
-        except ValueError:
+            stamp = result_capture_stamp(d)
+            newest = float(d.get("stamp", 0.0))
+            now_ros = self.get_clock().now().nanoseconds * 1e-9
+            if (fresh_age(stamp, now_ros, self.targets_max_age_s) is None
+                    or fresh_age(newest, now_ros, self.targets_max_age_s) is None
+                    or not newer_capture(newest, self._target_last_stamp, now_ros)):
+                self.perf.count("target_mask_stale_skip")
+                return
+            self.targets = [t for t in d.get("targets", []) if isinstance(t, dict)
+                            and t.get("observed", True) and t.get("ok")]
+            self._target_capture_stamp = stamp
+            self._target_last_stamp = newest
+            self.t_targets = time.monotonic()
+        except (ValueError, TypeError, AttributeError, OverflowError):
             return
-        self.targets = [t for t in d.get("targets", []) if isinstance(t, dict)]
-        self.t_targets = time.monotonic()
 
     def on_task(self, msg):
         """/task/state của pick_place: vật đã có trong Planning Scene và vật đang cầm."""
@@ -605,7 +624,9 @@ class ObstacleDetectorNode(Node):
     def exclude_targets_mask(self, shape, robot_mask):
         """Mặt nạ các vật gắp cần bỏ qua (xem đầu file), hoặc None."""
         now = time.monotonic()
-        if not self.targets or now - self.t_targets > self.targets_max_age_s:
+        if (not self.targets or now - self.t_targets > self.targets_max_age_s
+                or fresh_age(self._target_capture_stamp, self.get_clock().now().nanoseconds * 1e-9,
+                             self.targets_max_age_s) is None):
             return None
         k = self.k
         if self.exclude_all:
@@ -683,6 +704,9 @@ class ObstacleDetectorNode(Node):
             self.perf.count("failed_skip")
             return
         msg_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if fresh_age(msg_stamp, self.get_clock().now().nanoseconds * 1e-9, self.capture_max_age_s) is None:
+            self.perf.count("stale_input_skip")
+            return
         reason = self._rate_gate.check(msg_stamp, now, self.rate_hz)
         if reason:
             self.perf.count(reason)
@@ -732,7 +756,11 @@ class ObstacleDetectorNode(Node):
                                       empty_fn=lambda sl: self.det.empty_patch(d16, sl))
         self.times.append((time.perf_counter() - t0) * 1000.0)
         track_done = time.perf_counter()
-        self.publish(msg.header, tracked)
+        # A dropped measurement is not an empty scene. Do not publish an
+        # empty valid JSON message or refresh the consumer's freshness clock.
+        if not self.publish(msg.header, tracked):
+            self.perf.count("stale_output_skip")
+            return
         if self.pub_mask.get_subscription_count() and self.det.last_mask is not None:
             self.pub_mask.publish(array_to_msg(self.det.last_mask, "mono8", msg.header))
         end = time.perf_counter()
@@ -818,7 +846,11 @@ class ObstacleDetectorNode(Node):
             "robot_polys_px": self._robot_polys,
             "px_scale": self.k,
         }
-        self.pub_json.publish(String(data=json.dumps(out, ensure_ascii=False, separators=(",", ":"))))
+        payload = String(data=json.dumps(out, ensure_ascii=False, separators=(",", ":")))
+        if fresh_age(out["stamp"], self.get_clock().now().nanoseconds * 1e-9,
+                     self.capture_max_age_s) is None:
+            return False
+        self.pub_json.publish(payload)
 
         if self.pub_mk.get_subscription_count():
             self._publish_markers(header, tracked)
@@ -829,6 +861,7 @@ class ObstacleDetectorNode(Node):
         self.n_pub = len(tracked)
         self.n_mov = n_mov
         self.n_occ = n_occ
+        return True
 
     def report(self):
         if self.times:
