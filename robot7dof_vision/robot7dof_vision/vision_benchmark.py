@@ -57,7 +57,13 @@ class Stream:
             self.sample(name, val)
 
     def frame(self, recv, stamp, now_ns, metrics):
+        prev_recv = self.last_recv
         self.event(recv, metrics)
+        if prev_recv is not None:
+            gap = recv - prev_recv
+            for threshold in (0.25, 0.5, 1.0):
+                if gap > threshold:
+                    self.counts[f"gap_over_{int(threshold * 1000)}ms"] += 1
         if isinstance(stamp, int) and stamp > 0:
             if self.last_stamp is not None:
                 if stamp == self.last_stamp:

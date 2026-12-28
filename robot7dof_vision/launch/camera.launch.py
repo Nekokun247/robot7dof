@@ -107,7 +107,11 @@ def setup(context):
         raise RuntimeError(f"align phải là hw hoặc sw, nhận '{align}'")
 
     k_fast = int(lc("fast_decimate") or "2")
-    fast = lc("obstacles") == "true" and k_fast > 1          # có làn nhanh cho vật cản
+    fast = lc("obstacles") == "true" and k_fast > 1
+    live_guard = lc("capture_guard") == "true"
+    def guard(in_s, out_s):
+        return {"input_max_age_s": in_s if live_guard else 0.0,
+                "output_max_age_s": out_s if live_guard else 0.0}          # có làn nhanh cho vật cản
 
     # ---- driver Orbbec
     path = os.path.join(get_package_share_directory("orbbec_camera"), "launch", lc("orbbec_launch"))
@@ -138,7 +142,8 @@ def setup(context):
         over = {"register": align == "sw",
                 "inv_offset": float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
                 "auto_offset": lc("auto_offset") == "true",
-                "max_hz": float(lc("hd_rate")) if fast else 0.0}
+                "max_hz": float(lc("hd_rate")) if fast else 0.0,
+                **guard(0.15, 0.22), "filter_reserve_s": 0.025 if live_guard else 0.0}
         if lc("hd_threads"):
             over["threads"] = max(1, int(lc("hd_threads")))
         actions.append(Node(package="robot7dof_vision", executable="depth_filter", name="depth_filter",
@@ -148,7 +153,7 @@ def setup(context):
     if lc("enhance") == "true":
         ep = lc("enhance_params") or os.path.join(here, "config", f"color_enhance_{profile}.yaml")
         actions.append(Node(package="robot7dof_vision", executable="color_enhance", name="color_enhance",
-                            parameters=[ep], respawn=True, respawn_delay=1.0))      # node này chết là YOLO mất ảnh
+                            parameters=[ep, {**guard(0.12, 0.16), "max_hz": float(lc("color_rate"))}], respawn=True, respawn_delay=1.0))      # node này chết là YOLO mất ảnh
 
     # ---- phát hiện vật cản (cần ảnh nền: capture_background)
     if lc("obstacles") == "true":
@@ -159,7 +164,8 @@ def setup(context):
                     "inv_offset": float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
                     "auto_offset": lc("auto_offset") == "true",
                     "output": "/camera/depth_fast/image_raw", "output_info": "/camera/depth_fast/camera_info",
-                    "aligned_output": "/camera/depth_fast_aligned/image_raw"}
+                    "aligned_output": "/camera/depth_fast_aligned/image_raw",
+                    **guard(0.10, 0.15), "filter_reserve_s": 0.012 if live_guard else 0.0}
             actions.append(Node(package="robot7dof_vision", executable="depth_filter", name="depth_filter_fast",
                                 parameters=[lc("filter_params"), over]))
             od = {"depth_topic": "/camera/depth_fast/image_raw", "rate_hz": 30.0}
@@ -169,6 +175,9 @@ def setup(context):
     # ---- nhận dạng vật gắp (YOLO-seg + độ sâu)
     if lc("yolo") == "true":
         yp = {"model": lc("yolo_model")} if lc("yolo_model") else {}
+        if lc("yolo_fresh_pairing") == "false":
+            yp["pair_preferred_dt_s"] = 0.0
+            yp["inference_start_max_age_s"] = 0.0
         if lc("yolo_overlap"):
             yp["pipeline_overlap"] = lc("yolo_overlap") == "true"
         if lc("enhance") != "true":                              # không có ảnh đã chuẩn hóa thì nhận dạng trên ảnh gốc
@@ -200,6 +209,12 @@ def generate_launch_description():
                                description="làn nhanh cho vật cản: giảm mẫu độ sâu k lần (1 = đọc luồng HD như cũ)"),
          DeclareLaunchArgument("yolo", default_value="false"),
          DeclareLaunchArgument("yolo_model", default_value="", description="trống = yolo/best.engine|best.pt"),
+         DeclareLaunchArgument("capture_guard", default_value="true",
+                               description="live image deadlines before heavy processing; false for replay/A-B"),
+         DeclareLaunchArgument("color_rate", default_value="0",
+                               description="optional color enhancement cap; 0 = full camera rate"),
+         DeclareLaunchArgument("yolo_fresh_pairing", default_value="true",
+                               description="false restores v0.4.2 pairing and disables inference admission budget"),
          DeclareLaunchArgument("yolo_overlap", default_value="",
                                description="true/false override; trống = YAML/mặc định true"),
          DeclareLaunchArgument("yolo_params", default_value="",

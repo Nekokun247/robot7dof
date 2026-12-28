@@ -56,13 +56,15 @@ class FramePairer:
     independently of camera/ROS clock alignment.
     """
     def __init__(self, n_color=24, alive_s=0.7, grace_s=0.1,
-                 clock=time.monotonic, max_queue_s=0.25, count=None):
+                 clock=time.monotonic, max_queue_s=0.25, count=None, preferred_dt_s=None):
         self.cond = threading.Condition()
         self.colors = deque(maxlen=n_color)  # stamp, reception, message
         self.depths = deque(maxlen=8)
         self.t_depth = -1e9
         self.alive_s, self.grace_s, self.clock = float(alive_s), float(grace_s), clock
         self.max_queue_s = max_queue_s
+        # None preserves v0.4.2 pairing for diagnostics and older callers.
+        self.preferred_dt_s = preferred_dt_s
         self.count = count or (lambda key: None)
         self._last_color = -float("inf")
         self._last_color_in = None
@@ -111,6 +113,8 @@ class FramePairer:
         while self.depths and now - self.depths[0][1] > self.max_queue_s:
             self.depths.popleft()
             self.count("pair_stale_depth")
+        if self.preferred_dt_s is not None:
+            return self._match_ready(max_dt_s, now)
         for i in range(len(self.depths) - 1, -1, -1):
             td, t_in, dmsg = self.depths[i]
             if not self.colors or (self.colors[-1][0] < td - 1e-4 and now - t_in < self.grace_s):
@@ -138,6 +142,58 @@ class FramePairer:
                 return cmsg, dmsg
             self.count("pair_no_match")
             return None
+        return None
+
+    def _match_ready(self, max_dt_s, now):
+        """Choose the newest ready pair, without head-of-line blocking.
+
+        Prefer a near-synchronous pair immediately. If the newest available
+        color precedes depth by more than the preferred skew, allow a short
+        grace for a better color. An unmatched newer depth must not discard
+        an older valid pair. All selected stamps are strictly increasing.
+        """
+        pref = min(max_dt_s, self.preferred_dt_s)
+        # Consumed colors can never be chosen again. Unlike a reception-age
+        # gate, keep recent capture history for slow depth registration.
+        while self.colors and self.colors[0][0] <= self._last_color:
+            self.colors.popleft()
+        rejected = []
+        ready = []
+        for i in range(len(self.depths) - 1, -1, -1):
+            td, arrived, dm = self.depths[i]
+            if not self.colors:
+                if now - arrived >= self.grace_s:
+                    rejected.append((i, "pair_no_match"))
+                continue
+            tc, _, cm = min(self.colors, key=lambda c: abs(c[0] - td))
+            skew = abs(tc - td)
+            waiting = self.colors[-1][0] < td and now - arrived < self.grace_s
+            if skew <= pref or (skew <= max_dt_s and not waiting):
+                ready.append((i, tc, cm, dm, arrived, skew))
+            elif not waiting and (self.colors[-1][0] >= td or now - arrived >= self.grace_s):
+                rejected.append((i, "pair_no_match"))
+        if ready:
+            # Prefer a near-synchronous pair over a newer poorly matched one.
+            i, tc, cm, dm, arrived, skew = next(
+                (r for r in ready if r[5] <= pref), ready[0])
+            # Reject expired newer depths only; older pending work is
+            # superseded by the selected capture. Retain newer unready ones.
+            for j, reason in rejected:  # descending indices
+                if j > i:
+                    del self.depths[j]
+                    self.count(reason)
+            for _ in range(i):
+                self.depths.popleft()
+                self.count("pair_superseded_depth")
+            self.depths.popleft()
+            self._last_color = tc
+            self.last_wait_ms = max(0.0, now - arrived) * 1000
+            if skew > pref:
+                self.count("pair_relaxed_skew")
+            return cm, dm
+        for i, reason in rejected:
+            del self.depths[i]
+            self.count(reason)
         return None
 
     def next(self, max_dt_s, timeout_s=0.5):

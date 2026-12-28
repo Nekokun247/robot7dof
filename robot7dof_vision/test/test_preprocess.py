@@ -322,3 +322,30 @@ def test_shared_band_lut_updates_without_changing_result():
             lo,hi=max(0,r0-b.PAD),min(d.shape[0],r1+b.PAD)
             ref[r0:r1] = np.rint(b.subs[i]._run(d[lo:hi])[r0-lo:r1-lo])
         np.testing.assert_array_equal(result, ref)
+
+
+@pytest.mark.parametrize("k,min_valid,max_range", [(3, .5, 10), (5, .5, 10), (5, .8, 25)])
+def test_v043_hole_fill_exact_legacy(k, min_valid, max_range):
+    """Independent v0.4.2 operation order, including border and rounding."""
+    import cv2
+    from robot7dof_vision.preprocess import fill_small_holes_mm
+    rng = np.random.default_rng(43)
+    for probability in (0.0, .03, .5, .99, 1.0):
+        d = rng.integers(690, 702, size=(70, 90), dtype=np.uint16)
+        d[30:, 30:] += 100
+        d[rng.random(d.shape) < probability] = 0
+        valid = cv2.compare(d, 0, cv2.CMP_GT)
+        hole0 = cv2.bitwise_not(valid)
+        sums = cv2.boxFilter(d, cv2.CV_32F, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT)
+        n = cv2.boxFilter(valid, cv2.CV_32F, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT) / 255.
+        kern = np.ones((k, k), np.uint8)
+        lo = cv2.erode(d - np.uint16(1), kern, borderType=cv2.BORDER_CONSTANT, borderValue=65535) + np.uint16(1)
+        hi = cv2.dilate(d, kern, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        rng_ok = cv2.compare(cv2.subtract(hi, lo), int(max_range), cv2.CMP_LT)
+        many = cv2.compare(n, float(min_valid * k * k), cv2.CMP_GE)
+        hole = cv2.bitwise_and(hole0, cv2.bitwise_and(rng_ok, many)).view(bool)
+        ref = d.copy()
+        ref[hole] = np.rint(sums[hole] / np.maximum(n[hole], 1e-6)).astype(np.uint16)
+        got, count = fill_small_holes_mm(d, k, min_valid, max_range)
+        np.testing.assert_array_equal(got, ref)
+        assert count == int(np.count_nonzero(hole))

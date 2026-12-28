@@ -71,9 +71,9 @@ class TopFaceFitter:
         c, s = np.cos(Q[:, 2]), np.sin(Q[:, 2])
         return np.stack([np.stack([c, -s], 1), np.stack([s, c], 1)], 1)                                # M x 2 x 2
 
-    def _edges(self, Q, k):
+    def _edges(self, Q, k, rotations=None):
         """Q: M x 4 (x, y mm; góc rad; phình mm) -> M x 4 điểm mỗi cạnh, 0..1."""
-        R, M = self._rot(Q), len(Q)
+        R, M = self._rot(Q) if rotations is None else rotations, len(Q)
         dim = k["lw"][None] + Q[:, 3:4]
         local = (self._e[None] * dim[:, None, None]).reshape(M, -1, 2)
         w = rotate_points(R, local).reshape(M, 4, self.N, 2) + Q[:, None, None, :2]
@@ -85,14 +85,16 @@ class TopFaceFitter:
         d = g[..., :3] * n[:, :, None, None, 0] + g[..., 3:] * n[:, :, None, None, 1]
         return np.minimum(np.sqrt((d * d).sum(-1)) / k["clip"], 1.0).mean(-1)
 
-    def _mask_px(self, Q, k):
+    def _mask_px(self, Q, k, rotations=None):
         """Lệch (px) giữa bóng hộp và viền mặt nạ, đo bằng hàm tựa theo 24 hướng."""
-        c = rotate_points(self._rot(Q), self._c * k["lw"]) + Q[:, None, :2]                 # M x 4 x 2 (mm)
+        R = self._rot(Q) if rotations is None else rotations
+        c = rotate_points(R, self._c * k["lw"]) + Q[:, None, :2]                 # M x 4 x 2 (mm)
         h = np.maximum((c @ k["J"].T + k["p0"]) @ self._dir.T, (c @ k["Jb"].T + k["pb"]) @ self._dir.T).max(1)
         return np.minimum(np.abs(h - k["hm"]), self.CAP_PX).mean(1)
 
     def _score(self, Q, k):
-        E, m = self._edges(Q, k), self._mask_px(Q, k)
+        rotations = self._rot(Q)
+        E, m = self._edges(Q, k, rotations), self._mask_px(Q, k, rotations)
         return (E.sum(1) + 1.5 * E.min(1)) / 5.5 - self.W_MASK * m - 0.004 * np.abs(Q[:, 3]), E, m
 
     def fit(self, bgr, top_m, R_cam, lw_mm, h_mm, poly_px):
@@ -123,8 +125,10 @@ class TopFaceFitter:
         c = rotate_points(rotations, self._c * lw)
         J2 = 0.5 * (J + Jb)
         h0 = np.maximum((c @ J.T + k["p0"]) @ self._dir.T, (c @ Jb.T + k["pb"]) @ self._dir.T).max(1)      # góc x 24
-        r = np.abs(((U @ J2.T) @ self._dir.T)[:, None] + (h0 - k["hm"])[None])                             # dời x góc x 24
-        m = np.minimum(r, self.CAP_PX).mean(2).ravel()
+        r = ((U @ J2.T) @ self._dir.T)[:, None] + (h0 - k["hm"])[None]  # dời x góc x 24
+        np.abs(r, out=r)
+        np.minimum(r, self.CAP_PX, out=r)
+        m = r.mean(2).ravel()
         count = min(240, len(m))
         i = np.argpartition(m, min(count, len(m) - 1))[:count]
         iu, ia = np.divmod(i, len(yaws))

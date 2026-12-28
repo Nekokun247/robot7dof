@@ -25,6 +25,7 @@ Thông số trong config/depth_filter.yaml (đổi được lúc chạy bằng r
 xử lý trung bình của từng bước.
 """
 import json
+import math
 import threading
 import time
 
@@ -48,6 +49,7 @@ from .ros_utils import array_to_msg, camera_info_KD, depth16_view, fixed_camera_
 
 from .perf_probe import PerfProbe
 from .frame_schedule import CaptureRateGate
+from .capture_guard import CaptureGuard
 
 
 class DepthFilterNode(Node):
@@ -80,8 +82,15 @@ class DepthFilterNode(Node):
         self.declare_parameter("board_z_mm", 0.0)
         self.declare_parameter("board_exclude_mm", [70.0, 250.0, 120.0])    # các hình tròn x y r bỏ qua (đế robot)
         self.declare_parameter("skip_idle", True)
+        self.declare_parameter("input_max_age_s", 0.0)  # startup, live launch overrides
+        self.declare_parameter("output_max_age_s", 0.0)
+        self.declare_parameter("filter_reserve_s", 0.0)  # startup, minimum compute budget left
         self.declare_parameter("max_hz", 0.0)                    # 0 = theo camera
         g = lambda k: self.get_parameter(k).value  # noqa: E731
+        self.guard = CaptureGuard(g("input_max_age_s"), g("output_max_age_s"))
+        self.filter_reserve_s = float(g("filter_reserve_s"))
+        if not math.isfinite(self.filter_reserve_s) or self.filter_reserve_s < 0:
+            raise ValueError("filter_reserve_s must be finite and nonnegative")
         self.auto_offset = bool(g("auto_offset"))
         self.skip_idle, self.max_hz = bool(g("skip_idle")), float(g("max_hz"))
         self.base_offset = float(g("inv_offset"))
@@ -96,7 +105,7 @@ class DepthFilterNode(Node):
         self.filt = BandedDepthFilter(self._params(), int(self.get_parameter("threads").value))
         self.add_on_set_parameters_callback(self._on_set)
         self.register = bool(self.get_parameter("register").value)
-        self.pub = self.create_publisher(Image, self.get_parameter("output").value, qos_profile_sensor_data)
+        self.pub = self.create_publisher(Image, self.get_parameter("output").value, LATEST_ONLY)
         self.pub_info = self.create_publisher(CameraInfo, self.get_parameter("output_info").value,
                                               qos_profile_sensor_data)
         self.depth_info = self.color_info = None
@@ -115,10 +124,14 @@ class DepthFilterNode(Node):
             self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         if self.register:
             self.pub_aligned = self.create_publisher(Image, self.get_parameter("aligned_output").value,
-                                                     qos_profile_sensor_data)
+                                                     LATEST_ONLY)
         self.times = {"căn ảnh": [], "lọc": [], "tổng": []}
         self.n_in = 0
         self.perf = PerfProbe(self)
+        self.perf.metadata.update(input_max_age_s=self.guard.input_limit_s,
+                                  output_max_age_s=self.guard.output_limit_s,
+                                  bands=self.filt.bands, decimate=self.k, register=self.register,
+                                  filter_reserve_s=self.filter_reserve_s, image_history_depth=1)
         # hai bước chạy song song: luồng nhận khung căn ảnh, luồng phụ lọc + phát (numpy/OpenCV nhả GIL)
         self.slot = None
         self.cv = threading.Condition()
@@ -303,8 +316,22 @@ class DepthFilterNode(Node):
             return None
 
     # ------------------------------------------------------------------ xử lý
+    def _accept_capture(self, header, *, output=False, reserve_s=0.0):
+        stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
+        return self.guard.accepts(stamp, self.get_clock().now().nanoseconds * 1e-9, output=output, reserve_s=reserve_s)
+
     def on_depth(self, msg):
         self.perf.count("input")
+        try:
+            self._on_depth(msg)
+        except Exception as e:
+            self.perf.count("error")
+            self.get_logger().error(f"bỏ khung độ sâu lỗi: {e!r}", throttle_duration_sec=5.0)
+
+    def _on_depth(self, msg):
+        if not self._accept_capture(msg.header):
+            self.perf.count("stale_input_skip")
+            return
         t0 = time.perf_counter()
         now = time.monotonic()
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
@@ -320,6 +347,10 @@ class DepthFilterNode(Node):
             if not self.auto_offset or now - self._t_idle < 1.0:
                 return
             self._t_idle = now
+        if str(msg.encoding).lower() not in ("16uc1", "mono16"):
+            raise ValueError(f"unsupported depth encoding: {msg.encoding}")
+        if msg.width <= 0 or msg.height <= 0 or msg.step < 2 * msg.width or msg.step % 2:
+            raise ValueError("invalid depth image shape/stride")
         d = depth16_view(msg)
         if self.k > 1:
             d = decimate_min(d, self.k)
@@ -338,6 +369,9 @@ class DepthFilterNode(Node):
                 return
             applied = self.reg.offset
             d = self.reg.apply(d)
+            if not self._accept_capture(header, output=True):
+                self.perf.count("stale_register_skip")
+                return
             self._track_drift(d, applied)
             header.frame_id = self.color_info.header.frame_id
             self.times["căn ảnh"].append((time.perf_counter() - t0) * 1000)
@@ -348,7 +382,9 @@ class DepthFilterNode(Node):
                     f"ảnh độ sâu sau khi căn: {fill:.1f} % điểm có độ sâu"
                     + ("" if fill > 30 else " (quá ít: thông số nội hoặc TF giữa hai camera sai?)"))
             if self.pub_aligned.get_subscription_count():
-                self.pub_aligned.publish(array_to_msg(d, "16UC1", header))
+                aligned_msg = array_to_msg(d, "16UC1", header)
+                if self._accept_capture(header, output=True):
+                    self.pub_aligned.publish(aligned_msg)
         else:
             if self.color_info is not None and d.shape == (self.color_info_fixed.height, self.color_info_fixed.width):
                 self._track_drift(d, 0.0)              # driver đã căn sẵn: d là độ sâu gốc, phần bù nằm trong bảng tra của bộ lọc
@@ -361,6 +397,9 @@ class DepthFilterNode(Node):
                 f"ảnh độ sâu {msg.width}x{msg.height} khác ảnh màu {self.color_info.width}x"
                 f"{self.color_info.height}: driver chưa căn ảnh. Chạy camera.launch.py align:=sw để căn bằng phần mềm")
             self.warned = True
+        if not self._accept_capture(header, output=True):
+            self.perf.count("stale_register_skip")
+            return
         with self.cv:                                   # giao cho luồng lọc; khung cũ chưa xử lý thì bỏ
             if self.slot is not None:
                 self.perf.count("slot_overwrite")
@@ -376,23 +415,53 @@ class DepthFilterNode(Node):
                     return
                 d, header, t0, queued = self.slot
                 self.slot = None
-            t1 = time.perf_counter()
-            with self._filt_lock:
-                stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
-                prev = self._last_filtered_stamp
-                if (t1 - self._t_last_out > 0.5 or
-                        (prev is not None and (stamp <= prev or stamp - prev > 0.5))):
+            try:
+                self._filter_frame(d, header, t0, queued)
+            except Exception as e:
+                self.perf.count("error")
+                with self._filt_lock:
                     self.filt.reset()
-                self._t_last_out = t1
-                self._last_filtered_stamp = stamp
-                out = self.filt.apply_mm(d)
-            t2 = time.perf_counter()
-            self.pub.publish(array_to_msg(out, "16UC1", header))
-            self.times["lọc"].append((t2 - t1) * 1000)
-            self.times["tổng"].append((time.perf_counter() - t0) * 1000)
-            self.perf.frame(header, preprocess_ms=(queued-t0)*1000, queue_ms=(t1-queued)*1000,
-                            filter_ms=(t2-t1)*1000, publish_ms=(time.perf_counter()-t2)*1000,
-                            total_ms=(time.perf_counter()-t0)*1000)
+                self.get_logger().error(f"lỗi lọc độ sâu: {e!r}", throttle_duration_sec=5.0)
+
+    def _filter_frame(self, d, header, t0, queued):
+        t1 = time.perf_counter()
+        if not self._accept_capture(header, output=True):
+            self.perf.count("stale_filter_queue_skip")
+            return
+        if not self._accept_capture(header, output=True, reserve_s=self.filter_reserve_s):
+            self.perf.count("filter_budget_skip")
+            return
+        with self._filt_lock:
+            # Recheck after possible parameter/offset lock contention.
+            if not self._accept_capture(header, output=True, reserve_s=self.filter_reserve_s):
+                self.perf.count("filter_budget_skip")
+                return
+            stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
+            prev = self._last_filtered_stamp
+            if (t1 - self._t_last_out > 0.5 or
+                    (prev is not None and (stamp <= prev or stamp - prev > 0.5))):
+                self.filt.reset()
+            self._t_last_out = t1
+            self._last_filtered_stamp = stamp
+            out = self.filt.apply_mm(d)
+        t2 = time.perf_counter()
+        if not self._accept_capture(header, output=True):
+            self.perf.count("stale_filter_output_skip")
+            with self._filt_lock:
+                self.filt.reset()
+            return
+        outgoing = array_to_msg(out, "16UC1", header)
+        if not self._accept_capture(header, output=True):
+            self.perf.count("stale_filter_output_skip")
+            with self._filt_lock:
+                self.filt.reset()
+            return
+        self.pub.publish(outgoing)
+        self.times["lọc"].append((t2 - t1) * 1000)
+        self.times["tổng"].append((time.perf_counter() - t0) * 1000)
+        self.perf.frame(header, preprocess_ms=(queued-t0)*1000, queue_ms=(t1-queued)*1000,
+                        filter_ms=(t2-t1)*1000, publish_ms=(time.perf_counter()-t2)*1000,
+                        total_ms=(time.perf_counter()-t0)*1000)
 
     def report(self):
         tot = list(self.times["tổng"])
@@ -414,7 +483,10 @@ def main(args=None):
         rclpy.spin(n)
     except KeyboardInterrupt:
         pass
-    n.running = False
+    with n.cv:
+        n.running = False
+        n.cv.notify_all()
+    n.worker.join()
     n.destroy_node()
     rclpy.try_shutdown()
 

@@ -118,6 +118,9 @@ class YoloDetector(Node):
         self.declare_parameter("poly_eps_px", 1.5)      # nén đa giác mặt nạ (giảm kích thước JSON 5–10x)
         self.declare_parameter("pipeline_overlap", True)  # startup: GPU inference + CPU measurement
         self.declare_parameter("capture_max_age_s", TARGET_MAX_AGE_S)
+        self.declare_parameter("pair_preferred_dt_s", 0.020)  # startup, <=0 restores v0.4.2 matcher
+        self.declare_parameter("pair_grace_s", 0.035)  # startup, shorter wait for a better color
+        self.declare_parameter("inference_start_max_age_s", 0.250)  # reserve time for computation; 0 disables
         self.declare_parameter("rate_hz", 15.0)         # trần tần số chạy (0 = nhanh nhất có thể)
         self.declare_parameter("debug_jpeg_hz", 10.0)   # trần tần số /targets/debug/compressed (0 = tắt)
         self.declare_parameter("debug_jpeg_quality", 80)
@@ -154,6 +157,12 @@ class YoloDetector(Node):
         self.rate_hz = float(p("rate_hz"))
         self.pipeline_overlap = bool(p("pipeline_overlap"))
         self.capture_max_age_s = float(p("capture_max_age_s"))
+        self.inference_start_max_age_s = float(p("inference_start_max_age_s"))
+        preferred = float(p("pair_preferred_dt_s"))
+        grace = float(p("pair_grace_s"))
+        if (not all(math.isfinite(v) for v in (preferred, grace, self.inference_start_max_age_s))
+                or preferred < 0 or grace < 0 or self.inference_start_max_age_s < 0):
+            raise ValueError("invalid pair/admission parameters")
         self._measurement_slot = LatestSlot()
         self._last_processed_stamp = None
         self.max_dt_s = float(p("max_dt_s"))
@@ -163,7 +172,8 @@ class YoloDetector(Node):
         self.fitter, self._turn = None, 0
 
         self._proc_lock = threading.Lock()  # bảo vệ cấu hình nóng, measurer, smoother, stats
-        self.frames = FramePairer(count=lambda key: self.perf.count(key))         # bộ đệm ảnh màu & độ sâu, có khóa riêng
+        self.frames = FramePairer(count=lambda key: self.perf.count(key),
+                                  preferred_dt_s=preferred or None, grace_s=grace if preferred else 0.1)         # bộ đệm ảnh màu & độ sâu, có khóa riêng
         self.info = None
         self.model = None
         self.measurer = None
@@ -288,11 +298,14 @@ class YoloDetector(Node):
             backend=type(backend).__name__ if backend is not None else "unknown",
             backend_engine=bool(getattr(backend, "engine", False)),
             backend_pt=bool(getattr(backend, "pt", False)),
+            model_file_is_pt=os.path.splitext(path)[1].lower() == ".pt",
             backend_onnx=bool(getattr(backend, "onnx", False)),
             backend_fp16=bool(getattr(backend, "fp16", False)),
             device=str(getattr(backend, "device", self.device)),
             imgsz=self.imgsz, pipeline_overlap=self.pipeline_overlap,
-            capture_max_age_s=self.capture_max_age_s)
+            capture_max_age_s=self.capture_max_age_s,
+            pair_preferred_dt_s=self.frames.preferred_dt_s, pair_grace_s=self.frames.grace_s,
+            inference_start_max_age_s=self.inference_start_max_age_s)
         self.get_logger().info(
             f"mô hình {path}, lớp {self.model.names}, imgsz {self.imgsz}, thiết bị {self.device}, "
             f"retina_masks={self.retina_masks}; khởi động {1000 * (time.perf_counter() - t0):.0f} ms"
@@ -328,11 +341,19 @@ class YoloDetector(Node):
 
     def on_color(self, msg):
         self.perf.count("color_input")
-        self.frames.add_color(stamp_s(msg.header), msg)
+        stamp = stamp_s(msg.header)
+        if fresh_age(stamp, self.get_clock().now().nanoseconds * 1e-9, self.capture_max_age_s) is None:
+            self.perf.count("stale_color_ingress")
+            return
+        self.frames.add_color(stamp, msg)
 
     def on_depth(self, msg):
         self.perf.count("depth_input")
-        self.frames.add_depth(stamp_s(msg.header), msg)
+        stamp = stamp_s(msg.header)
+        if fresh_age(stamp, self.get_clock().now().nanoseconds * 1e-9, self.capture_max_age_s) is None:
+            self.perf.count("stale_depth_ingress")
+            return
+        self.frames.add_depth(stamp, msg)
 
     def on_info(self, msg):
         if self.info is None or (self.info.width, self.info.height) != (msg.width, msg.height):
@@ -398,12 +419,16 @@ class YoloDetector(Node):
             pair = self.frames.next(max_dt_s)
             if pair is None:
                 continue
-            if self._pair_age(*pair) is None:
+            age = self._pair_age(*pair)
+            if age is None:
                 self.perf.count("stale_input_skip")
+                continue
+            if self.inference_start_max_age_s > 0 and age > self.inference_start_max_age_s:
+                self.perf.count("inference_budget_skip")
                 continue
             t_last = time.monotonic()
             try:
-                job = self.infer_pair(*pair)
+                job = self.infer_pair(*pair, capture_age_at_start=age)
                 if self.pipeline_overlap:
                     if self._measurement_slot.put(job):
                         self.perf.count("measurement_slot_overwrite")
@@ -424,7 +449,7 @@ class YoloDetector(Node):
                 self.perf.count("error")
                 self.get_logger().error(f"lỗi đo 3D: {e!r}", throttle_duration_sec=5.0)
 
-    def infer_pair(self, cmsg, dmsg):
+    def infer_pair(self, cmsg, dmsg, capture_age_at_start=None):
         """Only this worker accesses the model / GPU result objects."""
         start = time.perf_counter()
         dmsg = self.same_size(cmsg, dmsg)
@@ -455,7 +480,8 @@ class YoloDetector(Node):
         postprocess_done = time.perf_counter()
         # Do not pass the backend Result/tensors to the measurement thread.
         speed = getattr(r, "speed", {}) or {}
-        backend_metrics = {}
+        backend_metrics = ({"inference_start_capture_age_ms": capture_age_at_start * 1000}
+                           if capture_age_at_start is not None else {})
         for key in ("preprocess", "inference", "postprocess"):
             value = speed.get(key)
             if isinstance(value, (int, float)) and math.isfinite(value):
@@ -466,9 +492,11 @@ class YoloDetector(Node):
     def measure_pair(self, job):
         cmsg, dmsg, bgr, dets, start, t0, t1, postprocess_done, pair_wait_ms, backend_metrics = job
         measure_start = time.perf_counter()
-        if self._pair_age(cmsg, dmsg) is None:
+        age_at_measure = self._pair_age(cmsg, dmsg)
+        if age_at_measure is None:
             self.perf.count("stale_measure_skip")
             return
+        backend_metrics["measurement_start_capture_age_ms"] = age_at_measure * 1000
         color_ms = 0.0
         measured = 0
         stamp = stamp_s(cmsg.header)

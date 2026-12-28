@@ -16,6 +16,8 @@ import math
 import cv2
 import numpy as np
 
+from .depth_merge import merge_registered_bands
+
 
 @dataclass
 class DepthFilterParams:
@@ -190,25 +192,30 @@ def fill_small_holes_mm(d, k, min_valid, max_range_mm):
     hole0 = cv2.bitwise_not(valid)
     if not cv2.countNonZero(hole0):
         return d, 0
-    s = cv2.boxFilter(
-        d, cv2.CV_32F, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT
-    )
+    # Check eligible holes before expensive range/sum passes. Same masks,
+    # borders, count threshold and rounding as v0.4.2.
     n = (
         cv2.boxFilter(
             valid, cv2.CV_32F, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT
         )
         / 255.0
     )
+    many = cv2.compare(n, float(min_valid * k * k), cv2.CMP_GE)
+    candidates = cv2.bitwise_and(hole0, many)
+    if not cv2.countNonZero(candidates):
+        return d, 0
     kern = np.ones((k, k), np.uint8)
     lo = cv2.erode(
         d - np.uint16(1), kern, borderType=cv2.BORDER_CONSTANT, borderValue=65535
     ) + np.uint16(1)
     hi = cv2.dilate(d, kern, borderType=cv2.BORDER_CONSTANT, borderValue=0)
     rng_ok = cv2.compare(cv2.subtract(hi, lo), int(max_range_mm), cv2.CMP_LT)
-    many = cv2.compare(n, float(min_valid * k * k), cv2.CMP_GE)
-    hole = cv2.bitwise_and(hole0, cv2.bitwise_and(rng_ok, many)).view(bool)
+    hole = cv2.bitwise_and(candidates, rng_ok).view(bool)
     cnt = int(np.count_nonzero(hole))
     if cnt:
+        s = cv2.boxFilter(
+            d, cv2.CV_32F, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT
+        )
         out = d.copy()
         out[hole] = np.rint(s[hole] / np.maximum(n[hole], 1e-6)).astype(np.uint16)
         return out, cnt
@@ -598,6 +605,9 @@ class DepthRegistrarFast:
             np.zeros(self.wc * self.hc + 1, np.uint16) for _ in range(self.bands)
         ]
         self.pool = None
+        edges = np.linspace(0, wd * hd, self.bands + 1).astype(int)
+        self.slices = [slice(int(edges[i]), int(edges[i + 1])) for i in range(self.bands)]
+        self._merge_scratch = np.empty(self.wc * self.hc, np.uint16) if self.bands > 1 else None
         self.cmap = None
 
     def set_bias(self, cmap_per_mm):
@@ -651,28 +661,23 @@ class DepthRegistrarFast:
     def apply(self, d16):
         z = np.ascontiguousarray(d16, dtype=np.uint16).reshape(-1)
         n, nb = z.size, self.bands
+        if n != self.size_d[0] * self.size_d[1]:
+            raise ValueError("registration input size mismatch")
         dump = self.wc * self.hc
         if nb <= 1:
-            res = self._band(z, slice(0, n), self.outs[0])[:dump]
+            parts = [self._band(z, self.slices[0], self.outs[0])]
         else:
             if self.pool is None:
                 from concurrent.futures import ThreadPoolExecutor
 
                 self.pool = ThreadPoolExecutor(max_workers=nb)
-            e = np.linspace(0, n, nb + 1).astype(int)
             parts = list(
                 self.pool.map(
-                    lambda i: self._band(z, slice(e[i], e[i + 1]), self.outs[i]),
+                    lambda i: self._band(z, self.slices[i], self.outs[i]),
                     range(nb),
                 )
             )
-            res = parts[0][:dump] - np.uint16(1)
-            for p in parts[1:]:
-                res = cv2.min(res, p[:dump] - np.uint16(1))
-            res += np.uint16(1)
-        res = res.reshape(self.hc, self.wc).copy()
-        res[res == 65535] = 0
-        return res
+        return merge_registered_bands(parts, dump, self._merge_scratch).reshape(self.hc, self.wc)
 
 
 # ----------------------------------------------------------------------------- ảnh màu

@@ -17,7 +17,6 @@ from rclpy.qos import (
     HistoryPolicy,
     QoSProfile,
     ReliabilityPolicy,
-    qos_profile_sensor_data,
 )
 from sensor_msgs.msg import Image
 
@@ -32,6 +31,8 @@ from .ros_utils import array_to_msg, color_view
 
 
 from .perf_probe import PerfProbe
+from .capture_guard import CaptureGuard
+from .frame_schedule import CaptureRateGate
 
 
 class ColorEnhance(Node):
@@ -44,6 +45,15 @@ class ColorEnhance(Node):
             cv2.setNumThreads(int(self.get_parameter("cv_threads").value))
         self.declare_parameter("input", "/camera/color/image_raw")
         self.declare_parameter("output", "/camera/color_enhanced/image_raw")
+        self.declare_parameter("input_max_age_s", 0.0)
+        self.declare_parameter("output_max_age_s", 0.0)
+        self.declare_parameter("max_hz", 0.0)  # startup A/B, no cap by default
+        self.guard = CaptureGuard(self.get_parameter("input_max_age_s").value,
+                                  self.get_parameter("output_max_age_s").value)
+        self.max_hz = float(self.get_parameter("max_hz").value)
+        if not np.isfinite(self.max_hz) or self.max_hz < 0:
+            raise ValueError("max_hz must be finite and nonnegative")
+        self.rate_gate = CaptureRateGate()
         self.declare_parameter("mode", "reference")
         self.declare_parameter(
             "gamma", 1.0
@@ -89,15 +99,15 @@ class ColorEnhance(Node):
         self.n = 0
         self.size_ok = None
         self.add_post_set_parameters_callback(self._after_set)
+        latest = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
+                            reliability=ReliabilityPolicy.BEST_EFFORT)
         self.pub = self.create_publisher(
-            Image, self.get_parameter("output").value, qos_profile_sensor_data
+            Image, self.get_parameter("output").value, latest
         )
         self.perf = PerfProbe(self)
-        latest = QoSProfile(
-            depth=1,
-            history=HistoryPolicy.KEEP_LAST,
-            reliability=ReliabilityPolicy.BEST_EFFORT,
-        )
+        self.perf.metadata.update(input_max_age_s=self.guard.input_limit_s,
+                                  output_max_age_s=self.guard.output_limit_s,
+                                  max_hz=self.max_hz, image_history_depth=1)
         self.create_subscription(
             Image, self.get_parameter("input").value, self.on_img, latest
         )
@@ -210,6 +220,14 @@ class ColorEnhance(Node):
 
     def _on_img(self, msg):
         t0 = time.perf_counter()
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if not self.guard.accepts(stamp, self.get_clock().now().nanoseconds * 1e-9):
+            self.perf.count("stale_input_skip")
+            return
+        reason = self.rate_gate.check(stamp, time.monotonic(), self.max_hz)
+        if reason:
+            self.perf.count(reason)
+            return
         has_sub = self.pub.get_subscription_count() > 0
         if not has_sub:
             self.perf.count("idle")
@@ -277,7 +295,14 @@ class ColorEnhance(Node):
                 enc=enc,
             )
         denoised = time.perf_counter()
-        self.pub.publish(array_to_msg(out, enc, msg.header))
+        if not self.guard.accepts(stamp, self.get_clock().now().nanoseconds * 1e-9, output=True):
+            self.perf.count("stale_output_skip")
+            return
+        outgoing = array_to_msg(out, enc, msg.header)
+        if not self.guard.accepts(stamp, self.get_clock().now().nanoseconds * 1e-9, output=True):
+            self.perf.count("stale_output_skip")
+            return
+        self.pub.publish(outgoing)
         end = time.perf_counter()
         self.perf.frame(msg.header, total_ms=(end-t0)*1000, convert_ms=(converted-t0)*1000,
                         normalize_ms=(normalized-converted)*1000, denoise_ms=(denoised-normalized)*1000,
