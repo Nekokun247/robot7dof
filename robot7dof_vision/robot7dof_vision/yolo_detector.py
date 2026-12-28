@@ -162,6 +162,9 @@ def _del_marker(header, ns, mid):
     return m
 
 
+from .perf_probe import PerfProbe, stamp_ns
+
+
 class YoloDetector(Node):
     def __init__(self):
         super().__init__("yolo_detector")
@@ -230,6 +233,7 @@ class YoloDetector(Node):
         self._t_align = 0.0
 
         self.add_post_set_parameters_callback(self._after_set)
+        self.perf = PerfProbe(self)
         self.pub_json = self.create_publisher(String, "/targets/json", 10)
         self.pub_mk = self.create_publisher(MarkerArray, "/targets/markers", 10)
         self.pub_dbg = self.create_publisher(Image, "/targets/debug", qos_profile_sensor_data)
@@ -356,9 +360,11 @@ class YoloDetector(Node):
         return self._T_wo
 
     def on_color(self, msg):
+        self.perf.count("color_input")
         self.frames.add_color(stamp_s(msg.header), msg)
 
     def on_depth(self, msg):
+        self.perf.count("depth_input")
         self.frames.add_depth(stamp_s(msg.header), msg)
 
     def on_info(self, msg):
@@ -413,16 +419,23 @@ class YoloDetector(Node):
             with self._proc_lock:
                 rate_hz, max_dt_s = self.rate_hz, self.max_dt_s
             pair = self.frames.next(max_dt_s)
-            if pair is None or (rate_hz > 0.0 and (time.monotonic() - t_last) < (0.85 / rate_hz)):
+            if pair is None:
+                continue
+            if rate_hz > 0.0 and (time.monotonic() - t_last) < (0.85 / rate_hz):
+                self.perf.count("rate_skip")
                 continue
             t_last = time.monotonic()
             try:
                 self.process(*pair)
             except Exception as e:  # noqa: BLE001 - giữ node sống, báo lỗi
+                self.perf.count("error")
                 self.get_logger().error(f"lỗi xử lý: {e!r}", throttle_duration_sec=5.0)
 
     def process(self, cmsg, dmsg):
+        start = time.perf_counter()
         dmsg = self.same_size(cmsg, dmsg)
+        color_ms = 0.0
+        measured = 0
         img, enc = color_view(cmsg)
         bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR) if enc == "rgb8" else img
 
@@ -475,7 +488,10 @@ class YoloDetector(Node):
                             if j != i:
                                 others |= m
                     targets.append(self.measurer.measure(c, n, s, poly, depth, others))
+                refine_start = time.perf_counter()
                 self._refine(targets, bgr)
+                color_ms = (time.perf_counter()-refine_start)*1000
+                measured = sum(t.pose_src == "color" for t in targets)
 
             if self.smooth_enabled:
                 targets = self.smoother.update(targets)
@@ -490,7 +506,14 @@ class YoloDetector(Node):
             world_frame = self.world_frame
 
         self.publish(cmsg.header, targets, 1000.0 * (t1 - t0), world_frame)
+        debug_start = time.perf_counter()
         self._publish_debug(cmsg.header, bgr, targets)
+        end = time.perf_counter()
+        self.perf.frame(cmsg.header, infer_ms=(t1-t0)*1000, measure_ms=(t2-t1)*1000,
+                        color_refine_ms=color_ms, publication_ms=(debug_start-t2)*1000,
+                        debug_ms=(end-debug_start)*1000, total_ms=(end-start)*1000,
+                        rgb_depth_dt_ms=abs(stamp_ns(cmsg.header)-stamp_ns(dmsg.header))/1e6 if dmsg is not None else None,
+                        depth_available=dmsg is not None, detections=len(dets), color_measured=measured)
 
     @staticmethod
     def _box(v):

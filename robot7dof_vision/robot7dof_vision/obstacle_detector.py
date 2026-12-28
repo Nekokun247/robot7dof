@@ -144,6 +144,9 @@ def _del_marker(header, ns, mid):
     return m
 
 
+from .perf_probe import PerfProbe
+
+
 class ObstacleDetectorNode(Node):
     def __init__(self):
         super().__init__("obstacle_detector")
@@ -237,6 +240,7 @@ class ObstacleDetectorNode(Node):
         self.known_max_age_s = float(p("known_max_age_s"))
         self.add_post_set_parameters_callback(self._after_set)
 
+        self.perf = PerfProbe(self)
         self.pub_json = self.create_publisher(String, "/obstacles/json", 10)
         self.pub_mk = self.create_publisher(MarkerArray, "/obstacles/markers", 10)
         self.pub_mask = self.create_publisher(Image, "/obstacles/mask", qos_profile_sensor_data)
@@ -672,8 +676,10 @@ class ObstacleDetectorNode(Node):
         self._robot_complete = complete
 
     def on_depth(self, msg):
+        self.perf.count("input")
         now = time.monotonic()
         if self.failed or (self.rate_hz > 0.0 and self.t_last > 0.0 and (now - self.t_last) < (0.85 / self.rate_hz)):
+            self.perf.count("failed_skip" if self.failed else "rate_skip")
             return
         msg_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         if self._use_msg_stamp is None:
@@ -699,6 +705,7 @@ class ObstacleDetectorNode(Node):
         d16 = depth16_view(msg)
         ex_rob = self.exclude_robot_mask(msg.header, d16, t_track)
         ex_tgt = self.exclude_targets_mask((msg.height, msg.width), ex_rob)
+        mask_done = time.perf_counter()
         if self.pub_robot_mask.get_subscription_count():
             rm_u8 = (
                 ex_rob.view(np.uint8) * np.uint8(255)
@@ -713,14 +720,22 @@ class ObstacleDetectorNode(Node):
 
         if self.track_bg and self.det.track_background(d16, t_track, ex, heal_n=self.heal_checks):
             self.tracker.set_camera(self.det.bg.K, self.det.bg.D, (self.det.e1, self.det.e2, self.det.n))
+        detect_start = time.perf_counter()
         obs = self.det.detect(d16, ex, project=False)
+        detect_done = time.perf_counter()
         # mặt nạ thiếu khâu vẫn dùng để loại điểm, nhưng KHÔNG dùng để xác nhận/giữ vật bị che
         tracked = self.tracker.update(obs, stamp=t_track, occlusion=ex_rob if self._robot_complete else None,
                                       empty_fn=lambda sl: self.det.empty_patch(d16, sl))
         self.times.append((time.perf_counter() - t0) * 1000.0)
+        track_done = time.perf_counter()
         self.publish(msg.header, tracked)
         if self.pub_mask.get_subscription_count() and self.det.last_mask is not None:
             self.pub_mask.publish(array_to_msg(self.det.last_mask, "mono8", msg.header))
+        end = time.perf_counter()
+        self.perf.frame(msg.header, mask_ms=(mask_done-t0)*1000, background_ms=(detect_start-mask_done)*1000,
+                        detect_ms=(detect_done-detect_start)*1000, track_ms=(track_done-detect_done)*1000,
+                        publish_ms=(end-track_done)*1000, total_ms=(end-t0)*1000,
+                        robot_tf_complete=bool(self._robot_complete), raw_obstacles=len(obs), tracked=len(tracked))
 
     def _publish_markers(self, header, tracked):
         ma = MarkerArray()

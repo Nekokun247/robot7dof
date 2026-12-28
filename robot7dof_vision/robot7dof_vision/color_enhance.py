@@ -7,6 +7,8 @@ ros2 param set /color_enhance denoise_mode ycrcb
 ros2 param set /color_enhance denoise_luma_sigma 15.0
 """
 
+import time
+
 import cv2
 import numpy as np
 import rclpy
@@ -27,6 +29,9 @@ from .preprocess import (
     enhance_color,
 )
 from .ros_utils import array_to_msg, color_view
+
+
+from .perf_probe import PerfProbe
 
 
 class ColorEnhance(Node):
@@ -87,6 +92,7 @@ class ColorEnhance(Node):
         self.pub = self.create_publisher(
             Image, self.get_parameter("output").value, qos_profile_sensor_data
         )
+        self.perf = PerfProbe(self)
         latest = QoSProfile(
             depth=1,
             history=HistoryPolicy.KEEP_LAST,
@@ -191,7 +197,22 @@ class ColorEnhance(Node):
         return ok
 
     def on_img(self, msg):
+        """Một khung hỏng (USB rớt gói, ảnh thiếu byte) chỉ mất khung đó. Trước 28/12 lỗi ở đây làm node thoát, YOLO phía sau ngừng theo mà không báo."""
+        self.perf.count("input")
+        try:
+            self._on_img(msg)
+        except Exception as e:  # noqa: BLE001
+            self.perf.count("error")
+            self.get_logger().error(
+                f"bỏ khung ảnh lỗi ({msg.width}x{msg.height} {msg.encoding}, {len(msg.data)} byte): {type(e).__name__}: {e}",
+                throttle_duration_sec=5.0,
+            )
+
+    def _on_img(self, msg):
+        t0 = time.perf_counter()
         has_sub = self.pub.get_subscription_count() > 0
+        if not has_sub:
+            self.perf.count("idle")
         if not has_sub and self.mode != "reference":
             return
 
@@ -254,6 +275,7 @@ class ColorEnhance(Node):
                 enc=enc,
             )
         self.pub.publish(array_to_msg(out, enc, msg.header))
+        self.perf.frame(msg.header, total_ms=(time.perf_counter()-t0)*1000)
 
 
 def main(args=None):

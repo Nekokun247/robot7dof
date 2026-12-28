@@ -6,7 +6,7 @@ package_name = "robot7dof_vision"
 
 setup(
     name=package_name,
-    version="0.3.9",
+    version="0.4.0",
     packages=find_packages(exclude=["test"]),
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
@@ -43,6 +43,7 @@ setup(
             "split_dataset = robot7dof_vision.dataset_tools:main_split",
             "yolo_detector = robot7dof_vision.yolo_detector:main",
             "camera_rate = robot7dof_vision.camera_rate:main",
+            "vision_benchmark = robot7dof_vision.vision_benchmark:main",
         ],
     },
 )

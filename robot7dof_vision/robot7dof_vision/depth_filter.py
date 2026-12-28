@@ -46,6 +46,9 @@ from .preprocess import decimate_mean, decimate_min
 from .ros_utils import array_to_msg, camera_info_KD, depth16_view, fixed_camera_info, scale_camera_info
 
 
+from .perf_probe import PerfProbe
+
+
 class DepthFilterNode(Node):
     def __init__(self):
         super().__init__("depth_filter")
@@ -111,6 +114,7 @@ class DepthFilterNode(Node):
                                                      qos_profile_sensor_data)
         self.times = {"căn ảnh": [], "lọc": [], "tổng": []}
         self.n_in = 0
+        self.perf = PerfProbe(self)
         # hai bước chạy song song: luồng nhận khung căn ảnh, luồng phụ lọc + phát (numpy/OpenCV nhả GIL)
         self.slot = None
         self.cv = threading.Condition()
@@ -290,14 +294,17 @@ class DepthFilterNode(Node):
 
     # ------------------------------------------------------------------ xử lý
     def on_depth(self, msg):
+        self.perf.count("input")
         t0 = time.perf_counter()
         now = time.monotonic()
         if self.max_hz > 0.0 and now - self._t_in < 0.85 / self.max_hz:
+            self.perf.count("rate_skip")
             return
         busy = self.pub.get_subscription_count() > 0 or (
             self.pub_aligned is not None and self.pub_aligned.get_subscription_count() > 0)
         idle = self.skip_idle and not busy
-        if idle:                                       # không ai nhận ảnh: 1 khung/giây để theo dõi trôi
+        if idle:
+            self.perf.count("idle")
             if not self.auto_offset or now - self._t_idle < 1.0:
                 return
             self._t_idle = now
@@ -344,7 +351,9 @@ class DepthFilterNode(Node):
                 f"{self.color_info.height}: driver chưa căn ảnh. Chạy camera.launch.py align:=sw để căn bằng phần mềm")
             self.warned = True
         with self.cv:                                   # giao cho luồng lọc; khung cũ chưa xử lý thì bỏ
-            self.slot = (d, header, t0)
+            if self.slot is not None:
+                self.perf.count("slot_overwrite")
+            self.slot = (d, header, t0, time.perf_counter())
             self.cv.notify()
 
     def filter_loop(self):
@@ -354,7 +363,7 @@ class DepthFilterNode(Node):
                     self.cv.wait(0.5)
                 if not self.running:
                     return
-                d, header, t0 = self.slot
+                d, header, t0, queued = self.slot
                 self.slot = None
             t1 = time.perf_counter()
             if t1 - self._t_last_out > 0.5:            # vừa nghỉ: trạng thái lọc thời gian đã cũ
@@ -365,6 +374,9 @@ class DepthFilterNode(Node):
             self.pub.publish(array_to_msg(out, "16UC1", header))
             self.times["lọc"].append((t2 - t1) * 1000)
             self.times["tổng"].append((time.perf_counter() - t0) * 1000)
+            self.perf.frame(header, preprocess_ms=(queued-t0)*1000, queue_ms=(t1-queued)*1000,
+                            filter_ms=(t2-t1)*1000, publish_ms=(time.perf_counter()-t2)*1000,
+                            total_ms=(time.perf_counter()-t0)*1000)
 
     def report(self):
         tot = list(self.times["tổng"])

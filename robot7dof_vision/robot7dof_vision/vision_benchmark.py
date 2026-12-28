@@ -1,0 +1,290 @@
+"""Read-only benchmark: JSONL trace and summary JSON, using stdlib + ROS 2."""
+import argparse
+from collections import Counter, defaultdict
+from datetime import datetime
+import json
+import math
+from pathlib import Path
+import subprocess
+import statistics
+import threading
+import time
+
+
+def percentiles(values):
+    if not values:
+        return None
+    a = sorted(values)
+    def q(p):
+        x = (len(a)-1)*p
+        i = int(x)
+        return a[i]+(a[min(i+1, len(a)-1)]-a[i])*(x-i)
+    return {"n": len(a), "mean": sum(a)/len(a), "std": statistics.pstdev(a), "p50": q(.5),
+            "p95": q(.95), "p99": q(.99), "max": a[-1]}
+
+
+class Stream:
+    """Metrics are bounded; every event is also retained in the JSONL trace."""
+    def __init__(self, limit=200000):
+        self.limit = limit
+        self.samples = defaultdict(list)
+        self.counts = Counter()
+        self.states = Counter()
+        self.last_recv = self.last_stamp = self.first_recv = None
+        self.n = 0
+
+    def sample(self, name, value):
+        if isinstance(value, bool):
+            self.states[name + "=" + str(value)] += 1
+        elif isinstance(value, (float, int)) and math.isfinite(value):
+            arr = self.samples[name]
+            if len(arr) < self.limit:
+                arr.append(value)
+            else:
+                self.counts["sample_limit:" + name] += 1
+
+    def frame(self, recv, stamp, now_ns, metrics):
+        self.n += 1
+        if self.first_recv is None:
+            self.first_recv = recv
+        if self.last_recv is not None:
+            self.sample("interval_ms", (recv-self.last_recv)*1000)
+        self.last_recv = recv
+        if isinstance(stamp, int) and stamp > 0:
+            if self.last_stamp is not None:
+                if stamp == self.last_stamp:
+                    self.counts["duplicate_stamp"] += 1
+                elif stamp < self.last_stamp:
+                    self.counts["backward_stamp"] += 1
+                else:
+                    self.sample("capture_interval_ms", (stamp-self.last_stamp)/1e6)
+            self.last_stamp = stamp
+            age = (now_ns-stamp)/1e6
+            if 0 <= age <= 60000:
+                self.sample("receive_age_ms", age)
+                if age > 500:
+                    self.counts["age_over_500ms"] += 1
+            else:
+                self.counts["invalid_clock_age"] += 1
+        else:
+            self.counts["missing_stamp"] += 1
+        for name, val in metrics.items():
+            self.sample(name, val)
+
+    def summary(self, duration, end_recv=None, nominal_hz=None):
+        intervals = self.samples.get("interval_ms", [])
+        rate = self.n/duration if duration > 0 else None
+        observed = (self.n-1)/(self.last_recv-self.first_recv) if self.n > 1 and self.last_recv > self.first_recv else None
+        jitter = None
+        if intervals and nominal_hz:
+            jitter = percentiles([abs(v-1000/nominal_hz) for v in intervals])
+        return {"frames": self.n, "window_hz": rate, "active_hz": observed,
+                "last_output_age_s": None if self.last_recv is None or end_recv is None else max(0, end_recv-self.last_recv),
+                "nominal_hz": nominal_hz, "jitter_from_nominal_ms": jitter,
+                "metrics": {k: percentiles(v) for k,v in self.samples.items()},
+                "counts": dict(self.counts), "states": dict(self.states)}
+
+
+class Counters:
+    def __init__(self):
+        self.sessions = {}
+
+    def observe(self, node, session, seq, counts):
+        entry = self.sessions.setdefault((node, session), {"first": dict(counts), "last": dict(counts),
+                                        "seq_min": seq, "seq_max": seq, "received": 0})
+        entry["seq_min"] = min(entry["seq_min"], seq)
+        entry["seq_max"] = max(entry["seq_max"], seq)
+        entry["received"] += 1
+        for k,v in counts.items():
+            entry["last"][k] = max(v, entry["last"].get(k, 0))
+
+    def summary(self):
+        return [{"node": node, "session": session, "counter_delta": {
+            k: v-e["first"].get(k,0) for k,v in e["last"].items()},
+            "telemetry_seq_gap_estimate": max(0,e["seq_max"]-e["seq_min"]+1-e["received"])}
+            for (node,session),e in self.sessions.items()]
+
+
+def proc_snapshot(previous):
+    try:
+        with open("/proc/stat") as f:
+            cpu = list(map(int, f.readline().split()[1:9]))
+        total, idle = sum(cpu), cpu[3]+cpu[4]
+        with open("/proc/meminfo") as f:
+            mem = {line.split(":")[0]: int(line.split()[1]) for line in f if len(line.split()) >= 2}
+        result = {"memory_used_mib": (mem["MemTotal"]-mem["MemAvailable"])/1024}
+        if previous and total > previous[0]:
+            result["cpu_pct"] = 100*(1-(idle-previous[1])/(total-previous[0]))
+        return (total,idle), result
+    except (OSError, ValueError, KeyError, IndexError):
+        return previous, {}
+
+
+class Resources:
+    def __init__(self, gpu):
+        self.stop = threading.Event()
+        self.latest = {}
+        self.gpu = gpu
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        prev = None
+        while not self.stop.is_set():
+            prev, result = proc_snapshot(prev)
+            if self.gpu:
+                try:
+                    s = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total",
+                                        "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                                       timeout=1.5, check=True)
+                    for i, line in enumerate(s.stdout.splitlines()):
+                        a,b,c = map(float,line.split(","))
+                        result.update({f"gpu{i}_pct":a,f"gpu{i}_memory_mib":b,f"gpu{i}_total_mib":c})
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    result["gpu_sample_failed"] = True
+            self.latest = result
+            self.stop.wait(1.0)
+
+
+def main(args=None):
+    import rclpy
+    from rclpy.node import Node
+    from rclpy.qos import qos_profile_sensor_data
+    from std_msgs.msg import String
+    from sensor_msgs.msg import Image
+    from .perf_probe import stamp_ns
+
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--seconds", type=float, default=60)
+    p.add_argument("--warmup", type=float, default=5)
+    p.add_argument("--out", default=str(Path.home()/"vision_bench"/datetime.now().strftime("%Y%m%d_%H%M%S_%f")))
+    p.add_argument("--label", default="")
+    p.add_argument("--gpu", action="store_true")
+    p.add_argument("--images", action="store_true", help="Active image subscriptions add DDS load and may wake idle lanes.")
+    p.add_argument("--expect-yolo", action="store_true")
+    p.add_argument("--expect-obstacles", action="store_true")
+    a, ros_args = p.parse_known_args(args)
+    if not math.isfinite(a.seconds) or not math.isfinite(a.warmup) or a.seconds <= 0 or a.warmup < 0:
+        p.error("seconds > 0 and warmup >= 0 must be finite")
+    out = Path(a.out).expanduser()
+    out.mkdir(parents=True, exist_ok=False)
+    streams = defaultdict(Stream)
+    counters = Counters()
+    rclpy.init(args=ros_args)
+    node = Node("vision_benchmark")
+    resource = Resources(a.gpu)
+    begin = time.monotonic()+a.warmup
+    deadline = begin+a.seconds
+    log = (out/"events.jsonl").open("w", encoding="utf-8")
+    errors = Counter()
+    nominals = {"/color_enhance":30, "/depth_filter_fast":30, "/yolo_detector":15,
+                "/obstacle_detector":30, "/targets/json":15, "/obstacles/json":30}
+    def active(t):
+        return begin <= t < deadline
+    def emit(source, d, t):
+        log.write(json.dumps({"elapsed_s": t-begin, "source":source, "data":d}, ensure_ascii=False,
+                             separators=(",",":"), allow_nan=False)+"\n")
+    def on_perf(msg):
+        t = time.monotonic()
+        if not active(t):
+            return
+        try:
+            d = json.loads(msg.data)
+            name = d["node"]
+            counters.observe(name,d["session"],int(d["seq"]),d["counts"])
+            emit(name,d,t)
+            if d["kind"] == "frame":
+                m = dict(d["metrics"])
+                if d["capture_ns"] > 0:
+                    age = (d["publish_ns"]-d["capture_ns"])/1e6
+                    if 0 <= age <= 60000:
+                        m["publish_age_ms"] = age
+                streams[name].frame(t,d["capture_ns"],node.get_clock().now().nanoseconds,m)
+        except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
+            errors["invalid_perf"] += 1
+    def on_result(msg, topic):
+        t = time.monotonic()
+        if not active(t):
+            return
+        try:
+            d=json.loads(msg.data)
+            if topic == "/vision_scene_sync/status":
+                m={"ok":bool(d.get("ok")), "scene_ok":bool(d.get("scene_ok")), "reported_age_s":d.get("age_s")}
+                stamp=None
+            elif topic.endswith("/status"):
+                m={k:v for k,v in d.items() if isinstance(v,(int,float,bool))}
+                stamp=None
+            else:
+                items=d.get("targets" if topic=="/targets/json" else "obstacles",[])
+                m={"objects":len(items),"world_tf":bool(d.get("world_frame"))}
+                if topic=="/targets/json":
+                    m.update(stable=sum(bool(x.get("stable")) for x in items),
+                             graspable=sum(bool(x.get("graspable")) for x in items),
+                             depth_only=sum(x.get("pose_src")=="depth" for x in items))
+                    if len(items)==1 and items[0].get("ok"):
+                        x=items[0]
+                        for k,v in zip(("single_x_mm","single_y_mm","single_z_mm"),x.get("center_world_mm",[])):
+                            m[k]=v
+                        m["single_yaw_deg"]=x.get("yaw_world_deg")
+                        m["single_valid_pct"]=x.get("valid_pct")
+                else:
+                    m["occluded"]=sum(bool(x.get("occluded")) for x in items)
+                    m["moving"]=sum(bool(x.get("is_moving")) for x in items)
+                stamp=int(float(d.get("stamp",0))*1e9)
+            emit(topic,d,t)
+            if stamp is None:
+                streams[topic].n += 1
+                for k,v in m.items():
+                    streams[topic].sample(k,v)
+            else:
+                streams[topic].frame(t,stamp,node.get_clock().now().nanoseconds,m)
+        except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
+            errors["invalid_result:"+topic] += 1
+    def on_image(msg, topic):
+        t=time.monotonic()
+        if active(t):
+            m={"width":msg.width,"height":msg.height,"bytes":len(msg.data)}
+            st=stamp_ns(msg.header)
+            streams[topic].frame(t,st,node.get_clock().now().nanoseconds,m)
+            emit(topic,{"capture_ns":st,**m},t)
+    subs=[node.create_subscription(String,"/vision/performance",on_perf,qos_profile_sensor_data)]
+    topics=["/targets/json","/obstacles/json","/vision_scene_sync/status","/depth_filter/status","/depth_filter_fast/status"]
+    for topic in topics:
+        subs.append(node.create_subscription(String,topic,lambda msg,t=topic:on_result(msg,t),qos_profile_sensor_data))
+    if a.images:
+        for topic in ("/camera/color/image_raw","/camera/depth/image_raw","/camera/color_enhanced/image_raw",
+                      "/camera/depth_filtered/image_raw","/camera/depth_fast/image_raw"):
+            subs.append(node.create_subscription(Image,topic,lambda msg,t=topic:on_image(msg,t),qos_profile_sensor_data))
+    def system_sample():
+        t=time.monotonic()
+        if active(t):
+            d=dict(resource.latest)
+            emit("system",d,t)
+            for k,v in d.items():
+                streams["system"].sample(k,v)
+    timer=node.create_timer(1.0,system_sample)
+    print(f"Benchmark {a.label}: warmup {a.warmup}s, capture {a.seconds}s -> {out}",flush=True)
+    interrupted=False
+    try:
+        while rclpy.ok() and time.monotonic()<deadline:
+            rclpy.spin_once(node,timeout_sec=0.1)
+    except KeyboardInterrupt:
+        interrupted=True
+    finally:
+        end=min(time.monotonic(),deadline)
+        duration=max(0,end-begin)
+        resource.stop.set()
+        resource.thread.join(timeout=2)
+        log.close()
+        expected=[]
+        if a.expect_yolo: expected += ["/yolo_detector","/targets/json"]
+        if a.expect_obstacles: expected += ["/obstacle_detector","/obstacles/json","/vision_scene_sync/status"]
+        report={"schema":1,"label":a.label,"duration_s":duration,"interrupted":interrupted,
+                "active_image_probe":a.images,"errors":dict(errors),
+                "missing_expected":[s for s in expected if streams[s].n==0],
+                "streams":{k:v.summary(duration,end,nominals.get(k)) for k,v in streams.items()},
+                "node_counters":counters.summary()}
+        (out/"summary.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False)+"\n",encoding="utf-8")
+        print(json.dumps(report,ensure_ascii=False,indent=2),flush=True)
+        node.destroy_node()
+        rclpy.try_shutdown()
