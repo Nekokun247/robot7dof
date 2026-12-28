@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import statistics
@@ -43,13 +44,19 @@ class Stream:
             else:
                 self.counts["sample_limit:" + name] += 1
 
-    def frame(self, recv, stamp, now_ns, metrics):
+    def event(self, recv, metrics):
+        """Count a received event even when it has no acquisition timestamp."""
         self.n += 1
         if self.first_recv is None:
             self.first_recv = recv
         if self.last_recv is not None:
             self.sample("interval_ms", (recv-self.last_recv)*1000)
         self.last_recv = recv
+        for name, val in metrics.items():
+            self.sample(name, val)
+
+    def frame(self, recv, stamp, now_ns, metrics):
+        self.event(recv, metrics)
         if isinstance(stamp, int) and stamp > 0:
             if self.last_stamp is not None:
                 if stamp == self.last_stamp:
@@ -68,13 +75,12 @@ class Stream:
                 self.counts["invalid_clock_age"] += 1
         else:
             self.counts["missing_stamp"] += 1
-        for name, val in metrics.items():
-            self.sample(name, val)
 
     def summary(self, duration, end_recv=None, nominal_hz=None):
         intervals = self.samples.get("interval_ms", [])
         rate = self.n/duration if duration > 0 else None
-        observed = (self.n-1)/(self.last_recv-self.first_recv) if self.n > 1 and self.last_recv > self.first_recv else None
+        observed = ((self.n-1)/(self.last_recv-self.first_recv) if self.n > 1 and self.first_recv is not None and self.last_recv is not None
+                    and self.last_recv > self.first_recv else None)
         jitter = None
         if intervals and nominal_hz:
             jitter = percentiles([abs(v-1000/nominal_hz) for v in intervals])
@@ -120,18 +126,106 @@ def proc_snapshot(previous):
         return previous, {}
 
 
+
+def process_stat(text):
+    """Parse /proc/PID/stat; comm can contain spaces and parentheses."""
+    left, right = text.index("("), text.rindex(")")
+    pid = int(text[:left].strip())
+    fields = text[right+1:].split()  # starts at field 3 (state)
+    return (pid, int(fields[19])), {
+        "name": text[left+1:right],
+        "ticks": int(fields[11])+int(fields[12]),
+        "threads": int(fields[17]),
+        "rss_pages": int(fields[21]),
+    }
+
+
+def process_snapshot(proc="/proc"):
+    """Best-effort snapshot; disappearing processes are normal."""
+    result = {}
+    try:
+        for path in Path(proc).iterdir():
+            if not path.name.isdigit():
+                continue
+            try:
+                key, info = process_stat((path/"stat").read_text())
+                # Identify e.g. depth_filter_fast without collecting full argv.
+                try:
+                    for arg in (path/"cmdline").read_bytes().split(b"\0"):
+                        if arg.startswith(b"__node:="):
+                            node_name = arg[len(b"__node:="):].decode("ascii")
+                            if node_name and len(node_name) <= 128 and all(c.isalnum() or c == "_" for c in node_name):
+                                info["name"] += ":" + node_name
+                            break
+                except (OSError, UnicodeError):
+                    pass
+                result[key] = info
+            except (OSError, ValueError, IndexError, UnicodeError):
+                continue
+    except OSError:
+        pass
+    return result
+
+
+def process_delta(previous, current, elapsed, tick_hz, page_size):
+    """CPU percent on ONE logical core; a multithreaded process may exceed 100."""
+    if elapsed <= 0 or tick_hz <= 0:
+        return []
+    rows = []
+    for key, info in current.items():
+        old = previous.get(key)
+        if old is None or info["ticks"] < old["ticks"]:
+            continue  # new PID/session or invalid counters
+        rows.append({"pid": key[0], "start_ticks": key[1], "name": info["name"],
+                     "cpu_core_pct": 100*(info["ticks"]-old["ticks"])/(tick_hz*elapsed),
+                     "rss_mib": max(0, info["rss_pages"])*page_size/1048576,
+                     "threads": info["threads"]})
+    return rows
+
+
+class ProcessStats:
+    def __init__(self):
+        self.items = {}
+
+    def update(self, rows):
+        for row in rows:
+            key = (row["pid"], row["start_ticks"])
+            name, stream = self.items.setdefault(key, (row["name"], Stream()))
+            for metric in ("cpu_core_pct", "rss_mib", "threads"):
+                stream.sample(metric, row[metric])
+
+    def summary(self):
+        out = [{"pid": pid, "start_ticks": start, "name": name,
+                **{metric: percentiles(values) for metric, values in stream.samples.items()},
+                "sample_limits": dict(stream.counts)}
+               for (pid, start), (name, stream) in self.items.items()]
+        return sorted(out, key=lambda x: x["cpu_core_pct"]["mean"], reverse=True)
+
+
 class Resources:
-    def __init__(self, gpu):
+    def __init__(self, gpu, processes=False):
         self.stop = threading.Event()
-        self.latest = {}
+        self.latest = (0, {}, [])
         self.gpu = gpu
+        self.processes = processes
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
     def run(self):
         prev = None
+        previous_processes, previous_time = {}, None
+        tick_hz, page_size = os.sysconf("SC_CLK_TCK"), os.sysconf("SC_PAGE_SIZE")
+        seq = 0
         while not self.stop.is_set():
             prev, result = proc_snapshot(prev)
+            rows = []
+            if self.processes:
+                current_time = time.monotonic()
+                current_processes = process_snapshot()
+                if previous_time is not None:
+                    rows = process_delta(previous_processes, current_processes,
+                                         current_time-previous_time, tick_hz, page_size)
+                previous_processes, previous_time = current_processes, current_time
             if self.gpu:
                 try:
                     s = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total",
@@ -142,7 +236,8 @@ class Resources:
                         result.update({f"gpu{i}_pct":a,f"gpu{i}_memory_mib":b,f"gpu{i}_total_mib":c})
                 except (OSError, ValueError, subprocess.SubprocessError):
                     result["gpu_sample_failed"] = True
-            self.latest = result
+            seq += 1
+            self.latest = (seq, result, rows)
             self.stop.wait(1.0)
 
 
@@ -160,6 +255,7 @@ def main(args=None):
     p.add_argument("--out", default=str(Path.home()/"vision_bench"/datetime.now().strftime("%Y%m%d_%H%M%S_%f")))
     p.add_argument("--label", default="")
     p.add_argument("--gpu", action="store_true")
+    p.add_argument("--processes", action="store_true", help="Sample Linux process CPU, RSS and threads once per resource interval.")
     p.add_argument("--images", action="store_true", help="Active image subscriptions add DDS load and may wake idle lanes.")
     p.add_argument("--expect-yolo", action="store_true")
     p.add_argument("--expect-obstacles", action="store_true")
@@ -172,7 +268,9 @@ def main(args=None):
     counters = Counters()
     rclpy.init(args=ros_args)
     node = Node("vision_benchmark")
-    resource = Resources(a.gpu)
+    resource = Resources(a.gpu, a.processes)
+    process_stats = ProcessStats()
+    last_resource_seq = 0
     begin = time.monotonic()+a.warmup
     deadline = begin+a.seconds
     log = (out/"events.jsonl").open("w", encoding="utf-8")
@@ -233,9 +331,7 @@ def main(args=None):
                 stamp=int(float(d.get("stamp",0))*1e9)
             emit(topic,d,t)
             if stamp is None:
-                streams[topic].n += 1
-                for k,v in m.items():
-                    streams[topic].sample(k,v)
+                streams[topic].event(t, m)
             else:
                 streams[topic].frame(t,stamp,node.get_clock().now().nanoseconds,m)
         except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
@@ -256,12 +352,16 @@ def main(args=None):
                       "/camera/depth_filtered/image_raw","/camera/depth_fast/image_raw"):
             subs.append(node.create_subscription(Image,topic,lambda msg,t=topic:on_image(msg,t),qos_profile_sensor_data))
     def system_sample():
+        nonlocal last_resource_seq
         t=time.monotonic()
-        if active(t):
-            d=dict(resource.latest)
+        seq,d,rows=resource.latest
+        if active(t) and seq != last_resource_seq:
+            last_resource_seq = seq
             emit("system",d,t)
-            for k,v in d.items():
-                streams["system"].sample(k,v)
+            streams["system"].event(t,d)
+            if a.processes:
+                emit("processes",rows,t)
+                process_stats.update(rows)
     timer=node.create_timer(1.0,system_sample)
     print(f"Benchmark {a.label}: warmup {a.warmup}s, capture {a.seconds}s -> {out}",flush=True)
     interrupted=False
@@ -283,7 +383,9 @@ def main(args=None):
                 "active_image_probe":a.images,"errors":dict(errors),
                 "missing_expected":[s for s in expected if streams[s].n==0],
                 "streams":{k:v.summary(duration,end,nominals.get(k)) for k,v in streams.items()},
-                "node_counters":counters.summary()}
+                "node_counters":counters.summary(),
+                "process_probe":a.processes, "linux_logical_cpus":os.cpu_count(),
+                "processes":process_stats.summary()}
         (out/"summary.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False)+"\n",encoding="utf-8")
         print(json.dumps(report,ensure_ascii=False,indent=2),flush=True)
         node.destroy_node()

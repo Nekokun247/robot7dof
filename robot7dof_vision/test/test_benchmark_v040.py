@@ -1,6 +1,8 @@
 import json
 import unittest
-from robot7dof_vision.vision_benchmark import Stream, Counters, percentiles, proc_snapshot
+import tempfile
+from pathlib import Path
+from robot7dof_vision.vision_benchmark import Stream, Counters, percentiles, proc_snapshot, process_stat, process_snapshot, process_delta, ProcessStats
 
 
 class BenchmarkTest(unittest.TestCase):
@@ -26,6 +28,58 @@ class BenchmarkTest(unittest.TestCase):
         self.assertAlmostEqual(t["jitter_from_nominal_ms"]["max"],0)
         self.assertEqual(t["metrics"]["receive_age_ms"]["max"],800)
         json.dumps(t,allow_nan=False)
+
+    def test_status_without_capture_stamp(self):
+        s=Stream()
+        s.event(1.0, {"ok":True})
+        s.event(1.2, {"ok":False})
+        s.event(1.4, {"age_s":0.2})
+        t=s.summary(2.0, 2.0)
+        self.assertEqual(t["frames"],3)
+        self.assertAlmostEqual(t["active_hz"],5)
+        self.assertAlmostEqual(t["last_output_age_s"],0.6)
+        self.assertNotIn("missing_stamp",t["counts"])
+        self.assertNotIn("receive_age_ms",t["metrics"])
+        json.dumps(t,allow_nan=False)
+
+    def test_legacy_missing_receive_times(self):
+        s=Stream()
+        s.n=3
+        self.assertIsNone(s.summary(1)["active_hz"])
+        self.assertIsNone(s.summary(1)["last_output_age_s"])
+
+    def test_same_receive_time(self):
+        s=Stream()
+        s.event(1, {})
+        s.event(1, {})
+        self.assertIsNone(s.summary(1)["active_hz"])
+
+    def test_process_stat_and_cpu(self):
+        fields=["S"]+["0"]*21
+        fields[11]="120"
+        fields[12]="30"
+        fields[17]="4"
+        fields[19]="500"
+        fields[21]="256"
+        key, info=process_stat("123 (depth filter (fast)) "+" ".join(fields))
+        self.assertEqual(key,(123,500))
+        self.assertEqual(info["name"],"depth filter (fast)")
+        self.assertEqual(info["ticks"],150)
+        with tempfile.TemporaryDirectory() as d:
+            pid_dir=Path(d)/"123"
+            pid_dir.mkdir()
+            (pid_dir/"stat").write_text("123 (depth filter (fast)) "+" ".join(fields))
+            (pid_dir/"cmdline").write_bytes(b"python3\0--ros-args\0__node:=depth_filter_fast\0")
+            snap=process_snapshot(d)
+            self.assertIn("depth_filter_fast",snap[key]["name"])
+        rows=process_delta({key:dict(info,ticks=0)}, {key:info,(123,501):info},1,100,4096)
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["cpu_core_pct"],150)
+        self.assertEqual(rows[0]["rss_mib"],1)
+        stats=ProcessStats()
+        stats.update(rows)
+        self.assertEqual(stats.summary()[0]["cpu_core_pct"]["mean"],150)
+        json.dumps(stats.summary(),allow_nan=False)
 
     def test_bounded_samples(self):
         s=Stream(limit=2)
