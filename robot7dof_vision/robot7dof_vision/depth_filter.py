@@ -24,6 +24,7 @@ TIẾT KIỆM CPU: skip_idle = không ai nhận ảnh ra thì chỉ xử lý 1 k
 Thông số trong config/depth_filter.yaml (đổi được lúc chạy bằng ros2 param set). Cứ 10 s node in thời gian
 xử lý trung bình của từng bước.
 """
+import copy
 import json
 import math
 import threading
@@ -48,13 +49,17 @@ from .ros_utils import array_to_msg, camera_info_KD, depth16_view, fixed_camera_
 
 
 from .perf_probe import PerfProbe
-from .frame_schedule import CaptureRateGate
+from .frame_schedule import CaptureRateGate, LatestSlot
 from .capture_guard import CaptureGuard
 
 
 class DepthFilterNode(Node):
-    def __init__(self):
-        super().__init__("depth_filter")
+    def __init__(self, node_name="depth_filter", *, shared_input=False, cli_args=None,
+                 parameter_overrides=None, namespace=None):
+        super().__init__(node_name, cli_args=cli_args, namespace=namespace,
+                         parameter_overrides=parameter_overrides,
+                         use_global_arguments=not shared_input)
+        self.shared_input = shared_input
         # Số luồng OpenCV của node này (song song đã do `threads` dải đảm nhận, mỗi dải chỉ cần 1 luồng OpenCV). Mặc định OpenCV dùng mọi nhân ở MỖI node, các node cùng giành
         # 12 nhân làm từng bước chậm đi 3–4 lần khi chạy chung (log 16/12). 0 = để OpenCV tự chọn.
         self.declare_parameter("cv_threads", 1)
@@ -111,7 +116,8 @@ class DepthFilterNode(Node):
         self.depth_info = self.color_info = None
         self.reg = None
         self.warned = False
-        self.create_subscription(Image, self.get_parameter("input").value, self.on_depth, LATEST_ONLY)
+        if not self.shared_input:
+            self.create_subscription(Image, self.get_parameter("input").value, self.on_depth, LATEST_ONLY)
         self.create_subscription(CameraInfo, self.get_parameter("input_info").value, self.on_depth_info,
                                  qos_profile_sensor_data)
         self.create_subscription(CameraInfo, self.get_parameter("color_info").value, self.on_color_info,
@@ -131,13 +137,18 @@ class DepthFilterNode(Node):
         self.perf.metadata.update(input_max_age_s=self.guard.input_limit_s,
                                   output_max_age_s=self.guard.output_limit_s,
                                   bands=self.filt.bands, decimate=self.k, register=self.register,
-                                  filter_reserve_s=self.filter_reserve_s, image_history_depth=1)
+                                  filter_reserve_s=self.filter_reserve_s, image_history_depth=1, shared_raw_ingress=self.shared_input)
         # hai bước chạy song song: luồng nhận khung căn ảnh, luồng phụ lọc + phát (numpy/OpenCV nhả GIL)
         self.slot = None
         self.cv = threading.Condition()
         self.running = True
         self.worker = threading.Thread(target=self.filter_loop, daemon=True)
         self.worker.start()
+        if self.shared_input:
+            self._raw_slot = LatestSlot()
+            # Uses this node's default mutually exclusive callback group:
+            # registration, CameraInfo, parameter updates stay serialized.
+            self._raw_guard = self.create_guard_condition(self._drain_shared_input)
         self.create_timer(10.0, self.report)
         self.get_logger().info(f"lọc độ sâu ({'căn bằng phần mềm' if self.register else 'ảnh đã căn sẵn'}"
                                + (f", giảm mẫu {self.k} lần" if self.k > 1 else "") + "): "
@@ -316,6 +327,29 @@ class DepthFilterNode(Node):
             return None
 
     # ------------------------------------------------------------------ xử lý
+    def submit_shared_input(self, msg):
+        """Ingress callback holds only a reference, never copies image bytes."""
+        if self._raw_slot.put(msg):
+            self.perf.count("raw_slot_overwrite")
+        self._raw_guard.trigger()
+
+    def _drain_shared_input(self):
+        msg = self._raw_slot.get(timeout=0)
+        if msg is not None:
+            self.on_depth(msg)
+        # A new raw frame may have arrived while registration ran; re-arm
+        # rather than relying on two guard triggers being queued separately.
+        if self._raw_slot.pending():
+            self._raw_guard.trigger()
+
+    def stop(self):
+        if self.shared_input:
+            self._raw_slot.close()
+        with self.cv:
+            self.running = False
+            self.cv.notify_all()
+        self.worker.join()
+
     def _accept_capture(self, header, *, output=False, reserve_s=0.0):
         stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
         return self.guard.accepts(stamp, self.get_clock().now().nanoseconds * 1e-9, output=output, reserve_s=reserve_s)
@@ -354,7 +388,9 @@ class DepthFilterNode(Node):
         d = depth16_view(msg)
         if self.k > 1:
             d = decimate_min(d, self.k)
-        header = msg.header
+        # The shared ingress passes the same immutable ROS image to both lanes.
+        # Only copy header since registration sets its frame_id.
+        header = copy.deepcopy(msg.header)
         if self.register:
             if getattr(self, "register_failed", False):
                 return
@@ -483,10 +519,7 @@ def main(args=None):
         rclpy.spin(n)
     except KeyboardInterrupt:
         pass
-    with n.cv:
-        n.running = False
-        n.cv.notify_all()
-    n.worker.join()
+    n.stop()
     n.destroy_node()
     rclpy.try_shutdown()
 

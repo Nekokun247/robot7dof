@@ -240,6 +240,10 @@ class LatestSlot:
             item, self.item = self.item, None
             return item
 
+    def pending(self):
+        with self.cond:
+            return not self.closed and self.item is not None
+
     def close(self):
         with self.cond:
             self.closed = True

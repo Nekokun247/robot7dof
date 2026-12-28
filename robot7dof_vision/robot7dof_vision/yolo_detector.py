@@ -25,6 +25,7 @@ import cv2
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image
@@ -39,6 +40,8 @@ from .frame_schedule import FramePairer, LatestSlot
 from robot7dof_bridge.vision_freshness import fresh_age, TARGET_MAX_AGE_S
 from .targets import Target, TargetMeasurer, TargetParams, TargetSmoother, rasterize, refine_by_color, simplify_poly
 from .yolo_env import import_yolo
+from .engine_contract import DEFAULT_ENGINE, resolve_model, manifest_path, load_manifest, validate_header, check_runtime, precision_kwargs
+from .vision_engine import runtime_fingerprint
 
 LATEST_ONLY = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
 PALETTE = [(80, 200, 255), (255, 170, 40), (120, 255, 120), (255, 90, 200), (90, 90, 255), (255, 255, 90)]
@@ -46,12 +49,7 @@ YOLO_DIR = os.path.join(DATA_DIR, "yolo")
 
 
 def default_model():
-    """~/.ros/robot7dof_vision/yolo/best.engine nếu có (TensorRT, nhanh nhất), không thì best.pt."""
-    for f in ("best.engine", "best.pt", "best.onnx"):
-        p = os.path.join(YOLO_DIR, f)
-        if os.path.isfile(p):
-            return p
-    return os.path.join(YOLO_DIR, "best.pt")
+    return str(resolve_model(YOLO_DIR))
 
 
 def stamp_s(h):
@@ -105,6 +103,7 @@ from .perf_probe import PerfProbe, stamp_ns
 class YoloDetector(Node):
     def __init__(self):
         super().__init__("yolo_detector")
+        self.declare_parameter("model_backend", "auto")  # startup: auto | pt | trt
         self.declare_parameter("model", "")             # trống = default_model()
         self.declare_parameter("cv_threads", 1)
         if int(self.get_parameter("cv_threads").value) > 0:
@@ -176,6 +175,8 @@ class YoloDetector(Node):
                                   preferred_dt_s=preferred or None, grace_s=grace if preferred else 0.1)         # bộ đệm ảnh màu & độ sâu, có khóa riêng
         self.info = None
         self.model = None
+        self.engine_shape = None
+        self.engine_validation = None
         self.measurer = None
         self.smoother = TargetSmoother(
             match_m=float(p("smooth_match_m")),
@@ -189,6 +190,7 @@ class YoloDetector(Node):
         self._pub_mk_ids = set()
         self._t_align = 0.0
 
+        self.add_on_set_parameters_callback(self._check_model_params)
         self.add_post_set_parameters_callback(self._after_set)
         self.perf = PerfProbe(self)
         self.pub_json = self.create_publisher(String, "/targets/json", 10)
@@ -220,6 +222,18 @@ class YoloDetector(Node):
             self.measure_worker.start()
         self.worker = threading.Thread(target=self.loop, daemon=True, name="yolo_worker")
         self.worker.start()
+
+    def _check_model_params(self, params):
+        # Fixed-size engines must not accept a different shape at runtime.
+        for prm in params:
+            if prm.name in ("model", "model_backend", "device", "half", "pipeline_overlap"):
+                return SetParametersResult(successful=False, reason=f"{prm.name}: restart node")
+            if self.engine_shape is not None and prm.name == "imgsz" and int(prm.value) != max(self.engine_shape):
+                return SetParametersResult(successful=False, reason="static engine input size; restart with matching model")
+            if self.engine_validation and prm.name in ("conf", "iou", "retina_masks"):
+                if prm.value != self.engine_validation[prm.name]:
+                    return SetParametersResult(successful=False, reason="managed engine requires validated thresholds")
+        return SetParametersResult(successful=True)
 
     def _after_set(self, params):
         with self._proc_lock:
@@ -273,28 +287,54 @@ class YoloDetector(Node):
 
     # ------------------------------------------------------------------ nạp mô hình
     def load_model(self):
-        path = self.get_parameter("model").value or default_model()
-        if not os.path.isfile(path):
-            self.get_logger().error(f"không thấy mô hình {path}: chép best.pt vào {YOLO_DIR}/ hoặc truyền -p model:=...")
-            raise SystemExit(1)
+        by = str(self.get_parameter("model_backend").value).lower()
+        explicit = str(self.get_parameter("model").value)
         try:
+            path = str(resolve_model(YOLO_DIR, by, explicit))
+            if not os.path.isfile(path):
+                raise FileNotFoundError(path)
+            if by == "auto" and not explicit and not path.lower().endswith(".engine") and os.path.isfile(os.path.join(YOLO_DIR, DEFAULT_ENGINE)):
+                self.get_logger().warning("Managed TensorRT artifact not validated or stale; using " + path)
+            if path.lower().endswith(".engine"):
+                os.environ["YOLO_AUTOINSTALL"] = "false"
             YOLO = import_yolo()
-        except ImportError as e:
-            self.get_logger().error(str(e))
-            raise SystemExit(1)
-        self.model = YOLO(path, task="segment")
-        try:                                             # ultralytics 8.4.x đổi half=True thành quantize=16 (tên cũ báo cảnh báo mỗi khung)
             from ultralytics.utils import DEFAULT_CFG_DICT
-            self._fp16_arg = {"quantize": 16} if "quantize" in DEFAULT_CFG_DICT else {"half": True}
-        except ImportError:
-            self._fp16_arg = {"half": True}
-        self.model_path = path
-        t0 = time.perf_counter()
-        warm = np.zeros((720, 1280, 3), np.uint8)
-        self.predict(warm, self.imgsz, self.conf, self.iou, self.retina_masks)
+            self._fp16_arg = precision_kwargs(DEFAULT_CFG_DICT)
+            self.model_path = path
+            self.model = YOLO(path, task="segment")
+            managed = False
+            if path.lower().endswith(".engine"):
+                if manifest_path(path).is_file():
+                    manifest, self.engine_shape = load_manifest(path)
+                    check_runtime(manifest["runtime"], runtime_fingerprint(self.device))
+                    self.engine_validation = manifest["validation"]
+                    for key, value in (("conf", self.conf), ("iou", self.iou), ("retina_masks", self.retina_masks)):
+                        if value != self.engine_validation[key]:
+                            raise ValueError(f"{key} differs from engine validation; validate again")
+                    managed = True
+                elif by == "trt" or not explicit:
+                    raise ValueError("TensorRT requires passed vision_engine validation")
+                else:
+                    # Explicit legacy artifact remains possible for debugging,
+                    # but is never selected automatically or called validated.
+                    self.engine_shape = validate_header(path, require_fp16=False)
+                    self.get_logger().warning("legacy explicit engine; no parity report, camera-only testing")
+                if self.imgsz != max(self.engine_shape):
+                    raise ValueError(f"imgsz must match static engine {self.engine_shape}")
+            t0 = time.perf_counter()
+            camera_hw = self.engine_validation["camera_shape"] if managed else (720, 1280)
+            warm = np.zeros((*camera_hw, 3), np.uint8)
+            self.predict(warm, self.imgsz, self.conf, self.iou, self.retina_masks)
+        except Exception as e:
+            self.get_logger().error(f"không khởi tạo được YOLO: {e!r}; chọn yolo_backend:=pt để quay lại PyTorch")
+            raise SystemExit(1) from e
         backend = getattr(getattr(self.model, "predictor", None), "model", None)
         self.perf.metadata.update(
             model_format=os.path.splitext(path)[1].lower(),
+            requested_backend=by, selected_backend="tensorrt" if self.engine_shape else os.path.splitext(path)[1].lower(),
+            engine_validated=managed, engine_input_hw=list(self.engine_shape) if self.engine_shape else None,
+            engine_requested_precision="fp16" if managed else None,
+            engine_warmup_ok=bool(self.engine_shape),
             backend=type(backend).__name__ if backend is not None else "unknown",
             backend_engine=bool(getattr(backend, "engine", False)),
             backend_pt=bool(getattr(backend, "pt", False)),
@@ -312,13 +352,19 @@ class YoloDetector(Node):
         )
 
     def predict(self, bgr, imgsz, conf, iou, retina_masks):
-        fp16 = self.half and self.device != "cpu" and self.model_path.endswith(".pt")
+        fp16 = self.half and self.device != "cpu" and self.model_path.lower().endswith(".pt")
+        shape_args = {}
+        if self.engine_shape is not None:
+            if self.engine_validation and tuple(bgr.shape[:2]) != tuple(self.engine_validation["camera_shape"]):
+                raise ValueError("camera shape differs from validated engine input")
+            shape_args = {"rect": False}
+            imgsz = list(self.engine_shape)
         return self.model.predict(
             bgr, imgsz=imgsz, conf=conf, iou=iou,
-            device=self.device, **(self._fp16_arg if fp16 else {}), retina_masks=retina_masks, verbose=False,
+            device=self.device, **(self._fp16_arg if fp16 else {}), **shape_args,
+            retina_masks=retina_masks, verbose=False,
         )[0]
 
-    # ------------------------------------------------------------------ TF & ảnh
     def lookup_world_T(self, source_frame, world_frame):
         src = (source_frame or "").lstrip("/")
         if self.tf_buffer is None or not world_frame or not src:

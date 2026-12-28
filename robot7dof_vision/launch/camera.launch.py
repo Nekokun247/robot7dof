@@ -108,6 +108,9 @@ def setup(context):
 
     k_fast = int(lc("fast_decimate") or "2")
     fast = lc("obstacles") == "true" and k_fast > 1
+    shared = lc("depth_shared_ingress") == "true"
+    if shared and (lc("filter") != "true" or not fast):
+        raise RuntimeError("depth_shared_ingress requires filter:=true obstacles:=true fast_decimate>1")
     live_guard = lc("capture_guard") == "true"
     def guard(in_s, out_s):
         return {"input_max_age_s": in_s if live_guard else 0.0,
@@ -138,7 +141,15 @@ def setup(context):
             PythonLaunchDescriptionSource(os.path.join(here, "launch", "camera_tf.launch.py"))))
 
     # ---- lọc độ sâu (+ căn bằng phần mềm khi align:=sw)
-    if lc("filter") == "true":
+    if shared:
+        actions.append(Node(package="robot7dof_vision", executable="depth_pipeline", name="depth_pipeline",
+                            parameters=[dict(filter_config=lc("filter_params"), register=align == "sw",
+                                             inv_offset=float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
+                                             auto_offset=lc("auto_offset") == "true", hd_rate=float(lc("hd_rate")),
+                                             hd_threads=max(1, int(lc("hd_threads"))) if lc("hd_threads") else -1,
+                                             fast_threads=max(1, int(lc("fast_threads"))), fast_decimate=k_fast,
+                                             capture_guard=live_guard)]))
+    elif lc("filter") == "true":
         over = {"register": align == "sw",
                 "inv_offset": float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
                 "auto_offset": lc("auto_offset") == "true",
@@ -166,8 +177,9 @@ def setup(context):
                     "output": "/camera/depth_fast/image_raw", "output_info": "/camera/depth_fast/camera_info",
                     "aligned_output": "/camera/depth_fast_aligned/image_raw",
                     **guard(0.10, 0.15), "filter_reserve_s": 0.012 if live_guard else 0.0}
-            actions.append(Node(package="robot7dof_vision", executable="depth_filter", name="depth_filter_fast",
-                                parameters=[lc("filter_params"), over]))
+            if not shared:
+                actions.append(Node(package="robot7dof_vision", executable="depth_filter", name="depth_filter_fast",
+                                    parameters=[lc("filter_params"), over]))
             od = {"depth_topic": "/camera/depth_fast/image_raw", "rate_hz": 30.0}
         actions.append(Node(package="robot7dof_vision", executable="obstacle_detector", name="obstacle_detector",
                             parameters=[od]))
@@ -175,6 +187,8 @@ def setup(context):
     # ---- nhận dạng vật gắp (YOLO-seg + độ sâu)
     if lc("yolo") == "true":
         yp = {"model": lc("yolo_model")} if lc("yolo_model") else {}
+        if lc("yolo_backend"):
+            yp["model_backend"] = lc("yolo_backend")
         if lc("yolo_fresh_pairing") == "false":
             yp["pair_preferred_dt_s"] = 0.0
             yp["inference_start_max_age_s"] = 0.0
@@ -205,10 +219,13 @@ def generate_launch_description():
          DeclareLaunchArgument("enhance", default_value="true"),
          DeclareLaunchArgument("view", default_value="false"),
          DeclareLaunchArgument("obstacles", default_value="false"),
+         DeclareLaunchArgument("depth_shared_ingress", default_value="false",
+                               description="experimental A/B: one raw depth subscription, independent HD/Fast lanes"),
          DeclareLaunchArgument("fast_decimate", default_value="2",
                                description="làn nhanh cho vật cản: giảm mẫu độ sâu k lần (1 = đọc luồng HD như cũ)"),
          DeclareLaunchArgument("yolo", default_value="false"),
-         DeclareLaunchArgument("yolo_model", default_value="", description="trống = yolo/best.engine|best.pt"),
+         DeclareLaunchArgument("yolo_model", default_value="", description="explicit model path"),
+         DeclareLaunchArgument("yolo_backend", default_value="", description="auto | pt | trt; empty = node default auto"),
          DeclareLaunchArgument("capture_guard", default_value="true",
                                description="live image deadlines before heavy processing; false for replay/A-B"),
          DeclareLaunchArgument("color_rate", default_value="0",
