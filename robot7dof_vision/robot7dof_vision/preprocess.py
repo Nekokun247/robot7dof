@@ -355,11 +355,11 @@ class BandedDepthFilter:
         out = self.subs[i]._run(d16[a:b])
         return i, out[r0 - a : r0 - a + (r1 - r0)], self.subs[i].last_stats
 
-    def apply_f32(self, d16):
+    def _apply_bands(self, d16, output_mm):
         d16 = np.ascontiguousarray(d16, dtype=np.uint16)
         if self.shape != d16.shape:
             self._setup(d16.shape)
-        out = np.empty(d16.shape, np.float32)
+        out = np.empty(d16.shape, np.uint16 if output_mm else np.float32)
         st = {}
         res = (
             self.pool.map(lambda i: self._one(i, d16), range(len(self.cuts)))
@@ -368,14 +368,19 @@ class BandedDepthFilter:
         )
         for i, band, s in res:
             r0, r1 = self.cuts[i]
-            out[r0:r1] = band
+            # Same np.rint rounding as the float-frame path, without building
+            # and rounding another full-resolution float32 image.
+            out[r0:r1] = np.rint(band) if output_mm else band
             for k, v in s.items():
                 st[k] = st.get(k, 0) + v
         self.last_stats = st
         return out
 
+    def apply_f32(self, d16):
+        return self._apply_bands(d16, output_mm=False)
+
     def apply_mm(self, d16):
-        return np.rint(self.apply_f32(d16)).astype(np.uint16)
+        return self._apply_bands(d16, output_mm=True)
 
     def apply(self, d_m):
         d16 = np.clip(np.rint(np.asarray(d_m, np.float32) * 1000.0), 0, 65535).astype(

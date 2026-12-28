@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, defaultdict
 from datetime import datetime
+from importlib.metadata import PackageNotFoundError, version
 import json
 import math
 import os
@@ -259,6 +260,7 @@ def main(args=None):
     p.add_argument("--images", action="store_true", help="Active image subscriptions add DDS load and may wake idle lanes.")
     p.add_argument("--expect-yolo", action="store_true")
     p.add_argument("--expect-obstacles", action="store_true")
+    p.add_argument("--camera-only", action="store_true", help="Do not require Planning Scene sync status for camera-only benchmarks.")
     a, ros_args = p.parse_known_args(args)
     if not math.isfinite(a.seconds) or not math.isfinite(a.warmup) or a.seconds <= 0 or a.warmup < 0:
         p.error("seconds > 0 and warmup >= 0 must be finite")
@@ -378,8 +380,15 @@ def main(args=None):
         log.close()
         expected=[]
         if a.expect_yolo: expected += ["/yolo_detector","/targets/json"]
-        if a.expect_obstacles: expected += ["/obstacle_detector","/obstacles/json","/vision_scene_sync/status"]
-        report={"schema":1,"label":a.label,"duration_s":duration,"interrupted":interrupted,
+        if a.expect_obstacles:
+            expected += ["/obstacle_detector", "/obstacles/json"]
+            if not a.camera_only:
+                expected.append("/vision_scene_sync/status")
+        try:
+            package_version = version("robot7dof-vision")
+        except PackageNotFoundError:
+            package_version = None
+        report={"schema":1,"vision_package_version":package_version,"camera_only":a.camera_only,"label":a.label,"duration_s":duration,"interrupted":interrupted,
                 "active_image_probe":a.images,"errors":dict(errors),
                 "missing_expected":[s for s in expected if streams[s].n==0],
                 "streams":{k:v.summary(duration,end,nominals.get(k)) for k,v in streams.items()},

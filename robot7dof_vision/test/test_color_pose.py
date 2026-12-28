@@ -127,3 +127,21 @@ def test_smoother_keeps_color_pose_through_depth_only_frames():
     s.update([copy.deepcopy(color)])
     far.top_center_cam = far.top_center_cam + [0.02, 0, 0]
     assert s.update([far])[0].pose_src == "depth"
+
+
+@pytest.mark.parametrize("yaw", [-40, -12, 7, 33])
+def test_batch_polish_matches_single_peak_opencv(yaw):
+    """Real OpenCV remap/gradient equivalence, not just synthetic score."""
+    from robot7dof_vision.fit_search import polish_peaks
+
+    class SinglePeakFitter(TopFaceFitter):
+        def _polish_many(self, seeds, k):
+            return [polish_peaks([seed], lambda q: self._score(q, k))[0] for seed in seeds]
+
+    img, dep, poly = scene(-90, 63, yaw)
+    t = measurer().measure(0, "hop", 0.9, poly, dep)
+    a, b = copy.deepcopy(t), copy.deepcopy(t)
+    assert refine_by_color(a, SinglePeakFitter(K, D), img, BOX)
+    assert refine_by_color(b, TopFaceFitter(K, D), img, BOX)
+    np.testing.assert_allclose(a.top_center_cam, b.top_center_cam, atol=1e-9, rtol=0)
+    np.testing.assert_allclose(a.R_cam, b.R_cam, atol=1e-9, rtol=0)

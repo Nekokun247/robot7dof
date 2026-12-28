@@ -145,6 +145,7 @@ def _del_marker(header, ns, mid):
 
 
 from .perf_probe import PerfProbe
+from .frame_schedule import CaptureRateGate
 
 
 class ObstacleDetectorNode(Node):
@@ -285,7 +286,7 @@ class ObstacleDetectorNode(Node):
             free_s=float(p("free_s")),
             empty_frac=float(p("empty_frac")),
         )
-        self.t_last = 0.0
+        self._rate_gate = CaptureRateGate()
         self._use_msg_stamp = None
         self.times = []
         self.n_pub = 0
@@ -678,10 +679,14 @@ class ObstacleDetectorNode(Node):
     def on_depth(self, msg):
         self.perf.count("input")
         now = time.monotonic()
-        if self.failed or (self.rate_hz > 0.0 and self.t_last > 0.0 and (now - self.t_last) < (0.85 / self.rate_hz)):
-            self.perf.count("failed_skip" if self.failed else "rate_skip")
+        if self.failed:
+            self.perf.count("failed_skip")
             return
         msg_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        reason = self._rate_gate.check(msg_stamp, now, self.rate_hz)
+        if reason:
+            self.perf.count(reason)
+            return
         if self._use_msg_stamp is None:
             self._use_msg_stamp = msg_stamp > 0.0
         elif not self._use_msg_stamp and msg_stamp > 0.0 and not self.tracker.tracks:
@@ -695,7 +700,6 @@ class ObstacleDetectorNode(Node):
         else:
             t_track = now
 
-        self.t_last = now
         if self.det is None:
             self.setup(msg.width, msg.height)
             if self.det is None:

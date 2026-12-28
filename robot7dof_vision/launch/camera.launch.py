@@ -139,6 +139,8 @@ def setup(context):
                 "inv_offset": float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
                 "auto_offset": lc("auto_offset") == "true",
                 "max_hz": float(lc("hd_rate")) if fast else 0.0}
+        if lc("hd_threads"):
+            over["threads"] = max(1, int(lc("hd_threads")))
         actions.append(Node(package="robot7dof_vision", executable="depth_filter", name="depth_filter",
                             parameters=[lc("filter_params"), over]))
 
@@ -153,7 +155,7 @@ def setup(context):
         k = k_fast
         od = {}
         if k > 1:
-            over = {"register": align == "sw", "decimate": k, "threads": 2,
+            over = {"register": align == "sw", "decimate": k, "threads": max(1, int(lc("fast_threads"))),
                     "inv_offset": float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
                     "auto_offset": lc("auto_offset") == "true",
                     "output": "/camera/depth_fast/image_raw", "output_info": "/camera/depth_fast/camera_info",
@@ -201,6 +203,10 @@ def generate_launch_description():
          DeclareLaunchArgument("auto_offset", default_value="true", description="tự bù trôi độ sâu theo mặt ván"),
          DeclareLaunchArgument("hd_rate", default_value="15",
                                description="trần khung/giây của luồng độ sâu HD khi đã có làn nhanh (0 = theo camera)"),
+         DeclareLaunchArgument("hd_threads", default_value="",
+                               description="trống = YAML/mặc định 4; số dải HD để benchmark CPU"),
+         DeclareLaunchArgument("fast_threads", default_value="2",
+                               description="số dải Fast để benchmark CPU"),
          DeclareLaunchArgument("view_hd", default_value="false",
                                description="camera_view xem độ sâu HD thay cho làn nhanh"),
          DeclareLaunchArgument("inv_offset", default_value="",

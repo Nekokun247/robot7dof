@@ -1,8 +1,7 @@
 """Ghép ảnh màu với độ sâu chụp cùng lúc, dù độ sâu tới muộn (lọc + căn)."""
 import pytest
 
-pytest.importorskip("rclpy")
-from robot7dof_vision.yolo_detector import FramePairer  # noqa: E402
+from robot7dof_vision.frame_schedule import FramePairer  # noqa: E402
 
 
 class Clock:
@@ -62,10 +61,12 @@ def test_depth_stream_dead_still_returns_color_once():
     assert p.next(0.12, 0.0) is None                          # không xử lý lại ảnh cũ
     p.add_depth(1.0, "d1")
     p.add_color(1.1, "c2")
-    assert p.next(0.12, 0.0) == ("c1", "d1")
+    assert p.next(0.12, 0.0) is None  # c1 was published already; no duplicate stamp
     assert p.next(0.12, 0.0) is None                          # độ sâu còn sống: chờ nó, không chạy riêng ảnh màu
     clk.t += 1.0
-    assert p.next(0.12, 0.0) == ("c2", None)
+    assert p.next(0.12, 0.0) is None  # c2 is stale; do not relabel old image
+    p.add_color(2.1, "c3")
+    assert p.next(0.12, 0.0) == ("c3", None)
 
 
 def test_too_far_apart_and_clock_step_back():

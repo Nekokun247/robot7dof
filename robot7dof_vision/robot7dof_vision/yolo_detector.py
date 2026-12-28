@@ -15,7 +15,6 @@ Ra:  /targets/json    std_msgs/String {"stamp", "frame_id", "world_frame", "infe
 obstacle_detector đọc /targets/json để loại trừ vật gắp; pick_place đọc tọa độ world và cờ `stable`.
 """
 import array
-from collections import deque
 import json
 import math
 import os
@@ -36,6 +35,7 @@ from .geometry import R_to_quat, R_to_rpy_deg, tf_msg_to_T
 from .obstacles import Background, pixel_rays, plane_basis
 from .ros_utils import DATA_DIR, array_to_msg, camera_info_KD, color_view, depth16_view
 from .color_pose import TopFaceFitter
+from .frame_schedule import FramePairer
 from .targets import Target, TargetMeasurer, TargetParams, TargetSmoother, rasterize, refine_by_color, simplify_poly
 from .yolo_env import import_yolo
 
@@ -51,70 +51,6 @@ def default_model():
         if os.path.isfile(p):
             return p
     return os.path.join(YOLO_DIR, "best.pt")
-
-
-class FramePairer:
-    """Ghép ảnh màu với độ sâu CHỤP CÙNG LÚC, theo nhịp của độ sâu.
-
-    Độ sâu phải căn + lọc nên tới muộn hơn ảnh màu cùng lúc chụp (25/12: vài chục ms, máy bận thì vài trăm ms). Trước đây node chạy
-    ngay khi ảnh màu tới nên chỉ có độ sâu của khung TRƯỚC; camera 8-10 khung/s thì lệch cả chu kỳ, sát hoặc quá max_dt_s, vật lúc đo
-    được lúc báo "chưa có ảnh độ sâu". Nay giữ lại vài chục ảnh màu gần nhất, độ sâu mới tới thì lấy ảnh màu cùng lúc với nó.
-    Độ sâu tới TRƯỚC ảnh màu của nó thì chờ ảnh màu đó, tối đa grace_s rồi dùng ảnh màu gần nhất đang có.
-    Độ sâu im quá alive_s: trả ảnh màu mới nhất kèm None để vẫn vẽ được viền."""
-
-    def __init__(self, n_color=24, alive_s=0.7, grace_s=0.1, clock=time.monotonic):
-        self.cond = threading.Condition()
-        self.colors = deque(maxlen=n_color)                 # (stamp, msg)
-        self.depths = deque(maxlen=8)                       # (stamp, lúc nhận, msg) chưa dùng
-        self.t_depth = -1e9
-        self.alive_s, self.grace_s, self.clock = float(alive_s), float(grace_s), clock
-        self._last_color = -1.0
-
-    def add_color(self, stamp, msg):
-        with self.cond:
-            if self.colors and stamp < self.colors[-1][0]:   # đồng hồ WSL bị kéo lùi: bỏ các ảnh có nhãn "tương lai"
-                self.colors.clear()
-                self.depths.clear()
-                self._last_color = -1.0
-            self.colors.append((stamp, msg))
-            self.cond.notify_all()
-
-    def add_depth(self, stamp, msg):
-        with self.cond:
-            self.t_depth = self.clock()
-            self.depths.append((stamp, self.t_depth, msg))
-            self.cond.notify_all()
-
-    def _match(self, max_dt_s, now):
-        """Khung độ sâu MỚI NHẤT đã có đủ ảnh màu để ghép: (ảnh màu, độ sâu), bỏ nó và mọi khung cũ hơn."""
-        for i in range(len(self.depths) - 1, -1, -1):
-            td, t_in, dmsg = self.depths[i]
-            if not self.colors or (self.colors[-1][0] < td - 1e-4 and now - t_in < self.grace_s):
-                continue                                    # ảnh màu cùng lúc còn có thể đang tới
-            tc, cmsg = min(self.colors, key=lambda c: abs(c[0] - td))
-            for _ in range(i + 1):
-                self.depths.popleft()
-            if abs(tc - td) <= max_dt_s:
-                self._last_color = max(self._last_color, tc)
-                return cmsg, dmsg
-            return None
-        return None
-
-    def next(self, max_dt_s, timeout_s=0.5):
-        """(ảnh màu, độ sâu | None) để xử lý tiếp, hoặc None nếu hết timeout_s mà chưa có gì mới."""
-        t_end = self.clock() + timeout_s
-        with self.cond:
-            while True:
-                now = self.clock()
-                m = self._match(max_dt_s, now)
-                if m is not None:
-                    return m
-                if now - self.t_depth > self.alive_s and self.colors and self.colors[-1][0] > self._last_color:
-                    self._last_color, cmsg = self.colors[-1]
-                    return cmsg, None
-                if now >= t_end:
-                    return None
-                self.cond.wait(min(t_end - now, 0.05))
 
 
 def stamp_s(h):
@@ -169,6 +105,9 @@ class YoloDetector(Node):
     def __init__(self):
         super().__init__("yolo_detector")
         self.declare_parameter("model", "")             # trống = default_model()
+        self.declare_parameter("cv_threads", 1)
+        if int(self.get_parameter("cv_threads").value) > 0:
+            cv2.setNumThreads(int(self.get_parameter("cv_threads").value))
         self.declare_parameter("imgsz", 1280)
         self.declare_parameter("conf", 0.5)
         self.declare_parameter("iou", 0.5)
@@ -216,7 +155,7 @@ class YoloDetector(Node):
         self.fitter, self._turn = None, 0
 
         self._proc_lock = threading.Lock()  # bảo vệ cấu hình nóng, measurer, smoother, stats
-        self.frames = FramePairer()         # bộ đệm ảnh màu & độ sâu, có khóa riêng
+        self.frames = FramePairer(count=lambda key: self.perf.count(key))         # bộ đệm ảnh màu & độ sâu, có khóa riêng
         self.info = None
         self.model = None
         self.measurer = None
@@ -252,7 +191,7 @@ class YoloDetector(Node):
             self.get_logger().warn("không nạp được tf2_ros: chỉ phát tọa độ vật gắp trong hệ camera")
 
         self.create_subscription(Image, str(p("color_topic")), self.on_color, LATEST_ONLY)
-        self.create_subscription(Image, str(p("depth_topic")), self.on_depth, qos_profile_sensor_data)
+        self.create_subscription(Image, str(p("depth_topic")), self.on_depth, LATEST_ONLY)
         self.create_subscription(CameraInfo, str(p("info_topic")), self.on_info, qos_profile_sensor_data)
         self.create_timer(10.0, self.report)
         self.load_model()
@@ -415,17 +354,27 @@ class YoloDetector(Node):
     # ------------------------------------------------------------------ vòng xử lý
     def loop(self):
         t_last = 0.0
+        last_stamp = None
         while self.running and rclpy.ok():
             with self._proc_lock:
                 rate_hz, max_dt_s = self.rate_hz, self.max_dt_s
+            # Wait BEFORE selecting the newest pair, instead of consuming a
+            # pair and throwing it away because the rate deadline is early.
+            if rate_hz > 0.0:
+                remaining = 1.0 / rate_hz - (time.monotonic() - t_last)
+                if remaining > 0:
+                    time.sleep(min(remaining, 0.05))
+                    continue
             pair = self.frames.next(max_dt_s)
             if pair is None:
                 continue
-            if rate_hz > 0.0 and (time.monotonic() - t_last) < (0.85 / rate_hz):
-                self.perf.count("rate_skip")
-                continue
             t_last = time.monotonic()
             try:
+                stamp = stamp_s(pair[0].header)
+                if last_stamp is not None and (stamp < last_stamp or stamp - last_stamp > 0.5):
+                    with self._proc_lock:
+                        self.smoother.reset()
+                last_stamp = stamp
                 self.process(*pair)
             except Exception as e:  # noqa: BLE001 - giữ node sống, báo lỗi
                 self.perf.count("error")
@@ -461,6 +410,7 @@ class YoloDetector(Node):
                 if len(p_arr) >= 3:
                     dets.append((int(c), names[int(c)], float(s), p_arr))
 
+        postprocess_done = time.perf_counter()
         with self._proc_lock:
             if self.measurer is None and dmsg is not None:
                 self.setup_measurer(cmsg.width, cmsg.height)
@@ -493,7 +443,11 @@ class YoloDetector(Node):
                 color_ms = (time.perf_counter()-refine_start)*1000
                 measured = sum(t.pose_src == "color" for t in targets)
 
-            if self.smooth_enabled:
+            if dmsg is None or self.measurer is None:
+                # A fresh color outline is not a fresh 3D measurement. Never
+                # republish a held graspable 3D target with a new color stamp.
+                self.smoother.reset()
+            elif self.smooth_enabled:
                 targets = self.smoother.update(targets)
             else:
                 targets.sort(key=lambda t: (not t.graspable, -t.conf))
@@ -510,7 +464,8 @@ class YoloDetector(Node):
         self._publish_debug(cmsg.header, bgr, targets)
         end = time.perf_counter()
         self.perf.frame(cmsg.header, infer_ms=(t1-t0)*1000, measure_ms=(t2-t1)*1000,
-                        color_refine_ms=color_ms, publication_ms=(debug_start-t2)*1000,
+                        color_refine_ms=color_ms, postprocess_ms=(postprocess_done-t1)*1000,
+                        pair_wait_ms=self.frames.last_wait_ms, publication_ms=(debug_start-t2)*1000,
                         debug_ms=(end-debug_start)*1000, total_ms=(end-start)*1000,
                         rgb_depth_dt_ms=abs(stamp_ns(cmsg.header)-stamp_ns(dmsg.header))/1e6 if dmsg is not None else None,
                         depth_available=dmsg is not None, detections=len(dets), color_measured=measured)

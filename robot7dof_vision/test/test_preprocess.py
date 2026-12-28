@@ -275,3 +275,18 @@ def test_card_in_blue_skylight_is_still_balanced():
     assert st == "ok" and np.all(np.abs(out.astype(int) - 170) <= 2)
     for bgr in ((45, 40, 170), (40, 110, 220), (190, 110, 40)):
         assert run(bgr)[0] == "colored_occluded"
+
+
+@pytest.mark.parametrize("bands", [1, 2, 4])
+def test_banded_uint16_matches_float_frame_rounding(bands):
+    from robot7dof_vision.preprocess import BandedDepthFilter
+
+    rng = np.random.default_rng(41)
+    ref = BandedDepthFilter(DepthFilterParams(), bands)
+    optimized = BandedDepthFilter(DepthFilterParams(), bands)
+    for _ in range(5):
+        d16 = np.rint(scene(rng) * 1000).astype(np.uint16)
+        a = np.rint(ref.apply_f32(d16)).astype(np.uint16)
+        b = optimized.apply_mm(d16)
+        np.testing.assert_array_equal(a, b)
+        assert ref.last_stats == optimized.last_stats

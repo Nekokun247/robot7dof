@@ -217,6 +217,7 @@ class ColorEnhance(Node):
             return
 
         img, enc = color_view(msg)
+        converted = time.perf_counter()
         if self.mode == "reference":
             if self.size_ok is None:
                 self.size_ok = self.check_size(msg.width, msg.height)
@@ -265,6 +266,7 @@ class ColorEnhance(Node):
         else:
             out = enhance_color(img, self.mode, self.gamma)
 
+        normalized = time.perf_counter()
         if self.denoise_mode != "none":
             out = denoise_color(
                 out,
@@ -274,8 +276,12 @@ class ColorEnhance(Node):
                 self.denoise_d,
                 enc=enc,
             )
+        denoised = time.perf_counter()
         self.pub.publish(array_to_msg(out, enc, msg.header))
-        self.perf.frame(msg.header, total_ms=(time.perf_counter()-t0)*1000)
+        end = time.perf_counter()
+        self.perf.frame(msg.header, total_ms=(end-t0)*1000, convert_ms=(converted-t0)*1000,
+                        normalize_ms=(normalized-converted)*1000, denoise_ms=(denoised-normalized)*1000,
+                        publish_ms=(end-denoised)*1000)
 
 
 def main(args=None):

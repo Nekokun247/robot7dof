@@ -13,6 +13,8 @@ import math
 import cv2
 import numpy as np
 
+from .fit_search import polish_peaks
+
 
 @dataclass
 class ColorFit:
@@ -114,29 +116,30 @@ class TopFaceFitter:
                  hm=((poly - o) @ self._dir.T).max(0))
 
         square = lw[0] <= 1.15 * lw[1]
-        yaws = np.radians(np.arange(-45.0, 45.0, 3.0) if square else np.arange(-21.0, 21.1, 3.0))      # hộp dài: độ sâu đã cho góc gần đúng
-        sh = np.arange(-self.search, self.search + 0.1, 1.4)
-        # Viền mặt nạ loại trước phần lớn ứng viên (rẻ): hàm tựa = dời tâm . hướng + phần chỉ phụ thuộc góc
-        c = np.einsum("mij,cj->mci", self._rot(np.column_stack([yaws * 0, yaws * 0, yaws])), self._c * lw)
-        U = np.array(np.meshgrid(sh, sh, indexing="ij")).reshape(2, -1).T
+        # The original candidate grid depends only on the search radius and
+        # whether the face is square; cache it (not image-dependent scores).
+        U, yaws, rotations = self._grid(square)
+        c = np.einsum("mij,cj->mci", rotations, self._c * lw)
         J2 = 0.5 * (J + Jb)
         h0 = np.maximum((c @ J.T + k["p0"]) @ self._dir.T, (c @ Jb.T + k["pb"]) @ self._dir.T).max(1)      # góc x 24
         r = np.abs(((U @ J2.T) @ self._dir.T)[:, None] + (h0 - k["hm"])[None])                             # dời x góc x 24
         m = np.minimum(r, self.CAP_PX).mean(2).ravel()
-        i = np.argpartition(m, 240)[:240]
+        count = min(240, len(m))
+        i = np.argpartition(m, min(count, len(m) - 1))[:count]
         iu, ia = np.divmod(i, len(yaws))
         G = np.column_stack([U[iu], yaws[ia], yaws[ia] * 0.0])
         S = self._score(G, k)[0]
         # tinh chỉnh 3 đỉnh ở 3 góc khác nhau, để không chọn nhầm vì lưới thô
-        left, peaks = np.ones(len(G), bool), []
+        left, seeds = np.ones(len(G), bool), []
         per = math.pi / 2 if square else math.pi
         diff = lambda u, v: np.abs((u - v + per / 2) % per - per / 2)  # noqa: E731
         for _ in range(3):
             if not left.any():
                 break
             i = int(np.argmax(np.where(left, S, -9.0)))
-            peaks.append(self._polish(G[i].copy(), k))
+            seeds.append(G[i].copy())
             left &= diff(G[:, 2], G[i, 2]) > math.radians(8.0)
+        peaks = self._polish_many(seeds, k)
         peaks.sort(key=lambda r: -r[0])
         s, Q, E, m = peaks[0]
         other = [r[0] for r in peaks[1:] if diff(r[1][2], Q[2]) > math.radians(8.0)]
@@ -147,18 +150,17 @@ class TopFaceFitter:
         yaw = (Q[2] + per / 2) % per - per / 2
         return ColorFit(float(Q[0]), float(Q[1]), float(yaw), float(s), float(E.min()), float(m), float(margin))
 
-    def _polish(self, Q, k):
-        st = np.array([0.7, 0.7, math.radians(1.5), 0.7])
-        off = np.vstack([np.zeros(4), np.eye(4), -np.eye(4), [[a, b, c, 0] for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)]])
-        s, E, m = -9.0, None, 0.0
-        for _ in range(30):
-            C = Q + off * st
-            C[:, 3] = np.clip(C[:, 3], -1.5, 1.5)                      # sai cỡ ±1.5 mm: giấy hộp phồng, độ cao đo lệch
-            t, e, mm = self._score(C, k)
-            i = int(np.argmax(t))
-            s, Q, E, m = float(t[i]), C[i], e[i], float(mm[i])
-            if i == 0:
-                st = st / 2
-                if st[0] < 0.08:
-                    break
-        return s, Q, E, m
+    def _grid(self, square):
+        key = (self.search, square)
+        if not hasattr(self, "_grid_cache"):
+            self._grid_cache = {}
+        if key not in self._grid_cache:
+            yaws = np.radians(np.arange(-45.0, 45.0, 3.0) if square else np.arange(-21.0, 21.1, 3.0))
+            sh = np.arange(-self.search, self.search + 0.1, 1.4)
+            U = np.array(np.meshgrid(sh, sh, indexing="ij")).reshape(2, -1).T
+            rotations = self._rot(np.column_stack([yaws * 0, yaws * 0, yaws]))
+            self._grid_cache[key] = U, yaws, rotations
+        return self._grid_cache[key]
+
+    def _polish_many(self, seeds, k):
+        return polish_peaks(seeds, lambda candidates: self._score(candidates, k))
