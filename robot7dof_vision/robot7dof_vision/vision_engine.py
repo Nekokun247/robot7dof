@@ -22,9 +22,11 @@ from .engine_contract import (
 )
 from .engine_parity import compare_frame
 from .engine_diagnostics import diagnose_frame, threshold_probe
+from .engine_backend import (POLICY, prediction_policy, backend_details, require_external_nms,
+                             engine_io, precision_inspection, result_stage_ms)
 from .yolo_env import import_yolo
 
-PATCH_VERSION = "0.4.4a"
+PATCH_VERSION = "0.4.4b"
 DIRECTORY = Path.home() / ".ros/robot7dof_vision/yolo"
 
 
@@ -92,12 +94,13 @@ def export(a):
         if model.task != "segment":
             raise ValueError("checkpoint is not a segmentation model")
         result = model.export(format="engine", imgsz=list(hw), batch=1, dynamic=False,
-                              nms=False, device=int(a.device), workspace=a.workspace, **fp)
+                              nms=None, device=int(a.device), workspace=a.workspace, **fp)
         artifact = Path(result)
         if not artifact.is_file() or artifact.suffix.lower() != ".engine":
             raise RuntimeError("export did not produce an engine file")
         validate_header(artifact, hw)
         data = dict(schema=SCHEMA, task="segment", precision="fp16", imgsz=list(hw),
+                    inference_policy=POLICY,
                     source_path=str(src), source_sha256=source_hash,
                     engine_sha256=sha256(artifact), runtime=runtime,
                     validation={"passed": False, "reason": "not yet validated"})
@@ -181,17 +184,6 @@ def _failure_image(img, ref, cand, detail, out):
         raise OSError(f"cannot write diagnostic image: {out}")
 
 
-def _backend_details(model):
-    predictor = getattr(model, "predictor", None)
-    backend = getattr(predictor, "model", None)
-    args = getattr(predictor, "args", None)
-    return dict(backend=type(backend).__name__,
-                fp16=bool(getattr(backend, "fp16", False)),
-                end2end=bool(getattr(backend, "end2end", False)),
-                max_det=getattr(args, "max_det", None),
-                agnostic_nms=getattr(args, "agnostic_nms", None))
-
-
 def validate(a):
     import cv2
     engine = Path(a.engine).expanduser().resolve()
@@ -214,7 +206,7 @@ def validate(a):
     _json_atomic(manifest_path(engine), data)
     pt, trt = YOLO(str(src), task="segment"), YOLO(str(engine), task="segment")
     args = dict(imgsz=list(hw), rect=False, conf=a.conf, iou=a.iou,
-                retina_masks=False, device=int(a.device), verbose=False)
+                retina_masks=False, device=int(a.device), verbose=False, **prediction_policy())
     raw_hw = (a.camera_height, a.camera_width)
     def run(model, img, kwargs, confidence=None):
         torch.cuda.synchronize(int(a.device))
@@ -229,7 +221,21 @@ def validate(a):
     for _ in range(5):
         run(pt, warm, fp)
         run(trt, warm, {})
+    # Validate the warmed, actual backend rather than infer head from filename.
+    contract = dict(pt=backend_details(pt), trt=backend_details(trt))
+    try:
+        require_external_nms(contract["pt"])
+        require_external_nms(contract["trt"])
+        tensors, actual_engine = engine_io(trt, hw)
+        contract.update(engine_io=tensors, num_classes=len(trt.names))
+    except (ValueError, AttributeError, RuntimeError, TypeError) as exc:
+        data["validation"] = dict(passed=False, head_consistent=False, validator_version=PATCH_VERSION,
+                                  reason=str(exc), backend_contract=contract)
+        _json_atomic(manifest_path(engine), data)
+        print(json.dumps(data["validation"], ensure_ascii=False, indent=2))
+        return 2
     failures, pairs, times_pt, times_trt, positive = [], [], [], [], 0
+    timed_frames = []
     failed_details, failed_paths = [], []
     candidate_positive = 0
     count_hist = Counter()
@@ -246,6 +252,10 @@ def validate(a):
         else:
             r0, dt0 = run(pt, img, fp)
             r1, dt1 = run(trt, img, {})
+        timed_frames.append(dict(frame=str(path.relative_to(input_root)),
+                                 first_backend="trt" if i % 2 else "pt",
+                                 pt_ms=dt0, trt_ms=dt1,
+                                 pt_stages_ms=result_stage_ms(r0), trt_stages_ms=result_stage_ms(r1)))
         ref, cand = _instances(r0, raw_hw), _instances(r1, raw_hw)
         positive += bool(ref)
         ok, metrics = compare_frame(ref, cand)
@@ -261,7 +271,11 @@ def validate(a):
         pairs.extend(metrics)
         times_pt.append(dt0)
         times_trt.append(dt1)
-    backend_details = dict(pt=_backend_details(pt), trt=_backend_details(trt))
+    # Inspect after timing so introspection is not included in latency samples.
+    precision = precision_inspection(actual_engine)
+    # Recheck actual settings after normal pass (probe changes only confidence).
+    require_external_nms(backend_details(pt))
+    require_external_nms(backend_details(trt))
     # Repeat failed frames at deployment and lower confidence only after timing.
     # A probe PASS NEVER promotes a failed strict validation.
     probe_conf = max(0.0, a.conf - a.probe_margin)
@@ -308,12 +322,16 @@ def validate(a):
                   pt=latency(times_pt), trt=latency(times_trt), camera_shape=list(raw_hw),
                   conf=a.conf, iou=a.iou, retina_masks=False, min_iou=.90,
                   center_limit_px=2.0, conf_delta_limit=.10,
-                  validator_version=PATCH_VERSION,
+                  validator_version=PATCH_VERSION, head_consistent=True,
+                  backend_contract=contract, precision_inspection=precision,
                   trt_positive_images=candidate_positive,
                   passed_frames=len(paths)-len(failures),
                   metric_scope="fully matched strict frames only",
                   diagnostics=dict(
-                      backend_details=backend_details,
+                      backend_details={"pt":contract["pt"],"trt":contract["trt"]},
+                      timed_frames=timed_frames,
+                      top_latency_frames={k: sorted(timed_frames, key=lambda f:f[k+"_ms"],reverse=True)[:5] for k in ("pt","trt")},
+                      timing_scope="synchronized predict wall time; stages reported by Ultralytics",
                       count_pairs=[dict(pt_count=p, trt_count=t, frames=n)
                                    for (p,t), n in sorted(count_hist.items())],
                       failure_reason_counts=dict(Counter(r for d in failed_details for r in d["reasons"])),
@@ -329,7 +347,7 @@ def validate(a):
     _json_atomic(manifest_path(engine), data)
     # Keep the full diagnostics in the manifest instead of flooding terminal.
     brief = {k: v for k, v in report.items() if k != "diagnostics"}
-    brief["diagnostics_summary"] = {k: v for k, v in report["diagnostics"].items() if k != "failure_details"}
+    brief["diagnostics_summary"] = {k: v for k, v in report["diagnostics"].items() if k not in ("failure_details","timed_frames")}
     print(json.dumps(brief, ensure_ascii=False, indent=2, allow_nan=False))
     print(f"Full validation and failure details: {manifest_path(engine)}")
     return 0 if passed else 2

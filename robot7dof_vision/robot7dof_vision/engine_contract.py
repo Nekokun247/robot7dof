@@ -8,8 +8,10 @@ import json
 import math
 from pathlib import Path
 
-DEFAULT_ENGINE = "best_fp16_736x1280.engine"
-SCHEMA = 1
+from .engine_backend import POLICY, require_external_nms, check_io_contract
+
+DEFAULT_ENGINE = "best_fp16_736x1280_raw_nms.engine"
+SCHEMA = 2
 
 
 def sha256(path):
@@ -61,8 +63,12 @@ def validate_header(path, expected=None, require_fp16=True):
     args = data.get("args", {})
     if not isinstance(args, dict):
         raise ValueError("invalid engine export args")
-    if data.get("task") != "segment" or data.get("batch") != 1 or args.get("dynamic") is True or args.get("nms") is True:
+    if data.get("task") != "segment" or data.get("batch") != 1 or args.get("dynamic") is True:
         raise ValueError("require static batch-1 segmentation engine")
+    # YOLO26 explicitly distinguishes None (raw one-to-many) from False
+    # (one-to-one/end-to-end). Missing nms can mean exporter omitted None.
+    if args.get("nms") is not None or data.get("end2end") is True or args.get("end2end") is True:
+        raise ValueError("require raw one-to-many engine; export with nms=None")
     if require_fp16 and not (args.get("half") is True or
                               args.get("quantize") in (16, "16", "fp16", "w16a16")):
         raise ValueError("engine metadata does not confirm FP16 export request")
@@ -74,8 +80,9 @@ def load_manifest(engine, source=None, require_pass=True):
     data = json.loads(manifest_path(engine).read_text(encoding="utf-8"))
     if (not isinstance(data, dict) or data.get("schema") != SCHEMA
             or data.get("task") != "segment" or data.get("precision") != "fp16"
+            or data.get("inference_policy") != POLICY
             or data.get("engine_sha256") != sha256(engine)):
-        raise ValueError("manifest/engine mismatch")
+        raise ValueError("manifest/engine or policy mismatch; export a new v0.4.4b raw-NMS engine")
     hw = validate_header(engine, shape_hw(data.get("imgsz")))
     if source is None:
         source = Path(data["source_path"])
@@ -88,6 +95,14 @@ def load_manifest(engine, source=None, require_pass=True):
                 and report.get("matched_instances", 0) >= 10 and report.get("failed_frames") == []
                 and report.get("class_names_match") is True):
             raise ValueError("engine parity validation has not passed")
+        if report.get("head_consistent") is not True:
+            raise ValueError("engine validation lacks matched detection heads")
+        contract = report.get("backend_contract")
+        if not isinstance(contract, dict):
+            raise ValueError("missing backend contract")
+        require_external_nms(contract.get("pt"))
+        require_external_nms(contract.get("trt"))
+        check_io_contract(contract.get("engine_io"), hw, contract.get("num_classes"))
         vals = [report.get(k) for k in ("min_mask_iou", "max_center_px", "max_conf_delta", "conf", "iou")]
         if not all(type(v) in (float, int) and math.isfinite(v) for v in vals):
             raise ValueError("invalid parity metrics")
@@ -117,6 +132,8 @@ def resolve_model(directory, backend="auto", explicit=""):
             raise ValueError("explicit model conflicts with requested backend")
         if not path.is_file():
             raise FileNotFoundError(path)
+        if path.suffix.lower() == ".engine":
+            load_manifest(path)
         return path
     engine = directory / DEFAULT_ENGINE
     if backend != "pt" and engine.is_file():

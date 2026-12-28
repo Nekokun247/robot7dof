@@ -40,8 +40,9 @@ from .frame_schedule import FramePairer, LatestSlot
 from robot7dof_bridge.vision_freshness import fresh_age, TARGET_MAX_AGE_S
 from .targets import Target, TargetMeasurer, TargetParams, TargetSmoother, rasterize, refine_by_color, simplify_poly
 from .yolo_env import import_yolo
-from .engine_contract import DEFAULT_ENGINE, resolve_model, manifest_path, load_manifest, validate_header, check_runtime, precision_kwargs
+from .engine_contract import DEFAULT_ENGINE, resolve_model, manifest_path, load_manifest, check_runtime, precision_kwargs
 from .vision_engine import runtime_fingerprint
+from .engine_backend import POLICY, prediction_policy, backend_details, require_external_nms, engine_io
 
 LATEST_ONLY = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
 PALETTE = [(80, 200, 255), (255, 170, 40), (120, 255, 120), (255, 90, 200), (90, 90, 255), (255, 255, 90)]
@@ -312,19 +313,21 @@ class YoloDetector(Node):
                         if value != self.engine_validation[key]:
                             raise ValueError(f"{key} differs from engine validation; validate again")
                     managed = True
-                elif by == "trt" or not explicit:
-                    raise ValueError("TensorRT requires passed vision_engine validation")
                 else:
-                    # Explicit legacy artifact remains possible for debugging,
-                    # but is never selected automatically or called validated.
-                    self.engine_shape = validate_header(path, require_fp16=False)
-                    self.get_logger().warning("legacy explicit engine; no parity report, camera-only testing")
+                    raise ValueError("TensorRT requires passed v0.4.4b raw-NMS engine validation")
                 if self.imgsz != max(self.engine_shape):
                     raise ValueError(f"imgsz must match static engine {self.engine_shape}")
             t0 = time.perf_counter()
             camera_hw = self.engine_validation["camera_shape"] if managed else (720, 1280)
             warm = np.zeros((*camera_hw, 3), np.uint8)
             self.predict(warm, self.imgsz, self.conf, self.iou, self.retina_masks)
+            if managed:
+                actual_details = backend_details(self.model)
+                require_external_nms(actual_details)
+                tensors, _ = engine_io(self.model, self.engine_shape)
+                expected = self.engine_validation["backend_contract"]
+                if tensors != sorted(expected["engine_io"], key=lambda t: t["name"]) or len(self.model.names) != expected["num_classes"]:
+                    raise ValueError("live engine I/O differs from validated contract")
         except Exception as e:
             self.get_logger().error(f"không khởi tạo được YOLO: {e!r}; chọn yolo_backend:=pt để quay lại PyTorch")
             raise SystemExit(1) from e
@@ -334,6 +337,9 @@ class YoloDetector(Node):
             requested_backend=by, selected_backend="tensorrt" if self.engine_shape else os.path.splitext(path)[1].lower(),
             engine_validated=managed, engine_input_hw=list(self.engine_shape) if self.engine_shape else None,
             engine_requested_precision="fp16" if managed else None,
+            engine_inference_policy=POLICY if managed else None,
+            engine_io_tensors=tensors if managed else None,
+            backend_end2end=getattr(backend, "end2end", None),
             engine_warmup_ok=bool(self.engine_shape),
             backend=type(backend).__name__ if backend is not None else "unknown",
             backend_engine=bool(getattr(backend, "engine", False)),
@@ -357,7 +363,7 @@ class YoloDetector(Node):
         if self.engine_shape is not None:
             if self.engine_validation and tuple(bgr.shape[:2]) != tuple(self.engine_validation["camera_shape"]):
                 raise ValueError("camera shape differs from validated engine input")
-            shape_args = {"rect": False}
+            shape_args = {"rect": False, **prediction_policy()}
             imgsz = list(self.engine_shape)
         return self.model.predict(
             bgr, imgsz=imgsz, conf=conf, iou=iou,

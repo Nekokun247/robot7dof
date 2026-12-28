@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from robot7dof_vision.engine_contract import manifest_path, sha256, load_manifest
+from robot7dof_vision.engine_contract import SCHEMA, POLICY, manifest_path, sha256, load_manifest
 from robot7dof_vision.engine_diagnostics import diagnose_frame, threshold_probe
 from robot7dof_vision.engine_parity import compare_frame
 from robot7dof_vision import vision_engine
@@ -92,7 +92,7 @@ class DiagnosticsTests(unittest.TestCase):
 
 
 class ValidationIntegration(unittest.TestCase):
-    def run_validation(self, mismatch=True, probe_failure=False):
+    def run_validation(self, mismatch=True, probe_failure=False, mismatched_head=False):
         with tempfile.TemporaryDirectory() as folder:
             base=Path(folder)
             src=base/"best.pt"; src.write_bytes(b"pt")
@@ -100,7 +100,7 @@ class ValidationIntegration(unittest.TestCase):
             hdr=json.dumps(dict(task="segment",batch=1,imgsz=[736,1280],args=dict(dynamic=False,half=True))).encode()
             engine.write_bytes(len(hdr).to_bytes(4,"little")+hdr+b"engine")
             runtime=dict(gpu="gpu",capability=[8,6],tensorrt="10",ultralytics="8",torch="2",cuda="12")
-            manifest_path(engine).write_text(json.dumps(dict(schema=1,task="segment",precision="fp16",
+            manifest_path(engine).write_text(json.dumps(dict(schema=SCHEMA,task="segment",precision="fp16",inference_policy=POLICY,
                 imgsz=[736,1280],source_path=str(src),source_sha256=sha256(src),
                 engine_sha256=sha256(engine),runtime=runtime,validation={"passed":False})))
             images=base/"images"; images.mkdir()
@@ -109,10 +109,11 @@ class ValidationIntegration(unittest.TestCase):
             calls=[]
             class Model:
                 names={0:"object"}
-                predictor=SimpleNamespace(model=SimpleNamespace(fp16=True,end2end=True),
-                                           args=SimpleNamespace(max_det=300,agnostic_nms=False))
                 def __init__(self,path,task):
                     self.trt=path.endswith(".engine")
+                    self.predictor=SimpleNamespace(
+                        model=SimpleNamespace(fp16=True,end2end=mismatched_head and self.trt),
+                        args=SimpleNamespace(nms=None,max_det=1000,agnostic_nms=False))
                 def predict(self,img,**kw):
                     calls.append((self.trt,int(img[0,0,0]),kw["conf"]))
                     if probe_failure and kw["conf"] < .5:
@@ -127,13 +128,26 @@ class ValidationIntegration(unittest.TestCase):
                                      IMREAD_COLOR=1)
             args=SimpleNamespace(model=str(src),engine=str(engine),device=0,images=str(images),
                 limit=60,camera_height=64,camera_width=64,conf=.5,iou=.5,probe_margin=.1,diagnostic_dir=None)
-            with patch.dict(sys.modules, {"cv2":fake_cv2}), patch.object(vision_engine,"_runtime",
+            tensors=[dict(name="images",mode="INPUT",dtype="FLOAT",shape=[1,3,736,1280]),
+                     dict(name="output0",mode="OUTPUT",dtype="FLOAT",shape=[1,37,19320]),
+                     dict(name="output1",mode="OUTPUT",dtype="FLOAT",shape=[1,32,184,320])]
+            with patch.object(vision_engine,"engine_io",return_value=(tensors,object())), patch.dict(sys.modules, {"cv2":fake_cv2}), patch.object(vision_engine,"_runtime",
                     return_value=(Model,fake_torch,{"half":True},runtime)), patch.object(vision_engine,"_instances",
                     side_effect=lambda r,hw:r), contextlib.redirect_stdout(io.StringIO()):
                 code=vision_engine.validate(args)
             report=json.loads(manifest_path(engine).read_text())["validation"]
-            self.assertEqual(report["validator_version"], "0.4.4a")
+            self.assertEqual(report["validator_version"], "0.4.4b")
+            if mismatched_head:
+                self.assertFalse(report["passed"])
+                self.assertFalse(report["head_consistent"])
+                self.assertEqual(code,2)
+                self.assertEqual(len(calls),10)
+                with self.assertRaises(ValueError):
+                    load_manifest(engine)
+                return
+            self.assertTrue(report["head_consistent"])
             self.assertEqual(report["passed"], not mismatch)
+            self.assertEqual(len(report["diagnostics"]["timed_frames"]),20)
             self.assertEqual(code, 2 if mismatch else 0)
             # Warmup plus exactly 20 timed images per backend before any probe.
             self.assertTrue(all(conf==.5 for _,_,conf in calls[:50]))
@@ -150,6 +164,9 @@ class ValidationIntegration(unittest.TestCase):
             else:
                 load_manifest(engine)
                 self.assertEqual(len(calls),50)
+
+    def test_mismatched_head_fails_before_capture(self):
+        self.run_validation(mismatch=False,mismatched_head=True)
 
     def test_lower_threshold_pass_cannot_activate(self):
         self.run_validation()

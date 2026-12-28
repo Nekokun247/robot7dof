@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from robot7dof_vision.engine_contract import (
-    DEFAULT_ENGINE, check_runtime, engine_header, load_manifest,
+    DEFAULT_ENGINE, SCHEMA, POLICY, check_runtime, engine_header, load_manifest,
     manifest_path, precision_kwargs, resolve_model, sha256, shape_hw,
     validate_header,
 )
@@ -25,12 +25,19 @@ class ContractTests(unittest.TestCase):
         self.pt.write_bytes(b"checkpoint")
         self.engine = self.root / DEFAULT_ENGINE
         self.header = dict(task="segment", batch=1, imgsz=[736,1280],
-                           args={"dynamic":False,"quantize":16})
+                           args={"dynamic":False,"quantize":16,"nms":None})
         self.write_header()
         self.report = dict(passed=True, images=20, positive_images=10,
                            matched_instances=10, failed_frames=[], class_names_match=True,
                            min_mask_iou=.95, max_center_px=1.5, max_conf_delta=.05,
-                           conf=.5, iou=.5, retina_masks=False, camera_shape=[720,1280])
+                           conf=.5, iou=.5, retina_masks=False, camera_shape=[720,1280],
+                           head_consistent=True,
+                           backend_contract=dict(pt=dict(end2end=False,nms=None,max_det=1000,agnostic_nms=False),
+                                                 trt=dict(end2end=False,nms=None,max_det=1000,agnostic_nms=False),
+                                                 num_classes=1, engine_io=[
+                                dict(name="images",mode="INPUT",dtype="FLOAT",shape=[1,3,736,1280]),
+                                dict(name="output0",mode="OUTPUT",dtype="FLOAT",shape=[1,37,19320]),
+                                dict(name="output1",mode="OUTPUT",dtype="FLOAT",shape=[1,32,184,320])]))
         self.write_manifest()
 
     def write_header(self):
@@ -38,7 +45,7 @@ class ContractTests(unittest.TestCase):
         self.engine.write_bytes(len(b).to_bytes(4,"little")+b+b"fake-engine")
 
     def write_manifest(self):
-        data = dict(schema=1, task="segment", precision="fp16", imgsz=[736,1280],
+        data = dict(schema=SCHEMA, task="segment", precision="fp16", imgsz=[736,1280], inference_policy=POLICY,
                     source_path=str(self.pt), source_sha256=sha256(self.pt),
                     engine_sha256=sha256(self.engine), validation=self.report)
         manifest_path(self.engine).write_text(json.dumps(data))
