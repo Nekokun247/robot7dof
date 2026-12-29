@@ -5,12 +5,17 @@ between lanes. Independent latest-only slots, registration, calibration,
 filters, camera info/status, and ROS node names remain intact. Do not use
 as the default until camera-only A/B verification on the target.
 """
+import threading
+import time
+from queue import SimpleQueue
+
 import rclpy
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor, ExternalShutdownException
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from sensor_msgs.msg import Image
 
+from .depth_budget import DepthBudget
 from .depth_filter import DepthFilterNode, LATEST_ONLY
 from .perf_probe import PerfProbe
 
@@ -30,9 +35,10 @@ class DepthIngress(Node):
         self.declare_parameter("fast_threads", 2)
         self.declare_parameter("fast_decimate", 2)
         self.declare_parameter("capture_guard", True)
+        self.isolated = self.declare_parameter("isolated", False).value
         self.perf = PerfProbe(self)
         self.perf.metadata.update(raw_subscriptions=1, depth_lanes=2,
-                                  mode="shared_ingress")
+                                  mode="isolated" if self.isolated else "shared_ingress")
         self.lanes = []
 
     def create_lanes(self):
@@ -51,13 +57,72 @@ class DepthIngress(Node):
         cv_threads = {int(n.get_parameter("cv_threads").value) for n in self.lanes}
         if len(raw_topics) != 1 or len(cv_threads) != 1:
             raise ValueError("shared ingress requires identical raw topic and process-wide OpenCV threads")
-        self.sub = self.create_subscription(Image, raw_topics.pop(), self.on_raw, LATEST_ONLY)
+        topic = raw_topics.pop()
+        if self.isolated:
+            if not g("capture_guard"):
+                raise ValueError("isolated depth requires capture guard")
+            from std_msgs.msg import UInt8
+            from rclpy.clock import Clock, ClockType
+            budget = DepthBudget()
+            self.pressure_pub = self.create_publisher(UInt8, "/vision/depth_pressure", LATEST_ONLY)
+            self.pressure_timer = self.create_timer(
+                .25, lambda: self.pressure_pub.publish(UInt8(data=budget.pressure(time.monotonic()))),
+                clock=Clock(clock_type=ClockType.STEADY_TIME))
+            for lane in self.lanes:
+                lane.budget = budget
+                lane.perf.metadata.update(isolated=True)
+            self.lanes.reverse()  # Notify Fast before HD.
+            self.perf.enable_ingress(topic, self.lanes[0].guard)
+        self.sub = self.create_subscription(Image, topic, self.on_raw, LATEST_ONLY)
 
     def on_raw(self, msg):
         self.perf.count("input")
+        if self.isolated:
+            # Measure DDS callback age independently from slot/registration
+            # delay. Each lane still applies its own deadline at dequeue.
+            self.perf.admit(self.lanes[0].guard, msg.header)
         for lane in self.lanes:
             lane.submit_shared_input(msg)
         self.perf.count("fanout")
+
+
+def spin_isolated(ingress):
+    """One executor per node so slow HD registration cannot occupy Fast's executor."""
+    stop = threading.Event()
+    errors = SimpleQueue()
+    workers = []
+    main_executor = SingleThreadedExecutor()
+
+    def spin_lane(lane):
+        try:
+            executor = SingleThreadedExecutor()
+            try:
+                executor.add_node(lane)
+                while rclpy.ok() and not stop.is_set():
+                    executor.spin_once(timeout_sec=.1)
+            finally:
+                executor.shutdown()
+        except ExternalShutdownException:
+            stop.set()
+        except Exception as exc:
+            errors.put(exc)
+            stop.set()
+
+    try:
+        main_executor.add_node(ingress)
+        for lane in ingress.lanes:
+            t = threading.Thread(target=spin_lane, args=(lane,), name=lane.get_name())
+            t.start()
+            workers.append(t)
+        while rclpy.ok() and not stop.is_set():
+            main_executor.spin_once(timeout_sec=.1)
+    finally:
+        stop.set()
+        for t in workers:
+            t.join()
+        main_executor.shutdown()
+    if not errors.empty():
+        raise RuntimeError("Depth lane failed") from errors.get()
 
 
 def main(args=None):
@@ -67,13 +132,16 @@ def main(args=None):
     try:
         ingress = DepthIngress()
         ingress.create_lanes()
+        if ingress.isolated:
+            spin_isolated(ingress)
+            return
         # Ingress and the two registration callbacks can progress separately;
         # each lane still owns its existing filter and per-band workers.
         executor = MultiThreadedExecutor(num_threads=3)
         for node in [ingress, *ingress.lanes]:
             executor.add_node(node)
         executor.spin()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         if executor is not None:

@@ -60,6 +60,7 @@ class DepthFilterNode(Node):
                          parameter_overrides=parameter_overrides,
                          use_global_arguments=not shared_input)
         self.shared_input = shared_input
+        self.budget = None
         # Số luồng OpenCV của node này (song song đã do `threads` dải đảm nhận, mỗi dải chỉ cần 1 luồng OpenCV). Mặc định OpenCV dùng mọi nhân ở MỖI node, các node cùng giành
         # 12 nhân làm từng bước chậm đi 3–4 lần khi chạy chung (log 16/12). 0 = để OpenCV tự chọn.
         self.declare_parameter("cv_threads", 1)
@@ -364,13 +365,24 @@ class DepthFilterNode(Node):
             self.get_logger().error(f"bỏ khung độ sâu lỗi: {e!r}", throttle_duration_sec=5.0)
 
     def _on_depth(self, msg):
-        if not self.perf.admit(self.guard, msg.header):
+        accepted = self.perf.admit(self.guard, msg.header)
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if self.budget is not None and self.k > 1:
+            before, after = self.budget.observe(time.monotonic(), stamp, accepted,
+                                                self.get_clock().now().nanoseconds * 1e-9 - stamp)
+            if before != after:
+                self.perf.count("budget_reduce" if after > before else "budget_restore")
+                self.perf.metadata["hd_budget_level"] = after
+        if not accepted:
             self.perf.count("stale_input_skip")
             return
         t0 = time.perf_counter()
         now = time.monotonic()
-        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        reason = self._rate_gate.check(stamp, now, self.max_hz)
+        rate = self.max_hz
+        if self.budget is not None and self.k == 1:
+            rate = self.budget.rate(rate)
+            self.perf.metadata["effective_hd_hz"] = rate
+        reason = self._rate_gate.check(stamp, now, rate)
         if reason:
             self.perf.count(reason)
             return
@@ -483,16 +495,22 @@ class DepthFilterNode(Node):
             out = self.filt.apply_mm(d)
         t2 = time.perf_counter()
         if not self._accept_capture(header, output=True):
+            if self.budget is not None and self.k > 1:
+                self.budget.overrun()
             self.perf.count("stale_filter_output_skip")
             with self._filt_lock:
                 self.filt.reset()
             return
         outgoing = array_to_msg(out, "16UC1", header)
         if not self._accept_capture(header, output=True):
+            if self.budget is not None and self.k > 1:
+                self.budget.overrun()
             self.perf.count("stale_filter_output_skip")
             with self._filt_lock:
                 self.filt.reset()
             return
+        if self.budget is not None and self.k > 1 and self.get_clock().now().nanoseconds * 1e-9 - stamp > .085:
+            self.budget.overrun()
         self.pub.publish(outgoing)
         self.times["lọc"].append((t2 - t1) * 1000)
         self.times["tổng"].append((time.perf_counter() - t0) * 1000)

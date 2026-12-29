@@ -108,7 +108,13 @@ def setup(context):
 
     k_fast = int(lc("fast_decimate") or "2")
     fast = lc("obstacles") == "true" and k_fast > 1
-    shared = lc("depth_shared_ingress") == "true"
+    isolated = lc("depth_isolated") == "true"
+    shared = isolated or lc("depth_shared_ingress") == "true"
+    if isolated and lc("capture_guard") != "true":
+        raise RuntimeError("depth_isolated requires capture_guard:=true")
+    # Limit nested native pools only in the opt-in vision processes.
+    worker_env = {k: "1" for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
+                                    "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")} if isolated else {}
     if shared and (lc("filter") != "true" or not fast):
         raise RuntimeError("depth_shared_ingress requires filter:=true obstacles:=true fast_decimate>1")
     live_guard = lc("capture_guard") == "true"
@@ -156,11 +162,11 @@ def setup(context):
 
     # ---- lọc độ sâu (+ căn bằng phần mềm khi align:=sw)
     if shared:
-        actions.append(Node(package="robot7dof_vision", executable="depth_pipeline", name="depth_pipeline",
-                            parameters=[dict(filter_config=lc("filter_params"), register=align == "sw",
+        actions.append(Node(package="robot7dof_vision", executable="depth_pipeline", name="depth_pipeline", additional_env=worker_env,
+                            parameters=[dict(isolated=isolated, filter_config=lc("filter_params"), register=align == "sw",
                                              inv_offset=float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
                                              auto_offset=lc("auto_offset") == "true", hd_rate=float(lc("hd_rate")),
-                                             hd_threads=max(1, int(lc("hd_threads"))) if lc("hd_threads") else -1,
+                                             hd_threads=max(1, int(lc("hd_threads"))) if lc("hd_threads") else (3 if isolated else -1),
                                              fast_threads=max(1, int(lc("fast_threads"))), fast_decimate=k_fast,
                                              capture_guard=live_guard)]))
     elif lc("filter") == "true":
@@ -177,8 +183,8 @@ def setup(context):
     # ---- chuẩn hóa màu
     if lc("enhance") == "true":
         ep = lc("enhance_params") or os.path.join(here, "config", f"color_enhance_{profile}.yaml")
-        actions.append(Node(package="robot7dof_vision", executable="color_enhance", name="color_enhance",
-                            parameters=[ep, {**guard(0.12, 0.16), "max_hz": float(lc("color_rate"))}], respawn=True, respawn_delay=1.0))      # node này chết là YOLO mất ảnh
+        actions.append(Node(package="robot7dof_vision", executable="color_enhance", name="color_enhance", additional_env=worker_env,
+                            parameters=[ep, {**guard(0.12, 0.16), "adaptive_color": isolated, "max_hz": float(lc("color_rate"))}], respawn=True, respawn_delay=1.0))      # node này chết là YOLO mất ảnh
 
     # ---- phát hiện vật cản (cần ảnh nền: capture_background)
     if lc("obstacles") == "true":
@@ -195,12 +201,14 @@ def setup(context):
                 actions.append(Node(package="robot7dof_vision", executable="depth_filter", name="depth_filter_fast",
                                     parameters=[lc("filter_params"), over]))
             od = {"depth_topic": "/camera/depth_fast/image_raw", "rate_hz": 30.0}
-        actions.append(Node(package="robot7dof_vision", executable="obstacle_detector", name="obstacle_detector",
+        actions.append(Node(package="robot7dof_vision", executable="obstacle_detector", name="obstacle_detector", additional_env=worker_env,
                             parameters=[od]))
 
     # ---- nhận dạng vật gắp (YOLO-seg + độ sâu)
     if lc("yolo") == "true":
         yp = {"model": lc("yolo_model")} if lc("yolo_model") else {}
+        if isolated:
+            yp["limit_rgb_fallback"] = True
         if lc("yolo_backend"):
             yp["model_backend"] = lc("yolo_backend")
         if lc("yolo_fresh_pairing") == "false":
@@ -210,7 +218,7 @@ def setup(context):
             yp["pipeline_overlap"] = lc("yolo_overlap") == "true"
         if lc("enhance") != "true":                              # không có ảnh đã chuẩn hóa thì nhận dạng trên ảnh gốc
             yp["color_topic"] = "/camera/color/image_raw"
-        actions.append(Node(package="robot7dof_vision", executable="yolo_detector", name="yolo_detector",
+        actions.append(Node(package="robot7dof_vision", executable="yolo_detector", name="yolo_detector", additional_env=worker_env,
                             parameters=([lc("yolo_params")] if lc("yolo_params") else []) + [yp]))
 
     # ---- giao diện xem
@@ -237,6 +245,8 @@ def generate_launch_description():
          DeclareLaunchArgument("enhance", default_value="true"),
          DeclareLaunchArgument("view", default_value="false"),
          DeclareLaunchArgument("obstacles", default_value="false"),
+         DeclareLaunchArgument("depth_isolated", default_value="false", choices=["true", "false"],
+                               description="v0.4.6 single raw subscription, independent executors and adaptive HD budget"),
          DeclareLaunchArgument("depth_shared_ingress", default_value="false",
                                description="experimental A/B: one raw depth subscription, independent HD/Fast lanes"),
          DeclareLaunchArgument("fast_decimate", default_value="2",

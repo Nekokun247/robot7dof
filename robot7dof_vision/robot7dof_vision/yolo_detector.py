@@ -34,6 +34,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from .geometry import R_to_quat, R_to_rpy_deg, tf_msg_to_T
 from .obstacles import Background, pixel_rays, plane_basis
+from .depth_budget import RGBFallback
 from .ros_utils import DATA_DIR, array_to_msg, camera_info_KD, color_view, depth16_view
 from .color_pose import TopFaceFitter
 from .frame_schedule import FramePairer, LatestSlot
@@ -116,6 +117,7 @@ class YoloDetector(Node):
         self.declare_parameter("half", True)            # FP16 trên GPU (.pt); .engine đã tự mang
         self.declare_parameter("retina_masks", False)   # False: nhanh hơn 10–25 ms & nhẹ VRAM ở 1280
         self.declare_parameter("poly_eps_px", 1.5)      # nén đa giác mặt nạ (giảm kích thước JSON 5–10x)
+        self.declare_parameter("limit_rgb_fallback", False)
         self.declare_parameter("pipeline_overlap", True)  # startup: GPU inference + CPU measurement
         self.declare_parameter("capture_max_age_s", TARGET_MAX_AGE_S)
         self.declare_parameter("pair_preferred_dt_s", 0.020)  # startup, <=0 restores v0.4.2 matcher
@@ -156,6 +158,7 @@ class YoloDetector(Node):
         self._infer_config = (self.imgsz, self.conf, self.iou, self.retina_masks, self.poly_eps_px)
         self.rate_hz = float(p("rate_hz"))
         self.pipeline_overlap = bool(p("pipeline_overlap"))
+        self.rgb_fallback = RGBFallback() if p("limit_rgb_fallback") else None
         self.capture_max_age_s = float(p("capture_max_age_s"))
         self.inference_start_max_age_s = float(p("inference_start_max_age_s"))
         preferred = float(p("pair_preferred_dt_s"))
@@ -470,6 +473,9 @@ class YoloDetector(Node):
                     continue
             pair = self.frames.next(max_dt_s)
             if pair is None:
+                continue
+            if self.rgb_fallback and self.rgb_fallback.skip(time.monotonic(), pair[1] is not None):
+                self.perf.count("rgb_fallback_skip")
                 continue
             age = self._pair_age(*pair)
             if age is None:

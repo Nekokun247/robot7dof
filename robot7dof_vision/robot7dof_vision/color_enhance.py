@@ -31,6 +31,7 @@ from .ros_utils import array_to_msg, color_view
 
 
 from .perf_probe import PerfProbe
+from .depth_budget import ColorBudget
 from .capture_guard import CaptureGuard
 from .frame_schedule import CaptureRateGate
 
@@ -101,6 +102,11 @@ class ColorEnhance(Node):
         self.add_post_set_parameters_callback(self._after_set)
         latest = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
                             reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.color_budget = ColorBudget()
+        if self.declare_parameter("adaptive_color", False).value:
+            from std_msgs.msg import UInt8
+            self.create_subscription(UInt8, "/vision/depth_pressure",
+                                     lambda m: self.color_budget.update(m.data, time.monotonic()), latest)
         self.pub = self.create_publisher(
             Image, self.get_parameter("output").value, latest
         )
@@ -225,7 +231,10 @@ class ColorEnhance(Node):
         if not self.perf.admit(self.guard, msg.header):
             self.perf.count("stale_input_skip")
             return
-        reason = self.rate_gate.check(stamp, time.monotonic(), self.max_hz)
+        now = time.monotonic()
+        rate = self.color_budget.rate(self.max_hz, now)
+        self.perf.metadata["effective_color_hz"] = rate
+        reason = self.rate_gate.check(stamp, now, rate)
         if reason:
             self.perf.count(reason)
             return
