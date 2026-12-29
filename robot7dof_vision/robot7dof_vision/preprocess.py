@@ -177,8 +177,12 @@ def flying_mask_mm(d, abs_mm, rel):
     return out.view(bool)
 
 
-def median_valid_mm(d, k):
+def median_valid_mm(d, k, compact=False):
     med = cv2.medianBlur(d, k)
+    if compact:
+        # Both exceptions (hole at center or zero median) keep the input.
+        cv2.copyTo(d, cv2.compare(cv2.min(d, med), 0, cv2.CMP_EQ), med)
+        return med
     valid = cv2.compare(d, 0, cv2.CMP_GT)
     med = cv2.bitwise_and(med, med, mask=valid)
     lost = cv2.bitwise_and(valid, cv2.compare(med, 0, cv2.CMP_EQ))
@@ -233,6 +237,7 @@ class TemporalFilterMM:
         )
         self.state = None
         self.age = None
+        self.native_select = None
 
     def reset(self):
         self.state = None
@@ -244,6 +249,13 @@ class TemporalFilterMM:
             self.age = np.zeros(x.shape, np.uint8)
             return x.copy() if copy_output else x
         s = self.state
+        if (self.native_select is not None and x.ndim == 2 and x.flags.c_contiguous
+                and s.flags.c_contiguous and 0 <= self.persist <= 255):
+            blend = cv2.addWeighted(x, self.alpha, s, 1.0 - self.alpha, 0.0)
+            buf = self.native_select(x, s, blend, self.age, *x.shape, self.delta, self.persist)
+            self.state = np.frombuffer(buf, np.float32, count=x.size).reshape(x.shape)
+            self.age = np.frombuffer(buf, np.uint8, offset=x.nbytes).reshape(x.shape)
+            return self.state.copy() if copy_output else self.state
         cur = cv2.compare(x, 0, cv2.CMP_GT)
         prev = cv2.compare(s, 0, cv2.CMP_GT)
         close = cv2.compare(cv2.absdiff(x, s), self.delta, cv2.CMP_LE)
@@ -317,11 +329,11 @@ class DepthFilter:
             if st["flying"]:
                 x[m] = 0
         if p.median:
-            x = median_valid_mm(x, int(p.median_ksize))
+            x = median_valid_mm(x, int(p.median_ksize), compact=self.temporal.native_select is not None)
         # Dense holes favour OpenCV's full-frame morphology.
         if (p.fill_holes and self.spatial and p.fill_ksize in (3, 5)
                 and 0 < p.fill_min_valid <= 1 and p.fill_max_range_m >= 0
-                and cv2.countNonZero(x) > .90 * x.size):
+                and cv2.countNonZero(x) > (.80 if self.temporal.native_select else .90) * x.size):
             buf, st["filled"] = self.spatial.fill(
                 x, *x.shape, int(p.fill_ksize), float(p.fill_min_valid),
                 int(p.fill_max_range_m * 1000.))
@@ -354,6 +366,7 @@ class BandedDepthFilter:
         self.p = p or DepthFilterParams()
         self.bands = max(1, int(bands))
         self.subs = []
+        self.native_select = None
         self.spatial = None
         self.shape = None
         self.pool = None
@@ -370,6 +383,7 @@ class BandedDepthFilter:
         self.subs = [DepthFilter(self.p) for _ in self.cuts]
         for sub in self.subs:
             sub.spatial = self.spatial
+            sub.temporal.native_select = self.native_select
         self.shape = shape
         if self.pool is None and self.bands > 1:
             self.pool = ThreadPoolExecutor(max_workers=self.bands)

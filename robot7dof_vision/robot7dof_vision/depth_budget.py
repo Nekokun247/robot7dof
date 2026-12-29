@@ -11,8 +11,10 @@ class DepthBudget:
     """
     CAPS = (0.0, 12.0, 8.0)
 
-    def __init__(self, dynamic=False, windowed=False):
+    def __init__(self, dynamic=False, windowed=False, balanced=False):
         self.windowed = dynamic and windowed
+        self.balanced = self.windowed and balanced
+        self.headroom = False
         self.start = None
         self.inputs = self.outputs = self.slow = self.overwrites = 0
         self.hot = self.cool = 0
@@ -40,6 +42,7 @@ class DepthBudget:
 
     def _tick(self, now, gap):
         if self.start is None or gap:
+            self.headroom = False
             self.invalid = 0
             self.start = now
             self.inputs = self.outputs = self.overwrites = self.slow = 0
@@ -54,6 +57,9 @@ class DepthBudget:
             # A slow source alone cannot be repaired by starving HD.
             hot = not self.outputs or late >= .20 or (rate < 25 and loss >= .10)
             cool = self.outputs and not self.invalid and late <= .05 and loss <= .04
+            # Permit extra HD work only after a productive Fast window.
+            # Do not infer CPU saturation from a slow camera alone.
+            self.headroom = (rate >= 24 and loss < .10 and late < .15 and not self.invalid)
             self.hot = self.hot + 1 if hot else 0
             self.cool = self.cool + 1 if cool else 0
             if self.hot >= 2:
@@ -83,6 +89,7 @@ class DepthBudget:
                 if not accepted or not advancing or not 0 <= age < .070:
                     self.invalid += 1
             if gap or self.late or not accepted or not advancing or age >= .070:
+                self.headroom = False
                 self.bad += 1
                 self.good = 0
                 if self.bad >= 5 or gap:
@@ -113,6 +120,8 @@ class DepthBudget:
         with self.lock:
             level = self._pressure_locked(now) if self.dynamic and now is not None else self.level
             cap = self.caps[level]
+            if self.balanced and self.headroom and level in (1, 2):
+                cap = (0., 14., 13.)[level]
         if not cap:
             return requested
         return min(requested, cap) if requested > 0 else cap
@@ -135,7 +144,8 @@ class RGBFallback:
 
 class ColorBudget:
     """Local monotonic lease on advisory Fast-lane pressure. No image traffic."""
-    def __init__(self):
+    def __init__(self, balanced=False):
+        self.caps = (0., 20., 16., 8.) if balanced else (0., 24., 15., 8.)
         self.level = 0
         self.until = 0.
 
@@ -146,7 +156,7 @@ class ColorBudget:
     def rate(self, requested, now):
         if now >= self.until or not self.level:
             return requested
-        cap = (0., 24., 15., 8.)[self.level]
+        cap = self.caps[self.level]
         return min(requested, cap) if requested > 0 else cap
 
 

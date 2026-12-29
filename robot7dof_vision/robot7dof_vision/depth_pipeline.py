@@ -38,6 +38,9 @@ class DepthIngress(Node):
         self.isolated = self.declare_parameter("isolated", False).value
         self.dynamic = self.declare_parameter("dynamic_obstacles", False).value
         self.v048 = self.declare_parameter("vision_v048", True).value and self.dynamic
+        self.v049 = self.declare_parameter("vision_v049", False).value
+        if self.v049 and not self.v048:
+            raise ValueError("vision_v049 requires dynamic_obstacles and vision_v048")
         self.project_native = None
         if self.dynamic:
             if not self.isolated or not self.get_parameter("register").value:
@@ -45,7 +48,7 @@ class DepthIngress(Node):
             from ._projection import project
             self.project_native = project
         self.perf = PerfProbe(self)
-        self.perf.metadata.update(dynamic_obstacles=self.dynamic)
+        self.perf.metadata.update(dynamic_obstacles=self.dynamic, vision_v049=self.v049)
         self.perf.metadata.update(raw_subscriptions=1, depth_lanes=2,
                                   mode="isolated" if self.isolated else "shared_ingress")
         self.lanes = []
@@ -72,7 +75,7 @@ class DepthIngress(Node):
                 raise ValueError("isolated depth requires capture guard")
             from std_msgs.msg import UInt8
             from rclpy.clock import Clock, ClockType
-            budget = DepthBudget(dynamic=self.dynamic, windowed=self.v048)
+            budget = DepthBudget(dynamic=self.dynamic, windowed=self.v048, balanced=self.v049)
             self.pressure_pub = self.create_publisher(UInt8, "/vision/depth_pressure", LATEST_ONLY)
             self.pressure_timer = self.create_timer(
                 .25, lambda: self.pressure_pub.publish(UInt8(data=budget.pressure(time.monotonic()))),
@@ -81,6 +84,12 @@ class DepthIngress(Node):
                 if self.v048:
                     from . import _spatial
                     lane.filt.spatial = _spatial
+                    if self.v049:
+                        lane.filt.native_select = _spatial.temporal
+                    if self.v049 and lane.k == 2:
+                        lane.min2 = _spatial.min2
+                lane.perf.metadata.update(vision_v049=self.v049, native_temporal=self.v049,
+                                          native_min2=self.v049 and lane.k == 2)
                 lane.perf.metadata.update(native_spatial=self.v048, windowed_budget=self.v048)
                 lane.budget = budget
                 lane.project_native = self.project_native

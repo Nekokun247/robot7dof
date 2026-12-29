@@ -323,7 +323,7 @@ class ProcessStats:
 class Resources:
     def __init__(self, gpu, processes=False):
         self.stop = threading.Event()
-        self.latest = (0, {}, [])
+        self.latest = (0, {}, [], None)
         self.gpu = gpu
         self.processes = processes
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -337,9 +337,13 @@ class Resources:
         while not self.stop.is_set():
             prev, result = proc_snapshot(prev)
             rows = []
+            sockets = None
             if self.processes:
+                from .transport_probe import udp_snapshot, socket_limits
                 current_time = time.monotonic()
                 current_processes = process_snapshot()
+                snapshot = udp_snapshot(current_processes)
+                sockets = (current_time, snapshot, socket_limits() if seq % 10 == 0 else {})
                 if previous_time is not None:
                     rows = process_delta(previous_processes, current_processes,
                                          current_time-previous_time, tick_hz, page_size)
@@ -355,7 +359,7 @@ class Resources:
                 except (OSError, ValueError, subprocess.SubprocessError):
                     result["gpu_sample_failed"] = True
             seq += 1
-            self.latest = (seq, result, rows)
+            self.latest = (seq, result, rows, sockets)
             self.stop.wait(1.0)
 
 
@@ -395,6 +399,8 @@ def main(args=None):
     rclpy.init(args=ros_args)
     node = Node("vision_benchmark")
     resource = Resources(a.gpu, a.processes)
+    from .transport_probe import SocketStats
+    socket_stats = SocketStats()
     process_stats = ProcessStats()
     last_resource_seq = 0
     begin = time.monotonic()+a.warmup
@@ -507,7 +513,7 @@ def main(args=None):
     def system_sample():
         nonlocal last_resource_seq, net_initial
         t=time.monotonic()
-        seq,d,rows=resource.latest
+        seq,d,rows,sockets=resource.latest
         if active(t) and seq != last_resource_seq:
             if net_initial is None:
                 net_initial = network_snapshot()
@@ -517,6 +523,8 @@ def main(args=None):
             if a.processes:
                 emit("processes",rows,t)
                 process_stats.update(rows)
+                if sockets and active(sockets[0]):
+                    socket_stats.update(*sockets)
     timer=node.create_timer(1.0,system_sample)
     print(f"Benchmark {a.label}: warmup {a.warmup}s, capture {a.seconds}s -> {out}",flush=True)
     interrupted=False
@@ -560,6 +568,8 @@ def main(args=None):
                 "integration_checks":checks,
                 "process_probe":a.processes, "linux_logical_cpus":os.cpu_count(),
                 "processes":process_stats.summary()}
+        if a.processes:
+            report["network"]["udp_sockets"] = socket_stats.summary()
         report["tracking"] = tracks.summary()
         report["depth_rates"] = depth_rates(ingress_streams, report["streams"])
         (out/"summary.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False)+"\n",encoding="utf-8")

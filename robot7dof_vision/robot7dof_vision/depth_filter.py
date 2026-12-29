@@ -403,7 +403,11 @@ class DepthFilterNode(Node):
         if msg.width <= 0 or msg.height <= 0 or msg.step < 2 * msg.width or msg.step % 2:
             raise ValueError("invalid depth image shape/stride")
         d = depth16_view(msg)
-        if self.k > 1:
+        if (self.k == 2 and getattr(self, "min2", None) is not None
+                and d.flags.c_contiguous and d.flags.aligned and d.dtype == np.uint16):
+            h, w = d.shape
+            d = np.frombuffer(self.min2(d, h, w), np.uint16).reshape(h//2, w//2)
+        elif self.k > 1:
             d = decimate_min(d, self.k)
         # The shared ingress passes the same immutable ROS image to both lanes.
         # Only copy header since registration sets its frame_id.
@@ -524,7 +528,7 @@ class DepthFilterNode(Node):
             with self._filt_lock:
                 self.filt.reset()
             return
-        outgoing = array_to_msg(out, "16UC1", header)
+        outgoing = array_to_msg(out, "16UC1", header, direct=getattr(self.budget, "balanced", False))
         if not self._accept_capture(header, output=True):
             if self.budget is not None and self.k > 1:
                 self.budget.overrun()

@@ -121,6 +121,7 @@ class YoloDetector(Node):
         self.declare_parameter("pipeline_overlap", True)  # startup: GPU inference + CPU measurement
         self.declare_parameter("capture_max_age_s", TARGET_MAX_AGE_S)
         self.declare_parameter("pair_preferred_dt_s", 0.020)  # startup, <=0 restores v0.4.2 matcher
+        self.v049 = self.declare_parameter("vision_v049", False).value
         self.declare_parameter("pair_grace_s", 0.035)  # startup, shorter wait for a better color
         self.declare_parameter("inference_start_max_age_s", 0.250)  # reserve time for computation; 0 disables
         self.declare_parameter("rate_hz", 15.0)         # trần tần số chạy (0 = nhanh nhất có thể)
@@ -176,7 +177,7 @@ class YoloDetector(Node):
 
         self._proc_lock = threading.Lock()  # bảo vệ cấu hình nóng, measurer, smoother, stats
         self.frames = FramePairer(count=lambda key: self.perf.count(key),
-                                  preferred_dt_s=preferred or None, grace_s=grace if preferred else 0.1)         # bộ đệm ảnh màu & độ sâu, có khóa riêng
+                                  deadline_wait=self.v049, preferred_dt_s=preferred or None, grace_s=grace if preferred else 0.1)         # bộ đệm ảnh màu & độ sâu, có khóa riêng
         self.info = None
         self.model = None
         self.engine_shape = None
@@ -201,7 +202,7 @@ class YoloDetector(Node):
         self.pub_mk = self.create_publisher(MarkerArray, "/targets/markers", 10)
         self.pub_dbg = self.create_publisher(Image, "/targets/debug", qos_profile_sensor_data)
         self.pub_jpg = self.create_publisher(CompressedImage, "/targets/debug/compressed", 2)
-        self._t_jpg = 0.0
+        self._t_raw = self._t_jpg = 0.0
 
         self.tf_buffer = None
         self._T_wo = None
@@ -353,7 +354,7 @@ class YoloDetector(Node):
             device=str(getattr(backend, "device", self.device)),
             imgsz=self.imgsz, pipeline_overlap=self.pipeline_overlap,
             capture_max_age_s=self.capture_max_age_s,
-            pair_preferred_dt_s=self.frames.preferred_dt_s, pair_grace_s=self.frames.grace_s,
+            vision_v049=self.v049, pair_preferred_dt_s=self.frames.preferred_dt_s, pair_grace_s=self.frames.grace_s,
             inference_start_max_age_s=self.inference_start_max_age_s)
         self.get_logger().info(
             f"mô hình {path}, lớp {self.model.names}, imgsz {self.imgsz}, thiết bị {self.device}, "
@@ -668,14 +669,17 @@ class YoloDetector(Node):
         raw = self.pub_dbg.get_subscription_count() > 0
         hz = float(self.get_parameter("debug_jpeg_hz").value)
         now = time.monotonic()
+        if self.v049:
+            raw = raw and now - self._t_raw >= .2
         jpg = hz > 0 and self.pub_jpg.get_subscription_count() > 0 and now - self._t_jpg >= 1.0 / hz
         if not (raw or jpg):
             return
         img = draw_targets(bgr.copy(), targets)
         if raw:
-            self.pub_dbg.publish(array_to_msg(img, "bgr8", header))
+            self._t_raw = now
+            self.pub_dbg.publish(array_to_msg(img, "bgr8", header, direct=self.v049))
         if jpg:
-            self._t_jpg = max(self._t_jpg + 1.0 / hz, now - 1.0 / hz)     # giữ nhịp trung bình: nguồn 15 Hz, trần 10 Hz -> 10 Hz, không tụt còn 7.5
+            self._t_jpg = now if self.v049 else max(self._t_jpg + 1.0 / hz, now - 1.0 / hz)     # giữ nhịp trung bình: nguồn 15 Hz, trần 10 Hz -> 10 Hz, không tụt còn 7.5
             q = min(100, max(10, int(self.get_parameter("debug_jpeg_quality").value)))
             ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q])
             if ok:

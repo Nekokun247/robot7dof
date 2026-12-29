@@ -10,7 +10,10 @@ Bản gốc 0.7.0:
   3. Lệnh lạ hoặc sai tham số cũng cắt kết nối. Ở đây: ghi cảnh báo rồi bỏ qua.
 """
 import json
+import math
 import sys
+import threading
+import time
 
 import rclpy
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
@@ -82,10 +85,50 @@ class SafeCommands(SysCommands):
         self._remove(self.tcp_server.unity_services_table, topic)
 
 
+# Only these outbound previews may be dropped before TCP serialization.
+_PREVIEWS = frozenset({
+    "/targets/debug", "/targets/debug/compressed", "/obstacles/debug",
+    "/obstacles/debug/compressed", "/camera/color/image_raw",
+    "/camera/color/image_raw/compressed", "/camera/color_enhanced/image_raw",
+    "/camera/color_enhanced/image_raw/compressed", "/camera/depth/image_raw",
+    "/camera/depth_filtered/image_raw", "/camera/depth_fast/image_raw",
+})
+
+
 class SafeTcpServer(TcpServer):
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
         self.syscommands = SafeCommands(self)
+        hz = self.declare_parameter("vision_preview_hz", 0.0).value
+        if not math.isfinite(hz) or hz < 0:
+            raise ValueError("vision_preview_hz must be finite and nonnegative")
+        self.preview_period = 1.0 / hz if hz else 0.
+        if hz:
+            from sensor_msgs.msg import Image, CompressedImage
+            self.preview_types = (Image, CompressedImage)
+            self.preview_lock = threading.Lock()
+            self.preview_due = {}
+            self.preview_counts = {}
+            self.preview_timer = self.create_timer(10., self.report_preview)
+
+    def report_preview(self):
+        with self.preview_lock:
+            counts, self.preview_counts = self.preview_counts, {}
+        self.get_logger().info(f"Unity preview [forwarded, skipped] last interval: {counts}")
+
+    def send_unity_message(self, topic, message):
+        if self.preview_period and isinstance(message, self.preview_types):
+            key = "/" + topic.lstrip("/")
+            if key in _PREVIEWS:
+                with self.preview_lock:
+                    now = time.monotonic()
+                    counts = self.preview_counts.setdefault(key, [0, 0])
+                    if now < self.preview_due.get(key, 0.):
+                        counts[1] += 1
+                        return
+                    counts[0] += 1
+                    self.preview_due[key] = now + self.preview_period
+        return super().send_unity_message(topic, message)
 
     def handle_syscommand(self, topic, data):
         name = topic[2:]

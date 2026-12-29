@@ -1,4 +1,5 @@
 """Tiện ích ROS 2 dùng chung (không dùng cv_bridge để tránh xung đột phiên bản OpenCV/numpy)."""
+import array
 import os
 import threading
 import time
@@ -49,7 +50,7 @@ def depth16_view(msg):
     return a if dt == np.dtype("<u2") else a.astype(np.uint16)
 
 
-def array_to_msg(arr, encoding, header):
+def array_to_msg(arr, encoding, header, *, direct=False):
     """numpy -> sensor_msgs/Image (bgr8, rgb8, 16UC1, mono8), giữ header."""
     from sensor_msgs.msg import Image
     a = np.ascontiguousarray(arr)
@@ -59,7 +60,14 @@ def array_to_msg(arr, encoding, header):
     msg.encoding = encoding
     msg.is_bigendian = 0
     msg.step = int(a.strides[0])
-    msg.data = a.tobytes()
+    if direct:
+        # ROS accepts an owned uint8 array directly. Never alias a reused buffer.
+        data = array.array("B")
+        if a.size:
+            data.frombytes(memoryview(a).cast("B"))
+        msg.data = data
+    else:
+        msg.data = a.tobytes()
     return msg
 
 

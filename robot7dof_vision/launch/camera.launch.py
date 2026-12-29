@@ -32,6 +32,7 @@ best.engine hoặc best.pt). Chạy cùng obstacles:=true thì vật gắp khôn
 Mọi tham số trong PASS (độ phân giải, phơi sáng...) vẫn đổi được từ dòng lệnh và thắng profile.
 """
 import os
+from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -109,6 +110,9 @@ def setup(context):
     k_fast = int(lc("fast_decimate") or "2")
     fast = lc("obstacles") == "true" and k_fast > 1
     dynamic = lc("dynamic_obstacles") == "true"
+    v049 = lc("vision_v049") == "true"
+    if v049 and (not dynamic or lc("vision_v048") != "true"):
+        raise RuntimeError("vision_v049 requires dynamic_obstacles:=true vision_v048:=true")
     if dynamic and align != "sw":
         raise RuntimeError("dynamic_obstacles requires align:=sw")
     isolated = dynamic or lc("depth_isolated") == "true"
@@ -118,6 +122,15 @@ def setup(context):
     # Limit nested native pools only in the opt-in vision processes.
     worker_env = {k: "1" for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
                                     "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")} if isolated else {}
+    notices = []
+    if lc("vision_dds_rx") == "true":
+        if os.getenv("CYCLONEDDS_URI"):
+            notices.append(LogInfo(msg="vision_dds_rx skipped: preserving existing CYCLONEDDS_URI"))
+        elif os.getenv("RMW_IMPLEMENTATION") != "rmw_cyclonedds_cpp":
+            notices.append(LogInfo(msg="vision_dds_rx skipped: set RMW_IMPLEMENTATION=rmw_cyclonedds_cpp explicitly"))
+        else:
+            worker_env["CYCLONEDDS_URI"] = Path(here, "config", "cyclone_vision_rx.xml").as_uri()
+            notices.append(LogInfo(msg="Vision workers only: requesting Cyclone DDS 16 MiB receive buffers"))
     if shared and (lc("filter") != "true" or not fast):
         raise RuntimeError("depth_shared_ingress requires filter:=true obstacles:=true fast_decimate>1")
     live_guard = lc("capture_guard") == "true"
@@ -166,7 +179,7 @@ def setup(context):
     # ---- lọc độ sâu (+ căn bằng phần mềm khi align:=sw)
     if shared:
         actions.append(Node(package="robot7dof_vision", executable="depth_pipeline", name="depth_pipeline", additional_env=worker_env,
-                            parameters=[dict(isolated=isolated, dynamic_obstacles=dynamic,
+                            parameters=[dict(isolated=isolated, dynamic_obstacles=dynamic, vision_v049=v049,
                                              vision_v048=lc("vision_v048") == "true", filter_config=lc("filter_params"), register=align == "sw",
                                              inv_offset=float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
                                              auto_offset=lc("auto_offset") == "true", hd_rate=float(lc("hd_rate")),
@@ -188,7 +201,7 @@ def setup(context):
     if lc("enhance") == "true":
         ep = lc("enhance_params") or os.path.join(here, "config", f"color_enhance_{profile}.yaml")
         if dynamic and lc("vision_v048") == "true":
-            ep = [ep, {"cv_threads": 1}]
+            ep = [ep, {"cv_threads": 1, "vision_v049": v049}]
         else:
             ep = [ep]
         actions.append(Node(package="robot7dof_vision", executable="color_enhance", name="color_enhance", additional_env=worker_env,
@@ -217,6 +230,8 @@ def setup(context):
         yp = {"model": lc("yolo_model")} if lc("yolo_model") else {}
         if isolated:
             yp["limit_rgb_fallback"] = True
+        if v049:
+            yp.update(vision_v049=True, debug_jpeg_hz=5.0)
         if lc("yolo_backend"):
             yp["model_backend"] = lc("yolo_backend")
         if lc("yolo_fresh_pairing") == "false":
@@ -233,7 +248,7 @@ def setup(context):
     if lc("view") == "true":
         vp = {"filtered_topic": "/camera/depth_fast/image_raw"} if fast and lc("view_hd") != "true" else {}
         actions.append(Node(package="robot7dof_vision", executable="camera_view", name="camera_view", parameters=[vp]))
-    return dds_buffer_warning() + actions
+    return dds_buffer_warning() + notices + actions
 
 
 def generate_launch_description():
@@ -253,6 +268,10 @@ def generate_launch_description():
          DeclareLaunchArgument("enhance", default_value="true"),
          DeclareLaunchArgument("view", default_value="false"),
          DeclareLaunchArgument("obstacles", default_value="false"),
+         DeclareLaunchArgument("vision_v049", default_value="false", choices=["true", "false"],
+                               description="Balanced Fast/HD/color scheduling and native 2x decimation"),
+         DeclareLaunchArgument("vision_dds_rx", default_value="false", choices=["true", "false"],
+                               description="Request larger Cyclone DDS receive buffers for vision workers only"),
          DeclareLaunchArgument("vision_v048", default_value="true", choices=["true", "false"],
                                description="Native spatial filtering and Fast window feedback in dynamic mode"),
          DeclareLaunchArgument("dynamic_obstacles", default_value="false", choices=["true", "false"],

@@ -102,7 +102,8 @@ class ColorEnhance(Node):
         self.add_post_set_parameters_callback(self._after_set)
         latest = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
                             reliability=ReliabilityPolicy.BEST_EFFORT)
-        self.color_budget = ColorBudget()
+        self.v049 = self.declare_parameter("vision_v049", False).value
+        self.color_budget = ColorBudget(balanced=self.v049)
         if self.declare_parameter("adaptive_color", False).value:
             from std_msgs.msg import UInt8
             self.create_subscription(UInt8, "/vision/depth_pressure",
@@ -112,7 +113,7 @@ class ColorEnhance(Node):
         )
         self.perf = PerfProbe(self)
         self.perf.enable_ingress(self.get_parameter("input").value, self.guard)
-        self.perf.metadata.update(input_max_age_s=self.guard.input_limit_s,
+        self.perf.metadata.update(vision_v049=self.v049, input_max_age_s=self.guard.input_limit_s,
                                   output_max_age_s=self.guard.output_limit_s,
                                   max_hz=self.max_hz, image_history_depth=1)
         self.create_subscription(
@@ -308,7 +309,7 @@ class ColorEnhance(Node):
         if not self.guard.accepts(stamp, self.get_clock().now().nanoseconds * 1e-9, output=True):
             self.perf.count("stale_output_skip")
             return
-        outgoing = array_to_msg(out, enc, msg.header)
+        outgoing = array_to_msg(out, enc, msg.header, direct=self.v049)
         if not self.guard.accepts(stamp, self.get_clock().now().nanoseconds * 1e-9, output=True):
             self.perf.count("stale_output_skip")
             return

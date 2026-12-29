@@ -56,7 +56,7 @@ class FramePairer:
     independently of camera/ROS clock alignment.
     """
     def __init__(self, n_color=24, alive_s=0.7, grace_s=0.1,
-                 clock=time.monotonic, max_queue_s=0.25, count=None, preferred_dt_s=None):
+                 clock=time.monotonic, max_queue_s=0.25, count=None, preferred_dt_s=None, deadline_wait=False):
         self.cond = threading.Condition()
         self.colors = deque(maxlen=n_color)  # stamp, reception, message
         self.depths = deque(maxlen=8)
@@ -65,6 +65,7 @@ class FramePairer:
         self.max_queue_s = max_queue_s
         # None preserves v0.4.2 pairing for diagnostics and older callers.
         self.preferred_dt_s = preferred_dt_s
+        self.deadline_wait = deadline_wait and preferred_dt_s is not None
         self.count = count or (lambda key: None)
         self._last_color = -float("inf")
         self._last_color_in = None
@@ -167,7 +168,11 @@ class FramePairer:
                 continue
             tc, _, cm = min(self.colors, key=lambda c: abs(c[0] - td))
             skew = abs(tc - td)
-            waiting = self.colors[-1][0] < td and now - arrived < self.grace_s
+            # Only shorten the wait for a usable color within one 30 Hz frame.
+            grace = self.grace_s
+            if self.deadline_wait and skew <= min(max_dt_s, 1/30):
+                grace = min(grace, .015)
+            waiting = self.colors[-1][0] < td and now - arrived < grace
             if skew <= pref or (skew <= max_dt_s and not waiting):
                 ready.append((i, tc, cm, dm, arrived, skew))
             elif not waiting and (self.colors[-1][0] >= td or now - arrived >= self.grace_s):
@@ -212,7 +217,15 @@ class FramePairer:
                         return cmsg, None
                 if now >= t_end:
                     return None
-                self.cond.wait(min(t_end - now, 0.05))
+                delay = min(t_end - now, 0.05)
+                if self.deadline_wait:
+                    # A condition notification is not guaranteed at grace expiry.
+                    for _, arrived, _ in self.depths:
+                        for limit in (min(.015, self.grace_s), self.grace_s):
+                            remaining = limit - (now - arrived)
+                            if remaining > 0:
+                                delay = min(delay, remaining)
+                self.cond.wait(delay)
 
 
 class LatestSlot:

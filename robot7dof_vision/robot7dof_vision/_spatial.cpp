@@ -9,7 +9,7 @@
 namespace {
 using Pixel = uint16_t;
 struct Buffers {
-    Py_buffer views[3]{};
+    Py_buffer views[4]{};
     ~Buffers() { for (auto &v : views) if (v.obj) PyBuffer_Release(&v); }
     const Pixel *read(int i, PyObject *obj, int size) {
         auto &v = views[i];
@@ -102,7 +102,76 @@ PyObject *fill(PyObject *, PyObject *args) {
     Py_END_ALLOW_THREADS
     return Py_BuildValue("Ni",result,filled);
 }
-PyMethodDef methods[]={{"clean",clean,METH_VARARGS,"LUT and flying pixel rejection"},
+// Zero becomes UINT16_MAX before the reduction. An all-hole block
+// wraps back to zero. Discard an unmatched bottom row or right column.
+PyObject *min2(PyObject *, PyObject *args) {
+    PyObject *image;
+    int h,w;
+    if (!PyArg_ParseTuple(args,"Oii",&image,&h,&w) || !valid(h,w)) return nullptr;
+    Buffers buf;
+    auto src=buf.read(0,image,h*w);
+    if (!src) return nullptr;
+    auto result=PyByteArray_FromStringAndSize(nullptr,2*(h/2)*(w/2));
+    if (!result) return nullptr;
+    auto dst=reinterpret_cast<Pixel *>(PyByteArray_AS_STRING(result));
+    Py_BEGIN_ALLOW_THREADS
+    for (int y=0;y<h/2;++y) {
+        auto top=src+2*y*w;
+        auto bottom=top+w;
+        for (int x=0;x<w/2;++x) {
+            int i=2*x;
+            auto a=std::min(Pixel(top[i]-1),Pixel(top[i+1]-1));
+            auto b=std::min(Pixel(bottom[i]-1),Pixel(bottom[i+1]-1));
+            dst[y*(w/2)+x]=Pixel(std::min(a,b)+1);
+        }
+    }
+    Py_END_ALLOW_THREADS
+    return result;
+}
+// OpenCV computes the weighted image, preserving its rounding path.
+// Fold the previous per-pixel comparisons, masks and age update into one pass.
+PyObject *temporal(PyObject *, PyObject *args) {
+    PyObject *objects[4];
+    int h,w,persist;
+    float delta;
+    if (!PyArg_ParseTuple(args,"OOOOiifi",&objects[0],&objects[1],&objects[2],&objects[3],
+                          &h,&w,&delta,&persist) || !valid(h,w)) return nullptr;
+    Buffers buffers;
+    const int n=h*w;
+    for (int i=0;i<4;++i) {
+        auto &v=buffers.views[i];
+        if (PyObject_GetBuffer(objects[i],&v,PyBUF_C_CONTIGUOUS | PyBUF_FORMAT)) return nullptr;
+        const int size=i==3 ? 1 : sizeof(float);
+        if (v.itemsize!=size || v.len!=size*n || !v.format || strcmp(v.format,i==3 ? "B":"f") ||
+            (i!=3 && reinterpret_cast<uintptr_t>(v.buf)%alignof(float))) {
+            PyErr_SetString(PyExc_ValueError,"invalid temporal buffer format, alignment or size");
+            return nullptr;
+        }
+    }
+    auto x=static_cast<const float *>(buffers.views[0].buf);
+    auto prev=static_cast<const float *>(buffers.views[1].buf);
+    auto blend=static_cast<const float *>(buffers.views[2].buf);
+    auto age=static_cast<const uint8_t *>(buffers.views[3].buf);
+    auto result=PyByteArray_FromStringAndSize(nullptr,5*n);
+    if (!result) return nullptr;
+    auto out=reinterpret_cast<float *>(PyByteArray_AS_STRING(result));
+    auto next_age=reinterpret_cast<uint8_t *>(PyByteArray_AS_STRING(result)+4*n);
+    Py_BEGIN_ALLOW_THREADS
+    for (int i=0;i<n;++i) {
+        if (x[i]>0) {
+            out[i]=prev[i]>0 && std::abs(x[i]-prev[i])<=delta ? blend[i] : x[i];
+            next_age[i]=0;
+        } else {
+            out[i]=prev[i]>0 && age[i]<persist ? prev[i] : x[i];
+            next_age[i]=uint8_t(std::min(255,int(age[i])+1));
+        }
+    }
+    Py_END_ALLOW_THREADS
+    return result;
+}
+PyMethodDef methods[]={{"temporal",temporal,METH_VARARGS,"Temporal selection and age"},
+                       {"min2",min2,METH_VARARGS,"Nearest nonzero depth per 2x2 block"},
+                       {"clean",clean,METH_VARARGS,"LUT and flying pixel rejection"},
                        {"fill",fill,METH_VARARGS,"Fill eligible holes"},{}};
 PyModuleDef module={PyModuleDef_HEAD_INIT,"_spatial",nullptr,-1,methods};
 }
