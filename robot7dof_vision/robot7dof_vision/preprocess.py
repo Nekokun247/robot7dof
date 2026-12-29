@@ -647,11 +647,14 @@ class DepthRegistrarFast:
         lin *= self.wc
         lin += u.astype(np.int32)
         dump = self.wc * self.hc
-        lin[~ok] = dump
         zc = zz * self.cz[sl]
         zc += self.tz + 0.5
-        zc = zc.astype(np.uint16)
+        # Match native registration. Invalid candidates must not compete
+        # with a valid point at the same pixel, even after depth correction.
+        ok &= (z[sl] != 65535) & (zc >= 1.) & (zc < 65535.)
+        lin[~ok] = dump
         zc[~ok] = 65535
+        zc = zc.astype(np.uint16)
         out.fill(0)
         out[lin] = zc
         nearer = zc < out[lin]

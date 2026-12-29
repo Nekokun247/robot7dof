@@ -114,3 +114,33 @@ class Dynamic(unittest.TestCase):
             call.assert_called_once_with(os.PRIO_PROCESS,threading.get_native_id(),7)
             call.side_effect = PermissionError()
             self.assertIsNone(lower_hd_priority())
+
+
+class DepthRegression(unittest.TestCase):
+    def test_invalid_point_cannot_replace_neighbour(self):
+        r, _ = fixture(1, 1, 2, 1)
+        for array in (r.ku, r.kv, r.u0, r.v0):
+            array.fill(0)
+        for backend in (None, project):
+            r.project_native = backend
+            for raw, scale, offset in ((65535, 1.01, 0), (65000, 1.02, 0),
+                                       (2, 1, -2), (1, 1, -5)):
+                r.cz[:] = [1, scale]
+                r.tz = np.float32(offset)
+                for good in (800, 0):
+                    result = r.apply(np.array([good, raw], dtype=np.uint16))
+                    self.assertEqual(result.item(), good + offset if good else 0)
+
+    def test_fast_outage_and_recovery(self):
+        for dynamic in (True, False):
+            b = DepthBudget(dynamic=dynamic)
+            self.assertEqual(b.rate(15, 0), 4 if dynamic else 15)
+            b.observe(0, 1, True, .01)
+            self.assertEqual(b.rate(15, .5), 15)
+            self.assertEqual(b.rate(15, .51), 4 if dynamic else 15)
+            self.assertEqual(b.rate(3, .51), 3)
+            b.observe(1, 2, True, .01)
+            self.assertEqual(b.rate(15, 1), 4 if dynamic else 12)
+            for i in range(1, 61):
+                b.observe(1+i/30, 2+i/30, True, .01)
+            self.assertEqual(b.rate(15, 3), 8 if dynamic else 15)

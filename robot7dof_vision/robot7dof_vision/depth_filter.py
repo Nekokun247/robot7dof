@@ -382,7 +382,7 @@ class DepthFilterNode(Node):
         now = time.monotonic()
         rate = self.max_hz
         if self.budget is not None and self.k == 1:
-            rate = self.budget.rate(rate)
+            rate = self.budget.rate(rate, now)
             self.perf.metadata["effective_hd_hz"] = rate
         reason = self._rate_gate.check(stamp, now, rate)
         if reason:

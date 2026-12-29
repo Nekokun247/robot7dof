@@ -76,14 +76,15 @@ PyObject *project(PyObject *, PyObject *args) {
         // strictly nearer than that original write (not a full z-buffer).
         for (auto i = start; i < ends[b]; ++i) {
             index[i] = -1;
-            if (!z[i]) continue;
+            if (!z[i] || z[i] == 65535) continue;
             float w = lut[z[i]];
             if (bias) w -= bias[i];
             if (corrected || bias) w = std::max(w, 1e-6f);
             float u = ku[i]*w + u0[i], v = kv[i]*w + v0[i];
             if (!(u >= 0 && u < width && v >= 0 && v < height)) continue;
             float value = ((corrected || bias) ? 1.f/w : float(z[i])) * cz[i] + shift;
-            if (!(value >= -2147483648.f && value < 2147483648.f)) continue;
+            // Reject invalid rounded millimetres before narrowing to uint16.
+            if (!(value >= 1.f && value < 65535.f)) continue;
             int p = int(v)*width + int(u);
             index[i] = p;
             band[p] = depth[i] = uint16_t(int32_t(value));

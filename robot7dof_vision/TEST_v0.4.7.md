@@ -75,3 +75,15 @@ phản ứng CBF-QP hay quãng phanh. Không dùng PASS để cấp phép chuy�
   Không đổi timestamp, giới hạn tuổi, giao thức UART/CAN hay bộ điều khiển.
 * Bridge còn kiểm tra tuổi scene riêng. Tín hiệu scene hợp lệ không thay thế
   kiểm tra tuổi dữ liệu tại vòng điều khiển cục bộ.
+
+## Kiểm tra bổ sung sau bản sửa P0/P1
+
+* Build lại extension C++ sau khi cập nhật. Cả C++ và NumPy đều loại
+  mẫu 0, 65535 và độ sâu sau làm tròn ngoài 1–65534 mm trước khi ghi
+  pixel. Kiểm tra với hai điểm chiếu cùng pixel, một điểm thật ở 800 mm
+  và một mẫu 65535 có hệ số 1,01. Kết quả phải là 800 mm.
+* Trong chế độ dynamic, trước mẫu Fast đầu tiên hoặc khi Fast ngừng
+  cập nhật quá 0,5 s, HD bị giới hạn tối đa 4 Hz. Sau gián đoạn,
+  kiểm tra HD duy trì giới hạn và tăng lên tối đa 8 Hz sau 60 mẫu tốt.
+  Giới hạn áp dụng khi luồng HD vẫn nhận được dữ liệu. Không ngắt
+  camera trong cửa sổ đo T14-A/B để thử tình huống này.

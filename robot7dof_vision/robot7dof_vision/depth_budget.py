@@ -38,7 +38,9 @@ class DepthBudget:
                 self.bad += 1
                 self.good = 0
                 if self.bad >= 5 or gap:
-                    self.level = min(len(self.caps)-1, self.level + 1)
+                    # Keep the outage cap until Fast demonstrates recovery.
+                    maximum = len(self.caps) - 1
+                    self.level = maximum if gap and self.dynamic else min(maximum, self.level + 1)
                     self.bad = 0
             else:
                 self.bad = 0
@@ -49,15 +51,19 @@ class DepthBudget:
             self.late = False
             return old, self.level
 
+    def _pressure_locked(self, now):
+        if self.last is None or now - self.last > .5:
+            return len(self.caps) - 1
+        return self.level
+
     def pressure(self, now):
         with self.lock:
-            if self.last is None or now - self.last > .5:
-                return len(self.caps)-1
-            return self.level
+            return self._pressure_locked(now)
 
-    def rate(self, requested):
+    def rate(self, requested, now=None):
         with self.lock:
-            cap = self.caps[self.level]
+            level = self._pressure_locked(now) if self.dynamic and now is not None else self.level
+            cap = self.caps[level]
         if not cap:
             return requested
         return min(requested, cap) if requested > 0 else cap
