@@ -98,6 +98,81 @@ class Stream:
                 "counts": dict(self.counts), "states": dict(self.states)}
 
 
+def integration_checks(streams, duration, end, *, expect_yolo, expect_obstacles, camera_only,
+                       interrupted=False, errors=False):
+    """Stationary one-target T03 acceptance, not a motion-safety certificate."""
+    checks = {}
+    def chk(key, value, limit, predicate):
+        checks[key] = dict(value=value, limit=limit, passed=value is not None and bool(predicate(value, limit)))
+    def metrics(topic, prefix, hz, age_limit):
+        s = streams.get(topic)
+        chk(prefix+"_hz", s.n/duration if s and duration > 0 else None, hz, lambda a,b: a>=b)
+        samples = s.samples if s else {}
+        # Prefer the oldest contributing capture; receive_age is a legacy fallback.
+        ages = samples.get("oldest_capture_age_ms") or samples.get("receive_age_ms") or []
+        chk(prefix+"_p95_age_ms", percentiles(ages)["p95"] if ages else None, age_limit, lambda a,b:a<=b)
+        chk(prefix+"_age_sample_fraction", len(ages)/s.n if s and s.n else None, 1., lambda a,b:a>=b)
+        chk(prefix+"_world_tf_fraction", s.states.get("world_tf=True",0)/s.n if s and s.n else None,
+            1., lambda a,b:a>=b)
+        gaps = list(samples.get("interval_ms", []))
+        if s and s.first_recv is not None and s.last_recv is not None:
+            gaps += [max(0, s.first_recv-(end-duration))*1000, max(0, end-s.last_recv)*1000]
+        chk(prefix+"_max_gap_ms", max(gaps) if gaps else None, 500, lambda a,b:a<=b)
+        return s
+    if expect_yolo:
+        s = metrics("/targets/json", "target", 12, 250)
+        for field in ("stable", "graspable"):
+            values = s.samples.get(field, []) if s else []
+            chk("target_"+field+"_fraction", sum(v>=1 for v in values)/s.n if s and s.n else None,
+                .99, lambda a,b:a>=b)
+        y = streams.get("/yolo_detector")
+        chk("yolo_depth_available_fraction", y.states.get("depth_available=True",0)/y.n if y and y.n else None,
+            .99, lambda a,b:a>=b)
+    if expect_obstacles:
+        metrics("/obstacles/json", "obstacle", 25, 100)
+        if not camera_only:
+            s=streams.get("/vision_scene_sync/status")
+            chk("scene_ok_fraction", s.states.get("ok=True",0)/s.n if s and s.n else None, 1., lambda a,b:a>=b)
+            chk("scene_status_hz", s.n/duration if s and duration>0 else None, 4., lambda a,b:a>=b)
+            gaps=list(s.samples.get("interval_ms",[])) if s else []
+            if s and s.first_recv is not None and s.last_recv is not None:
+                gaps += [max(0,s.first_recv-(end-duration))*1000,max(0,end-s.last_recv)*1000]
+            chk("scene_status_max_gap_ms",max(gaps) if gaps else None,500,lambda a,b:a<=b)
+            o=streams.get("/obstacle_detector")
+            chk("robot_tf_complete_fraction", o.states.get("robot_tf_complete=True",0)/o.n if o and o.n else None,
+                1., lambda a,b:a>=b)
+    system=streams.get("system")
+    cpu=system.samples.get("cpu_pct",[]) if system else []
+    chk("cpu_mean_pct", statistics.mean(cpu) if cpu else None, 65, lambda a,b:a<=b)
+    chk("duration_s", duration, 300, lambda a,b:a>=b)
+    chk("interrupted", int(interrupted), 0, lambda a,b:a==b)
+    chk("benchmark_errors", int(bool(errors)), 0, lambda a,b:a==b)
+    return dict(profile="stationary_single_target", passed=all(x["passed"] for x in checks.values()), checks=checks)
+
+
+def network_snapshot(proc="/proc"):
+    """System-wide UDP errors and socket buffer settings; not DDS attribution."""
+    result={}
+    try:
+        lines=(Path(proc)/"net/snmp").read_text().splitlines()
+        udp=[line.split()[1:] for line in lines if line.startswith("Udp:")]
+        if len(udp)==2:
+            result["udp"]={k:int(v) for k,v in zip(*udp)}
+    except (OSError, ValueError):
+        pass
+    for k in ("rmem_max", "wmem_max", "rmem_default", "wmem_default"):
+        try:
+            result[k]=int((Path(proc)/"sys/net/core"/k).read_text())
+        except (OSError, ValueError):
+            pass
+    return result
+
+
+def network_delta(first, last):
+    a,b=first.get("udp",{}),last.get("udp",{})
+    return {k:b[k]-a[k] for k in a.keys() & b.keys() if b[k]>=a[k]}
+
+
 class Counters:
     def __init__(self):
         self.sessions = {}
@@ -274,6 +349,10 @@ def main(args=None):
     out.mkdir(parents=True, exist_ok=False)
     streams = defaultdict(Stream)
     counters = Counters()
+    ingress_counters = Counters()
+    ingress_streams = defaultdict(Stream)
+    ingress_latest = {}
+    net_initial = None
     rclpy.init(args=ros_args)
     node = Node("vision_benchmark")
     resource = Resources(a.gpu, a.processes)
@@ -302,6 +381,19 @@ def main(args=None):
             if d.get("metadata"):
                 node_metadata[name] = d["metadata"]
             emit(name,d,t)
+            if "ingress" in d:
+                h=d["ingress"]
+                ingress_latest[name]={k:v for k,v in h.items() if k!="samples"}
+                # Counter baselines per session; first heartbeat window can overlap warmup.
+                ingress_counters.observe(name,d["session"],int(d["seq"]),h["counts"])
+                stream=ingress_streams[name]
+                stream.event(t, {"callback_silence_ms":h["callback_silence_ms"],
+                                 "fresh_silence_ms":h["fresh_silence_ms"],
+                                 "recovery_streak":h["recovery_streak"]})
+                stream.states["health="+h["state"]]+=1
+                for key,values in h["samples"].items():
+                    for v in values:
+                        stream.sample(key,v)
             if d["kind"] == "frame":
                 m = dict(d["metrics"])
                 if d["capture_ns"] > 0:
@@ -318,7 +410,8 @@ def main(args=None):
         try:
             d=json.loads(msg.data)
             if topic == "/vision_scene_sync/status":
-                m={"ok":bool(d.get("ok")), "scene_ok":bool(d.get("scene_ok")), "reported_age_s":d.get("age_s")}
+                m={"ok":bool(d.get("ok")), "scene_ok":bool(d.get("scene_ok")), "reported_age_s":d.get("age_s"),
+                   "applied_capture_age_s":d.get("applied_capture_age_s"), "fresh_limit_s":d.get("fresh_s")}
                 stamp=None
             elif topic.endswith("/status"):
                 m={k:v for k,v in d.items() if isinstance(v,(int,float,bool))}
@@ -369,10 +462,12 @@ def main(args=None):
                       "/camera/depth_filtered/image_raw","/camera/depth_fast/image_raw"):
             subs.append(node.create_subscription(Image,topic,lambda msg,t=topic:on_image(msg,t),qos_profile_sensor_data))
     def system_sample():
-        nonlocal last_resource_seq
+        nonlocal last_resource_seq, net_initial
         t=time.monotonic()
         seq,d,rows=resource.latest
         if active(t) and seq != last_resource_seq:
+            if net_initial is None:
+                net_initial = network_snapshot()
             last_resource_seq = seq
             emit("system",d,t)
             streams["system"].event(t,d)
@@ -403,11 +498,23 @@ def main(args=None):
             package_version = version("robot7dof-vision")
         except PackageNotFoundError:
             package_version = None
+        net_final=network_snapshot()
+        checks=integration_checks(streams,duration,end,expect_yolo=a.expect_yolo,expect_obstacles=a.expect_obstacles,
+                                  camera_only=a.camera_only,interrupted=interrupted,errors=errors) if (a.expect_yolo and a.expect_obstacles and not a.camera_only) else None
         report={"schema":1,"vision_package_version":package_version,"camera_only":a.camera_only,"label":a.label,"duration_s":duration,"interrupted":interrupted,
                 "active_image_probe":a.images,"errors":dict(errors),
                 "missing_expected":[s for s in expected if streams[s].n==0],
                 "streams":{k:v.summary(duration,end,nominals.get(k)) for k,v in streams.items()},
                 "node_counters":counters.summary(),"node_metadata":node_metadata,
+                "ingress_health":{"streams":{k:v.summary(duration,end) for k,v in ingress_streams.items()},
+                                  "counter_deltas":[{k:v for k,v in row.items() if k!="telemetry_seq_gap_estimate"}
+                                                    for row in ingress_counters.summary()],
+                                  "latest":ingress_latest},
+                "network":{"initial":net_initial,"final":net_final,
+                           "udp_delta":network_delta(net_initial or {},net_final),
+                           "rmw_implementation":os.environ.get("RMW_IMPLEMENTATION"),
+                           "ros_domain_id":os.environ.get("ROS_DOMAIN_ID")},
+                "integration_checks":checks,
                 "process_probe":a.processes, "linux_logical_cpus":os.cpu_count(),
                 "processes":process_stats.summary()}
         (out/"summary.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False)+"\n",encoding="utf-8")

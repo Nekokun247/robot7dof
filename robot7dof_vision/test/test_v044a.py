@@ -136,7 +136,7 @@ class ValidationIntegration(unittest.TestCase):
                     side_effect=lambda r,hw:r), contextlib.redirect_stdout(io.StringIO()):
                 code=vision_engine.validate(args)
             report=json.loads(manifest_path(engine).read_text())["validation"]
-            self.assertEqual(report["validator_version"], "0.4.4b")
+            self.assertEqual(report["validator_version"], vision_engine.PATCH_VERSION)
             if mismatched_head:
                 self.assertFalse(report["passed"])
                 self.assertFalse(report["head_consistent"])

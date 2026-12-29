@@ -128,6 +128,20 @@ def setup(context):
         args["product_id"] = lc("product_id")
     args.update(PROFILES[profile])
     args.update(COMMON)
+    # OrbbecSDK_ROS2 pinned 0ea4ab6: gemini_e declares these CSV and
+    # image-QoS arguments. Keep existing publisher QoS for the control run.
+    image_qos = lc("camera_image_qos").lower()
+    if image_qos not in ("default", "sensor_data"):
+        raise RuntimeError("camera_image_qos requires default or sensor_data")
+    args.update(color_qos=image_qos, depth_qos=image_qos)
+    csv_path = lc("camera_timestamp_csv")
+    if csv_path:
+        csv_path = os.path.abspath(os.path.expanduser(csv_path))
+        if os.path.exists(csv_path):
+            raise RuntimeError(f"camera timestamp CSV already exists: {csv_path}")
+        if not os.path.isdir(os.path.dirname(csv_path)):
+            raise RuntimeError("create the camera timestamp CSV parent directory first")
+        args.update(enable_frame_timestamp_csv="true", frame_timestamp_csv_file=csv_path)
     for k in PASS:                     # tham số truyền tay thắng profile
         if lc(k):
             args[k] = lc(k)
@@ -212,6 +226,10 @@ def generate_launch_description():
         [DeclareLaunchArgument("profile", default_value="hd", description="hd | vga"),
          DeclareLaunchArgument("align", default_value="", description="hw | sw; trống = theo profile"),
          DeclareLaunchArgument("orbbec_launch", default_value="gemini_e.launch.py"),
+         DeclareLaunchArgument("camera_image_qos", default_value="default",
+                               description="default (control) | sensor_data (A/B; best effort raw image publishers)"),
+         DeclareLaunchArgument("camera_timestamp_csv", default_value="",
+                               description="optional new file for pinned Orbbec SDK frame/publish timestamp CSV"),
          DeclareLaunchArgument("product_id", default_value="0x0614"),
          DeclareLaunchArgument("point_cloud", default_value="false"),
          DeclareLaunchArgument("tf", default_value="true"),

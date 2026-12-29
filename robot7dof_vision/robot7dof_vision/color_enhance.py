@@ -105,6 +105,7 @@ class ColorEnhance(Node):
             Image, self.get_parameter("output").value, latest
         )
         self.perf = PerfProbe(self)
+        self.perf.enable_ingress(self.get_parameter("input").value, self.guard)
         self.perf.metadata.update(input_max_age_s=self.guard.input_limit_s,
                                   output_max_age_s=self.guard.output_limit_s,
                                   max_hz=self.max_hz, image_history_depth=1)
@@ -221,7 +222,7 @@ class ColorEnhance(Node):
     def _on_img(self, msg):
         t0 = time.perf_counter()
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        if not self.guard.accepts(stamp, self.get_clock().now().nanoseconds * 1e-9):
+        if not self.perf.admit(self.guard, msg.header):
             self.perf.count("stale_input_skip")
             return
         reason = self.rate_gate.check(stamp, time.monotonic(), self.max_hz)

@@ -5,6 +5,8 @@ from collections import Counter
 from threading import Lock
 from uuid import uuid4
 
+from .ingress_health import IngressHealth
+
 
 def stamp_ns(header):
     return int(header.stamp.sec) * 1_000_000_000 + int(header.stamp.nanosec)
@@ -22,7 +24,24 @@ class PerfProbe:
         self.counts = Counter()
         self.metadata = {}
         self.seq = 0
-        self.timer = node.create_timer(1.0, self.heartbeat)
+        self.ingress = None
+        self.ingress_state = None
+        from rclpy.clock import Clock, ClockType
+        self.timer = node.create_timer(1.0, self.heartbeat,
+                                       clock=Clock(clock_type=ClockType.STEADY_TIME))
+
+    def enable_ingress(self, topic, guard):
+        self.ingress = IngressHealth(time.monotonic())
+        self.ingress.enabled = guard.input_limit_s > 0
+        self.metadata.update(ingress_topic=topic, ingress_health_schema=1)
+
+    def admit(self, guard, header):
+        stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
+        now_ros = self.node.get_clock().now().nanoseconds * 1e-9
+        reason = guard.reason(stamp, now_ros)
+        if self.ingress is not None:
+            self.ingress.observe(stamp, now_ros, time.monotonic(), reason)
+        return reason in ("accepted", "disabled")
 
     def count(self, key):
         with self.lock:
@@ -45,7 +64,23 @@ class PerfProbe:
             pass
 
     def heartbeat(self):
-        self._emit({"kind": "heartbeat"})
+        data = {"kind": "heartbeat"}
+        if self.ingress is not None:
+            health = self.ingress.snapshot(time.monotonic())
+            state = health["state"]
+            if state != self.ingress_state:
+                if state in ("no_input", "no_fresh_input"):
+                    self.node.get_logger().warning(
+                        f"RGB-D ingress {state}: last_reason={health['last_reason']}; "
+                        "keep capture guard enabled; inspect /vision/performance")
+                elif state == "healthy" and self.ingress_state is not None:
+                    self.node.get_logger().info("RGB-D ingress receiving advancing fresh frames again")
+                self.ingress_state = state
+            data["ingress"] = health
+            data["ingress"]["use_sim_time"] = bool(self.node.get_parameter("use_sim_time").value)
+            data["ingress"]["ros_now_ns"] = self.node.get_clock().now().nanoseconds
+            data["ingress"]["monotonic_s"] = time.monotonic()
+        self._emit(data)
 
     def frame(self, header, **metrics):
         self.count("output")

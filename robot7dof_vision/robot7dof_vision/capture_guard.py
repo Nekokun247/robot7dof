@@ -1,7 +1,7 @@
 """Live-image admission checks (ROS time, never receipt-time relabeling)."""
 import math
 
-from robot7dof_bridge.vision_freshness import capture_age_s
+from .ingress_health import capture_reason
 
 
 class CaptureGuard:
@@ -19,9 +19,9 @@ class CaptureGuard:
             raise ValueError("input age limit must not exceed output age limit")
         self.input_limit_s, self.output_limit_s = limits
 
-    def accepts(self, stamp, now_ros, *, output=False, reserve_s=0.0):
+    def reason(self, stamp, now_ros, *, output=False, reserve_s=0.0):
         limit = self.output_limit_s if output else self.input_limit_s
-        if limit == 0:
-            return True
-        age = capture_age_s(stamp, now_ros)
-        return age is not None and math.isfinite(reserve_s) and reserve_s >= 0 and age + reserve_s <= limit
+        return capture_reason(stamp, now_ros, limit, reserve_s)
+
+    def accepts(self, stamp, now_ros, *, output=False, reserve_s=0.0):
+        return self.reason(stamp, now_ros, output=output, reserve_s=reserve_s) in ("accepted", "disabled")

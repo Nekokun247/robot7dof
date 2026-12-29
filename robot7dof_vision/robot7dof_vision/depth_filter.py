@@ -134,6 +134,7 @@ class DepthFilterNode(Node):
         self.times = {"căn ảnh": [], "lọc": [], "tổng": []}
         self.n_in = 0
         self.perf = PerfProbe(self)
+        self.perf.enable_ingress(self.get_parameter("input").value, self.guard)
         self.perf.metadata.update(input_max_age_s=self.guard.input_limit_s,
                                   output_max_age_s=self.guard.output_limit_s,
                                   bands=self.filt.bands, decimate=self.k, register=self.register,
@@ -363,7 +364,7 @@ class DepthFilterNode(Node):
             self.get_logger().error(f"bỏ khung độ sâu lỗi: {e!r}", throttle_duration_sec=5.0)
 
     def _on_depth(self, msg):
-        if not self._accept_capture(msg.header):
+        if not self.perf.admit(self.guard, msg.header):
             self.perf.count("stale_input_skip")
             return
         t0 = time.perf_counter()
