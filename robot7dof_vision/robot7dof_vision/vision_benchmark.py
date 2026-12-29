@@ -401,6 +401,8 @@ def main(args=None):
     deadline = begin+a.seconds
     log = (out/"events.jsonl").open("w", encoding="utf-8")
     errors = Counter()
+    from .vision_diagnostics import Tracks, depth_rates
+    tracks = Tracks()
     node_metadata = {}
     nominals = {"/color_enhance":30, "/depth_filter_fast":30, "/yolo_detector":15,
                 "/obstacle_detector":30, "/targets/json":15, "/obstacles/json":30}
@@ -472,6 +474,7 @@ def main(args=None):
                     m["occluded"]=sum(bool(x.get("occluded")) for x in items)
                     m["moving"]=sum(bool(x.get("is_moving")) for x in items)
                     m.update(motion_metrics(items))
+                    tracks.observe(items, float(d.get("stamp", 0)))
                 stamp=int(float(d.get("stamp",0))*1e9)
                 if "capture_stamp" in d:
                     oldest_ns = int(float(d["capture_stamp"])*1e9)
@@ -557,6 +560,8 @@ def main(args=None):
                 "integration_checks":checks,
                 "process_probe":a.processes, "linux_logical_cpus":os.cpu_count(),
                 "processes":process_stats.summary()}
+        report["tracking"] = tracks.summary()
+        report["depth_rates"] = depth_rates(ingress_streams, report["streams"])
         (out/"summary.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False)+"\n",encoding="utf-8")
         print(json.dumps(report,ensure_ascii=False,indent=2),flush=True)
         node.destroy_node()

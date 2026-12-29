@@ -372,6 +372,8 @@ class DepthFilterNode(Node):
         if self.budget is not None and self.k > 1:
             before, after = self.budget.observe(time.monotonic(), stamp, accepted,
                                                 self.get_clock().now().nanoseconds * 1e-9 - stamp)
+            if self.budget.windowed:
+                self.perf.metadata.update(self.budget.window, hd_budget_level=after)
             if before != after:
                 self.perf.count("budget_reduce" if after > before else "budget_restore")
                 self.perf.metadata["hd_budget_level"] = after
@@ -458,6 +460,8 @@ class DepthFilterNode(Node):
         with self.cv:                                   # giao cho luồng lọc; khung cũ chưa xử lý thì bỏ
             if self.slot is not None:
                 self.perf.count("slot_overwrite")
+                if self.k > 1 and self.budget is not None and self.budget.windowed:
+                    self.budget.overwritten()
             self.slot = (d, header, t0, time.perf_counter())
             self.cv.notify()
 
@@ -531,6 +535,8 @@ class DepthFilterNode(Node):
         if self.budget is not None and self.k > 1 and self.get_clock().now().nanoseconds * 1e-9 - stamp > .085:
             self.budget.overrun()
         self.pub.publish(outgoing)
+        if self.k > 1 and self.budget is not None and self.budget.windowed:
+            self.budget.published(self.get_clock().now().nanoseconds * 1e-9 - stamp)
         self.times["lọc"].append((t2 - t1) * 1000)
         self.times["tổng"].append((time.perf_counter() - t0) * 1000)
         self.perf.frame(header, preprocess_ms=(queued-t0)*1000, queue_ms=(t1-queued)*1000,

@@ -11,7 +11,13 @@ class DepthBudget:
     """
     CAPS = (0.0, 12.0, 8.0)
 
-    def __init__(self, dynamic=False):
+    def __init__(self, dynamic=False, windowed=False):
+        self.windowed = dynamic and windowed
+        self.start = None
+        self.inputs = self.outputs = self.slow = self.overwrites = 0
+        self.hot = self.cool = 0
+        self.window = {}
+        self.invalid = 0
         self.dynamic = dynamic
         self.caps = self.CAPS + (4.,) if dynamic else self.CAPS
         self.lock = Lock()
@@ -22,6 +28,44 @@ class DepthBudget:
     def overrun(self):
         with self.lock:
             self.late = True
+
+    def published(self, age):
+        with self.lock:
+            self.outputs += 1
+            self.slow += int(age > .075)
+
+    def overwritten(self):
+        with self.lock:
+            self.overwrites += 1
+
+    def _tick(self, now, gap):
+        if self.start is None or gap:
+            self.invalid = 0
+            self.start = now
+            self.inputs = self.outputs = self.overwrites = self.slow = 0
+            self.hot = self.cool = 0
+        elapsed = now - self.start
+        if elapsed >= 1.:
+            rate = self.outputs / elapsed
+            loss = self.overwrites / max(1, self.inputs)
+            late = self.slow / max(1, self.outputs)
+            self.window = dict(fast_hz=rate, fast_overwrite_fraction=loss,
+                               fast_late_fraction=late, fast_input_hz=self.inputs/elapsed)
+            # A slow source alone cannot be repaired by starving HD.
+            hot = not self.outputs or late >= .20 or (rate < 25 and loss >= .10)
+            cool = self.outputs and not self.invalid and late <= .05 and loss <= .04
+            self.hot = self.hot + 1 if hot else 0
+            self.cool = self.cool + 1 if cool else 0
+            if self.hot >= 2:
+                self.level = min(len(self.caps)-1, self.level+1)
+                self.hot = self.cool = 0
+            elif self.cool >= 3:
+                self.level = max(0, self.level-1)
+                self.cool = 0
+            self.invalid = 0
+            self.start = now
+            self.inputs = self.outputs = self.overwrites = self.slow = 0
+        self.inputs += 1
 
     def observe(self, now, stamp, accepted, age):
         with self.lock:
@@ -34,18 +78,23 @@ class DepthBudget:
             if accepted and (self.stamp is None or advancing):
                 self.stamp = stamp
             self.last = now
+            if self.windowed:
+                self._tick(now, gap)
+                if not accepted or not advancing or not 0 <= age < .070:
+                    self.invalid += 1
             if gap or self.late or not accepted or not advancing or age >= .070:
                 self.bad += 1
                 self.good = 0
                 if self.bad >= 5 or gap:
                     # Keep the outage cap until Fast demonstrates recovery.
                     maximum = len(self.caps) - 1
-                    self.level = maximum if gap and self.dynamic else min(maximum, self.level + 1)
+                    self.level = maximum if gap and self.dynamic else min(maximum, old + 1)
                     self.bad = 0
+                    self.hot = self.cool = 0
             else:
                 self.bad = 0
                 self.good = self.good + 1 if age < .050 else 0
-                if self.good >= 60:
+                if not self.windowed and self.good >= 60:
                     self.level = max(0, self.level - 1)
                     self.good = 0
             self.late = False

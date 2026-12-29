@@ -63,12 +63,71 @@ def summarize(path):
     return {"schema":1,"scope":"all_csv_rows_including_warmup","streams":results}
 
 
+def compare_depth(path, events):
+    """Compare rates over the same ROS wall-clock span, excluding warmup.
+
+    SDK publish timing is a proxy, not proof of DDS delivery. No subscriber.
+    """
+    first = last = None
+    with open(events, encoding="utf-8") as log:
+        for line in log:
+            event = json.loads(line)
+            if event["source"] != "/depth_pipeline":
+                continue
+            data = event["data"]
+            if "ingress" not in data:
+                continue
+            h = data["ingress"]
+            t = h["ros_now_ns"]/1e9
+            sample = (t, data["counts"]["input"], data["session"], h["monotonic_s"])
+            if h["use_sim_time"] or not math.isfinite(t) or (last and (
+                    t <= last[0] or sample[1] < last[1] or sample[2] != last[2])):
+                raise ValueError("need uninterrupted live depth session")
+            first = first or sample
+            last = sample
+    if not last or last[0] <= first[0]:
+        raise ValueError("need two or more depth_pipeline heartbeats")
+    duration = last[0]-first[0]
+    if abs(duration-(last[3]-first[3])) > .1:
+        raise ValueError("ROS and monotonic clock spans disagree")
+    n = timed = gaps = 0
+    previous = lo = hi = None
+    with open(path, newline="", encoding="utf-8") as stream:
+        for row in csv.DictReader(stream):
+            if not row.get("depth_sdk_frame_index"):
+                continue
+            ts = float(row["depth_system_ts_sec"])
+            if not math.isfinite(ts):
+                raise ValueError("invalid driver time")
+            lo = ts if lo is None else min(lo, ts)
+            hi = ts if hi is None else max(hi, ts)
+            if first[0] < ts <= last[0]:
+                idx = int(row["depth_sdk_frame_index"])
+                if previous is not None:
+                    if idx <= previous:
+                        raise ValueError("non-advancing SDK frame index")
+                    gaps += idx - previous - 1
+                previous = idx
+                n += 1
+                delay = row.get("depth_arrival_to_publish_steady_us")
+                if delay and math.isfinite(float(delay)) and float(delay) >= 0:
+                    timed += 1
+    if not n or lo > first[0] or hi < last[0]:
+        raise ValueError("driver CSV must span the full benchmark heartbeat window")
+    return dict(duration_s=duration, sdk_rows_hz=n/duration, sdk_missing_indices=gaps,
+                rows_with_publish_timing_hz=timed/duration,
+                raw_callback_hz=(last[1]-first[1])/duration)
+
+
 def main(args=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("csv",type=Path)
     p.add_argument("--out",type=Path)
+    p.add_argument("--events", type=Path, help="Matching live benchmark events.jsonl")
     a=p.parse_args(args)
     result=summarize(a.csv)
+    if a.events:
+        result["matched_depth_window"] = compare_depth(a.csv, a.events)
     data=json.dumps(result,indent=2,allow_nan=False)+"\n"
     if a.out:
         with a.out.open("x",encoding="utf-8") as f:

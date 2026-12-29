@@ -37,6 +37,7 @@ class DepthIngress(Node):
         self.declare_parameter("capture_guard", True)
         self.isolated = self.declare_parameter("isolated", False).value
         self.dynamic = self.declare_parameter("dynamic_obstacles", False).value
+        self.v048 = self.declare_parameter("vision_v048", True).value and self.dynamic
         self.project_native = None
         if self.dynamic:
             if not self.isolated or not self.get_parameter("register").value:
@@ -71,12 +72,16 @@ class DepthIngress(Node):
                 raise ValueError("isolated depth requires capture guard")
             from std_msgs.msg import UInt8
             from rclpy.clock import Clock, ClockType
-            budget = DepthBudget(dynamic=self.dynamic)
+            budget = DepthBudget(dynamic=self.dynamic, windowed=self.v048)
             self.pressure_pub = self.create_publisher(UInt8, "/vision/depth_pressure", LATEST_ONLY)
             self.pressure_timer = self.create_timer(
                 .25, lambda: self.pressure_pub.publish(UInt8(data=budget.pressure(time.monotonic()))),
                 clock=Clock(clock_type=ClockType.STEADY_TIME))
             for lane in self.lanes:
+                if self.v048:
+                    from . import _spatial
+                    lane.filt.spatial = _spatial
+                lane.perf.metadata.update(native_spatial=self.v048, windowed_budget=self.v048)
                 lane.budget = budget
                 lane.project_native = self.project_native
                 lane.perf.metadata.update(isolated=True, native_projection=self.dynamic)

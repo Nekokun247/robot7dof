@@ -275,6 +275,8 @@ class DepthFilter:
         self.last_stats = {}
         self._lut = None
         self._lut_key = None
+        self.spatial = None
+        self._threshold_key = None
 
     def reset(self):
         self.temporal.reset()
@@ -297,15 +299,34 @@ class DepthFilter:
     def _run(self, d16, shared_lut=None):
         p = self.p
         st = {}
-        x = (self.lut() if shared_lut is None else shared_lut)[d16]
-        if p.flying:
+        lut = self.lut() if shared_lut is None else shared_lut
+        if self.spatial and p.flying:
+            key = (p.flying_abs_m, p.flying_rel)
+            if self._threshold_key != key:
+                levels = np.arange(65536, dtype=np.uint16).reshape(256, 256)
+                limits = cv2.addWeighted(levels, float(p.flying_rel), levels, 0., 0.)
+                np.maximum(limits, np.uint16(p.flying_abs_m * 1000.), out=limits)
+                self._threshold, self._threshold_key = limits, key
+            buf, st["flying"] = self.spatial.clean(d16, lut, self._threshold, *d16.shape)
+            x = np.frombuffer(buf, np.uint16).reshape(d16.shape)
+        else:
+            x = lut[d16]
+        if p.flying and not self.spatial:
             m = flying_mask_mm(x, p.flying_abs_m * 1000.0, p.flying_rel)
             st["flying"] = int(np.count_nonzero(m))
             if st["flying"]:
                 x[m] = 0
         if p.median:
             x = median_valid_mm(x, int(p.median_ksize))
-        if p.fill_holes:
+        # Dense holes favour OpenCV's full-frame morphology.
+        if (p.fill_holes and self.spatial and p.fill_ksize in (3, 5)
+                and 0 < p.fill_min_valid <= 1 and p.fill_max_range_m >= 0
+                and cv2.countNonZero(x) > .90 * x.size):
+            buf, st["filled"] = self.spatial.fill(
+                x, *x.shape, int(p.fill_ksize), float(p.fill_min_valid),
+                int(p.fill_max_range_m * 1000.))
+            x = np.frombuffer(buf, np.uint16).reshape(x.shape)
+        elif p.fill_holes:
             x, st["filled"] = fill_small_holes_mm(
                 x, int(p.fill_ksize), p.fill_min_valid, p.fill_max_range_m * 1000.0
             )
@@ -333,6 +354,7 @@ class BandedDepthFilter:
         self.p = p or DepthFilterParams()
         self.bands = max(1, int(bands))
         self.subs = []
+        self.spatial = None
         self.shape = None
         self.pool = None
         self.last_stats = {}
@@ -346,6 +368,8 @@ class BandedDepthFilter:
         edges = np.linspace(0, h, self.bands + 1).astype(int)
         self.cuts = [(int(edges[i]), int(edges[i + 1])) for i in range(self.bands)]
         self.subs = [DepthFilter(self.p) for _ in self.cuts]
+        for sub in self.subs:
+            sub.spatial = self.spatial
         self.shape = shape
         if self.pool is None and self.bands > 1:
             self.pool = ThreadPoolExecutor(max_workers=self.bands)

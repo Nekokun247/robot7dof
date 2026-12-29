@@ -166,7 +166,8 @@ def setup(context):
     # ---- lọc độ sâu (+ căn bằng phần mềm khi align:=sw)
     if shared:
         actions.append(Node(package="robot7dof_vision", executable="depth_pipeline", name="depth_pipeline", additional_env=worker_env,
-                            parameters=[dict(isolated=isolated, dynamic_obstacles=dynamic, filter_config=lc("filter_params"), register=align == "sw",
+                            parameters=[dict(isolated=isolated, dynamic_obstacles=dynamic,
+                                             vision_v048=lc("vision_v048") == "true", filter_config=lc("filter_params"), register=align == "sw",
                                              inv_offset=float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
                                              auto_offset=lc("auto_offset") == "true", hd_rate=float(lc("hd_rate")),
                                              hd_threads=max(1, int(lc("hd_threads"))) if lc("hd_threads") else (3 if isolated else -1),
@@ -186,8 +187,12 @@ def setup(context):
     # ---- chuẩn hóa màu
     if lc("enhance") == "true":
         ep = lc("enhance_params") or os.path.join(here, "config", f"color_enhance_{profile}.yaml")
+        if dynamic and lc("vision_v048") == "true":
+            ep = [ep, {"cv_threads": 1}]
+        else:
+            ep = [ep]
         actions.append(Node(package="robot7dof_vision", executable="color_enhance", name="color_enhance", additional_env=worker_env,
-                            parameters=[ep, {**guard(0.12, 0.16), "adaptive_color": isolated, "max_hz": float(lc("color_rate"))}], respawn=True, respawn_delay=1.0))      # node này chết là YOLO mất ảnh
+                            parameters=[*ep, {**guard(0.12, 0.16), "adaptive_color": isolated, "max_hz": float(lc("color_rate"))}], respawn=True, respawn_delay=1.0))      # node này chết là YOLO mất ảnh
 
     # ---- phát hiện vật cản (cần ảnh nền: capture_background)
     if lc("obstacles") == "true":
@@ -248,6 +253,8 @@ def generate_launch_description():
          DeclareLaunchArgument("enhance", default_value="true"),
          DeclareLaunchArgument("view", default_value="false"),
          DeclareLaunchArgument("obstacles", default_value="false"),
+         DeclareLaunchArgument("vision_v048", default_value="true", choices=["true", "false"],
+                               description="Native spatial filtering and Fast window feedback in dynamic mode"),
          DeclareLaunchArgument("dynamic_obstacles", default_value="false", choices=["true", "false"],
                                description="v0.4.7 isolated native projection and additional load shedding"),
          DeclareLaunchArgument("depth_isolated", default_value="false", choices=["true", "false"],
