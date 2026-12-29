@@ -108,7 +108,10 @@ def setup(context):
 
     k_fast = int(lc("fast_decimate") or "2")
     fast = lc("obstacles") == "true" and k_fast > 1
-    isolated = lc("depth_isolated") == "true"
+    dynamic = lc("dynamic_obstacles") == "true"
+    if dynamic and align != "sw":
+        raise RuntimeError("dynamic_obstacles requires align:=sw")
+    isolated = dynamic or lc("depth_isolated") == "true"
     shared = isolated or lc("depth_shared_ingress") == "true"
     if isolated and lc("capture_guard") != "true":
         raise RuntimeError("depth_isolated requires capture_guard:=true")
@@ -163,7 +166,7 @@ def setup(context):
     # ---- lọc độ sâu (+ căn bằng phần mềm khi align:=sw)
     if shared:
         actions.append(Node(package="robot7dof_vision", executable="depth_pipeline", name="depth_pipeline", additional_env=worker_env,
-                            parameters=[dict(isolated=isolated, filter_config=lc("filter_params"), register=align == "sw",
+                            parameters=[dict(isolated=isolated, dynamic_obstacles=dynamic, filter_config=lc("filter_params"), register=align == "sw",
                                              inv_offset=float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
                                              auto_offset=lc("auto_offset") == "true", hd_rate=float(lc("hd_rate")),
                                              hd_threads=max(1, int(lc("hd_threads"))) if lc("hd_threads") else (3 if isolated else -1),
@@ -245,6 +248,8 @@ def generate_launch_description():
          DeclareLaunchArgument("enhance", default_value="true"),
          DeclareLaunchArgument("view", default_value="false"),
          DeclareLaunchArgument("obstacles", default_value="false"),
+         DeclareLaunchArgument("dynamic_obstacles", default_value="false", choices=["true", "false"],
+                               description="v0.4.7 isolated native projection and additional load shedding"),
          DeclareLaunchArgument("depth_isolated", default_value="false", choices=["true", "false"],
                                description="v0.4.6 single raw subscription, independent executors and adaptive HD budget"),
          DeclareLaunchArgument("depth_shared_ingress", default_value="false",

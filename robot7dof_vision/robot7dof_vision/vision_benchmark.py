@@ -98,9 +98,26 @@ class Stream:
                 "counts": dict(self.counts), "states": dict(self.states)}
 
 
+def motion_metrics(items):
+    speeds = []
+    invalid = False
+    for item in items:
+        if not item.get("is_moving") or item.get("occluded"):
+            continue
+        v = item.get("vel_world_mps")
+        if (not isinstance(v, list) or len(v) != 3 or
+                not all(type(c) in (float, int) and math.isfinite(c) for c in v) or
+                not 0 < math.hypot(*v) < math.inf):
+            invalid = True
+            continue
+        speeds.append(math.hypot(*v))
+    return dict(visible_moving=len(speeds), invalid_motion=invalid,
+                max_visible_speed_mps=max(speeds, default=None))
+
+
 def integration_checks(streams, duration, end, *, expect_yolo, expect_obstacles, camera_only,
-                       interrupted=False, errors=False):
-    """Stationary one-target T03 acceptance, not a motion-safety certificate."""
+                       interrupted=False, errors=False, dynamic=False):
+    """Single stationary target, optionally with moving obstacles, not a motion-safety certificate."""
     checks = {}
     def chk(key, value, limit, predicate):
         checks[key] = dict(value=value, limit=limit, passed=value is not None and bool(predicate(value, limit)))
@@ -129,7 +146,26 @@ def integration_checks(streams, duration, end, *, expect_yolo, expect_obstacles,
         chk("yolo_depth_available_fraction", y.states.get("depth_available=True",0)/y.n if y and y.n else None,
             .99, lambda a,b:a>=b)
     if expect_obstacles:
-        metrics("/obstacles/json", "obstacle", 25, 100)
+        obs = metrics("/obstacles/json", "obstacle", 25, 100)
+        if dynamic:
+            # Age of the last available observation immediately BEFORE the
+            # next one arrives, including the final silence. Start with the
+            # wait for the first sample since pre-window history is unknown.
+            ages = obs.samples.get("receive_age_ms", []) if obs else []
+            intervals = obs.samples.get("interval_ms", []) if obs else []
+            peak = None
+            if obs and obs.n and len(ages) == obs.n and len(intervals) == obs.n - 1:
+                waits = intervals + [max(0., end-obs.last_recv)*1000]
+                peak = max((obs.first_recv-end+duration)*1000,
+                           max(age+wait for age, wait in zip(ages, waits)))
+            chk("obstacle_peak_age_ms", peak, 200, lambda a,b:a<=b)
+            invalid = sum(obs.counts[k] for k in ("missing_stamp", "duplicate_stamp",
+                          "backward_stamp", "invalid_clock_age")) if obs and obs.n else None
+            chk("obstacle_stamp_errors", invalid, 0, lambda a,b:a==b)
+            moving = obs.samples.get("visible_moving", []) if obs else []
+            chk("visible_motion_frames", sum(v>0 for v in moving), 30, lambda a,b:a>=b)
+            chk("invalid_motion_frames", obs.states["invalid_motion=True"] if obs and obs.n else None,
+                0, lambda a,b:a==b)
         if not camera_only:
             s=streams.get("/vision_scene_sync/status")
             chk("scene_ok_fraction", s.states.get("ok=True",0)/s.n if s and s.n else None, 1., lambda a,b:a>=b)
@@ -147,7 +183,7 @@ def integration_checks(streams, duration, end, *, expect_yolo, expect_obstacles,
     chk("duration_s", duration, 300, lambda a,b:a>=b)
     chk("interrupted", int(interrupted), 0, lambda a,b:a==b)
     chk("benchmark_errors", int(bool(errors)), 0, lambda a,b:a==b)
-    return dict(profile="stationary_single_target", passed=all(x["passed"] for x in checks.values()), checks=checks)
+    return dict(profile="dynamic_obstacles" if dynamic else "stationary_single_target", passed=all(x["passed"] for x in checks.values()), checks=checks)
 
 
 def network_snapshot(proc="/proc"):
@@ -340,9 +376,12 @@ def main(args=None):
     p.add_argument("--processes", action="store_true", help="Sample Linux process CPU, RSS and threads once per resource interval.")
     p.add_argument("--images", action="store_true", help="Active image subscriptions add DDS load and may wake idle lanes.")
     p.add_argument("--expect-yolo", action="store_true")
+    p.add_argument("--dynamic-obstacles", action="store_true", help="Check motion evidence and peak age.")
     p.add_argument("--expect-obstacles", action="store_true")
     p.add_argument("--camera-only", action="store_true", help="Do not require Planning Scene sync status for camera-only benchmarks.")
     a, ros_args = p.parse_known_args(args)
+    if a.dynamic_obstacles and not a.expect_obstacles:
+        p.error("--dynamic-obstacles requires --expect-obstacles")
     if not math.isfinite(a.seconds) or not math.isfinite(a.warmup) or a.seconds <= 0 or a.warmup < 0:
         p.error("seconds > 0 and warmup >= 0 must be finite")
     out = Path(a.out).expanduser()
@@ -432,6 +471,7 @@ def main(args=None):
                 else:
                     m["occluded"]=sum(bool(x.get("occluded")) for x in items)
                     m["moving"]=sum(bool(x.get("is_moving")) for x in items)
+                    m.update(motion_metrics(items))
                 stamp=int(float(d.get("stamp",0))*1e9)
                 if "capture_stamp" in d:
                     oldest_ns = int(float(d["capture_stamp"])*1e9)
@@ -500,7 +540,7 @@ def main(args=None):
             package_version = None
         net_final=network_snapshot()
         checks=integration_checks(streams,duration,end,expect_yolo=a.expect_yolo,expect_obstacles=a.expect_obstacles,
-                                  camera_only=a.camera_only,interrupted=interrupted,errors=errors) if (a.expect_yolo and a.expect_obstacles and not a.camera_only) else None
+                                  camera_only=a.camera_only,interrupted=interrupted,errors=errors, dynamic=a.dynamic_obstacles) if a.dynamic_obstacles or (a.expect_yolo and a.expect_obstacles and not a.camera_only) else None
         report={"schema":1,"vision_package_version":package_version,"camera_only":a.camera_only,"label":a.label,"duration_s":duration,"interrupted":interrupted,
                 "active_image_probe":a.images,"errors":dict(errors),
                 "missing_expected":[s for s in expected if streams[s].n==0],

@@ -608,6 +608,7 @@ class DepthRegistrarFast:
         edges = np.linspace(0, wd * hd, self.bands + 1).astype(int)
         self.slices = [slice(int(edges[i]), int(edges[i + 1])) for i in range(self.bands)]
         self._merge_scratch = np.empty(self.wc * self.hc, np.uint16) if self.bands > 1 else None
+        self.project_native = None
         self.cmap = None
 
     def set_bias(self, cmap_per_mm):
@@ -664,6 +665,11 @@ class DepthRegistrarFast:
         if n != self.size_d[0] * self.size_d[1]:
             raise ValueError("registration input size mismatch")
         dump = self.wc * self.hc
+        if self.project_native is not None:
+            buf = self.project_native(z, self.wlut, self.ku, self.kv, self.u0, self.v0,
+                                      self.cz, self.cmap, tuple(s.stop for s in self.slices),
+                                      self.wc, self.hc, float(self.tz + 0.5), self.offset != 0.)
+            return np.frombuffer(buf, np.uint16).reshape(self.hc, self.wc)
         if nb <= 1:
             parts = [self._band(z, self.slices[0], self.outs[0])]
         else:

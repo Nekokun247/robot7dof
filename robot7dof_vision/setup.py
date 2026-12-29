@@ -1,12 +1,14 @@
 from glob import glob
 
-from setuptools import find_packages, setup
+from setuptools import Extension, find_packages, setup
 
 package_name = "robot7dof_vision"
 
 setup(
     name=package_name,
-    version="0.4.6",
+    version="0.4.7",
+    ext_modules=[Extension("robot7dof_vision._projection", ["robot7dof_vision/_projection.cpp"],
+                           extra_compile_args=["-O3", "-std=c++17", "-ffp-contract=off"], optional=True)],
     packages=find_packages(exclude=["test"]),
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),

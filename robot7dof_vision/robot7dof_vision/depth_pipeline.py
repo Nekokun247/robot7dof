@@ -36,7 +36,15 @@ class DepthIngress(Node):
         self.declare_parameter("fast_decimate", 2)
         self.declare_parameter("capture_guard", True)
         self.isolated = self.declare_parameter("isolated", False).value
+        self.dynamic = self.declare_parameter("dynamic_obstacles", False).value
+        self.project_native = None
+        if self.dynamic:
+            if not self.isolated or not self.get_parameter("register").value:
+                raise ValueError("dynamic_obstacles requires isolated software registration")
+            from ._projection import project
+            self.project_native = project
         self.perf = PerfProbe(self)
+        self.perf.metadata.update(dynamic_obstacles=self.dynamic)
         self.perf.metadata.update(raw_subscriptions=1, depth_lanes=2,
                                   mode="isolated" if self.isolated else "shared_ingress")
         self.lanes = []
@@ -63,14 +71,15 @@ class DepthIngress(Node):
                 raise ValueError("isolated depth requires capture guard")
             from std_msgs.msg import UInt8
             from rclpy.clock import Clock, ClockType
-            budget = DepthBudget()
+            budget = DepthBudget(dynamic=self.dynamic)
             self.pressure_pub = self.create_publisher(UInt8, "/vision/depth_pressure", LATEST_ONLY)
             self.pressure_timer = self.create_timer(
                 .25, lambda: self.pressure_pub.publish(UInt8(data=budget.pressure(time.monotonic()))),
                 clock=Clock(clock_type=ClockType.STEADY_TIME))
             for lane in self.lanes:
                 lane.budget = budget
-                lane.perf.metadata.update(isolated=True)
+                lane.project_native = self.project_native
+                lane.perf.metadata.update(isolated=True, native_projection=self.dynamic)
             self.lanes.reverse()  # Notify Fast before HD.
             self.perf.enable_ingress(topic, self.lanes[0].guard)
         self.sub = self.create_subscription(Image, topic, self.on_raw, LATEST_ONLY)
@@ -95,6 +104,7 @@ def spin_isolated(ingress):
 
     def spin_lane(lane):
         try:
+            lane.configure_hd_priority("registration")
             executor = SingleThreadedExecutor()
             try:
                 executor.add_node(lane)

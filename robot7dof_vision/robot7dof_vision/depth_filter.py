@@ -61,6 +61,7 @@ class DepthFilterNode(Node):
                          use_global_arguments=not shared_input)
         self.shared_input = shared_input
         self.budget = None
+        self.project_native = None
         # Số luồng OpenCV của node này (song song đã do `threads` dải đảm nhận, mỗi dải chỉ cần 1 luồng OpenCV). Mặc định OpenCV dùng mọi nhân ở MỖI node, các node cùng giành
         # 12 nhân làm từng bước chậm đi 3–4 lần khi chạy chung (log 16/12). 0 = để OpenCV tự chọn.
         self.declare_parameter("cv_threads", 1)
@@ -314,6 +315,7 @@ class DepthFilterNode(Node):
         try:
             reg = DepthRegistrarFast(Kd, Dd, size_d, Kc, Dc, size_c, T[:3, :3], T[:3, 3] * 1000.0,
                                      bands=int(self.get_parameter("threads").value))
+            reg.project_native = self.project_native
             if self.get_parameter("depth_bias").value:
                 b = load_depth_bias(size_d_full, Kd_full, self.get_parameter("depth_bias_file").value)
                 if b is not None:
@@ -419,6 +421,8 @@ class DepthFilterNode(Node):
             applied = self.reg.offset
             d = self.reg.apply(d)
             if not self._accept_capture(header, output=True):
+                if self.budget is not None and self.budget.dynamic and self.k > 1:
+                    self.budget.overrun()
                 self.perf.count("stale_register_skip")
                 return
             self._track_drift(d, applied)
@@ -447,6 +451,8 @@ class DepthFilterNode(Node):
                 f"{self.color_info.height}: driver chưa căn ảnh. Chạy camera.launch.py align:=sw để căn bằng phần mềm")
             self.warned = True
         if not self._accept_capture(header, output=True):
+            if self.budget is not None and self.budget.dynamic and self.k > 1:
+                self.budget.overrun()
             self.perf.count("stale_register_skip")
             return
         with self.cv:                                   # giao cho luồng lọc; khung cũ chưa xử lý thì bỏ
@@ -455,7 +461,16 @@ class DepthFilterNode(Node):
             self.slot = (d, header, t0, time.perf_counter())
             self.cv.notify()
 
+    def configure_hd_priority(self, role):
+        if self.k == 1 and self.budget is not None and self.budget.dynamic:
+            from .depth_budget import lower_hd_priority
+            value = lower_hd_priority()
+            self.perf.metadata["hd_nice_" + role] = value
+            if value is None:
+                self.get_logger().warning("Cannot lower HD thread priority")
+
     def filter_loop(self):
+        first = True
         while self.running:
             with self.cv:
                 while self.slot is None and self.running:
@@ -465,6 +480,10 @@ class DepthFilterNode(Node):
                 d, header, t0, queued = self.slot
                 self.slot = None
             try:
+                # Lane configuration is complete before the first enqueue.
+                if first:
+                    self.configure_hd_priority("filter")
+                    first = False
                 self._filter_frame(d, header, t0, queued)
             except Exception as e:
                 self.perf.count("error")

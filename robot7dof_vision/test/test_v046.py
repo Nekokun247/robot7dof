@@ -123,6 +123,13 @@ class LaunchTests(unittest.TestCase):
         self.assertTrue(nodes["color_enhance"]["parameters"][-1]["adaptive_color"])
         self.assertEqual(nodes["depth_pipeline"]["additional_env"]["OPENBLAS_NUM_THREADS"], "1")
 
+    def test_dynamic_profile(self):
+        p = self.launch(dynamic_obstacles="true")["depth_pipeline"]["parameters"][0]
+        self.assertTrue(p["dynamic_obstacles"] and p["isolated"] and p["capture_guard"])
+        for kw in (dict(align="hw"), dict(capture_guard="false"), dict(obstacles="false")):
+            with self.assertRaises(RuntimeError):
+                self.launch(dynamic_obstacles="true", **kw)
+
     def test_control_and_legacy(self):
         nodes = self.launch()
         self.assertIn("depth_filter_fast", nodes)
