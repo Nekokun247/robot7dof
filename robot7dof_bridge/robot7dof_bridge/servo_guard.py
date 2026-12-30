@@ -23,6 +23,9 @@ from robot7dof_bridge.safety import FULL, REDUCED, STOP, SSMConfig, SSMMonitor, 
     robot_spheres
 
 
+LOST_DEG = 10.0              # °, J1..J6: điểm đặt xa chỗ robot đang ở hơn mức này thì hãm, không đuổi theo (lệch bình thường lúc bị hãm <= 3°)
+
+
 class ServoGuard:
     def __init__(self, cfg: SSMConfig | None = None, store: ObstacleStore | None = None, T_base_world=None,
                  dt: float = 0.01, a_brake: float = 2.0944, range_m: float = 0.6, enable: bool = True):
@@ -83,6 +86,20 @@ class ServoGuard:
         qd_new = np.sign(qd) * np.maximum(np.abs(qd) - step, 0.0)
         return self.q + qd_new * self.dt
 
+    def hold(self):
+        """Một nhịp hãm dần về đứng yên, bỏ qua điểm đặt. Trả về q gửi xuống MCU."""
+        q_out = np.clip(self._brake(), kin.Q_MIN, kin.Q_MAX)
+        self.qd, self.q = (q_out - self.q) / self.dt, q_out.copy()
+        return q_out
+
+    def _lost(self, q_cmd):
+        """Điểm đặt không thể là của một luồng 100 Hz đang bám robot: lý do, hoặc "". Luồng đúng chỉ lệch vài độ (điểm đang bay lúc bị hãm). Trước
+        31/12/2026 robot đuổi theo mọi điểm, bị chặn ở 1.4 x vmax: bộ điều khiển trôi 150° thì tay chạy 56 °/s theo nó."""
+        if not np.all(np.isfinite(q_cmd)):
+            return "điểm đặt có số không hợp lệ"
+        far = math.degrees(float(np.max(np.abs(q_cmd - self.q)[:6])))
+        return f"điểm đặt cách chỗ robot đang ở {far:.0f}°" if far > LOST_DEG else ""
+
     def filter(self, q_cmd, t):
         """Trả về (q gửi xuống MCU, info)."""
         q_cmd = np.asarray(q_cmd, float)
@@ -90,6 +107,10 @@ class ServoGuard:
             self.reset(q_cmd)
             self.last = {"mode": FULL, "scale": 1.0, "v_allow": None, "d_min": None, "override": False}
             return q_cmd, self.last
+        lost = self._lost(q_cmd)
+        if lost:
+            self.last = {"mode": STOP, "scale": 0.0, "v_allow": None, "d_min": None, "override": True, "lost": lost}
+            return self.hold(), self.last
         self.cfg.T_r = max(self.T_r0, self.store.reaction_s() or 0.0)
         items, C0 = self._items(self.q, t)
         stale = self.enable and self.store.stale(t) and any(o.moving for o in self.store.snapshot()[0])

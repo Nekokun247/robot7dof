@@ -427,7 +427,7 @@ class MotionExec:
         if w.sig_fut is not None:
             if not w.sig_fut.done():
                 if time.time() - w.t_sig > WATCH_TIMEOUT_S:
-                    raise TimeoutError(f"MoveIt không trả lời cảnh quá {WATCH_TIMEOUT_S:.0f} s")
+                    raise TimeoutError(f"move_group không trả lời cảnh quá {WATCH_TIMEOUT_S:.0f} s")
                 return
             fut, w.sig_fut = w.sig_fut, None
             sig = self._sig_of(fut.result().scene)

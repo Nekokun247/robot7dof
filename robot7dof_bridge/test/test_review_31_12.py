@@ -188,3 +188,44 @@ def test_path_closer_than_its_margin_is_rejected():
     assert far.FarMove._short(fm, qs, 0.006, prm, fn) == pytest.approx(0.003)
     ends[1.0] = 0.006                                                                         # chính đích đã sát vật
     assert far.FarMove._short(fm, qs, 0.006, prm, fn) == 0.0
+
+
+# ---------------------------------------------------------------- 6. dữ liệu hỏng, camera treo, điểm đặt vô lý
+GOOD = dict(id=1, center_world_mm=[400, 150, 100], size_mm=[60, 60, 200], yaw_world_deg=0.0, vel_world_mps=[0, 0.2, 0], vel_std_mps=0.01,
+            is_moving=True, motion="moving")
+
+
+@pytest.mark.parametrize("broken", [dict(center_world_mm=[float("nan"), 1, 1]), dict(center_world_mm=None), dict(size_mm=[-1, 60, 200]),
+                                    dict(yaw_world_deg=float("nan")), dict(vel_std_mps="x"), dict(vel_world_mps=[0.1])])
+def test_broken_obstacle_is_not_an_empty_table(broken):
+    s = ObstacleStore(0.5, True)
+    assert s.feed(dict(stamp=1.0, obstacles=[GOOD]), 1.0) == ""
+    for k in range(1, 8):
+        assert s.feed(dict(stamp=1.0 + 0.1 * k, obstacles=[dict(GOOD, **broken)]), 1.0 + 0.1 * k)
+        assert len(s.snapshot()[0]) == 1                            # vẫn giữ vật đang biết
+        assert s.blind(1.0 + 0.1 * k) == (k > 5)                    # hỏng liên tục 0.5 s: coi như mất camera
+    assert s.feed([1], 2.0) and s.feed(dict(obstacles=[3]), 2.0)
+
+
+def test_same_frame_sent_again_and_again_is_a_dead_camera():
+    s = ObstacleStore(0.5, True)
+    for k in range(10):
+        s.feed(dict(stamp=5.0, obstacles=[]), 5.0 + 0.1 * k)
+    assert s.blind(5.9)
+    s.feed(dict(stamp=6.0, obstacles=[]), 6.0)
+    assert not s.blind(6.1)
+    for k in range(10):                                             # tin không có stamp: không kết luận được, coi là mới
+        s.feed(dict(obstacles=[]), 7.0 + 0.1 * k)
+    assert not s.blind(7.95)
+
+
+def test_guard_brakes_instead_of_chasing_a_lost_setpoint():
+    g = ServoGuard(store=ObstacleStore(0.5, True), T_base_world=np.eye(4), dt=0.01)
+    for bad in (np.full(7, np.nan), Q_B):
+        g.reset(Q_A, np.full(7, 0.5))
+        for k in range(100):
+            q, info = g.filter(bad, 0.01 * k)
+        assert info["lost"] and info["override"] and np.all(np.isfinite(q))
+        assert np.degrees(np.max(np.abs(q - Q_A))) < 5.0 and np.allclose(g.qd, 0.0)      # hãm êm rồi đứng yên
+    q, info = g.filter(g.q + 1e-4, 2.0)                              # điểm đúng thì đi tiếp được ngay
+    assert not info.get("lost")

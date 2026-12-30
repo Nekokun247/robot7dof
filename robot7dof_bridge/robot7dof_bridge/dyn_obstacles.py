@@ -65,9 +65,14 @@ class DynObstacle:
         return z_d + (k_std * self.vel_std * dt if self.moving else 0.0)
 
 
-def parse_obstacles_json(data: dict, t_recv: float, clock_offset: float = 0.0, min_speed=0.03):
+def parse_obstacles_json(data: dict, t_recv: float, clock_offset: float = 0.0, min_speed=0.03, bad: list | None = None):
     """dict /obstacles/json -> [DynObstacle]. stamp của tin cộng clock_offset để quy về đồng hồ máy nhận
-    (camera thật: stamp ROS; mô phỏng: cùng đồng hồ). Thiếu stamp: dùng t_recv."""
+    (camera thật: stamp ROS; mô phỏng: cùng đồng hồ). Thiếu stamp: dùng t_recv.
+    Phần tử hỏng (NaN, thiếu tâm / cỡ, sai kiểu) không có trong kết quả; bad: nơi ghi lại lý do, để ObstacleStore.feed không coi chỗ đó là trống."""
+    bad = [] if bad is None else bad
+    if not isinstance(data, dict) or not isinstance(data.get("obstacles") or [], list):
+        bad.append("tin không đúng dạng")
+        return []
     st = data.get("stamp")
     try:
         stamp = float(st) + clock_offset if st else t_recv
@@ -80,19 +85,19 @@ def parse_obstacles_json(data: dict, t_recv: float, clock_offset: float = 0.0, m
         try:
             c = np.array(o["center_world_mm"][:3], float) / 1000.0
             sz = np.array(o["size_mm"][:3], float) / 1000.0
-        except (KeyError, TypeError, ValueError):
+            v = np.array((o.get("vel_world_mps") or [0.0, 0.0, 0.0])[:3], float)
+            yaw, v_std = float(o.get("yaw_world_deg") or 0.0), float(o.get("vel_std_mps") or 0.0)
+            ok = c.shape == sz.shape == v.shape == (3,) and np.all(np.isfinite([*c, *sz, *v, yaw, v_std])) and np.all(sz > 0)
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+            ok = False
+        if not ok:
+            bad.append(f"vật '{o.get('id', '?') if isinstance(o, dict) else o}' có số không hợp lệ")
             continue
-        if c.shape != (3,) or sz.shape != (3,) or not (np.all(np.isfinite(c)) and np.all(np.isfinite(sz)) and np.all(sz > 0)):
-            continue
-        v = np.array((o.get("vel_world_mps") or [0.0, 0.0, 0.0])[:3], float)
-        if v.shape != (3,) or not np.all(np.isfinite(v)):
-            v = np.zeros(3)
         moving = bool(o.get("is_moving", False)) and float(np.linalg.norm(v)) >= min_speed
         motion = str(o.get("motion", "moving" if moving else "static"))
         if not moving and motion == "moving":
             motion = "static"
-        out.append(DynObstacle(str(o.get("id", len(out))), c, sz, math.radians(float(o.get("yaw_world_deg", 0.0))),
-                               v if moving else np.zeros(3), float(o.get("vel_std_mps", 0.0) or 0.0), stamp,
+        out.append(DynObstacle(str(o.get("id", len(out))), c, sz, math.radians(yaw), v if moving else np.zeros(3), max(v_std, 0.0), stamp,
                                moving, motion))
     return out
 
@@ -120,11 +125,27 @@ class ObstacleStore:
         self.t_recv = 0.0
         self.stale_s = stale_s
         self.dynamic_only = dynamic_only
-        self.n_msgs = 0
+        self.n_msgs = self.n_bad = 0
+        self._stamp, self._t_new = None, 0.0        # stamp của tin gần nhất; lúc nhận tin có stamp MỚI gần nhất
 
-    def update(self, obs, t_recv):
+    def feed(self, data, t_recv):
+        """Nhận một tin /obstacles/json (dict). Trả về lý do khi tin hỏng, "" khi dùng được.
+        Tin có vật hỏng: bỏ CẢ tin, giữ các vật đang biết và để đồng hồ "mất luồng" chạy tiếp. Trước 31/12/2026 chỉ bỏ riêng vật đó, tức là coi chỗ
+        của nó đã trống, và robot chạy hết tốc độ; yaw = null thì ném ngoại lệ ra khỏi callback."""
+        bad: list = []
+        obs = parse_obstacles_json(data, t_recv, bad=bad)
+        if bad:
+            self.n_bad += 1
+            return "; ".join(bad)
+        self.update(obs, t_recv, data.get("stamp"))
+        return ""
+
+    def update(self, obs, t_recv, stamp=None):
+        """stamp: lúc chụp ghi trong tin; None = không biết (coi mỗi tin là dữ liệu mới)."""
         obs = list(obs)
         with self._lock:
+            if not stamp or stamp != self._stamp:
+                self._stamp, self._t_new = stamp, t_recv
             self._t_first = {o.oid: self._t_first.get(o.oid, t_recv) for o in obs}
             if self.dynamic_only:
                 self._t_moving.update({o.oid: t_recv for o in obs if o.moving})
@@ -163,7 +184,8 @@ class ObstacleStore:
             return any(t_now - t < NEW_S for t in self._t_first.values())
 
     def stale(self, t_now):
-        return self.t_recv <= 0.0 or (t_now - self.t_recv) > self.stale_s
+        """Mất luồng: không có tin, hoặc tin vẫn tới mà stamp đứng yên (cùng một khung ảnh được phát lại: camera đã treo)."""
+        return self.t_recv <= 0.0 or t_now - self._t_new > self.stale_s
 
 
 # ------------------------------------------------------------------ khoảng cách robot – vật cản động

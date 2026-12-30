@@ -10,6 +10,7 @@ sys.path[:0] = [str(PKG), str(PKG / "robot7dof_bridge"), str(PKG / "test")]
 
 from test_bridge_node_fake_ros import mod, node                          # noqa: E402,F401
 from robot7dof_bridge import hmi_monitor as hm                           # noqa: E402
+from robot7dof_bridge.dyn_obstacles import parse_obstacles_json
 
 
 def js(stamp=100.0, homed=True, online=0xFF, **raw):
@@ -135,7 +136,7 @@ def test_vision_state():
 
 
 def obst(c, v=(0.1, 0, 0), size=(40, 40, 100), motion="moving", oid="7"):
-    return hm.parse_obstacles_json(dict(obstacles=[dict(id=oid, center_world_mm=c, size_mm=size, vel_world_mps=v, is_moving=True,
+    return parse_obstacles_json(dict(obstacles=[dict(id=oid, center_world_mm=c, size_mm=size, vel_world_mps=v, is_moving=True,
                                                        motion=motion)]), 5.0)
 
 

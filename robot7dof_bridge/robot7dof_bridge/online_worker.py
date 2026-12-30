@@ -170,14 +170,11 @@ class _Runtime:
 
     def _on_obs(self, msg):
         import json
-
-        from robot7dof_bridge.dyn_obstacles import parse_obstacles_json
         try:
             data = json.loads(msg.data)
         except ValueError:
             return
-        t = self.now()
-        self.store.update(parse_obstacles_json(data, t), t)
+        self.store.feed(data, self.now())              # tin hỏng: tiến trình chính in cảnh báo
 
     def _on_js(self, msg):
         self.js = msg

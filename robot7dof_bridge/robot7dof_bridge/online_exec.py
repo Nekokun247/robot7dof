@@ -27,7 +27,7 @@ from std_msgs.msg import String
 from rclpy import ok as rclpy_ok
 
 from robot7dof_bridge import kin
-from robot7dof_bridge.dyn_obstacles import ObstacleStore, dyn_proximities, parse_obstacles_json, predicted_boxes
+from robot7dof_bridge.dyn_obstacles import ObstacleStore, dyn_proximities, predicted_boxes
 from robot7dof_bridge.online_cbf import CONTROLLER_REV, OnlineParams, OnlineTracker, Rail, join_start
 from robot7dof_bridge.safety import box_distance, robot_spheres
 
@@ -251,8 +251,9 @@ class OnlineExec:
             data = json.loads(msg.data)
         except ValueError:
             return
-        t = self.now()
-        self.store.update(parse_obstacles_json(data, t), t)
+        why = self.store.feed(data, self.now())
+        if why:
+            self.node.get_logger().warn(f"bỏ một tin /obstacles/json: {why}", throttle_duration_sec=5.0)
 
     def _on_state(self, msg):
         try:
@@ -578,6 +579,9 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
         for _ in range(n_make):
             # vật cản dự đoán tới lúc MCU thật sự phát điểm này (sau ~lead điểm), không phải lúc tính
             q_cmd, info = tr.step(t + max(lead, 0.0) * dt, hold=hold or blind or wait.active, calm=not (hold or blind))
+            if not np.all(np.isfinite(q_cmd)):                # QP hỏng số: không gửi, MCU phát nốt bộ đệm rồi đứng yên
+                code, reason, stop = MoveItErrorCodes.CONTROL_FAILED, "bộ điều khiển sinh ra số không hợp lệ", True
+                break
             lead += 1
             seq = link.push(q_cmd)
             rt.publish(q_cmd, seq)

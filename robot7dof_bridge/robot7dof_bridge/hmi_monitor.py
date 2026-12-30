@@ -32,7 +32,7 @@ import numpy as np
 from robot7dof_bridge import kin
 from robot7dof_bridge.arm_const import BASE_XYZ_M
 from robot7dof_bridge.cbf_qp import CBFParams
-from robot7dof_bridge.dyn_obstacles import ObstacleStore, parse_obstacles_json
+from robot7dof_bridge.dyn_obstacles import ObstacleStore
 from robot7dof_bridge.hmi_reason import code_of
 from robot7dof_bridge import twin_state
 from robot7dof_bridge.safety import SSMConfig, box_distance, protective_distance, robot_spheres, stop_distance
@@ -254,7 +254,7 @@ def main():
         def on_obs(self, m):
             try:
                 t = self.ros_s()
-                self.store.update(parse_obstacles_json(json.loads(m.data), t), t)
+                self.store.feed(json.loads(m.data), t)
             except (ValueError, AttributeError, TypeError):
                 pass
 

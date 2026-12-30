@@ -89,5 +89,5 @@ def test_slow_obstacle_no_longer_hits_the_arm(seed, v):
     sg = db.setup()
     _, ob = db.sample(np.random.default_rng(seed), v)
     assert db.truth(sg, db.Q_A, ob, 0.0).d > 0.12
-    d = [db.run_case(sg, ob, "online", 9.4, 0.06, 0.002, seed, 0.24, escape=e)["d_min_mm"] for e in (False, True)]
+    d = [db.run_case(sg, ob, "online", 9.4, 0.06, 0.002, seed, 0.24, escape=e, tracker=False)["d_min_mm"] for e in (False, True)]
     assert d[0] < 0.0 < 20.0 < d[1]

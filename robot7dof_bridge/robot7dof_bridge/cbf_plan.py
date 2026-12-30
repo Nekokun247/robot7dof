@@ -46,10 +46,11 @@ class PlanParams:
     retract_m: tuple = (0.08, 0.14)         # thu tay về phía trục J1
     max_via: int = 5                        # số điểm vòng tối đa chạy thử bằng CBF-QP
     t_via: float = 2.5                      # s: ngân sách tầng 2, quá thì sang tầng 3
-    t_tree: float = 8.0                     # s: ngân sách tối đa tầng 3
+    t_tree: float = 6.0                     # s: ngân sách tối đa một lần tầng 3 (far_move cho hai lần)
     n_sol: int = 3                          # tầng 3: lấy đường ngắn nhất trong ngần này lời giải ...
     t_more: float = 1.5                     # s: ... nhưng không tìm thêm quá ngần này sau lời giải đầu
-    p_via: float = 0.6                      # xác suất lấy mẫu quanh điểm vòng (còn lại: đều trong không gian khớp)
+    p_via: float = 0.2                      # xác suất lấy mẫu quanh điểm vòng (còn lại: đều trong không gian khớp)
+    p_slide: float = 0.3                    # xác suất nhánh bị chặn được trượt dọc biên bằng CBF-QP (xem tree_search)
     dt: float = 0.05                        # s: chu kỳ lái một nhánh
     v: float = 0.9                          # rad/s (chuẩn Euclid) khi lái
     n_short: int = 60                       # số lần cắt tắt ngẫu nhiên
@@ -160,13 +161,13 @@ def via_candidates(q0, q1, poses, dist_fn, d_safe, ok=None):
 
 
 # ------------------------------------------------------------------ tầng 3: CBF-RRT hai cây
-def steer(q, q_to, dist_fn, cbf: cbf_qp.CBFParams, prm: PlanParams, kmax=60, ok=None):
+def steer(q, q_to, dist_fn, cbf: cbf_qp.CBFParams, prm: PlanParams, kmax=60, ok=None, slide=True):
     """Một nhánh: CBF-QP lái từ q về q_to, trượt dọc biên an toàn khi gặp vật cản. Trả về (các điểm, đã tới q_to?).
     ok(q): phép kiểm rẻ "cách mọi vật >= d_s". Có nó thì ở chỗ trống nhánh đi thẳng (không giải QP), chỉ khi bước thẳng bị chặn mới gọi CBF-QP
-    để trượt; nhanh hơn nhiều lần vì phần lớn nhánh nằm ở chỗ trống.
+    để trượt; nhanh hơn nhiều lần vì phần lớn nhánh nằm ở chỗ trống. slide=False: bị chặn thì dừng luôn (cần ok).
     Dừng khi khoảng cách tới q_to thôi giảm, hoặc khi mẫu vừa đi tới nằm dưới biên (kiểm lại vì bước lớn)."""
-    floor = min(0.0, _room(dist_fn, q, cbf)) - 1e-3
-    Q, best, k_best, planes = [q.copy()], float(np.linalg.norm(q_to - q)), 0, []
+    floor = None
+    Q, best, k_best, planes, prox = [q.copy()], float(np.linalg.norm(q_to - q)), 0, [], None
     for k in range(kmax):
         e = q_to - q
         n = float(np.linalg.norm(e))
@@ -177,14 +178,19 @@ def steer(q, q_to, dist_fn, cbf: cbf_qp.CBFParams, prm: PlanParams, kmax=60, ok=
             if ok(q_new):
                 q = q_new
                 Q.append(q.copy())
-                best, k_best, planes = min(best, float(np.linalg.norm(q_to - q))), k, []
+                best, k_best, planes, prox = min(best, float(np.linalg.norm(q_to - q))), k, [], None
                 continue
+            if not slide:
+                break
+        if floor is None:                                            # đầu nhánh vốn đã sát vật thì chỉ đòi không sát hơn
+            floor = min(0.0, _room(dist_fn, Q[0], cbf)) - 1e-3
         F = kin.fk_frames(q)
-        prox = dist_fn(q)
+        prox = dist_fn(q) if prox is None else prox                  # bước trước đã tính ở đúng tư thế này
         planes = cbf_qp.update_planes(planes, prox, F, k, prm.dt, cbf)
         qd, _ = cbf_qp.joint_step(q, F, e / n * min(prm.v, n / prm.dt), prox, prm.dt, cbf, planes)
         q_new = np.clip(q + prm.dt * qd, kin.Q_MIN, kin.Q_MAX)
-        if _room(dist_fn, q_new, cbf) < floor:
+        prox = dist_fn(q_new)
+        if min((x.d - cbf.ds(x.name) for x in prox), default=math.inf) < floor:
             break
         q = q_new
         Q.append(q.copy())
@@ -205,12 +211,15 @@ def _branch(tree, i):
 
 
 def tree_search(q0, q1, dist_fn, cbf, poses, prm: PlanParams, rng, t_end, ok=None):
-    """Một lần tìm. Trả về (đường N×7 hoặc None, số mẫu)."""
+    """Một lần tìm. Trả về (đường N×7 hoặc None, số mẫu).
+    Chỉ prm.p_slide số nhánh được trượt bằng CBF-QP. Trượt giúp chui qua khe mà RRT thuần không vào được, nhưng tốn 60..150 bước mỗi nhánh:
+    cho mọi nhánh trượt thì chỉ kịp ~20 mẫu/s và cây không phủ được không gian. 31/12/2026, tay phải chui qua vòm hẹp (8 cảnh giải được x 2 lần,
+    tối đa 16 s): mọi nhánh trượt giải 7/16, 30 % giải 12/16, 10 % giải 10/16; RRT thuần (0 %) 0/3 ở cảnh đã thử, sau 9000 mẫu."""
     trees = [[(q0, -1, [q0])], [(q1, -1, [q1])]]
     a, n = 0, 0
     while time.perf_counter() < t_end:
         n += 1
-        qs = None
+        qs, slide = None, ok is None or rng.random() < prm.p_slide
         if poses and rng.random() < prm.p_via:
             T = poses[rng.integers(len(poses))][1].copy()
             T[:3, :3] = kin.rot_exp(np.array([0.0, 0.0, rng.uniform(-1.0, 1.0)])) @ T[:3, :3]
@@ -222,14 +231,15 @@ def tree_search(q0, q1, dist_fn, cbf, poses, prm: PlanParams, rng, t_end, ok=Non
             qs = kin.Q_MIN + rng.random(kin.N) * (kin.Q_MAX - kin.Q_MIN)
         A, B, swapped = trees[a], trees[1 - a], a == 1
         a = 1 - a
-        i = int(np.argmin([np.linalg.norm(x[0] - qs) for x in A]))
-        Q, _ = steer(A[i][0], qs, dist_fn, cbf, prm, ok=ok)
+        i = int(np.argmin(np.linalg.norm(np.array([x[0] for x in A]) - qs, axis=1)))
+        Q, _ = steer(A[i][0], qs, dist_fn, cbf, prm, ok=ok, slide=slide)
         if len(Q) < 3:
             continue
         A.append((Q[-1], i, Q))
-        j = int(np.argmin([np.linalg.norm(x[0] - Q[-1]) for x in B]))
-        Q2, hit = steer(B[j][0], Q[-1], dist_fn, cbf, prm, kmax=150, ok=ok)
-        B.append((Q2[-1], j, Q2))
+        j = int(np.argmin(np.linalg.norm(np.array([x[0] for x in B]) - Q[-1], axis=1)))
+        Q2, hit = steer(B[j][0], Q[-1], dist_fn, cbf, prm, kmax=150, ok=ok, slide=slide)
+        if len(Q2) >= 3 or hit:
+            B.append((Q2[-1], j, Q2))
         if hit:
             path = _branch(A, len(A) - 1) + _branch(B, len(B) - 1)[::-1]
             path = np.array(path[::-1] if swapped else path)

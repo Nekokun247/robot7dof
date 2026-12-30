@@ -50,14 +50,15 @@ def test_stop_ramp_is_longer_only_for_slow_obstacles():
     assert stop_ramp_ms(60.0, [ob(0.1), ob(0.3)], 100) == 100 and stop_ramp_ms(60.0, [ob(0.05, "entering")], 100) == 100
 
 
-def test_slow_obstacle_is_evaded_smoothly():
+@pytest.mark.parametrize("tracker", [False, True])
+def test_slow_obstacle_is_evaded_smoothly(tracker):
     pytest.importorskip("coal")
     pytest.importorskip("xacro")
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     db = pytest.importorskip("dyn_bench")
     sg = db.setup()
     _, ob = db.sample(np.random.default_rng(28), 0.1)
-    r = db.run_case(sg, ob, "online", 9.4, 0.06, 0.002, 28, 0.24)
-    p = OnlineParams()
+    r = db.run_case(sg, ob, "online", 9.4, 0.06, 0.002, 28, 0.24, tracker=tracker)
+    p = OnlineParams()                                               # tracker=True: vận tốc từ bộ bám camera thật, có nhiễu (31/12/2026)
     j = np.degrees(p.a_max[0]) / p.t_jerk
     assert r["d_min_mm"] > 30.0 and r["a_max"] < 100.0 and r["j_max"] < 1.1 * j and r["flips"] <= 6

@@ -34,7 +34,9 @@ W_V = 0.02                 # m trên rad/s: phạt tốc độ, để vật ch�
 SCALES = (0.2, 0.4, 0.7)   # các mức chậm hơn được thử cho N_SLOW hướng tốt nhất
 N_SLOW = 8
 SOON_S = 1.4               # s: sẽ tới sát (< D_HURRY) trong ngần này giây thì phải gấp
-CLEAR_N = 10               # số lần chọn liên tiếp (30 ms) thấy đường trống mới thôi né: tránh chạy - dừng - chạy
+CLEAR_N = 40               # số lần chọn liên tiếp (30 ms) thấy đường trống mới thôi né: tránh chạy - dừng - chạy. Tới 31/12/2026 là 10 (0.3 s = 3 khung
+#                            ảnh): dự đoán xa 2.6 s rung theo nhiễu vận tốc camera nên vừa thôi né lại né. 40 (1.2 s): số lần chạy lại 3.5 / 2.8 / 2.5 ->
+#                            3.2 / 2.5 / 2.0 mỗi lượt ở 0.1 / 0.2 / 0.3 m/s, khoảng cách không đổi, lượt chạy dài thêm 0.1-0.8 s (40 ca mỗi tốc độ)
 W_MOVE = 0.010             # m trên rad: phạt quãng khớp phải đi
 W_GOAL = 0.015             # m trên rad: phạt rời xa đích, để còn đường quay lại
 LIM_RAD, W_LIM = 0.35, 0.10     # còn cách giới hạn khớp dưới LIM_RAD thì phạt W_LIM (m trên rad): chạy vào góc cùng là hết đường né

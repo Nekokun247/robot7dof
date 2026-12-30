@@ -1,6 +1,7 @@
 """Thử nhiều vật cản ĐỘNG ngẫu nhiên, không cần ROS / MoveIt: đo tỉ lệ va chạm và khoảng cách nhỏ nhất theo tốc độ vật cản.
 
     python3 test/dyn_bench.py -n 40 --speeds 0.1 0.2 0.3 --modes none stop online --csv kq.csv
+    python3 test/dyn_bench.py ... --rate 30                                              # camera nhánh thị giác mới (>= 25 Hz)
 
 Mỗi ca: tay đi đường khớp A -> B (đoạn mang vật của cảnh D01); một cột vuông 50..80 mm vào từ bên trái hoặc bên phải (lệch
 tối đa 15° so với trục y; trước là cột nhôm, sau là đế robot nên không có vật vào), nhắm đúng chỗ một khâu (khuỷu, cổ tay, đầu
@@ -11,7 +12,7 @@ Cách phản ứng:
   online-noesc / -nossm / -nopred   như online nhưng bỏ: chọn hướng né (escape.py) / giới hạn tốc độ SSM và tầng giám sát / vận tốc vật cản
   online-slowho / -30hz             như online nhưng chuyển giao chậm như trước 26/12/2026 (0.43 s) / camera 30 Hz
   online  --online: OnlineExec.threat / slow_scale -> chuyển giao -> OnlineTracker (CBF-QP + SSM) -> ServoGuard, đúng mã đang chạy trên robot
-Mô hình thời gian: camera (nhịp, trễ, nhiễu, 2 khung mới xác nhận vật động), chuyển giao HANDOFF_S, bộ đệm MCU 8 điểm, trễ driver 15 ms.
+Mô hình thời gian: camera (nhịp, trễ, nhiễu, bộ bám thật của obstacle_detector), chuyển giao HANDOFF_S, bộ đệm MCU 8 điểm, trễ driver 15 ms.
 Khoảng cách đo trên mesh thật của robot với vị trí thật của vật (không nhiễu, không trễ). Robot theo sát lệnh: không mô hình hoá quán tính."""
 import argparse
 import csv
@@ -106,6 +107,32 @@ class Camera:
         return out
 
 
+class TrackerCamera(Camera):
+    """Như Camera nhưng vận tốc và cờ "đang chạy" lấy từ đúng bộ bám của obstacle_detector (robot7dof_vision/obstacles.Tracker, tham số mặc định của
+    node). Bộ lọc thô của Camera ở 30 Hz báo vật ĐỨNG YÊN là đang chạy ở 57 % số khung, robot thử nghiệm đứng chờ mãi; bộ bám thật thì không."""
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        sys.path.insert(0, os.path.join(DESC, "..", "robot7dof_vision"))
+        from robot7dof_vision.obstacles import Obstacle as Seen
+        from robot7dof_vision.obstacles import Tracker
+        self.Seen, self.tr = Seen, Tracker(match_m=0.03, confirm=3, confirm_moving=2, hold=5, default_dt=self.T)
+
+    def poll(self, t):
+        if t >= self.t_next:
+            self.t_next += self.T
+            c, _ = self.ob.state(t)
+            m, sz = c + self.rng.normal(0, self.noise, 3), 1000.0 * self.ob.size
+            seen = self.Seen(m, m + [0, 0, sz[2] / 2000.0], tuple(sz), 0.0, np.eye(3), 4000, False, None)
+            out = [{"id": i, "center_world_mm": list(1000 * o.center_cam), "size_mm": list(o.size_mm), "yaw_world_deg": math.degrees(o.yaw_rad),
+                    "vel_world_mps": list(o.vel_cam if o.is_moving else np.zeros(3)), "vel_std_mps": float(o.vel_std_mps), "is_moving": bool(o.is_moving),
+                    "motion": "moving" if o.is_moving else "static"} for i, o in self.tr.update([seen], t + 1.0)]
+            self.queue.append((t + self.lat, {"stamp": t, "obstacles": out}))
+        out = [m for ta, m in self.queue if ta <= t]
+        self.queue = [x for x in self.queue if x[0] > t]
+        return out
+
+
 def truth(sg, q, ob, t):
     c, v = ob.state(t)
     o = DynObstacle("o", c, ob.size, 0.0, v, 0.0, t, False, "static")
@@ -126,9 +153,10 @@ def make_exec(clock, ssm=True):
     return ox
 
 
-def run_case(sg, ob, mode, rate, latency, noise, seed, handoff_s, speed=0.5, t_max=16.0, trace=None, escape=True, ssm=True, predict=True):
+def run_case(sg, ob, mode, rate, latency, noise, seed, handoff_s, speed=0.5, t_max=16.0, trace=None, escape=True, ssm=True, predict=True,
+             tracker=True):
     rng = np.random.default_rng(seed)
-    cam = Camera(ob, rate, latency, noise, rng)
+    cam = (TrackerCamera if tracker else Camera)(ob, rate, latency, noise, rng)
     clk = [0.0]
     ox = make_exec(lambda: clk[0], ssm)
     qs = Q_A + np.linspace(0, 1, 80)[:, None] * (Q_B - Q_A)
@@ -160,7 +188,9 @@ def run_case(sg, ob, mode, rate, latency, noise, seed, handoff_s, speed=0.5, t_m
                 for x in obs:
                     x.vel, x.vel_std = np.zeros(3), 0.0
             ox.store.update(obs, t)
-            o = m["obstacles"][0]
+            o = m["obstacles"][0] if m["obstacles"] else None
+            if o is None:                                                      # bộ bám chưa xác nhận vật
+                continue
             _, sz, pos, _, mv = box_from_obstacle(o, "", 10.0, 5.0, True, 2.0, 0.15, 120.0, latency_s=latency)
             scene_box = DynObstacle("s", np.array(pos) / 1000, np.array(sz) / 1000, 0.0, np.zeros(3), 0.0, t, False, "static")
         # --- quyết định
@@ -202,7 +232,7 @@ def run_case(sg, ob, mode, rate, latency, noise, seed, handoff_s, speed=0.5, t_m
             ox.p.ssm.T_r = max(0.15, ox.store.reaction_s() or 0.0)
             for _ in range(min(MAX_BURST, max(0, LEAD_TARGET - len(buf)))):
                 if shift is not None:
-                    tr.resync(tr.q + shift, None)
+                    tr.resync(tr.q + shift, guard.qd)
                     shift = None
                 qc, info = tr.step(t + len(buf) * DT, hold=hold or wait.active)
                 if tr.state == "blocked" and not wait.active:
@@ -295,6 +325,7 @@ def main():
     ap.add_argument("--noise-mm", type=float, default=2.0)
     ap.add_argument("--handoff", type=float, default=0.24, help="s: từ lúc thấy nguy tới điểm trực tuyến đầu tiên (react_ms đo trên robot ảo: 176-243 ms)")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--simple-camera", action="store_true", help="bộ lọc vận tốc thô như các số đo trước 31/12/2026")
     ap.add_argument("--csv", default="")
     a = ap.parse_args()
     sg = setup()
@@ -309,7 +340,8 @@ def main():
             line = f"v {v:.2f} ca {i:2d} {ob.kind:7s} {'phải' if ob.u[1] > 0 else 'trái'} {tgt:5s}"
             for m in a.modes:
                 r = run_case(sg, ob, m.split("-")[0], 30.0 if "30hz" in m else a.rate, a.latency, a.noise_mm / 1000, 100 + i,
-                             0.43 if "slowho" in m else a.handoff, escape="noesc" not in m, ssm="nossm" not in m, predict="nopred" not in m)
+                             0.43 if "slowho" in m else a.handoff, escape="noesc" not in m, ssm="nossm" not in m, predict="nopred" not in m,
+                             tracker=not a.simple_camera)
                 rows.append(dict(v=v, case=i, kind=ob.kind, side="phai" if ob.u[1] > 0 else "trai", target=tgt, mode=m, **r))
                 line += f" | {m} {r['d_min_mm']:6.1f} {r['pair'][:10]:10s}" + ("" if r["done"] else " chưa xong")
             print(line, flush=True)

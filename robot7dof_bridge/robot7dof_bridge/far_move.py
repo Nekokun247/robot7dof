@@ -175,7 +175,7 @@ class FarMove:
         fn = self.dist_fn(exclude, max_distance=prm.d_act)
         near, prm.tight = [x for x in fn(q) if x.d < prm.d_safe], {}
         for x in near:
-            prm.tight[x.name] = min(prm.tight.get(x.name, prm.d_safe), max(x.d - 0.002, 0.002))
+            prm.tight[x.name] = min(prm.tight.get(x.name, prm.d_safe), max(x.d - 5e-4, 0.002))       # 0.5 mm: để tới được đích, như shape_opt.ramp
         if near:
             log(f"  đích cách vật cản {1000 * min(x.d for x in near):.1f} mm < d_s {prm.d_safe * 1000:.0f} mm: riêng "
                 + ", ".join(f"{n} dùng d_s = {1000 * d:.1f} mm" for n, d in prm.tight.items()))

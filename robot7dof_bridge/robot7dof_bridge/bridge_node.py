@@ -71,7 +71,7 @@ import json                                                          # noqa: E40
 import threading                                                     # noqa: E402
 
 from robot7dof_bridge.arm_const import BASE_XYZ_M                              # noqa: E402
-from robot7dof_bridge.dyn_obstacles import ObstacleStore, parse_obstacles_json   # noqa: E402
+from robot7dof_bridge.dyn_obstacles import ObstacleStore   # noqa: E402
 from robot7dof_bridge.hmi_reason import block_code                              # noqa: E402
 from robot7dof_bridge.safety import SSMConfig                                   # noqa: E402
 from robot7dof_bridge.servo_guard import ServoGuard                             # noqa: E402
@@ -412,8 +412,9 @@ class RobotBridgeNode(Node):
             data = json.loads(msg.data)
         except ValueError:
             return
-        t = self._now()
-        self.obs_store.update(parse_obstacles_json(data, t), t)
+        why = self.obs_store.feed(data, self._now())
+        if why:
+            self.get_logger().warn(f"bỏ một tin vật cản: {why}", throttle_duration_sec=5.0)
 
     def _guard_brake(self):
         """rad/s²: tầng giám sát không được tính là hãm nhanh hơn mức driver làm được."""
@@ -441,10 +442,13 @@ class RobotBridgeNode(Node):
         except ValueError:
             seq = None
         t = self._now()
-        if self.br.hold:                                           # đã STOP: báo cho bộ điều khiển trực tuyến dừng hẳn
+        refuse = self.br.hold                                      # đã STOP: báo cho bộ điều khiển trực tuyến dừng hẳn
+        if not refuse and not np.all(np.isfinite(q)) and not self.br.online_active():
+            refuse = "điểm đặt có số không hợp lệ"                 # giữa phiên thì để tầng giám sát hãm êm
+        if refuse:
             self.pub_servo.publish(String(data=json.dumps({"seq": msg.header.frame_id, "t": t, "q_sent": [float(x) for x in q], "ok": False,
                                                            "mode": "stop", "override": False, "lead": 0, "played": 0, "state": 0,
-                                                           "under": 0, "err": self.br.hold})))
+                                                           "under": 0, "err": refuse})))
             return
         with self._guard_lock:
             new_session = not self.br.online_active()
@@ -466,13 +470,15 @@ class RobotBridgeNode(Node):
             try:
                 q_out, info = self.guard.filter(q, t)
             except Exception as e:                             # noqa: BLE001 - tầng giám sát lỗi: giữ yên (an toàn)
-                q_out = self.guard.q if self.guard.q is not None else q
+                q_out = self.guard.hold()
                 info = {"mode": "stop", "override": True, "err": str(e)}
                 if time.time() - self._servo_err_t > 1.0:
                     self._servo_err_t = time.time()
                     self.get_logger().error(f"tầng giám sát lỗi ({e}): giữ yên robot")
             ok, why = self.br.servo_push(np.degrees(q_out), self.on_dt_ms, self.on_prefill, self.on_idle,
                                            self.on_f1, self.on_f1_acc, self.on_f1_acc_abs)
+            if info.get("lost"):                                   # đang hãm; bộ điều khiển trực tuyến phải dừng và lập lại
+                ok, why = False, info["lost"]
             if self.br.hold:                                       # STOP xen vào giữa: phiên vừa mở phải đóng ngay
                 self.br.cancel()
                 ok, why = False, self.br.hold

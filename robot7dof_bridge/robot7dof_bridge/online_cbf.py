@@ -322,6 +322,7 @@ class OnlineTracker:
         self.rail, self._pull, self._pull_clear = rail, False, 0       # _pull: đang rút dọc ray
         self._rush = False                                # đang rút gấp
         self.fleeing = False                              # chu kỳ trước đang né tự do
+        self._fast = False                                # đang coi vật cản động ở gần là nhanh (_fast_near)
         self.state = "run"
         self._esc, self._rows = None, None
         self.boxes_fn = boxes_fn                          # (các mốc thời gian) -> hộp vật cản động dự đoán; None: không chọn hướng né trước
@@ -381,6 +382,14 @@ class OnlineTracker:
         """Đặt lại trạng thái lệnh (vd. tầng giám sát đã ghi đè điểm đặt): q = điểm robot thật sự nhận."""
         self.q = np.asarray(q, float).copy()
         self.qd = np.zeros(kin.N) if qd is None else np.asarray(qd, float).copy()
+
+    def _fast_near(self, pd):
+        """Có vật nhanh ở gần không. Vận tốc camera đo có nhiễu: bộ bám của obstacle_detector báo vật 0.10 m/s lên tới 0.17 m/s ở vài khung đầu, trước
+        31/12/2026 thế là đủ để né bằng chế độ gấp (giật 1140 °/s³ thay vì 456). Bật khi |v| - nửa độ lệch chuẩn vượt v_fast (vật 0.1 m/s: không bao
+        giờ; vật 0.2 m/s: 87 % số khung ở 9.4 Hz, 98 % ở 30 Hz), chỉ tắt khi rõ ràng chậm hơn hẳn."""
+        v = [(float(np.linalg.norm(x.v_o)), x.v_std) for x in pd if x.moving and x.v_o is not None]
+        self._fast = any(s - 0.5 * std > self.p.v_fast for s, std in v) or (self._fast and any(s > 0.8 * self.p.v_fast for s, _ in v))
+        return self._fast
 
     def _set_pace(self, fast):
         """Vật nhanh ở gần: cho phép gia tốc và độ giật lớn hơn. Vật chậm: êm."""
@@ -473,7 +482,7 @@ class OnlineTracker:
             v_ref = v_ref / over
         a_lim = p.a_max if hold and not calm else np.minimum(p.a_soft, p.a_max)
         if self.smooth is not None:
-            self._set_pace((self._pull and self._rush) or any(x.moving and x.v_o is not None and float(np.linalg.norm(x.v_o)) > p.v_fast for x in pd))
+            self._set_pace((self._pull and self._rush) or self._fast_near(pd))
         on_rail = self._rail_ref(q, t_now + p.cbf.tau, v_ref)
         if on_rail is not None:
             pd = []                                       # ràng buộc với vật động đẩy ngang: ở đây chỉ rút dọc ray, không né ngang
