@@ -114,6 +114,11 @@ def setup(context):
     v0410 = lc("vision_v0410") == "true"
     v0411 = lc("vision_v0411") == "true"
     v0412 = lc("vision_v0412") == "true"
+    v0413 = lc("vision_v0413") == "true"
+    if lc("vision_evidence_dir") and not v0413:
+        raise RuntimeError("vision_evidence_dir requires vision_v0413:=true")
+    if v0413 and (not v0412 or lc("yolo") != "true"):
+        raise RuntimeError("vision_v0413 requires vision_v0412:=true and yolo:=true")
     if v0412 and not v0411:
         raise RuntimeError("vision_v0412 requires vision_v0411:=true")
     if v0411 and not v0410:
@@ -249,6 +254,7 @@ def setup(context):
         if v0410:
             od["vision_v0410"] = True
             od["vision_v0411"] = v0411
+            od["vision_v0413"] = v0413
             od["vision_v0412"] = v0412
         actions.append(Node(package="robot7dof_vision", executable="obstacle_detector", name="obstacle_detector", additional_env=worker_env,
                             parameters=[od]))
@@ -259,7 +265,9 @@ def setup(context):
         if isolated:
             yp["limit_rgb_fallback"] = True
         if v049:
-            yp.update(vision_v0412=v0412, vision_v0411=v0411, vision_v049=True, vision_v0410=v0410, debug_jpeg_hz=5.0)
+            yp.update(vision_v0413=v0413, vision_v0412=v0412, vision_v0411=v0411, vision_v049=True, vision_v0410=v0410, debug_jpeg_hz=5.0)
+        if lc("vision_evidence_dir"):
+            yp["vision_evidence_dir"] = lc("vision_evidence_dir")
         if v0412 and lc("yolo_fresh_pairing") != "false":
             # HD often precedes enhanced RGB. Permit one more color interval
             # for a missing or poorly aligned match, still wake on arrival.
@@ -300,6 +308,10 @@ def generate_launch_description():
          DeclareLaunchArgument("enhance", default_value="true"),
          DeclareLaunchArgument("view", default_value="false"),
          DeclareLaunchArgument("obstacles", default_value="false"),
+         DeclareLaunchArgument("vision_evidence_dir", default_value="",
+                               description="Optional directory for anomalous hop frames"),
+         DeclareLaunchArgument("vision_v0413", default_value="false", choices=["true", "false"],
+                               description="Known hop geometry and consecutive target observations"),
          DeclareLaunchArgument("vision_v0412", default_value="false", choices=["true", "false"],
                                description="T19 Fast recovery and RGB-D synchronization"),
          DeclareLaunchArgument("vision_v0411", default_value="false", choices=["true", "false"],

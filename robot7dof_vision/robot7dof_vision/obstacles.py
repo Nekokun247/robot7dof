@@ -12,7 +12,7 @@ Tối ưu & thuật toán:
      ngắt đà nhanh (cả v và size_vel) khi vật dừng hẳn.
 """
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 
 import cv2
@@ -1487,3 +1487,50 @@ def background_decimated(bg, k):
         meta["workspace_roi"] = [int(v) // k for v in meta["workspace_roi"]]
     meta["decimated_from"] = list(bg.depth.shape[::-1])
     return Background(depth, sig, scale_K(bg.K, k), np.asarray(bg.D, float), bg.plane, meta)
+
+
+def distinct_boxes(tracked, tracks, count, K=None, D=None):
+    """Coalesce redundant static volumes without changing the Kalman tracks.
+
+    A fresh pair must have exact containment. For a held fragment we may
+    expand the fresh box by <=5 mm per face (two default size deadbands).
+    Never shrink coverage, extrapolate motion or recursively grow a union.
+    """
+    states = {t["id"]: t for t in tracks}
+    eligible = []
+    for oid, box in tracked:
+        t = states[oid]
+        if ((t["miss"] or t.get("t") == t.get("t_obs")) and not t["moving"]
+                and not t.get("move_streak") and not box.occluded
+                and not box.is_moving and not box.touches_edge
+                and all(x > 0 and math.isfinite(x) for x in box.size_mm)):
+            eligible.append((bool(t["miss"]), oid, box))
+    parents, hidden, expanded = [], set(), {}
+    for held, oid, box in sorted(eligible):
+        half = np.asarray(box.size_mm) * .5
+        for pid, parent, limit in parents:
+            if parent.kind != box.kind or pid in expanded:
+                continue
+            axes = parent.R_cam.T
+            offset = np.abs(axes @ (box.center_cam - parent.center_cam)) * 1000
+            if not np.all(offset <= limit):
+                continue
+            required = offset + np.abs(axes @ box.R_cam) @ half
+            if np.all(required <= limit + 1e-6):
+                count("contained_static_samples")
+            elif held and K is not None and D is not None and np.all(required <= limit + 5.):
+                size = tuple(2 * np.maximum(required, limit))
+                top = parent.center_cam + parent.R_cam[:, 2] * size[2] / 2000
+                poly, foot = _project_box_px(parent.center_cam, parent.R_cam, size, K, D)
+                expanded[pid] = replace(parent, size_mm=size, top_center_cam=top,
+                                        poly_px=poly, foot_px=foot,
+                                        vel_std_mps=max(parent.vel_std_mps, box.vel_std_mps))
+                count("covered_held_samples")
+            else:
+                continue
+            hidden.add(oid)
+            break
+        else:
+            if not held:
+                parents.append((oid, box, half))
+    return [(oid, expanded.get(oid, box)) for oid, box in tracked if oid not in hidden]

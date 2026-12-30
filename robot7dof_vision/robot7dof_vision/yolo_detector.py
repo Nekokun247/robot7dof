@@ -32,6 +32,7 @@ from sensor_msgs.msg import CameraInfo, CompressedImage, Image
 from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 
+from .target_evidence import TargetEvidence
 from .geometry import R_to_quat, R_to_rpy_deg, tf_msg_to_T
 from .obstacles import Background, pixel_rays, plane_basis
 from .depth_budget import RGBFallback
@@ -39,7 +40,7 @@ from .ros_utils import DATA_DIR, array_to_msg, camera_info_KD, color_view, depth
 from .color_pose import TopFaceFitter
 from .frame_schedule import FramePairer, InferencePacer, LatestSlot
 from robot7dof_bridge.vision_freshness import fresh_age, TARGET_MAX_AGE_S
-from .targets import Target, TargetMeasurer, TargetParams, TargetSmoother, rasterize, refine_by_color, simplify_poly
+from .targets import Target, TargetMeasurer, TargetParams, TargetSmoother, rasterize, refine_by_color, simplify_poly, validated
 from .yolo_env import import_yolo
 from .engine_contract import DEFAULT_ENGINE, resolve_model, manifest_path, load_manifest, check_runtime, precision_kwargs
 from .vision_engine import runtime_fingerprint
@@ -125,6 +126,9 @@ class YoloDetector(Node):
         self.v0410 = self.declare_parameter("vision_v0410", False).value
         self.v0411 = self.declare_parameter("vision_v0411", False).value
         self.v0412 = self.declare_parameter("vision_v0412", False).value
+        self.v0413 = self.declare_parameter("vision_v0413", False).value
+        if self.v0413 and not self.v0412:
+            raise ValueError("vision_v0413 requires vision_v0412")
         if self.v0412 and not self.v0411:
             raise ValueError("vision_v0412 requires vision_v0411")
         if self.v0411 and not self.v0410:
@@ -151,7 +155,7 @@ class YoloDetector(Node):
         self.declare_parameter("color_max_per_frame", 2)   # số vật khớp mỗi khung (~10-20 ms/vật), xoay vòng nếu nhiều hơn
         self.declare_parameter("smooth_enabled", True)
         self.declare_parameter("smooth_match_m", 0.025)
-        self.declare_parameter("smooth_hold", 3)
+        self.declare_parameter("smooth_hold", 0 if self.v0413 else 3)
         self.declare_parameter("confirm_stable", 3)
         self.declare_parameter("smooth_median_win", 3)
         self._tp_defaults = TargetParams().__dict__
@@ -183,6 +187,9 @@ class YoloDetector(Node):
         self.max_dt_s = float(p("max_dt_s"))
         self.smooth_enabled = bool(p("smooth_enabled"))
         self.color_box = self._box(p("color_box_mm"))
+        if self.v0413 and (not self.color_box or not np.isfinite(self.color_box).all()
+                           or not self.smooth_enabled or p("confirm_stable") < 3 or p("smooth_hold") != 0):
+            raise ValueError("vision_v0413 requires finite positive box, smoothing, smooth_hold=0 and >=3 confirmations")
         self.color_max = max(1, int(p("color_max_per_frame")))
         self.fitter, self._turn = None, 0
 
@@ -210,6 +217,10 @@ class YoloDetector(Node):
         self.add_on_set_parameters_callback(self._check_model_params)
         self.add_post_set_parameters_callback(self._after_set)
         self.perf = PerfProbe(self)
+        directory = self.declare_parameter("vision_evidence_dir", "").value
+        if directory and not self.v0413:
+            raise ValueError("vision_evidence_dir requires vision_v0413")
+        self.evidence = TargetEvidence(directory, self.perf.count) if directory else None
         self.pub_json = self.create_publisher(String, "/targets/json", 10)
         self.pub_mk = self.create_publisher(MarkerArray, "/targets/markers", 10)
         self.pub_dbg = self.create_publisher(Image, "/targets/debug", qos_profile_sensor_data)
@@ -243,6 +254,9 @@ class YoloDetector(Node):
     def _check_model_params(self, params):
         # Fixed-size engines must not accept a different shape at runtime.
         for prm in params:
+            if prm.name in ("vision_v0413", "vision_evidence_dir") or (self.v0413 and prm.name in (
+                    "color_box_mm", "smooth_enabled", "confirm_stable", "smooth_hold")):
+                return SetParametersResult(successful=False, reason=f"{prm.name}: restart node")
             if prm.name in ("model", "model_backend", "device", "half", "pipeline_overlap"):
                 return SetParametersResult(successful=False, reason=f"{prm.name}: restart node")
             if self.engine_shape is not None and prm.name == "imgsz" and int(prm.value) != max(self.engine_shape):
@@ -369,7 +383,7 @@ class YoloDetector(Node):
             device=str(getattr(backend, "device", self.device)),
             imgsz=self.imgsz, pipeline_overlap=self.pipeline_overlap,
             capture_max_age_s=self.capture_max_age_s,
-            vision_v049=self.v049, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=self.v0410, pair_preferred_dt_s=self.frames.preferred_dt_s, pair_grace_s=self.frames.grace_s,
+            vision_v049=self.v049, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=self.v0410, pair_preferred_dt_s=self.frames.preferred_dt_s, pair_grace_s=self.frames.grace_s,
             inference_start_max_age_s=self.inference_start_max_age_s)
         self.get_logger().info(
             f"mô hình {path}, lớp {self.model.names}, imgsz {self.imgsz}, thiết bị {self.device}, "
@@ -612,6 +626,11 @@ class YoloDetector(Node):
                                 others |= m
                     targets.append(self.measurer.measure(c, n, s, poly, depth, others))
                 refine_start = time.perf_counter()
+                if self.v0413:
+                    raw = targets
+                    targets = validated(raw, self.color_box, self.perf.count)
+                    if self.evidence and (len(raw) != 1 or not targets):
+                        self.evidence.capture(stamp, stamp_s(dmsg.header), bgr, raw, self.color_box)
                 self._refine(targets, bgr)
                 color_ms = (time.perf_counter()-refine_start)*1000
                 measured = sum(t.pose_src == "color" for t in targets)
@@ -619,12 +638,19 @@ class YoloDetector(Node):
             if dmsg is None or self.measurer is None:
                 # A fresh color outline is not a fresh 3D measurement. Never
                 # republish a held graspable 3D target with a new color stamp.
+                if self.evidence:
+                    self.evidence.capture(stamp, None, bgr, targets, self.color_box)
                 self.smoother.reset()
             elif self.smooth_enabled:
                 targets = self.smoother.update(targets)
             else:
                 targets.sort(key=lambda t: (not t.graspable, -t.conf))
 
+            if self.v0413:
+                checked = validated(targets, self.color_box, self.perf.count, final=True)
+                if len(checked) != len(targets):
+                    self.smoother.reset()
+                targets = checked
             t2 = time.perf_counter()
             self.stats["n"] += 1
             self.stats["infer"].append(1000.0 * (t1 - t0))
@@ -795,6 +821,8 @@ class YoloDetector(Node):
             self.worker.join(timeout=2.0)
         if self.measure_worker is not None and self.measure_worker.is_alive():
             self.measure_worker.join(timeout=2.0)
+        if self.evidence:
+            self.evidence.close()
         super().destroy_node()
 
 

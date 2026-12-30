@@ -46,6 +46,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from .board_ref import offset_to_mm
 from .geometry import R_to_quat, R_to_rpy_deg, tf_msg_to_T
+from .obstacles import distinct_boxes
 from .obstacles import Background, DetectParams, ObstacleDetector, Tracker, background_decimated, scale_px
 from .robot_mask import DEFAULT_SKIP_LINKS, RobotMasker
 from .ros_utils import DATA_DIR, array_to_msg, depth16_view, depth_bias_signature
@@ -159,6 +160,9 @@ class ObstacleDetectorNode(Node):
         self.declare_parameter("world_frame", "world")
         self.v0411 = self.declare_parameter("vision_v0411", False).value
         self.v0412 = self.declare_parameter("vision_v0412", False).value
+        self.v0413 = self.declare_parameter("vision_v0413", False).value
+        if self.v0413 and not self.v0412:
+            raise ValueError("vision_v0413 requires vision_v0412")
         if self.v0412 and not self.v0411:
             raise ValueError("vision_v0412 requires vision_v0411")
         v0410 = self.declare_parameter("vision_v0410", False).value
@@ -266,7 +270,7 @@ class ObstacleDetectorNode(Node):
         self._t_incomplete = None      # mốc ảnh bắt đầu thiếu khâu; -inf = chưa từng đủ
         self._ever_complete = False
 
-        self.perf.metadata.update(vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
+        self.perf.metadata.update(vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
         self.tracker = Tracker(
             local_dilation=v0410,
             match_m=float(p("match_m")),
@@ -761,6 +765,9 @@ class ObstacleDetectorNode(Node):
         # mặt nạ thiếu khâu vẫn dùng để loại điểm, nhưng KHÔNG dùng để xác nhận/giữ vật bị che
         tracked = self.tracker.update(obs, stamp=t_track, occlusion=ex_rob if self._robot_complete else None,
                                       empty_fn=lambda sl: self.det.empty_patch(d16, sl))
+        if self.v0413:
+            tracked = distinct_boxes(tracked, self.tracker.tracks, self.perf.count,
+                                     self.tracker.K, self.tracker.D)
         self.times.append((time.perf_counter() - t0) * 1000.0)
         track_done = time.perf_counter()
         # A dropped measurement is not an empty scene. Do not publish an

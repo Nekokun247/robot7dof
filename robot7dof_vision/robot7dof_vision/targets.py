@@ -689,3 +689,37 @@ def simplify_poly(poly, eps_px=1.0):
     if len(p) <= 8:
         return p.reshape(-1, 2)
     return cv2.approxPolyDP(p, eps_px, True).reshape(-1, 2)
+
+def rejection(t, nominal):
+    """T20 known-box profile. Check the depth measurement before any fitting."""
+    if not t.observed:
+        return "held"
+    if not t.ok:
+        return "unmeasured"
+    if t.name != "hop":
+        return "class"
+    for value, shape in ((t.size_mm, (3,)), (t.center_cam, (3,)),
+                         (t.top_center_cam, (3,)), (t.R_cam, (3, 3))):
+        if np.shape(value) != shape or not np.isfinite(value).all():
+            return "invalid"
+    if (not math.isfinite(t.yaw_rad) or not 0 <= t.conf <= 1
+            or min(t.size_mm) <= 0 or min(t.center_cam[2], t.top_center_cam[2]) <= 0
+            or not np.allclose(t.R_cam.T @ t.R_cam, np.eye(3), atol=1e-4)
+            or np.linalg.det(t.R_cam) <= 0):
+        return "invalid"
+    if nominal_faces(t.size_mm, nominal) is None:
+        return "size"
+    return None
+
+
+def validated(targets, nominal, count, *, final=False):
+    out = []
+    for t in targets:
+        reason = rejection(t, nominal)
+        if reason:
+            count(("target_output_" if final else "target_raw_") + reason)
+        elif final and not t.stable:
+            out.append(dataclasses.replace(t, graspable=False))
+        else:
+            out.append(t)
+    return out
