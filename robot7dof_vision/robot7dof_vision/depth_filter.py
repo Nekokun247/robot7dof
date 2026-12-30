@@ -335,6 +335,8 @@ class DepthFilterNode(Node):
         """Ingress callback holds only a reference, never copies image bytes."""
         if self._raw_slot.put(msg):
             self.perf.count("raw_slot_overwrite")
+            if self.k > 1 and self.budget is not None and self.budget.rapid:
+                self.budget.stalled()
         self._raw_guard.trigger()
 
     def _drain_shared_input(self):
@@ -504,14 +506,20 @@ class DepthFilterNode(Node):
         if self.k > 1 and self.budget is not None and self.budget.queued(t1 - queued):
             self.perf.count("fast_queue_relief")
         if not self._accept_capture(header, output=True):
+            if self.k > 1 and self.budget is not None and self.budget.rapid:
+                self.budget.stalled()
             self.perf.count("stale_filter_queue_skip")
             return
         if not self._accept_capture(header, output=True, reserve_s=self.filter_reserve_s):
+            if self.k > 1 and self.budget is not None and self.budget.rapid:
+                self.budget.stalled()
             self.perf.count("filter_budget_skip")
             return
         with self._filt_lock:
             # Recheck after possible parameter/offset lock contention.
             if not self._accept_capture(header, output=True, reserve_s=self.filter_reserve_s):
+                if self.k > 1 and self.budget is not None and self.budget.rapid:
+                    self.budget.stalled()
                 self.perf.count("filter_budget_skip")
                 return
             stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
@@ -542,7 +550,7 @@ class DepthFilterNode(Node):
             self.budget.overrun()
         self.pub.publish(outgoing)
         if self.k > 1 and self.budget is not None and self.budget.windowed:
-            self.budget.published(self.get_clock().now().nanoseconds * 1e-9 - stamp)
+            self.budget.published(self.get_clock().now().nanoseconds * 1e-9 - stamp, time.monotonic())
         self.times["lọc"].append((t2 - t1) * 1000)
         self.times["tổng"].append((time.perf_counter() - t0) * 1000)
         self.perf.frame(header, preprocess_ms=(queued-t0)*1000, queue_ms=(t1-queued)*1000,

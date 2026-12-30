@@ -158,6 +158,9 @@ class ObstacleDetectorNode(Node):
         self.declare_parameter("background_file", "")
         self.declare_parameter("world_frame", "world")
         self.v0411 = self.declare_parameter("vision_v0411", False).value
+        self.v0412 = self.declare_parameter("vision_v0412", False).value
+        if self.v0412 and not self.v0411:
+            raise ValueError("vision_v0412 requires vision_v0411")
         v0410 = self.declare_parameter("vision_v0410", False).value
         self.declare_parameter("rate_hz", 25.0)
         self.declare_parameter("workspace_roi", [0, 0, 0, 0])
@@ -263,7 +266,7 @@ class ObstacleDetectorNode(Node):
         self._t_incomplete = None      # mốc ảnh bắt đầu thiếu khâu; -inf = chưa từng đủ
         self._ever_complete = False
 
-        self.perf.metadata.update(vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
+        self.perf.metadata.update(vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
         self.tracker = Tracker(
             local_dilation=v0410,
             match_m=float(p("match_m")),
@@ -768,7 +771,13 @@ class ObstacleDetectorNode(Node):
         if self.pub_mask.get_subscription_count() and self.det.last_mask is not None:
             self.pub_mask.publish(array_to_msg(self.det.last_mask, "mono8", msg.header))
         end = time.perf_counter()
-        self.perf.frame(msg.header, mask_ms=(mask_done-t0)*1000, background_ms=(detect_start-mask_done)*1000,
+        evidence = {}
+        if self.v0412 and self.perf.enabled():
+            # Join by capture_ns in the benchmark. Never alter scene geometry.
+            ids = {i for i, _ in tracked}
+            evidence["held_ids"] = [t["id"] for t in self.tracker.tracks
+                                    if t["miss"] and t["id"] in ids][:32]
+        self.perf.frame(msg.header, **evidence, mask_ms=(mask_done-t0)*1000, background_ms=(detect_start-mask_done)*1000,
                         detect_ms=(detect_done-detect_start)*1000, track_ms=(track_done-detect_done)*1000,
                         publish_ms=(end-track_done)*1000, total_ms=(end-t0)*1000,
                         robot_tf_complete=bool(self._robot_complete), raw_obstacles=len(obs), tracked=len(tracked))

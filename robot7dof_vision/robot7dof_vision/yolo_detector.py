@@ -124,13 +124,16 @@ class YoloDetector(Node):
         self.v049 = self.declare_parameter("vision_v049", False).value
         self.v0410 = self.declare_parameter("vision_v0410", False).value
         self.v0411 = self.declare_parameter("vision_v0411", False).value
+        self.v0412 = self.declare_parameter("vision_v0412", False).value
+        if self.v0412 and not self.v0411:
+            raise ValueError("vision_v0412 requires vision_v0411")
         if self.v0411 and not self.v0410:
             raise ValueError("vision_v0411 requires vision_v0410")
         if self.v0410:
             from . import _fit
             if not all(callable(getattr(_fit, name, None)) for name in ("project_edges", "edge_scores")):
                 raise RuntimeError("rebuild robot7dof_vision for vision_v0410")
-        self.declare_parameter("pair_grace_s", 0.035)  # startup, shorter wait for a better color
+        self.declare_parameter("pair_grace_s", .080 if self.v0412 else .035)  # startup, shorter wait for a better color
         self.declare_parameter("inference_start_max_age_s", 0.250)  # reserve time for computation; 0 disables
         self.declare_parameter("rate_hz", 15.0)         # trần tần số chạy (0 = nhanh nhất có thể)
         self.declare_parameter("debug_jpeg_hz", 10.0)   # trần tần số /targets/debug/compressed (0 = tắt)
@@ -366,7 +369,7 @@ class YoloDetector(Node):
             device=str(getattr(backend, "device", self.device)),
             imgsz=self.imgsz, pipeline_overlap=self.pipeline_overlap,
             capture_max_age_s=self.capture_max_age_s,
-            vision_v049=self.v049, vision_v0411=self.v0411, vision_v0410=self.v0410, pair_preferred_dt_s=self.frames.preferred_dt_s, pair_grace_s=self.frames.grace_s,
+            vision_v049=self.v049, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=self.v0410, pair_preferred_dt_s=self.frames.preferred_dt_s, pair_grace_s=self.frames.grace_s,
             inference_start_max_age_s=self.inference_start_max_age_s)
         self.get_logger().info(
             f"mô hình {path}, lớp {self.model.names}, imgsz {self.imgsz}, thiết bị {self.device}, "

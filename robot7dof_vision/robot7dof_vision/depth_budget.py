@@ -11,11 +11,14 @@ class DepthBudget:
     """
     CAPS = (0.0, 12.0, 8.0)
 
-    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False):
+    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False):
         self.windowed = dynamic and windowed
         self.balanced = self.windowed and balanced
         self.redistribute = self.balanced and redistribute
         self.fast_priority = self.redistribute and fast_priority
+        self.rapid = self.fast_priority and rapid
+        self.burst = self.recovered = 0
+        self.last_output = None
         self.relief_until = None
         self.headroom = False
         self.start = None
@@ -30,6 +33,16 @@ class DepthBudget:
         self.last = self.stamp = None
         self.late = False
 
+    def _stress_locked(self, level):
+        if self.rapid:
+            self.burst = max(level, self.burst)
+            self.recovered = 0
+            self.headroom = False
+
+    def stalled(self):
+        with self.lock:
+            self._stress_locked(3)
+
     def _relieve_locked(self):
         # Anchor to the Fast ingress monotonic clock, never camera time.
         if self.fast_priority and self.last is not None:
@@ -42,22 +55,37 @@ class DepthBudget:
         if not self.fast_priority or delay <= 1. / 60:
             return False
         with self.lock:
+            self._stress_locked(2)
             self._relieve_locked()
         return True
 
     def overrun(self):
         with self.lock:
             self.late = True
+            self._stress_locked(3)
             self._relieve_locked()
 
-    def published(self, age):
+    def published(self, age, now=None):
         with self.lock:
             self.outputs += 1
             self.slow += int(age > .075)
+            if self.rapid:
+                gap = self.last_output is not None and now is not None and now - self.last_output > .067
+                self.last_output = now
+                if gap or not 0 <= age < .075:
+                    self._stress_locked(3)
+                elif age >= .050:
+                    self._stress_locked(2)
+                elif self.burst:
+                    self.recovered += 1
+                    if self.recovered >= 5:
+                        self.burst -= 1
+                        self.recovered = 0
 
     def overwritten(self):
         with self.lock:
             self.overwrites += 1
+            self._stress_locked(3)
             self._relieve_locked()
 
     def _tick(self, now, gap):
@@ -105,6 +133,9 @@ class DepthBudget:
             if accepted and (self.stamp is None or advancing):
                 self.stamp = stamp
             self.last = now
+            if self.rapid and (gap or not accepted or not advancing or age >= .035
+                               or (self.last_output is not None and now - self.last_output > .067)):
+                self._stress_locked(3 if gap or age >= .050 or not accepted else 2)
             if self.windowed:
                 self._tick(now, gap)
                 if not accepted or not advancing or not 0 <= age < .070:
@@ -131,7 +162,11 @@ class DepthBudget:
     def _pressure_locked(self, now):
         if self.last is None or now - self.last > .5:
             return len(self.caps) - 1
-        return self.level
+        # HD may run before Fast observes the next input. Protect that
+        # interval even if the Fast worker is blocked in native filtering.
+        if self.rapid and self.last_output is not None and now - self.last_output > .067:
+            return 3
+        return max(self.level, self.burst)
 
     def pressure(self, now):
         with self.lock:
@@ -140,8 +175,9 @@ class DepthBudget:
     def rate(self, requested, now=None):
         with self.lock:
             level = self._pressure_locked(now) if self.dynamic and now is not None else self.level
+            level = max(level, self.burst)
             cap = self.caps[level]
-            if self.balanced and self.headroom and level in (1, 2):
+            if self.balanced and not self.burst and self.headroom and level in (1, 2):
                 # Reinvest at most 1 Hz of the released color work. Never
                 # change the overload caps (12/8/4) or the operator's ceiling.
                 cap = (0., 15., 14.)[level] if self.redistribute else (0., 14., 13.)[level]

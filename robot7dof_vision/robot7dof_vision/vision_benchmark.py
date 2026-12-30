@@ -121,7 +121,7 @@ def motion_metrics(items):
 
 
 def integration_checks(streams, duration, end, *, expect_yolo, expect_obstacles, camera_only,
-                       interrupted=False, errors=False, dynamic=False):
+                       interrupted=False, errors=False, dynamic=False, expected_targets=None):
     """Single stationary target, optionally with moving obstacles, not a motion-safety certificate."""
     checks = {}
     def chk(key, value, limit, predicate):
@@ -143,6 +143,11 @@ def integration_checks(streams, duration, end, *, expect_yolo, expect_obstacles,
         return s
     if expect_yolo:
         s = metrics("/targets/json", "target", 12, 250)
+        if expected_targets is not None:
+            counts = s.samples.get("objects", []) if s else []
+            valid = s and s.n and len(counts) == s.n
+            chk("exact_target_count_fraction",
+                sum(n == expected_targets for n in counts)/s.n if valid else None, 1., lambda a,b:a==b)
         for field in ("stable", "graspable"):
             values = s.samples.get(field, []) if s else []
             chk("target_"+field+"_fraction", sum(v>=1 for v in values)/s.n if s and s.n else None,
@@ -384,11 +389,16 @@ def main(args=None):
     p.add_argument("--gpu", action="store_true")
     p.add_argument("--processes", action="store_true", help="Sample Linux process CPU, RSS and threads once per resource interval.")
     p.add_argument("--images", action="store_true", help="Active image subscriptions add DDS load and may wake idle lanes.")
+    p.add_argument("--expected-targets", type=int, default=None,
+                   help="Require this many entries per target message, including held entries.")
     p.add_argument("--expect-yolo", action="store_true")
     p.add_argument("--dynamic-obstacles", action="store_true", help="Check motion evidence and peak age.")
     p.add_argument("--expect-obstacles", action="store_true")
     p.add_argument("--camera-only", action="store_true", help="Do not require Planning Scene sync status for camera-only benchmarks.")
     a, ros_args = p.parse_known_args(args)
+    if a.expected_targets is not None and (a.expected_targets < 1 or not a.expect_yolo
+                                           or not a.expect_obstacles or a.camera_only):
+        p.error("--expected-targets requires a positive count and a full YOLO + obstacle benchmark")
     if a.dynamic_obstacles and not a.expect_obstacles:
         p.error("--dynamic-obstacles requires --expect-obstacles")
     if not math.isfinite(a.seconds) or not math.isfinite(a.warmup) or a.seconds <= 0 or a.warmup < 0:
@@ -412,7 +422,8 @@ def main(args=None):
     deadline = begin+a.seconds
     log = (out/"events.jsonl").open("w", encoding="utf-8")
     errors = Counter()
-    from .vision_diagnostics import Tracks, depth_rates
+    from .vision_diagnostics import Tracks, depth_rates, SceneEvidence, PeakTrace
+    evidence, trace = SceneEvidence(), PeakTrace()
     tracks = Tracks()
     node_metadata = {}
     nominals = {"/color_enhance":30, "/depth_filter_fast":30, "/yolo_detector":15,
@@ -453,6 +464,7 @@ def main(args=None):
                     if 0 <= age <= 60000:
                         m["publish_age_ms"] = age
                 streams[name].frame(t,d["capture_ns"],node.get_clock().now().nanoseconds,m)
+                trace.stage(t-begin, name, m)
         except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
             errors["invalid_perf"] += 1
     def on_result(msg, topic):
@@ -497,7 +509,14 @@ def main(args=None):
             if stamp is None:
                 streams[topic].event(t, m)
             else:
-                streams[topic].frame(t,stamp,node.get_clock().now().nanoseconds,m)
+                received_ns = node.get_clock().now().nanoseconds
+                streams[topic].frame(t,stamp,received_ns,m)
+                if topic == "/targets/json":
+                    for key, value in evidence.target_frame(items, t-begin).items():
+                        streams[topic].sample(key, value)
+                if topic == "/obstacles/json" and stamp > 0 and 0 <= received_ns - stamp <= 60000000000:
+                    trace.update(t-begin, (received_ns-stamp)/1e6)
+                    evidence.obstacles(items, float(d.get("stamp", 0)), t-begin)
         except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
             errors["invalid_result:"+topic] += 1
     def on_image(msg, topic):
@@ -558,7 +577,7 @@ def main(args=None):
             package_version = None
         net_final=network_snapshot()
         checks=integration_checks(streams,duration,end,expect_yolo=a.expect_yolo,expect_obstacles=a.expect_obstacles,
-                                  camera_only=a.camera_only,interrupted=interrupted,errors=errors, dynamic=a.dynamic_obstacles) if a.dynamic_obstacles or (a.expect_yolo and a.expect_obstacles and not a.camera_only) else None
+                                  camera_only=a.camera_only,interrupted=interrupted,errors=errors, dynamic=a.dynamic_obstacles, expected_targets=a.expected_targets) if a.dynamic_obstacles or (a.expect_yolo and a.expect_obstacles and not a.camera_only) else None
         report={"schema":1,"vision_package_version":package_version,"camera_only":a.camera_only,"label":a.label,"duration_s":duration,"interrupted":interrupted,
                 "active_image_probe":a.images,"errors":dict(errors),
                 "missing_expected":[s for s in expected if streams[s].n==0],
@@ -578,6 +597,11 @@ def main(args=None):
         if a.processes:
             report["network"]["udp_sockets"] = socket_stats.summary()
         report["tracking"] = tracks.summary()
+        report["expected_targets"] = a.expected_targets
+        report["scene_evidence"] = evidence.summary()
+        obs = streams.get("/obstacles/json")
+        report["obstacle_peak_trace"] = (trace.finish(duration) if obs and
+            len(obs.samples.get("receive_age_ms", [])) == obs.n else None)
         report["depth_rates"] = depth_rates(ingress_streams, report["streams"])
         (out/"summary.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False)+"\n",encoding="utf-8")
         print(json.dumps(report,ensure_ascii=False,indent=2),flush=True)
