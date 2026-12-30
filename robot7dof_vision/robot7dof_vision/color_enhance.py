@@ -55,6 +55,7 @@ class ColorEnhance(Node):
         if not np.isfinite(self.max_hz) or self.max_hz < 0:
             raise ValueError("max_hz must be finite and nonnegative")
         self.v049 = self.declare_parameter("vision_v049", False).value
+        self.v0410 = self.declare_parameter("vision_v0410", False).value
         self.rate_gate = CaptureRateGate(adaptive=self.v049)
         self.declare_parameter("mode", "reference")
         self.declare_parameter(
@@ -103,7 +104,7 @@ class ColorEnhance(Node):
         self.add_post_set_parameters_callback(self._after_set)
         latest = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
                             reliability=ReliabilityPolicy.BEST_EFFORT)
-        self.color_budget = ColorBudget(balanced=self.v049)
+        self.color_budget = ColorBudget(balanced=self.v049, redistribute=self.v0410)
         if self.declare_parameter("adaptive_color", False).value:
             from std_msgs.msg import UInt8
             self.create_subscription(UInt8, "/vision/depth_pressure",
@@ -119,6 +120,16 @@ class ColorEnhance(Node):
         self.create_subscription(
             Image, self.get_parameter("input").value, self.on_img, latest
         )
+
+        self.preview = None
+        if self.v0410:
+            from sensor_msgs.msg import CompressedImage
+            from .unity_preview import RawPreview, TOPIC, HZ
+            self.perf.metadata.update(vision_v0410=True, raw_preview_hz=HZ, raw_preview_topic=TOPIC)
+            self.preview = RawPreview(
+                self.create_publisher(CompressedImage, TOPIC, 1), CompressedImage,
+                lambda stamp: self.guard.accepts(stamp, self.get_clock().now().nanoseconds * 1e-9, output=True),
+                self.perf.count, self.get_logger().warning)
 
     def _sync_cache(self):
         g = lambda k: self.get_parameter(k).value  # noqa: E731
@@ -233,6 +244,8 @@ class ColorEnhance(Node):
             self.perf.count("stale_input_skip")
             return
         now = time.monotonic()
+        if self.preview is not None:
+            self.preview.offer(msg, stamp, now)
         rate = self.color_budget.rate(self.max_hz, now)
         self.perf.metadata["effective_color_hz"] = rate
         reason = self.rate_gate.check(stamp, now, rate)
@@ -327,8 +340,11 @@ def main(args=None):
         rclpy.spin(n)
     except KeyboardInterrupt:
         pass
-    n.destroy_node()
-    rclpy.try_shutdown()
+    finally:
+        if n.preview is not None:
+            n.preview.close()
+        n.destroy_node()
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

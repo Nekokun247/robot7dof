@@ -191,7 +191,7 @@ def median_valid_mm(d, k, compact=False):
     return med
 
 
-def fill_small_holes_mm(d, k, min_valid, max_range_mm):
+def fill_small_holes_mm(d, k, min_valid, max_range_mm, candidate_filter=None):
     valid = cv2.compare(d, 0, cv2.CMP_GT)
     hole0 = cv2.bitwise_not(valid)
     if not cv2.countNonZero(hole0):
@@ -206,8 +206,15 @@ def fill_small_holes_mm(d, k, min_valid, max_range_mm):
     )
     many = cv2.compare(n, float(min_valid * k * k), cv2.CMP_GE)
     candidates = cv2.bitwise_and(hole0, many)
-    if not cv2.countNonZero(candidates):
+    count = cv2.countNonZero(candidates)
+    if not count:
         return d, 0
+    # Large blank regions make the image sparse, yet only a thin boundary
+    # can pass the support test. Avoid three further full-image passes there.
+    if (candidate_filter and k in (3, 5) and 0 < min_valid <= 1 and 0 <= max_range_mm <= 65535
+            and count <= .04*d.size and d.flags.c_contiguous and d.flags.aligned):
+        buf, filled = candidate_filter(d, *d.shape, k, float(min_valid), int(max_range_mm), candidates)
+        return np.frombuffer(buf, np.uint16).reshape(d.shape), filled
     kern = np.ones((k, k), np.uint8)
     lo = cv2.erode(
         d - np.uint16(1), kern, borderType=cv2.BORDER_CONSTANT, borderValue=65535
@@ -288,6 +295,7 @@ class DepthFilter:
         self._lut = None
         self._lut_key = None
         self.spatial = None
+        self.candidate_filter = None
         self._threshold_key = None
 
     def reset(self):
@@ -340,7 +348,8 @@ class DepthFilter:
             x = np.frombuffer(buf, np.uint16).reshape(x.shape)
         elif p.fill_holes:
             x, st["filled"] = fill_small_holes_mm(
-                x, int(p.fill_ksize), p.fill_min_valid, p.fill_max_range_m * 1000.0
+                x, int(p.fill_ksize), p.fill_min_valid, p.fill_max_range_m * 1000.0,
+                candidate_filter=self.candidate_filter
             )
         xf = self.temporal.apply(x, copy_output=False) if p.temporal else x.astype(np.float32)
         self.last_stats = st
@@ -371,6 +380,8 @@ class BandedDepthFilter:
         self.shape = None
         self.pool = None
         self.last_stats = {}
+        self.candidate_filter = None
+        self.direct_mm = False
         self._shared_lut = None
         self._shared_lut_key = None
 
@@ -383,10 +394,11 @@ class BandedDepthFilter:
         self.subs = [DepthFilter(self.p) for _ in self.cuts]
         for sub in self.subs:
             sub.spatial = self.spatial
+            sub.candidate_filter = self.candidate_filter
             sub.temporal.native_select = self.native_select
         self.shape = shape
         if self.pool is None and self.bands > 1:
-            self.pool = ThreadPoolExecutor(max_workers=self.bands)
+            self.pool = ThreadPoolExecutor(max_workers=self.bands - int(self.direct_mm))
 
     def sync_params(self):
         for f in self.subs:
@@ -403,6 +415,34 @@ class BandedDepthFilter:
         out = self.subs[i]._run(d16[a:b], shared_lut=lut)
         return i, out[r0 - a : r0 - a + (r1 - r0)], self.subs[i].last_stats
 
+    def _write_band(self, i, d16, lut, out):
+        _, band, stats = self._one(i, d16, lut)
+        a, b = self.cuts[i]
+        # Non-overlapping rows only. Keep fractional temporal state intact.
+        np.rint(band, out=out[a:b], casting="unsafe")
+        return stats
+
+    def _direct_bands(self, d16, lut, out):
+        from concurrent.futures import wait
+
+        pending = []
+        try:
+            for i in range(1, len(self.cuts)):
+                pending.append(self.pool.submit(self._write_band, i, d16, lut, out))
+            # The filter thread handles one band instead of waiting for a pool
+            # of N threads, then rounding all N bands serially.
+            stats = dict(self._write_band(0, d16, lut, out))
+            for job in pending:
+                for key, value in job.result().items():
+                    stats[key] = stats.get(key, 0) + value
+        except BaseException:
+            # A reset after an error must not race a temporal update.
+            if pending:
+                wait(pending)
+            raise
+        self.last_stats = stats
+        return out
+
     def _apply_bands(self, d16, output_mm):
         d16 = np.ascontiguousarray(d16, dtype=np.uint16)
         if self.shape != d16.shape:
@@ -416,6 +456,8 @@ class BandedDepthFilter:
             self._shared_lut_key = key
         lut = self._shared_lut
         out = np.empty(d16.shape, np.uint16 if output_mm else np.float32)
+        if output_mm and self.direct_mm:
+            return self._direct_bands(d16, lut, out)
         st = {}
         res = (
             self.pool.map(lambda i: self._one(i, d16, lut), range(len(self.cuts)))

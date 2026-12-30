@@ -122,6 +122,11 @@ class YoloDetector(Node):
         self.declare_parameter("capture_max_age_s", TARGET_MAX_AGE_S)
         self.declare_parameter("pair_preferred_dt_s", 0.020)  # startup, <=0 restores v0.4.2 matcher
         self.v049 = self.declare_parameter("vision_v049", False).value
+        self.v0410 = self.declare_parameter("vision_v0410", False).value
+        if self.v0410:
+            from . import _fit
+            if not all(callable(getattr(_fit, name, None)) for name in ("project_edges", "edge_scores")):
+                raise RuntimeError("rebuild robot7dof_vision for vision_v0410")
         self.declare_parameter("pair_grace_s", 0.035)  # startup, shorter wait for a better color
         self.declare_parameter("inference_start_max_age_s", 0.250)  # reserve time for computation; 0 disables
         self.declare_parameter("rate_hz", 15.0)         # trần tần số chạy (0 = nhanh nhất có thể)
@@ -182,6 +187,7 @@ class YoloDetector(Node):
         self.model = None
         self.engine_shape = None
         self.engine_validation = None
+        self.engine_output = None
         self.measurer = None
         self.smoother = TargetSmoother(
             match_m=float(p("smooth_match_m")),
@@ -317,6 +323,9 @@ class YoloDetector(Node):
                         if value != self.engine_validation[key]:
                             raise ValueError(f"{key} differs from engine validation; validate again")
                     managed = True
+                    if self.v0410:
+                        from .engine_output import EngineOutput
+                        self.engine_output = EngineOutput(manifest["runtime"]["ultralytics"], self.perf.count)
                 else:
                     raise ValueError("TensorRT requires passed v0.4.4b raw-NMS engine validation")
                 if self.imgsz != max(self.engine_shape):
@@ -354,7 +363,7 @@ class YoloDetector(Node):
             device=str(getattr(backend, "device", self.device)),
             imgsz=self.imgsz, pipeline_overlap=self.pipeline_overlap,
             capture_max_age_s=self.capture_max_age_s,
-            vision_v049=self.v049, pair_preferred_dt_s=self.frames.preferred_dt_s, pair_grace_s=self.frames.grace_s,
+            vision_v049=self.v049, vision_v0410=self.v0410, pair_preferred_dt_s=self.frames.preferred_dt_s, pair_grace_s=self.frames.grace_s,
             inference_start_max_age_s=self.inference_start_max_age_s)
         self.get_logger().info(
             f"mô hình {path}, lớp {self.model.names}, imgsz {self.imgsz}, thiết bị {self.device}, "
@@ -453,7 +462,7 @@ class YoloDetector(Node):
             setattr(p, k, type(getattr(p, k))(self.get_parameter(k).value))
         self.measurer = TargetMeasurer(K, D, pixel_rays((h, w), K, D), plane, p, bgd)
         self.smoother.set_grip_limits(p.min_grip_mm, p.max_grip_mm)
-        self.fitter = TopFaceFitter(K, D)
+        self.fitter = TopFaceFitter(K, D, native=self.v0410)
         return True
 
     # ------------------------------------------------------------------ vòng xử lý
@@ -523,10 +532,16 @@ class YoloDetector(Node):
 
         names = r.names
         dets = []
-        polys = r.masks.xy if r.masks is not None else ()
+        polys = ()
+        if r.masks is not None:
+            if self.engine_output is not None and not retina:
+                cls_arr, conf_arr, polys = self.engine_output.read(r)
+            else:
+                polys = r.masks.xy
+                if len(polys):
+                    cls_arr = r.boxes.cls.cpu().numpy().astype(int)
+                    conf_arr = r.boxes.conf.cpu().numpy()
         if len(polys):
-            cls_arr = r.boxes.cls.cpu().numpy().astype(int)
-            conf_arr = r.boxes.conf.cpu().numpy()
             for c, s, poly in zip(cls_arr, conf_arr, polys):
                 if len(poly) < 3:
                     continue

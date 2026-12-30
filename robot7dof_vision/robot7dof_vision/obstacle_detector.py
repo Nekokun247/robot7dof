@@ -157,6 +157,7 @@ class ObstacleDetectorNode(Node):
         self.declare_parameter("depth_topic", "/camera/depth_filtered/image_raw")
         self.declare_parameter("background_file", "")
         self.declare_parameter("world_frame", "world")
+        v0410 = self.declare_parameter("vision_v0410", False).value
         self.declare_parameter("rate_hz", 25.0)
         self.declare_parameter("workspace_roi", [0, 0, 0, 0])
         # Tham số theo dõi, vật cản động (IAE CV-KF) & ổn định hình học
@@ -261,7 +262,9 @@ class ObstacleDetectorNode(Node):
         self._t_incomplete = None      # mốc ảnh bắt đầu thiếu khâu; -inf = chưa từng đủ
         self._ever_complete = False
 
+        self.perf.metadata.update(vision_v0410=v0410, local_dilation=v0410)
         self.tracker = Tracker(
+            local_dilation=v0410,
             match_m=float(p("match_m")),
             confirm=int(p("confirm")),
             confirm_moving=int(p("confirm_moving")),

@@ -48,7 +48,12 @@ class TopFaceFitter:
     W_MASK = 0.10                # trừ mỗi điểm ảnh lệch viền mặt nạ
     CAP_PX = 4.0                 # một phần mặt nạ bị che / thừa không kéo cả nghiệm
 
-    def __init__(self, K, D, search_mm=7.0, min_score=0.40, min_edge=0.12, max_mask_px=2.5, min_margin=0.02):
+    def __init__(self, K, D, search_mm=7.0, min_score=0.40, min_edge=0.12, max_mask_px=2.5, min_margin=0.02,
+                 *, native=False):
+        self._native = None
+        if native:
+            from . import _fit
+            self._native = _fit
         self.K, self.D = np.asarray(K, float), np.asarray(D, float)
         self.search, self.min_score, self.min_edge = float(search_mm), float(min_score), float(min_edge)
         self.max_mask, self.min_margin = float(max_mask_px), float(min_margin)
@@ -74,14 +79,23 @@ class TopFaceFitter:
     def _edges(self, Q, k, rotations=None):
         """Q: M x 4 (x, y mm; góc rad; phình mm) -> M x 4 điểm mỗi cạnh, 0..1."""
         R, M = self._rot(Q) if rotations is None else rotations, len(Q)
-        dim = k["lw"][None] + Q[:, 3:4]
-        local = (self._e[None] * dim[:, None, None]).reshape(M, -1, 2)
-        w = rotate_points(R, local).reshape(M, 4, self.N, 2) + Q[:, None, None, :2]
-        uv = (w @ k["J"].T + k["p0"]).astype(np.float32)
+        if self._native:
+            buf = self._native.project_edges(np.ascontiguousarray(Q, dtype=np.float64),
+                                             np.ascontiguousarray(R, dtype=np.float64),
+                                             self._e, k["lw"], k["J"], k["p0"], M, self.N)
+            uv = np.frombuffer(buf, np.float32)
+        else:
+            dim = k["lw"][None] + Q[:, 3:4]
+            local = (self._e[None] * dim[:, None, None]).reshape(M, -1, 2)
+            w = rotate_points(R, local).reshape(M, 4, self.N, 2) + Q[:, None, None, :2]
+            uv = (w @ k["J"].T + k["p0"]).astype(np.float32)
         n = rotate_points(R, self._n) @ k["Jn"].T                                           # pháp tuyến trên ảnh
         n /= np.linalg.norm(n, axis=2, keepdims=True)
         g = cv2.remap(k["g"], uv.reshape(M, -1, 2), None, cv2.INTER_LINEAR,
                       borderMode=cv2.BORDER_CONSTANT).reshape(M, 4, self.N, 6)
+        if self._native:
+            buf = self._native.edge_scores(g, np.ascontiguousarray(n), M, self.N, k["clip"])
+            return np.frombuffer(buf, np.float64).reshape(M, 4)
         d = g[..., :3] * n[:, :, None, None, 0] + g[..., 3:] * n[:, :, None, None, 1]
         return np.minimum(np.sqrt((d * d).sum(-1)) / k["clip"], 1.0).mean(-1)
 

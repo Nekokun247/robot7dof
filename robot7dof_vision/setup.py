@@ -6,9 +6,11 @@ package_name = "robot7dof_vision"
 
 setup(
     name=package_name,
-    version="0.4.9",
+    version="0.4.10",
     ext_modules=[Extension("robot7dof_vision._spatial", ["robot7dof_vision/_spatial.cpp"],
                            extra_compile_args=["-O3", "-std=c++17"], optional=True),
+                 Extension("robot7dof_vision._fit", ["robot7dof_vision/_fit.cpp"],
+                           extra_compile_args=["-O3", "-std=c++17", "-ffp-contract=off"], optional=True),
                  Extension("robot7dof_vision._projection", ["robot7dof_vision/_projection.cpp"],
                            extra_compile_args=["-O3", "-std=c++17", "-ffp-contract=off"], optional=True)],
     packages=find_packages(exclude=["test"]),

@@ -808,7 +808,8 @@ class Tracker:
                  occ_frac=0.03, occ_hold_s=60.0, occ_grow_mm=15.0, occ_absorb_mm=20.0,
                  free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5, contam_frac=0.02,
                  hold_s=0.3, free_s=0.2, empty_frac=0.15, e0_win_s=1.0, ring_px=6,
-                 occ_hold_moving_s=5.0, whole_frac=0.85):
+                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False):
+        self.local_dilation = local_dilation
         self.match = float(match_m)
         # Che khuất bởi thân robot (cần mặt nạ robot):
         #  - Track chỉ được GIỮ khi bị che nếu đã "xác nhận tự do": từng được thấy với mặt nạ robot có mặt mà khối
@@ -883,7 +884,7 @@ class Tracker:
         if basis is not None:
             self.basis = tuple(np.asarray(v, float) for v in basis)
 
-    def occluded_fraction(self, o, occ_mask, top_only=False):
+    def occluded_fraction(self, o, occ_mask, top_only=False, *, dilate=None):
         """Tỷ lệ diện tích khối bao (bao lồi mặt đáy + mặt trên chiếu lên ảnh; top_only: chỉ mặt trên) nằm trong
         occ_mask."""
         if occ_mask is None:
@@ -907,7 +908,17 @@ class Tracker:
         area = int(cv2.countNonZero(patch))
         if area == 0:
             return 0.0
-        return int(np.count_nonzero(occ_mask[y0:y1, x0:x1] & (patch > 0))) / area
+        region = occ_mask[y0:y1, x0:x1]
+        if dilate is not None:
+            # Every contributing pixel lies within this halo, including when
+            # the projected hull crosses a frame edge. Never crop the kernel.
+            r = dilate.shape[0] // 2
+            a, b = max(0, y0-r), max(0, x0-r)
+            source = occ_mask[a:min(h, y1+r), b:min(w, x1+r)].view(np.uint8)
+            if cv2.countNonZero(source) == 0:
+                return 0.0
+            region = cv2.dilate(source, dilate)[y0-a:y1-a, x0-b:x1-b] > 0
+        return int(np.count_nonzero(region & (patch > 0))) / area
 
     def _hull_px(self, o):
         """Bao lồi (px) của khối o chiếu lên ảnh, None nếu chưa có thông số camera."""
@@ -1103,10 +1114,14 @@ class Tracker:
         if occlusion is not None:
             if obs:
                 ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * self.resid_px + 1,) * 2)
-                near = cv2.dilate(occlusion.view(np.uint8), ker) > 0
+                # For crowded scenes bound work by one full-frame dilation.
+                local = self.local_dilation and len(obs) <= 4
+                near = occlusion if local else cv2.dilate(occlusion.view(np.uint8), ker) > 0
+                kernel = ker if local else None
                 if self.resid_frac < 1.0:
-                    obs = [o for o in obs if self.occluded_fraction(o, near, top_only=True) < self.resid_frac]
-                near_frac = [self.occluded_fraction(o, near) for o in obs]
+                    obs = [o for o in obs if self.occluded_fraction(o, near, top_only=True,
+                                                                      dilate=kernel) < self.resid_frac]
+                near_frac = [self.occluded_fraction(o, near, dilate=kernel) for o in obs]
             for ti, tr in enumerate(self.tracks):
                 cover[ti] = self.occluded_fraction(tr["obs"], occlusion)
                 if (self._verified(tr) and not tr["moving"] and cover[ti] >= self.occ_frac

@@ -65,11 +65,12 @@ PyObject *clean(PyObject *, PyObject *args) {
     Py_END_ALLOW_THREADS
     return Py_BuildValue("Ni",result,removed);
 }
-PyObject *fill(PyObject *, PyObject *args) {
-    PyObject *image;
+PyObject *fill_impl(PyObject *args, bool masked) {
+    PyObject *image, *candidates=nullptr;
     int h,w,k,range;
     double fraction;
-    if (!PyArg_ParseTuple(args,"Oiiidi",&image,&h,&w,&k,&fraction,&range) || !valid(h,w)) return nullptr;
+    if (!PyArg_ParseTuple(args,masked ? "OiiidiO" : "Oiiidi",&image,&h,&w,&k,&fraction,&range,&candidates)
+        || !valid(h,w)) return nullptr;
     if ((k!=3 && k!=5) || !(fraction>0 && fraction<=1) || range<0) {
         PyErr_SetString(PyExc_ValueError,"invalid hole filter parameters");
         return nullptr;
@@ -77,6 +78,16 @@ PyObject *fill(PyObject *, PyObject *args) {
     Buffers buf;
     auto src=buf.read(0,image,h*w);
     if (!src) return nullptr;
+    const uint8_t *eligible=nullptr;
+    if (candidates) {
+        auto &v=buf.views[1];
+        if (PyObject_GetBuffer(candidates,&v,PyBUF_C_CONTIGUOUS | PyBUF_FORMAT)) return nullptr;
+        if (v.itemsize!=1 || v.len!=h*w || !v.format || strcmp(v.format,"B")) {
+            PyErr_SetString(PyExc_ValueError,"expected uint8 candidate mask of matching size");
+            return nullptr;
+        }
+        eligible=static_cast<const uint8_t *>(v.buf);
+    }
     auto result=PyByteArray_FromStringAndSize(nullptr,2*h*w);
     if (!result) return nullptr;
     auto dst=reinterpret_cast<Pixel *>(PyByteArray_AS_STRING(result));
@@ -86,7 +97,7 @@ PyObject *fill(PyObject *, PyObject *args) {
     Py_BEGIN_ALLOW_THREADS
     std::memcpy(dst,src,2*h*w);
     for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
-        if (src[y*w+x]) continue;
+        if ((eligible && !eligible[y*w+x]) || src[y*w+x]) continue;
         int count=0,sum=0,lo=65535,hi=0;
         for (int j=std::max(0,y-r);j<=std::min(h-1,y+r) && hi-lo<range;++j)
             for (int i=std::max(0,x-r);i<=std::min(w-1,x+r);++i) {
@@ -105,6 +116,8 @@ PyObject *fill(PyObject *, PyObject *args) {
     Py_END_ALLOW_THREADS
     return Py_BuildValue("Ni",result,filled);
 }
+PyObject *fill(PyObject *, PyObject *args) { return fill_impl(args, false); }
+PyObject *fill_candidates(PyObject *, PyObject *args) { return fill_impl(args, true); }
 // Zero becomes UINT16_MAX before the reduction. An all-hole block
 // wraps back to zero. Discard an unmatched bottom row or right column.
 PyObject *min2(PyObject *, PyObject *args) {
@@ -193,6 +206,7 @@ PyObject *temporal(PyObject *, PyObject *args) {
 PyMethodDef methods[]={{"temporal",temporal,METH_VARARGS,"Temporal selection and age"},
                        {"min2",min2,METH_VARARGS,"Nearest nonzero depth per 2x2 block"},
                        {"clean",clean,METH_VARARGS,"LUT and flying pixel rejection"},
+                       {"fill_candidates",fill_candidates,METH_VARARGS,"Check preselected holes"},
                        {"fill",fill,METH_VARARGS,"Fill eligible holes"},{}};
 PyModuleDef module={PyModuleDef_HEAD_INIT,"_spatial",nullptr,-1,methods};
 }

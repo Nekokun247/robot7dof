@@ -111,6 +111,9 @@ def setup(context):
     fast = lc("obstacles") == "true" and k_fast > 1
     dynamic = lc("dynamic_obstacles") == "true"
     v049 = lc("vision_v049") == "true"
+    v0410 = lc("vision_v0410") == "true"
+    if v0410 and (not v049 or lc("enhance") != "true"):
+        raise RuntimeError("vision_v0410 requires vision_v049:=true enhance:=true")
     if v049 and (not dynamic or lc("vision_v048") != "true"):
         raise RuntimeError("vision_v049 requires dynamic_obstacles:=true vision_v048:=true")
     if dynamic and align != "sw":
@@ -194,7 +197,7 @@ def setup(context):
     # ---- lọc độ sâu (+ căn bằng phần mềm khi align:=sw)
     if shared:
         actions.append(Node(package="robot7dof_vision", executable="depth_pipeline", name="depth_pipeline", additional_env=worker_env,
-                            parameters=[dict(isolated=isolated, dynamic_obstacles=dynamic, vision_v049=v049,
+                            parameters=[dict(isolated=isolated, dynamic_obstacles=dynamic, vision_v049=v049, vision_v0410=v0410,
                                              vision_v048=lc("vision_v048") == "true", filter_config=lc("filter_params"), register=align == "sw",
                                              inv_offset=float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
                                              auto_offset=lc("auto_offset") == "true", hd_rate=float(lc("hd_rate")),
@@ -216,7 +219,7 @@ def setup(context):
     if lc("enhance") == "true":
         ep = lc("enhance_params") or os.path.join(here, "config", f"color_enhance_{profile}.yaml")
         if dynamic and lc("vision_v048") == "true":
-            ep = [ep, {"cv_threads": 1, "vision_v049": v049}]
+            ep = [ep, {"cv_threads": 1, "vision_v049": v049, "vision_v0410": v0410}]
         else:
             ep = [ep]
         actions.append(Node(package="robot7dof_vision", executable="color_enhance", name="color_enhance", additional_env=worker_env,
@@ -237,6 +240,8 @@ def setup(context):
                 actions.append(Node(package="robot7dof_vision", executable="depth_filter", name="depth_filter_fast",
                                     additional_env=worker_env, parameters=[lc("filter_params"), over]))
             od = {"depth_topic": "/camera/depth_fast/image_raw", "rate_hz": 30.0}
+        if v0410:
+            od["vision_v0410"] = True
         actions.append(Node(package="robot7dof_vision", executable="obstacle_detector", name="obstacle_detector", additional_env=worker_env,
                             parameters=[od]))
 
@@ -246,7 +251,7 @@ def setup(context):
         if isolated:
             yp["limit_rgb_fallback"] = True
         if v049:
-            yp.update(vision_v049=True, debug_jpeg_hz=5.0)
+            yp.update(vision_v049=True, vision_v0410=v0410, debug_jpeg_hz=5.0)
         if lc("yolo_backend"):
             yp["model_backend"] = lc("yolo_backend")
         if lc("yolo_fresh_pairing") == "false":
@@ -283,6 +288,8 @@ def generate_launch_description():
          DeclareLaunchArgument("enhance", default_value="true"),
          DeclareLaunchArgument("view", default_value="false"),
          DeclareLaunchArgument("obstacles", default_value="false"),
+         DeclareLaunchArgument("vision_v0410", default_value="false", choices=["true", "false"],
+                               description="T17: bounded RAW preview, depth and target optimizations on v0.4.9"),
          DeclareLaunchArgument("vision_v049", default_value="false", choices=["true", "false"],
                                description="Balanced Fast/HD/color scheduling and native 2x decimation"),
          DeclareLaunchArgument("vision_dds_rx_xml", default_value="",

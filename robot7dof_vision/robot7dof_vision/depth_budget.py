@@ -11,9 +11,10 @@ class DepthBudget:
     """
     CAPS = (0.0, 12.0, 8.0)
 
-    def __init__(self, dynamic=False, windowed=False, balanced=False):
+    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False):
         self.windowed = dynamic and windowed
         self.balanced = self.windowed and balanced
+        self.redistribute = self.balanced and redistribute
         self.headroom = False
         self.start = None
         self.inputs = self.outputs = self.slow = self.overwrites = 0
@@ -59,7 +60,8 @@ class DepthBudget:
             cool = self.outputs and not self.invalid and late <= .05 and loss <= .04
             # Permit extra HD work only after a productive Fast window.
             # Do not infer CPU saturation from a slow camera alone.
-            self.headroom = (rate >= 24 and loss < .10 and late < .15 and not self.invalid)
+            min_fast = 25 if self.redistribute else 24
+            self.headroom = (rate >= min_fast and loss < .10 and late < .15 and not self.invalid)
             self.hot = self.hot + 1 if hot else 0
             self.cool = self.cool + 1 if cool else 0
             if self.hot >= 2:
@@ -88,7 +90,7 @@ class DepthBudget:
                 self._tick(now, gap)
                 if not accepted or not advancing or not 0 <= age < .070:
                     self.invalid += 1
-            if gap or self.late or not accepted or not advancing or age >= .070:
+            if gap or self.late or not accepted or not advancing or age >= .070 or (self.redistribute and not 0 <= age):
                 self.headroom = False
                 self.bad += 1
                 self.good = 0
@@ -121,7 +123,9 @@ class DepthBudget:
             level = self._pressure_locked(now) if self.dynamic and now is not None else self.level
             cap = self.caps[level]
             if self.balanced and self.headroom and level in (1, 2):
-                cap = (0., 14., 13.)[level]
+                # Reinvest at most 1 Hz of the released color work. Never
+                # change the overload caps (12/8/4) or the operator's ceiling.
+                cap = (0., 15., 14.)[level] if self.redistribute else (0., 14., 13.)[level]
         if not cap:
             return requested
         return min(requested, cap) if requested > 0 else cap
@@ -144,8 +148,12 @@ class RGBFallback:
 
 class ColorBudget:
     """Local monotonic lease on advisory Fast-lane pressure. No image traffic."""
-    def __init__(self, balanced=False):
+    def __init__(self, balanced=False, redistribute=False):
         self.caps = (0., 20., 16., 8.) if balanced else (0., 24., 15., 8.)
+        if balanced and redistribute:
+            # One extra color frame/s above HD for pairing. Do not process
+            # all 30 Hz while waiting for the first pressure message.
+            self.caps = (16., 16., 15., 8.)
         self.level = 0
         self.until = 0.
 
@@ -154,9 +162,9 @@ class ColorBudget:
             self.level, self.until = level, now + 1.
 
     def rate(self, requested, now):
-        if now >= self.until or not self.level:
+        cap = self.caps[self.level if now < self.until else 0]
+        if not cap:
             return requested
-        cap = self.caps[self.level]
         return min(requested, cap) if requested > 0 else cap
 
 
