@@ -229,3 +229,8 @@ def test_guard_brakes_instead_of_chasing_a_lost_setpoint():
         assert np.degrees(np.max(np.abs(q - Q_A))) < 5.0 and np.allclose(g.qd, 0.0)      # hãm êm rồi đứng yên
     q, info = g.filter(g.q + 1e-4, 2.0)                              # điểm đúng thì đi tiếp được ngay
     assert not info.get("lost")
+
+
+def test_flat_obstacle_is_kept():
+    s = ObstacleStore(0.5, True)
+    assert s.feed(dict(stamp=1.0, obstacles=[dict(GOOD, size_mm=[60, 60, 0.0])]), 1.0) == "" and len(s.snapshot()[0]) == 1

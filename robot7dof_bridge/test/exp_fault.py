@@ -75,4 +75,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    rc = main()
+    sys.stdout.flush()
+    os._exit(rc)                                             # luồng rclpy.spin còn chạy: thoát thẳng

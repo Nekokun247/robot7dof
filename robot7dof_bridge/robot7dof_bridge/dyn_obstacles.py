@@ -87,12 +87,13 @@ def parse_obstacles_json(data: dict, t_recv: float, clock_offset: float = 0.0, m
             sz = np.array(o["size_mm"][:3], float) / 1000.0
             v = np.array((o.get("vel_world_mps") or [0.0, 0.0, 0.0])[:3], float)
             yaw, v_std = float(o.get("yaw_world_deg") or 0.0), float(o.get("vel_std_mps") or 0.0)
-            ok = c.shape == sz.shape == v.shape == (3,) and np.all(np.isfinite([*c, *sz, *v, yaw, v_std])) and np.all(sz > 0)
+            ok = c.shape == sz.shape == v.shape == (3,) and np.all(np.isfinite([*c, *sz, *v, yaw, v_std])) and np.all(sz >= 0)
         except (AttributeError, KeyError, IndexError, TypeError, ValueError):
             ok = False
         if not ok:
             bad.append(f"vật '{o.get('id', '?') if isinstance(o, dict) else o}' có số không hợp lệ")
             continue
+        sz = np.maximum(sz, 1e-3)                          # cạnh làm tròn về 0: vật rất mỏng, vẫn là vật
         moving = bool(o.get("is_moving", False)) and float(np.linalg.norm(v)) >= min_speed
         motion = str(o.get("motion", "moving" if moving else "static"))
         if not moving and motion == "moving":
