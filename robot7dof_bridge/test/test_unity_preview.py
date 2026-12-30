@@ -8,6 +8,7 @@ import pytest
 
 def test_preview_only(monkeypatch):
     sent = []
+    shared = False
     hz = 5.
     clock = SimpleNamespace(monotonic=lambda: 1.)
 
@@ -20,6 +21,8 @@ def test_preview_only(monkeypatch):
             return SimpleNamespace(info=lambda msg: None)
 
         def declare_parameter(self, name, default):
+            if name == "unity_shared_subscriptions":
+                return SimpleNamespace(value=shared)
             assert name == "vision_preview_hz" and default == 0.
             return SimpleNamespace(value=hz)
 
@@ -38,6 +41,7 @@ def test_preview_only(monkeypatch):
 
     for module, attrs in {
         "rclpy": dict(ok=lambda: True),
+        "rclpy.callback_groups": dict(MutuallyExclusiveCallbackGroup=object),
         "rclpy.executors": dict(ExternalShutdownException=Exception, MultiThreadedExecutor=object),
         "ros_tcp_endpoint": dict(TcpServer=FakeServer),
         "ros_tcp_endpoint.server": dict(SysCommands=Commands),
@@ -72,3 +76,29 @@ def test_preview_only(monkeypatch):
     for hz in (-1., float("nan"), float("inf")):
         with pytest.raises(ValueError):
             server()
+
+    shared, hz = True, 5.
+    endpoint = server()
+    created, removed = [], []
+    endpoint.create_subscription = lambda cls, topic, fn, depth, callback_group: (
+        created.append((topic, fn, depth, callback_group)) or fn)
+    endpoint.destroy_subscription = removed.append
+    endpoint.loginfo = lambda msg: None
+    cmd = endpoint.syscommands
+    cmd.resolve_message_name = lambda name: Jpeg
+    cmd.subscribe(topic, "A")
+    cmd.subscribe(topic, "A")
+    assert len(created) == 1 and created[0][2] == 10
+    cmd.subscribe(topic, "B")
+    assert removed == [created[0][1]]
+    created[0][1](object())
+    assert sent.count(topic) == 7
+    created[1][1](object())
+    assert sent.count(topic) == 8
+    cmd.remove_subscriber(topic)
+    cmd.remove_subscriber(topic)
+    created[1][1](object())
+    assert sent.count(topic) == 8 and len(removed) == 2
+    cmd.subscribe(topic, "A")
+    created[2][1](Jpeg())
+    assert sent.count(topic) == 9

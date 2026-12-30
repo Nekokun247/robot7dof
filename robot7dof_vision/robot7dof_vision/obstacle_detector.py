@@ -157,6 +157,7 @@ class ObstacleDetectorNode(Node):
         self.declare_parameter("depth_topic", "/camera/depth_filtered/image_raw")
         self.declare_parameter("background_file", "")
         self.declare_parameter("world_frame", "world")
+        self.v0411 = self.declare_parameter("vision_v0411", False).value
         v0410 = self.declare_parameter("vision_v0410", False).value
         self.declare_parameter("rate_hz", 25.0)
         self.declare_parameter("workspace_roi", [0, 0, 0, 0])
@@ -262,7 +263,7 @@ class ObstacleDetectorNode(Node):
         self._t_incomplete = None      # mốc ảnh bắt đầu thiếu khâu; -inf = chưa từng đủ
         self._ever_complete = False
 
-        self.perf.metadata.update(vision_v0410=v0410, local_dilation=v0410)
+        self.perf.metadata.update(vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
         self.tracker = Tracker(
             local_dilation=v0410,
             match_m=float(p("match_m")),
@@ -854,6 +855,11 @@ class ObstacleDetectorNode(Node):
                      self.capture_max_age_s) is None:
             return False
         self.pub_json.publish(payload)
+        if self.v0411:
+            published = {i for i, _ in tracked}
+            for tr in self.tracker.tracks:
+                if tr["id"] in published and tr["miss"] > 0:
+                    self.perf.count("held_track_samples")
 
         if self.pub_mk.get_subscription_count():
             self._publish_markers(header, tracked)

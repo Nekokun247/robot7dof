@@ -37,7 +37,7 @@ from .obstacles import Background, pixel_rays, plane_basis
 from .depth_budget import RGBFallback
 from .ros_utils import DATA_DIR, array_to_msg, camera_info_KD, color_view, depth16_view
 from .color_pose import TopFaceFitter
-from .frame_schedule import FramePairer, LatestSlot
+from .frame_schedule import FramePairer, InferencePacer, LatestSlot
 from robot7dof_bridge.vision_freshness import fresh_age, TARGET_MAX_AGE_S
 from .targets import Target, TargetMeasurer, TargetParams, TargetSmoother, rasterize, refine_by_color, simplify_poly
 from .yolo_env import import_yolo
@@ -123,6 +123,9 @@ class YoloDetector(Node):
         self.declare_parameter("pair_preferred_dt_s", 0.020)  # startup, <=0 restores v0.4.2 matcher
         self.v049 = self.declare_parameter("vision_v049", False).value
         self.v0410 = self.declare_parameter("vision_v0410", False).value
+        self.v0411 = self.declare_parameter("vision_v0411", False).value
+        if self.v0411 and not self.v0410:
+            raise ValueError("vision_v0411 requires vision_v0410")
         if self.v0410:
             from . import _fit
             if not all(callable(getattr(_fit, name, None)) for name in ("project_edges", "edge_scores")):
@@ -363,7 +366,7 @@ class YoloDetector(Node):
             device=str(getattr(backend, "device", self.device)),
             imgsz=self.imgsz, pipeline_overlap=self.pipeline_overlap,
             capture_max_age_s=self.capture_max_age_s,
-            vision_v049=self.v049, vision_v0410=self.v0410, pair_preferred_dt_s=self.frames.preferred_dt_s, pair_grace_s=self.frames.grace_s,
+            vision_v049=self.v049, vision_v0411=self.v0411, vision_v0410=self.v0410, pair_preferred_dt_s=self.frames.preferred_dt_s, pair_grace_s=self.frames.grace_s,
             inference_start_max_age_s=self.inference_start_max_age_s)
         self.get_logger().info(
             f"mô hình {path}, lớp {self.model.names}, imgsz {self.imgsz}, thiết bị {self.device}, "
@@ -473,11 +476,11 @@ class YoloDetector(Node):
         return max(ages) if ages and all(v is not None for v in ages) else None
 
     def loop(self):
-        t_last = 0.0
+        pacer = InferencePacer()
         while self.running and rclpy.ok():
             rate_hz, max_dt_s = self.rate_hz, self.max_dt_s
             if rate_hz > 0.0:
-                remaining = 1.0 / rate_hz - (time.monotonic() - t_last)
+                remaining = pacer.remaining(time.monotonic(), rate_hz)
                 if remaining > 0:
                     time.sleep(min(remaining, 0.05))
                     continue
@@ -494,7 +497,7 @@ class YoloDetector(Node):
             if self.inference_start_max_age_s > 0 and age > self.inference_start_max_age_s:
                 self.perf.count("inference_budget_skip")
                 continue
-            t_last = time.monotonic()
+            pacer.started(time.monotonic(), rate_hz, self.v0411 and pair[1] is not None)
             try:
                 job = self.infer_pair(*pair, capture_age_at_start=age)
                 if self.pipeline_overlap:

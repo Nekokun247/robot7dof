@@ -501,6 +501,8 @@ class DepthFilterNode(Node):
 
     def _filter_frame(self, d, header, t0, queued):
         t1 = time.perf_counter()
+        if self.k > 1 and self.budget is not None and self.budget.queued(t1 - queued):
+            self.perf.count("fast_queue_relief")
         if not self._accept_capture(header, output=True):
             self.perf.count("stale_filter_queue_skip")
             return

@@ -40,6 +40,9 @@ class DepthIngress(Node):
         self.v048 = self.declare_parameter("vision_v048", True).value and self.dynamic
         self.v049 = self.declare_parameter("vision_v049", False).value
         self.v0410 = self.declare_parameter("vision_v0410", False).value
+        self.v0411 = self.declare_parameter("vision_v0411", False).value
+        if self.v0411 and not self.v0410:
+            raise ValueError("vision_v0411 requires vision_v0410")
         if self.v0410 and not self.v049:
             raise ValueError("vision_v0410 requires vision_v049")
         if self.v049 and not self.v048:
@@ -51,7 +54,7 @@ class DepthIngress(Node):
             from ._projection import project
             self.project_native = project
         self.perf = PerfProbe(self)
-        self.perf.metadata.update(dynamic_obstacles=self.dynamic, vision_v049=self.v049, vision_v0410=self.v0410)
+        self.perf.metadata.update(dynamic_obstacles=self.dynamic, vision_v049=self.v049, vision_v0411=self.v0411, vision_v0410=self.v0410)
         self.perf.metadata.update(raw_subscriptions=1, depth_lanes=2,
                                   mode="isolated" if self.isolated else "shared_ingress")
         self.lanes = []
@@ -78,7 +81,7 @@ class DepthIngress(Node):
                 raise ValueError("isolated depth requires capture guard")
             from std_msgs.msg import UInt8
             from rclpy.clock import Clock, ClockType
-            budget = DepthBudget(dynamic=self.dynamic, windowed=self.v048, balanced=self.v049, redistribute=self.v0410)
+            budget = DepthBudget(dynamic=self.dynamic, windowed=self.v048, balanced=self.v049, redistribute=self.v0410, fast_priority=self.v0411)
             self.pressure_pub = self.create_publisher(UInt8, "/vision/depth_pressure", LATEST_ONLY)
             self.pressure_timer = self.create_timer(
                 .25, lambda: self.pressure_pub.publish(UInt8(data=budget.pressure(time.monotonic()))),
@@ -94,7 +97,7 @@ class DepthIngress(Node):
                     if self.v049 and lane.k == 2:
                         lane.min2 = _spatial.min2
                 lane.filt.direct_mm = self.v0410
-                lane.perf.metadata.update(vision_v0410=self.v0410, direct_mm=self.v0410,
+                lane.perf.metadata.update(vision_v0411=self.v0411, vision_v0410=self.v0410, direct_mm=self.v0410,
                                           vision_v049=self.v049, native_temporal=self.v049,
                                           native_min2=self.v049 and lane.k == 2)
                 lane.perf.metadata.update(native_spatial=self.v048, windowed_budget=self.v048)

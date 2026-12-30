@@ -60,6 +60,29 @@ class CaptureRateGate:
         return None
 
 
+class InferencePacer:
+    """Recover at most 1/4 period of jitter after waiting for a pair."""
+    def __init__(self):
+        self.due = self.rate = self.last = None
+
+    def remaining(self, now, rate):
+        if rate <= 0 or self.last is None:
+            return 0.
+        due = self.due if rate == self.rate else self.last + 1. / rate
+        return max(0., due - now)
+
+    def started(self, now, rate, paired):
+        if rate > 0:
+            period = 1. / rate
+            start = now
+            if paired and self.rate == rate and self.due is not None:
+                start = max(self.due, now - .25 * period)
+            self.due = start + period
+        else:
+            self.due = None
+        self.last, self.rate = now, rate
+
+
 class FramePairer:
     """Newest available matched depth/color pair, each color used at most once.
 

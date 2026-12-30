@@ -47,8 +47,41 @@ class SafeCommands(SysCommands):
     def __init__(self, tcp_server):
         super().__init__(tcp_server)
         self._types = {}
+        # Shared subscriptions belong to the server, not the upstream table
+        # of independent nodes (which the executor adds/destroys separately).
+        self._shared = {}
+        self._lock = threading.RLock()
 
     def subscribe(self, topic, message_name):
+        if self.tcp_server.shared_subscriptions:
+            from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+            server = self.tcp_server
+            with self._lock:
+                old = self._shared.get(topic)
+                if old and old[0] == message_name:
+                    return
+                cls = self.resolve_message_name(message_name) if topic else None
+                if cls is None:
+                    server.send_unity_error(f"Invalid subscription {topic} ({message_name})")
+                    return
+                # Preserve upstream depth-10 QoS and per-topic exclusion.
+                # A queued callback from a removed generation must not forward.
+                token = object()
+
+                def forward(msg):
+                    with self._lock:
+                        entry = self._shared.get(topic)
+                        if entry is None or entry[2] is not token:
+                            return
+                    server.send_unity_message(topic, msg)
+
+                sub = server.create_subscription(cls, topic, forward, 10,
+                                                 callback_group=MutuallyExclusiveCallbackGroup())
+                self._shared[topic] = (message_name, sub, token)
+                if old:
+                    server.destroy_subscription(old[1])
+                server.loginfo(f"RegisterSubscriber({topic}, {cls}) OK [shared]")
+            return
         self._register(self.tcp_server.subscribers_table, topic, message_name, "msg", lambda: super(SafeCommands, self).subscribe(topic, message_name))
 
     def publish(self, topic, message_name, queue_size=10, latch=False):
@@ -73,6 +106,12 @@ class SafeCommands(SysCommands):
         self.tcp_server.loginfo(f"Thôi nghe / phát {topic}")
 
     def remove_subscriber(self, topic):
+        if self.tcp_server.shared_subscriptions:
+            with self._lock:
+                old = self._shared.pop(topic, None)
+                if old:
+                    self.tcp_server.destroy_subscription(old[1])
+            return
         self._remove(self.tcp_server.subscribers_table, topic)
 
     def remove_publisher(self, topic):
@@ -98,6 +137,7 @@ _PREVIEWS = frozenset({
 class SafeTcpServer(TcpServer):
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
+        self.shared_subscriptions = self.declare_parameter("unity_shared_subscriptions", False).value
         self.syscommands = SafeCommands(self)
         hz = self.declare_parameter("vision_preview_hz", 0.0).value
         if not math.isfinite(hz) or hz < 0:

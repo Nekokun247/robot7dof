@@ -6,13 +6,33 @@ import math
 class Tracks:
     def __init__(self):
         self.visible = Counter()
+        self.static_frames = Counter()
+        self.nonstatic = set()
+        self.static_overflow = 0
+        self.first_static = {}
+        self.last_static = {}
+        self.frames = 0
         self.previous = {}
         self.pairs = self.gaps = self.duplicates = self.overflow = 0
         self.max_speed_step = 0.
 
     def observe(self, items, stamp):
         current = {}
+        self.frames += 1
+        counted = set()
         for obj in items:
+            key = obj.get("id")
+            if type(key) is int and key not in counted:
+                counted.add(key)
+                if key not in self.static_frames and len(self.static_frames) >= 10000:
+                    self.static_overflow += 1
+                else:
+                    if key not in self.static_frames:
+                        self.first_static[key] = self.frames
+                    self.last_static[key] = self.frames
+                    self.static_frames[key] += 1
+                    if obj.get("occluded") or obj.get("is_moving"):
+                        self.nonstatic.add(key)
             if obj.get("occluded") or not obj.get("is_moving"):
                 continue
             key, v = obj.get("id"), obj.get("vel_world_mps")
@@ -39,7 +59,13 @@ class Tracks:
         self.previous = current
 
     def summary(self):
-        return dict(visible_moving_ids=len(self.visible),
+        # Exclude tracks truncated by either benchmark boundary. These are
+        # published samples, including tracker hold, not independent detections.
+        short = {k: n for k, n in self.static_frames.items() if k not in self.nonstatic
+                 and self.first_static[k] > 1 and self.last_static[k] < self.frames and n <= 15}
+        return dict(short_static_ids=len(short), short_static_samples=sum(short.values()),
+                    short_static_examples=list(short)[:32], static_overflow=self.static_overflow,
+                    visible_moving_ids=len(self.visible),
                     single_frame_ids=sum(n == 1 for n in self.visible.values()),
                     duplicate_ids=self.duplicates, adjacent_pairs=self.pairs,
                     rejected_intervals=self.gaps, overflow=self.overflow,

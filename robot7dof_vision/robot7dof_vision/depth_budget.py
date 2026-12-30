@@ -11,10 +11,12 @@ class DepthBudget:
     """
     CAPS = (0.0, 12.0, 8.0)
 
-    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False):
+    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False):
         self.windowed = dynamic and windowed
         self.balanced = self.windowed and balanced
         self.redistribute = self.balanced and redistribute
+        self.fast_priority = self.redistribute and fast_priority
+        self.relief_until = None
         self.headroom = False
         self.start = None
         self.inputs = self.outputs = self.slow = self.overwrites = 0
@@ -28,9 +30,25 @@ class DepthBudget:
         self.last = self.stamp = None
         self.late = False
 
+    def _relieve_locked(self):
+        # Anchor to the Fast ingress monotonic clock, never camera time.
+        if self.fast_priority and self.last is not None:
+            self.relief_until = self.last + .25
+            self.headroom = False
+
+    def queued(self, delay):
+        # Half a 30 Hz frame spent waiting before filtering is early
+        # pressure, not a missed deadline. Do not advance the fault level.
+        if not self.fast_priority or delay <= 1. / 60:
+            return False
+        with self.lock:
+            self._relieve_locked()
+        return True
+
     def overrun(self):
         with self.lock:
             self.late = True
+            self._relieve_locked()
 
     def published(self, age):
         with self.lock:
@@ -40,6 +58,7 @@ class DepthBudget:
     def overwritten(self):
         with self.lock:
             self.overwrites += 1
+            self._relieve_locked()
 
     def _tick(self, now, gap):
         if self.start is None or gap:
@@ -126,6 +145,12 @@ class DepthBudget:
                 # Reinvest at most 1 Hz of the released color work. Never
                 # change the overload caps (12/8/4) or the operator's ceiling.
                 cap = (0., 15., 14.)[level] if self.redistribute else (0., 14., 13.)[level]
+            if self.fast_priority:
+                relief = self.relief_until is not None and (now is None or now < self.relief_until)
+                # Never override the stronger 8/4 Hz pressure caps.
+                if relief:
+                    cap = self.caps[level]
+                cap = min(cap or 14., 12. if relief else 14.)
         if not cap:
             return requested
         return min(requested, cap) if requested > 0 else cap

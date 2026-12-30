@@ -13,6 +13,11 @@ import threading
 import time
 
 
+def capture_duration(begin, end, seconds):
+    # Use the requested interval only when the monotonic deadline was reached.
+    return seconds if end >= begin + seconds else max(0., end - begin)
+
+
 def percentiles(values):
     if not values:
         return None
@@ -537,7 +542,7 @@ def main(args=None):
         interrupted=True
     finally:
         end=min(time.monotonic(),deadline)
-        duration=max(0,end-begin)
+        duration=capture_duration(begin, end, a.seconds)
         resource.stop.set()
         resource.thread.join(timeout=2)
         log.close()
