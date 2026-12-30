@@ -1,5 +1,6 @@
 """Optional, best-effort telemetry. Never subscribes to images or gates control."""
 import json
+import os
 import time
 from collections import Counter
 from threading import Lock
@@ -22,7 +23,11 @@ class PerfProbe:
         self.session = uuid4().hex
         self.lock = Lock()
         self.counts = Counter()
-        self.metadata = {}
+        # Launch intent is distinct from the receive limit observed by ss.
+        # Never copy a URI, XML document or full environment into a trace.
+        mode = os.environ.get("ROBOT7DOF_VISION_DDS_RX")
+        self.metadata = {"dds_rx_profile": mode if mode in (
+            "bundled", "custom", "skipped_rmw", "skipped_existing") else "inherited"}
         self.seq = 0
         self.ingress = None
         self.ingress_state = None

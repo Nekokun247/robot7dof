@@ -72,6 +72,7 @@ class SocketStats:
 
     def update(self, now, snapshot, limits=None):
         self.samples += 1
+        interval = []
         for key, (drops, rx) in snapshot.items():
             pid, start, name, inode = key
             row = self.rows.setdefault(key, dict(pid=pid, start_ticks=start, name=name,
@@ -80,13 +81,18 @@ class SocketStats:
             if limits and inode in limits:
                 row["receive_limit_bytes"] = limits[inode]
             row["rx_queue_peak_bytes"] = max(row["rx_queue_peak_bytes"], rx)
+            delta = elapsed = None
             if key in self.prev and drops >= self.prev[key][0] and now > self.last:
-                row["drops_delta"] = (row["drops_delta"] or 0) + drops - self.prev[key][0]
-                row["observed_s"] += now - self.last
+                delta, elapsed = drops - self.prev[key][0], now - self.last
+                row["drops_delta"] = (row["drops_delta"] or 0) + delta
+                row["observed_s"] += elapsed
             elif row["samples"]:
                 row["discontinuities"] += 1
             row["samples"] += 1
+            interval.append(dict(pid=pid, start_ticks=start, name=name, inode=inode,
+                                 drops_delta=delta, observed_s=elapsed, rx_queue_bytes=rx))
         self.prev, self.last = snapshot, now
+        return interval
 
     def summary(self):
         return {"samples": self.samples, "sockets": list(self.rows.values()),

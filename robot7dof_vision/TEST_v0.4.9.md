@@ -37,7 +37,10 @@ printenv CYCLONEDDS_URI
 Nếu đã có CYCLONEDDS_URI, launch giữ cấu hình đó và báo bỏ qua profile mới.
 Không xóa cấu hình mạng đang dùng. Muốn đối chiếu trong trường hợp này,
 tạo bản sao XML hiện hành và chỉ sửa Internal/SocketReceiveBufferSize
-thành <SocketReceiveBufferSize max="16MiB"/> trong bản sao cho các node Vision.
+thành `<SocketReceiveBufferSize max="16MiB"/>` trong bản sao cho Vision.
+Với các lượt DDS=true, thêm đối số `vision_dds_rx_xml:="$HOME/vision_rx.xml"`
+vào lệnh start_vision nếu đó là đường dẫn tới bản sao. Chỉ các tiến trình
+xử lý ảnh dùng bản sao. Với DDS=false, bỏ đối số này.
 Không so sánh như hai cấu hình khác nhau nếu log báo skipped.
 
 ## T16-C — chẩn đoán trước khi nghiệm thu
@@ -102,6 +105,15 @@ ros2 run robot7dof_vision vision_driver_report "$HOME/${RUN}_depth.csv" \
 
 C chỉ chẩn đoán, không đạt tiêu chí thời lượng 300 s. Đối chiếu
 
+- Trong summary.json, đọc node_metadata của /depth_pipeline và trường
+  dds_rx_profile. bundled là XML đi kèm, custom là bản sao do người dùng
+  chỉ định, inherited là môi trường ban đầu. skipped_existing và skipped_rmw
+  nghĩa là profile mới bị bỏ qua. Đây là lựa chọn lúc launch, cần kiểm tra
+  receive_limit_bytes để xác nhận dung lượng socket thực tế.
+- Trong events.jsonl, nguồn udp_sockets ghi các khoảng lấy mẫu theo
+  sample_elapsed_s tính từ lúc bắt đầu đo. So sánh drops_delta với khoảng
+  cách callback của /depth_pipeline trong cùng thời gian. Bỏ qua delta null.
+  Sự trùng hợp về thời gian chưa đủ để kết luận nguyên nhân.
 - matched_depth_window trong báo cáo driver với depth_rates và ingress_health.
 - network.udp_sockets.sockets trong summary.json. So sánh drops_delta/observed_s
   của depth_pipeline, color_enhance, camera_container và các tiến trình khác.
@@ -159,11 +171,15 @@ vật động trên robot thật.
 - P1. Giữ trần HD 12/8 Hz khi Fast chịu tải. Khi cửa sổ Fast đạt ≥24 Hz,
   ghi đè dưới 10%, trễ dưới 15% và không có đầu vào lỗi, cho phép 14/13 Hz,
   vẫn tôn trọng trần người dùng. Mất nguồn giữ 4 Hz. Màu theo mức 20/16/8 Hz.
+  Khi đổi trần HD hoặc màu, bộ giới hạn giữ phần chu kỳ chưa dùng để
+  tránh nhận thêm khung chỉ vì đổi trần.
   Nếu có màu cũ hợp lệ lệch tối đa 1/30 s, đợi tối đa 15 ms để tìm ảnh tốt
   hơn. Khi thiếu màu giữ thời gian chờ cũ. Không nới giới hạn lệch tối đa.
 - P2. C++ xử lý min 2×2 và chọn giá trị theo thời gian. Giữ phép trộn của
   OpenCV, rút gọn mặt nạ median và dùng kernel lấp lỗ cho ảnh dưới 20% lỗ.
-  Đo filter_ms ở Fast và HD riêng. Cải thiện từng bước không bảo đảm giảm
+  Giảm mẫu 2×2 dùng SSE2 khi trình biên dịch hỗ trợ, giữ đường xử lý
+  từng điểm cho phần dư và các kiến trúc khác. Đo preprocess_ms để kiểm
+  tra bước giảm mẫu, sau đó đối chiếu filter_ms ở Fast và HD riêng. Cải thiện từng bước không bảo đảm giảm
   độ trễ toàn chuỗi.
 - Trở về cấu hình C0 bằng ba tham số trong bảng. Không cần đổi engine,
   calibration hoặc firmware.

@@ -15,7 +15,8 @@ class CaptureRateGate:
     A valid stamp is consumed once, even if the rate limiter skips it.
     Unstamped frames fall back to monotonic arrival time.
     """
-    def __init__(self):
+    def __init__(self, *, adaptive=False):
+        self.adaptive = adaptive
         self.last_stamp = None
         self.due = None
         self.mode = None
@@ -33,10 +34,21 @@ class CaptureRateGate:
         if stamped:
             self.last_stamp = stamp
         t = stamp if stamped else now
-        if self.mode != stamped or self.rate != rate_hz:
+        if self.mode != stamped:
             self.due = None
-            self.mode, self.rate = stamped, rate_hz
+        elif self.rate != rate_hz and self.due is not None:
+            if self.adaptive and rate_hz > 0:
+                # Retain the unspent fraction of the previous period. Resetting
+                # on every budget change would admit bursts into the HD lane.
+                if self.rate > 0:
+                    self.due = t + (self.due - t) * (self.rate / rate_hz)
+                else:
+                    self.due += 1.0 / rate_hz
+            else:
+                self.due = None
+        self.mode, self.rate = stamped, rate_hz
         if rate_hz <= 0.0:
+            self.due = t
             return None
         period = 1.0 / rate_hz
         if self.due is None or t >= self.due + period:

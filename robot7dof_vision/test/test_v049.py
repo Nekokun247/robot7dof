@@ -160,3 +160,75 @@ def test_median_holes(k):
         d = rng.integers(1, 65536, (125, 203), dtype=np.uint16)
         d[rng.random(d.shape) < fraction] = 0
         np.testing.assert_array_equal(median_valid_mm(d, k, compact=True), median_valid_mm(d, k))
+
+
+@pytest.mark.parametrize("interval", [1, 2, 4, 30])
+def test_adaptive_rate_keeps_phase(interval):
+    from robot7dof_vision.frame_schedule import CaptureRateGate
+    gate = CaptureRateGate(adaptive=True)
+    rates = [(8., 13.)[(i // interval) % 2] for i in range(300)]
+    kept = sum(gate.check(10 + i/30, i/30, rate) is None for i, rate in enumerate(rates))
+    assert abs(kept - sum(rates)/30) <= 1
+    assert gate.check(100., 100., 8.) is None  # long gap
+    assert gate.check(100., 100., 13.) == "duplicate_skip"
+    assert gate.check(99.99, 100.01, 8.) == "backward_skip"
+    assert gate.check(10., 101., 8.) is None  # clock reset
+
+
+def test_adaptive_color_returns_from_unlimited():
+    from robot7dof_vision.frame_schedule import CaptureRateGate
+    gate = CaptureRateGate(adaptive=True)
+    assert gate.check(10., 100., 0.) is None
+    assert gate.check(10.03, 100.03, 8.) == "rate_skip"
+    assert gate.check(10.13, 100.13, 8.) is None
+    assert gate.check(10.15, 100.15, 0.) is None
+    assert gate.check(0., 100.16, 8.) is None  # monotonic epoch
+
+
+def test_min2_full_domain_and_row_tails():
+    native = pytest.importorskip("robot7dof_vision._spatial")
+    from robot7dof_vision.preprocess import decimate_min
+    levels = np.arange(65536, dtype=np.uint16).reshape(256, 256)
+    for value in (0, 1, 32767, 32768, 65535):
+        img = np.full((512, 512), value, dtype=np.uint16)
+        for i, j in ((0, 0), (0, 1), (1, 0), (1, 1)):
+            img[i::2, j::2] = levels
+            np.testing.assert_array_equal(np.frombuffer(native.min2(img, *img.shape), np.uint16),
+                                          decimate_min(img, 2).ravel())
+            img[i::2, j::2] = value
+    for width in range(1, 49):
+        img = np.ascontiguousarray(levels[:7, :width])
+        np.testing.assert_array_equal(np.frombuffer(native.min2(img, *img.shape), np.uint16),
+                                      decimate_min(img, 2).ravel())
+
+
+def test_explicit_worker_xml(monkeypatch, tmp_path):
+    launch = runpy.run_path(str(Path(__file__).with_name("test_v046.py")))["LaunchTests"]().launch
+    monkeypatch.setenv("RMW_IMPLEMENTATION", "rmw_cyclonedds_cpp")
+    monkeypatch.setenv("CYCLONEDDS_URI", "file:///existing.xml")
+    xml = tmp_path/"custom.xml"
+    kw = dict(vision_dds_rx="true", vision_dds_rx_xml=str(xml))
+    with pytest.raises(RuntimeError):
+        launch(**kw)
+    xml.write_text("<CycloneDDS/>")
+    nodes = launch(**kw)
+    for name in ("depth_filter", "depth_filter_fast", "color_enhance", "obstacle_detector", "yolo_detector"):
+        env = nodes[name]["additional_env"]
+        assert env["CYCLONEDDS_URI"] == xml.as_uri()
+        assert env["ROBOT7DOF_VISION_DDS_RX"] == "custom"
+    assert os.getenv("CYCLONEDDS_URI") == "file:///existing.xml"
+    with pytest.raises(RuntimeError):
+        launch(vision_dds_rx_xml=str(xml))
+    assert launch(vision_dds_rx="true")["depth_filter"]["additional_env"]["ROBOT7DOF_VISION_DDS_RX"] == "skipped_existing"
+
+
+def test_udp_interval_does_not_invent_zero_drops():
+    key = (5, 25, "depth_pipeline", 415)
+    stats = SocketStats()
+    assert stats.update(1., {key: (22, 125)})[0]["drops_delta"] is None
+    row = stats.update(2.5, {key: (24, 0)})[0]
+    assert row["drops_delta"] == 2 and row["observed_s"] == 1.5
+    assert stats.update(3., {key: (24, 0)})[0]["drops_delta"] == 0
+    assert not stats.update(4., {})
+    assert stats.update(5., {key: (30, 10)})[0]["drops_delta"] is None
+    assert stats.update(6., {key: (2, 5)})[0]["observed_s"] is None

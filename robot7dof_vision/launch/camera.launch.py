@@ -123,14 +123,29 @@ def setup(context):
     worker_env = {k: "1" for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
                                     "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")} if isolated else {}
     notices = []
+    custom = lc("vision_dds_rx_xml").strip()
+    env = getattr(context, "environment", os.environ)
+    if custom and lc("vision_dds_rx") != "true":
+        raise RuntimeError("vision_dds_rx_xml requires vision_dds_rx:=true")
     if lc("vision_dds_rx") == "true":
-        if os.getenv("CYCLONEDDS_URI"):
-            notices.append(LogInfo(msg="vision_dds_rx skipped: preserving existing CYCLONEDDS_URI"))
-        elif os.getenv("RMW_IMPLEMENTATION") != "rmw_cyclonedds_cpp":
+        mode = "bundled"
+        if env.get("RMW_IMPLEMENTATION") != "rmw_cyclonedds_cpp":
+            mode = "skipped_rmw"
             notices.append(LogInfo(msg="vision_dds_rx skipped: set RMW_IMPLEMENTATION=rmw_cyclonedds_cpp explicitly"))
+        elif custom:
+            profile_path = Path(custom).expanduser().resolve()
+            if not profile_path.is_file():
+                raise RuntimeError(f"Missing vision_dds_rx_xml file: {profile_path}")
+            worker_env["CYCLONEDDS_URI"] = profile_path.as_uri()
+            mode = "custom"
+            notices.append(LogInfo(msg="Vision workers only: using explicit Cyclone DDS XML"))
+        elif env.get("CYCLONEDDS_URI"):
+            mode = "skipped_existing"
+            notices.append(LogInfo(msg="vision_dds_rx skipped: preserving existing CYCLONEDDS_URI"))
         else:
             worker_env["CYCLONEDDS_URI"] = Path(here, "config", "cyclone_vision_rx.xml").as_uri()
             notices.append(LogInfo(msg="Vision workers only: requesting Cyclone DDS 16 MiB receive buffers"))
+        worker_env["ROBOT7DOF_VISION_DDS_RX"] = mode
     if shared and (lc("filter") != "true" or not fast):
         raise RuntimeError("depth_shared_ingress requires filter:=true obstacles:=true fast_decimate>1")
     live_guard = lc("capture_guard") == "true"
@@ -195,7 +210,7 @@ def setup(context):
         if lc("hd_threads"):
             over["threads"] = max(1, int(lc("hd_threads")))
         actions.append(Node(package="robot7dof_vision", executable="depth_filter", name="depth_filter",
-                            parameters=[lc("filter_params"), over]))
+                            additional_env=worker_env, parameters=[lc("filter_params"), over]))
 
     # ---- chuẩn hóa màu
     if lc("enhance") == "true":
@@ -220,7 +235,7 @@ def setup(context):
                     **guard(0.10, 0.15), "filter_reserve_s": 0.012 if live_guard else 0.0}
             if not shared:
                 actions.append(Node(package="robot7dof_vision", executable="depth_filter", name="depth_filter_fast",
-                                    parameters=[lc("filter_params"), over]))
+                                    additional_env=worker_env, parameters=[lc("filter_params"), over]))
             od = {"depth_topic": "/camera/depth_fast/image_raw", "rate_hz": 30.0}
         actions.append(Node(package="robot7dof_vision", executable="obstacle_detector", name="obstacle_detector", additional_env=worker_env,
                             parameters=[od]))
@@ -270,6 +285,8 @@ def generate_launch_description():
          DeclareLaunchArgument("obstacles", default_value="false"),
          DeclareLaunchArgument("vision_v049", default_value="false", choices=["true", "false"],
                                description="Balanced Fast/HD/color scheduling and native 2x decimation"),
+         DeclareLaunchArgument("vision_dds_rx_xml", default_value="",
+                               description="Explicit worker-only Cyclone DDS XML file, overrides inherited URI"),
          DeclareLaunchArgument("vision_dds_rx", default_value="false", choices=["true", "false"],
                                description="Request larger Cyclone DDS receive buffers for vision workers only"),
          DeclareLaunchArgument("vision_v048", default_value="true", choices=["true", "false"],

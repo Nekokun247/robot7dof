@@ -5,6 +5,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace {
 using Pixel = uint16_t;
@@ -118,7 +121,25 @@ PyObject *min2(PyObject *, PyObject *args) {
     for (int y=0;y<h/2;++y) {
         auto top=src+2*y*w;
         auto bottom=top+w;
-        for (int x=0;x<w/2;++x) {
+        int x=0;
+#if defined(__SSE2__)
+        // Signed min after adding 32767 orders uint16 as 1..65535,0.
+        // Reduce two rows, then adjacent columns. Keep the low signed
+        // half of each 32-bit lane before packing eight output pixels.
+        const auto bias=_mm_set1_epi16(32767);
+        auto reduce4=[&](int i) {
+            auto a=_mm_loadu_si128(reinterpret_cast<const __m128i *>(top+i));
+            auto b=_mm_loadu_si128(reinterpret_cast<const __m128i *>(bottom+i));
+            auto v=_mm_min_epi16(_mm_add_epi16(a,bias),_mm_add_epi16(b,bias));
+            auto m=_mm_min_epi16(v,_mm_srli_epi32(v,16));
+            return _mm_srai_epi32(_mm_slli_epi32(m,16),16);
+        };
+        for (;x+8<=w/2;x+=8) {
+            auto v=_mm_packs_epi32(reduce4(2*x),reduce4(2*x+8));
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(dst+y*(w/2)+x),_mm_sub_epi16(v,bias));
+        }
+#endif
+        for (;x<w/2;++x) {
             int i=2*x;
             auto a=std::min(Pixel(top[i]-1),Pixel(top[i+1]-1));
             auto b=std::min(Pixel(bottom[i]-1),Pixel(bottom[i+1]-1));

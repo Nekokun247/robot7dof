@@ -54,7 +54,8 @@ class ColorEnhance(Node):
         self.max_hz = float(self.get_parameter("max_hz").value)
         if not np.isfinite(self.max_hz) or self.max_hz < 0:
             raise ValueError("max_hz must be finite and nonnegative")
-        self.rate_gate = CaptureRateGate()
+        self.v049 = self.declare_parameter("vision_v049", False).value
+        self.rate_gate = CaptureRateGate(adaptive=self.v049)
         self.declare_parameter("mode", "reference")
         self.declare_parameter(
             "gamma", 1.0
@@ -102,7 +103,6 @@ class ColorEnhance(Node):
         self.add_post_set_parameters_callback(self._after_set)
         latest = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
                             reliability=ReliabilityPolicy.BEST_EFFORT)
-        self.v049 = self.declare_parameter("vision_v049", False).value
         self.color_budget = ColorBudget(balanced=self.v049)
         if self.declare_parameter("adaptive_color", False).value:
             from std_msgs.msg import UInt8

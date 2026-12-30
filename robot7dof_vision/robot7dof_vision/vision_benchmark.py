@@ -524,7 +524,9 @@ def main(args=None):
                 emit("processes",rows,t)
                 process_stats.update(rows)
                 if sockets and active(sockets[0]):
-                    socket_stats.update(*sockets)
+                    interval = socket_stats.update(*sockets)
+                    emit("udp_sockets", {"sample_elapsed_s": sockets[0]-begin,
+                                         "sockets": interval}, t)
     timer=node.create_timer(1.0,system_sample)
     print(f"Benchmark {a.label}: warmup {a.warmup}s, capture {a.seconds}s -> {out}",flush=True)
     interrupted=False

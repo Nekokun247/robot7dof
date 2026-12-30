@@ -92,6 +92,7 @@ class DepthIngress(Node):
                                           native_min2=self.v049 and lane.k == 2)
                 lane.perf.metadata.update(native_spatial=self.v048, windowed_budget=self.v048)
                 lane.budget = budget
+                lane._rate_gate.adaptive = self.v049 and lane.k == 1
                 lane.project_native = self.project_native
                 lane.perf.metadata.update(isolated=True, native_projection=self.dynamic)
             self.lanes.reverse()  # Notify Fast before HD.
