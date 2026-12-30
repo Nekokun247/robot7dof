@@ -295,3 +295,13 @@ def test_preview_keeps_only_the_newest_request():
     threading.Thread(target=p.loop, daemon=True).start()
     time.sleep(0.2)
     assert [r["id"] for r in out] == ["19"]
+
+
+def test_reopened_during_paused_cycle_keeps_pause_without_commanding(g):
+    c, r, out, jobs, do = g
+    r.cyc = True
+    c.adopt({"state": "RUN", "paused": True})
+    assert c.status()["paused"] and r.pauses == []               # chỉ nhận lại trạng thái, không phát lệnh cho robot
+    assert do("CONTINUE") == [("DONE", "")] and r.pauses == [False] and not c.status()["paused"]
+    c.adopt({"state": "DONE", "paused": True})
+    assert not c.status()["paused"]

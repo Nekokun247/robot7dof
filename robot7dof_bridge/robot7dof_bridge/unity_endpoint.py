@@ -1,16 +1,24 @@
-"""Cổng nối Unity <-> ROS 2: ROS-TCP-Endpoint gốc, sửa ba chỗ làm nó sập hoặc cắt kết nối giữa lúc vận hành.
+"""Cổng nối Unity <-> ROS 2: ROS-TCP-Endpoint gốc 0.7.0, sửa những chỗ làm nó sập, cắt kết nối, ăn hết một nhân CPU hoặc gửi trễ.
 
   ros2 run robot7dof_bridge unity_endpoint                       (mặc định nghe 0.0.0.0, cổng 10000)
   ros2 run robot7dof_bridge unity_endpoint --ros-args -p ROS_TCP_PORT:=10001
+  ros2 launch robot7dof_bridge robot.launch.py unity:=true ...   (chạy kèm robot, chết thì tự mở lại)
 
-Bản gốc 0.7.0:
+Bản gốc 0.7.0 và cách sửa:
   1. Unity nối lại (bấm Play lại, rớt mạng) là đăng ký lại mọi topic, bản gốc hủy node cũ đúng lúc executor đang chờ trên node đó
      -> rclpy ném InvalidHandle và cả tiến trình sập. Ở đây: cùng topic, cùng kiểu thì giữ nguyên node cũ.
   2. Unity thôi nghe một topic (đổi kênh ảnh) gửi __remove_subscriber, bản gốc không có lệnh này -> AttributeError, cắt kết nối.
   3. Lệnh lạ hoặc sai tham số cũng cắt kết nối. Ở đây: ghi cảnh báo rồi bỏ qua.
+  4. Gọi dịch vụ (Unity lấy lại Planning Scene mỗi 5 s): bản gốc chờ bằng vòng lặp rỗng, ăn trọn một nhân CPU tới khi có câu trả lời, và
+     không bao giờ thôi nếu move_group tắt giữa chừng. Ở đây: ngủ chờ, quá CALL_TIMEOUT_S thì bỏ.
+  5. Hàng đợi gửi không giới hạn: Unity đứng hình thì ảnh dồn lại, khi chạy tiếp phải xem hết ảnh cũ. Ở đây: ứ hàng thì bỏ ảnh.
+  6. Gói nhỏ (góc khớp, trạng thái) bị TCP giữ lại chờ gộp (thuật toán Nagle). Ở đây: TCP_NODELAY.
+  7. Tin từ ROS được giải mã rồi mã hóa lại y như cũ. Ở đây: chuyển thẳng các byte gốc.
 """
 import json
+import socket
 import sys
+import threading
 
 import rclpy
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
@@ -22,42 +30,100 @@ except ImportError:                                               # rclpy bản 
         pass
 
 try:
+    from rclpy.qos import QoSProfile
+    from rclpy.serialization import deserialize_message
     from ros_tcp_endpoint import TcpServer
+    from ros_tcp_endpoint.client import ClientThread
     from ros_tcp_endpoint.server import SysCommands
+    from ros_tcp_endpoint.service import RosService
+    from ros_tcp_endpoint.subscriber import RosSubscriber
+    from ros_tcp_endpoint.tcp_sender import UnityTcpSender
 except ImportError:
-    TcpServer, SysCommands = object, object
+    TcpServer = SysCommands = RosService = RosSubscriber = UnityTcpSender = object
+
+CALL_TIMEOUT_S = 10.0             # dài hơn hạn chờ của Unity (3 s): câu trả lời muộn vẫn được chuyển, Unity tự bỏ
+IMAGE_TYPES = ("Image", "CompressedImage")
+IMAGE_BACKLOG, BACKLOG = 20, 2000        # số gói đang chờ gửi: quá mức đầu thì bỏ ảnh, quá mức sau (Unity treo hẳn) thì bỏ mọi tin
+
+
+class SafeService(RosService):
+    def send(self, data):
+        if not self.cli.service_is_ready():
+            self.get_logger().warning(f"bỏ qua lời gọi {self.service_topic}: dịch vụ chưa chạy", throttle_duration_sec=30.0)
+            return None
+        done = threading.Event()
+        fut = self.cli.call_async(deserialize_message(data, type(self.req)))
+        fut.add_done_callback(lambda _f: done.set())
+        if not done.wait(CALL_TIMEOUT_S):
+            self.cli.remove_pending_request(fut)
+            self.get_logger().warning(f"{self.service_topic} không trả lời trong {CALL_TIMEOUT_S:.0f} s", throttle_duration_sec=30.0)
+            return None
+        try:
+            return fut.result()
+        except Exception as e:  # noqa: BLE001
+            self.get_logger().warning(f"{self.service_topic} báo lỗi: {type(e).__name__}: {e}")
+            return None
+
+
+class SafeSubscriber(RosSubscriber):
+    """Nhận byte gốc (raw) và chuyển thẳng cho Unity."""
+
+    def create_subscription(self, msg_type, topic, callback, qos, **kw):
+        return super().create_subscription(msg_type, topic, callback, qos, raw=True, **kw)
+
+    def send(self, data):
+        self.tcp_server.unity_tcp_sender.send_raw(self.topic, bytes(data), self.msg.__name__ in IMAGE_TYPES)
+
+
+class SafeSender(UnityTcpSender):
+    dropped = 0
+
+    def send_raw(self, topic, data, image=False):
+        q = self.queue                                            # luồng khác có thể đặt lại None ngay sau khi kiểm
+        if q is None:
+            return
+        if q.qsize() > (IMAGE_BACKLOG if image else BACKLOG):
+            self.dropped += 1
+            return
+        name = topic.encode("utf-8")
+        q.put(b"".join((len(name).to_bytes(4, "little"), name, len(data).to_bytes(4, "little"), data)))
 
 
 class SafeCommands(SysCommands):
-    def _keep(self, table, topic, name, ext="msg"):
-        """True: topic đã đăng ký đúng kiểu này, dùng tiếp node đang có."""
-        node = table.get(topic)
-        return node is not None and self._types.get((id(table), topic)) == (name, ext)
-
-    def _register(self, table, topic, name, ext, make):
-        if self._keep(table, topic, name, ext):
-            return
-        make()
-        if topic in table:
-            self._types[(id(table), topic)] = (name, ext)
-
     def __init__(self, tcp_server):
         super().__init__(tcp_server)
         self._types = {}
 
-    def subscribe(self, topic, message_name):
-        self._register(self.tcp_server.subscribers_table, topic, message_name, "msg", lambda: super(SafeCommands, self).subscribe(topic, message_name))
+    def _register(self, table, topic, name, ext, make):
+        """Cùng topic, cùng kiểu: dùng tiếp node đang có. Khác kiểu: thay node."""
+        if topic in table and self._types.get((id(table), topic)) == (name, ext):
+            return
+        cls = self.resolve_message_name(name, ext) if topic and name else None
+        if cls is None:
+            self.tcp_server.logwarn(f"không đăng ký được '{topic}': không có kiểu '{name}'")
+            return
+        self._remove(table, topic)
+        node = make(cls)
+        table[topic] = node
+        self._types[(id(table), topic)] = (name, ext)
+        if self.tcp_server.executor is not None:
+            self.tcp_server.executor.add_node(node)
+        self.tcp_server.loginfo(f"đăng ký {topic} ({name})")
 
-    def publish(self, topic, message_name, queue_size=10, latch=False):
-        self._register(self.tcp_server.publishers_table, topic, message_name, "msg",
-                       lambda: super(SafeCommands, self).publish(topic, message_name, queue_size, latch))
+    def subscribe(self, topic, message_name):
+        self._register(self.tcp_server.subscribers_table, topic, message_name, "msg", lambda c: SafeSubscriber(topic, c, self.tcp_server))
 
     def ros_service(self, topic, message_name):
-        self._register(self.tcp_server.ros_services_table, topic, message_name, "srv", lambda: super(SafeCommands, self).ros_service(topic, message_name))
+        self._register(self.tcp_server.ros_services_table, topic, message_name, "srv", lambda c: SafeService(topic, c))
+
+    def publish(self, topic, message_name, queue_size=10, latch=False):
+        from ros_tcp_endpoint.publisher import RosPublisher
+        self._register(self.tcp_server.publishers_table, topic, message_name, "msg",
+                       lambda c: RosPublisher(topic, c, queue_size=queue_size, latch=latch))
 
     def unity_service(self, topic, message_name):
-        self._register(self.tcp_server.unity_services_table, topic, message_name, "srv",
-                       lambda: super(SafeCommands, self).unity_service(topic, message_name))
+        from ros_tcp_endpoint.unity_service import UnityService
+        self._register(self.tcp_server.unity_services_table, topic, message_name, "srv", lambda c: UnityService(str(topic), c, self.tcp_server))
 
     def _remove(self, table, topic):
         node = table.pop(topic, None)
@@ -67,7 +133,7 @@ class SafeCommands(SysCommands):
         if self.tcp_server.executor is not None:
             self.tcp_server.executor.remove_node(node)           # rút khỏi executor trước, hủy sau
         node.unregister()
-        self.tcp_server.loginfo(f"Thôi nghe / phát {topic}")
+        self.tcp_server.loginfo(f"thôi dùng {topic}")
 
     def remove_subscriber(self, topic):
         self._remove(self.tcp_server.subscribers_table, topic)
@@ -86,6 +152,30 @@ class SafeTcpServer(TcpServer):
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
         self.syscommands = SafeCommands(self)
+        self.unity_tcp_sender = SafeSender(self)
+        self.sock = None
+
+    def open(self):
+        """Mở cổng ngay ở luồng chính: cổng đang bị chiếm thì báo rõ rồi thoát, không chạy tiếp mà không ai nối vào được."""
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((self.tcp_ip, self.tcp_port))
+        self.sock.listen(self.connections)
+        self.loginfo(f"chờ Unity ở {self.tcp_ip}:{self.tcp_port}")
+
+    def listen_loop(self):
+        while True:
+            try:
+                conn, (ip, port) = self.sock.accept()
+            except OSError as e:
+                if self.sock.fileno() < 0:
+                    return
+                self.logerr(f"lỗi khi nhận kết nối: {e}")
+                continue
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            t = ClientThread(conn, self, ip, port)
+            t.daemon = True                                       # tắt node không phải chờ Unity ngắt trước
+            t.start()
 
     def handle_syscommand(self, topic, data):
         name = topic[2:]
@@ -120,12 +210,18 @@ def main(args=None):
         sys.exit("chưa có gói ros_tcp_endpoint trong workspace (nhánh main-ros2 của Unity-Technologies/ROS-TCP-Endpoint)")
     rclpy.init(args=args)
     server = SafeTcpServer("UnityEndpoint")
+    try:
+        server.open()
+    except OSError as e:
+        rclpy.try_shutdown()
+        sys.exit(f"không mở được cổng {server.tcp_port}: {e}. Đã có một unity_endpoint hoặc ros_tcp_endpoint khác đang chạy?")
     server.start()
     try:
         server.setup_executor()
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        server.sock.close()
         rclpy.try_shutdown()
 
 

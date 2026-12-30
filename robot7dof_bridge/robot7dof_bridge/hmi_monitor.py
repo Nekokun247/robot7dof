@@ -17,7 +17,8 @@
 2. /task/state: chương trình gắp thả tắt giữa chừng (Ctrl+C, lỗi) thường không kịp gửi tin kết thúc. Khi topic không còn ai phát mà
    trạng thái cuối vẫn là đang chạy, node này gửi thay một tin FAIL với các số đo cuối cùng.
 
-3. /twin/state (JSON, 10 Hz): mức của tầng an toàn và vật cản đang chuyển động (twin_state.py).
+3. /twin/state (JSON, 10 Hz): mức của tầng an toàn, vật cản đang chuyển động, tư thế TCP theo góc khớp đo (twin_state.py).
+     tcp: [x, y, z mm, roll, pitch, yaw độ] của tool_link trong world; [] khi không có góc khớp mới.
 
 Chỉ để HIỂN THỊ. Tránh va chạm vẫn do MoveIt, CBF-QP và servo_guard; node này không ra lệnh cho robot.
 Khoảng cách chỉ tính khi có node đang nghe, nên không tốn CPU lúc không mở Unity.
@@ -185,6 +186,7 @@ class Vision:
 
 def main():
     import rclpy
+    import rclpy.executors
     from nav_msgs.msg import Path
     from rclpy.node import Node
     from robot7dof_scene_tools.srv import ComputeDistances
@@ -245,7 +247,9 @@ def main():
             seen = not self.store.stale(t)
             obs = twin_state.moving(self.store.snapshot()[0], t) if seen else []
             guard = self.task.active(time.monotonic()) and bool((self.task.last or {}).get("online"))
-            self.pub_twin.publish(String(data=json.dumps(dict(safety=self.safety.state(t, guard, bool(obs), seen), obs=obs))))
+            self.pub_twin.publish(String(data=json.dumps(dict(
+                safety=self.safety.state(t, guard, bool(obs), seen), obs=obs,
+                tcp=twin_state.tcp_pose(self.q, self.T_wb) if self.q is not None and time.monotonic() - self.t_q < 0.5 else []))))
 
         def on_obs(self, m):
             try:
@@ -310,7 +314,7 @@ def main():
     n = HmiMonitor()
     try:
         rclpy.spin(n)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
         n.destroy_node()

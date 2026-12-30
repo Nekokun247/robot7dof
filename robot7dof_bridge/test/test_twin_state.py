@@ -87,3 +87,15 @@ def test_moving_obstacles_are_predicted_and_static_ones_left_out():
          "motion": "entering"}, {"id": 4, "center_world_mm": [1, 2, 3], "size_mm": [10, 10, 10]}]}
     m = ts.moving(parse_obstacles_json(d, 10.0), 10.1)
     assert len(m) == 1 and m[0]["id"] == "3" and m[0]["c"] == [0.32, 0.2, 0.05] and m[0]["human"] and m[0]["yaw"] == 30.0
+
+
+def test_tcp_pose_matches_arm_kinematics():
+    from robot7dof_bridge.arm_const import BASE_XYZ_M
+    from robot7dof_bridge.hmi_monitor import base_transform
+    T = base_transform(list(BASE_XYZ_M), 0.0)
+    x, y, z, r, p, w = ts.tcp_pose(q(), T)
+    assert (x, y) == (342.0, 250.0) and abs(z - 194.8) < 0.1 and abs(abs(r) - 180) < 0.01 and abs(p) < 0.01 and abs(w) < 0.01
+    x2, y2, z2, *_ = ts.tcp_pose(q(j1=90), T)                    # xoay khớp 1: đầu công cụ đi vòng quanh đế
+    b = 1000 * np.array(BASE_XYZ_M)
+    assert np.allclose([x2 - b[0], y2 - b[1]], [-(y - b[1]), x - b[0]], atol=0.05) and abs(z2 - z) < 0.05
+    assert abs(abs(ts.tcp_pose(q(j7=30), T)[5]) - 30) < 0.05

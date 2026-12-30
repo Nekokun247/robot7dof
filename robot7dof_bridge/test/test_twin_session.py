@@ -106,6 +106,36 @@ def test_disk_problem_stops_auto_recording(tmp_path):
     r.tick()                                                     # không thử lại liên tục
 
 
+def test_write_error_mid_session_keeps_node_alive_and_session(rec):
+    r, run, bags, root = rec
+    run("RUN", 3)
+
+    def full(*_):
+        raise RuntimeError("No space left on device")
+    bags[0].write = full
+    run("RUN", 3)                                                # không ném lỗi ra callback của node
+    assert not r.active and bags[0].closed and r.failed and not r.auto_on
+    assert len(ts.load_sessions(root)) == 1 and len(bags) == 1   # không mở phiên mới liên tục
+
+
+def test_disk_filling_up_stops_session(rec, monkeypatch):
+    r, run, bags, root = rec
+    run("RUN", 3)
+    monkeypatch.setattr(tr.shutil, "disk_usage", lambda _p: type("U", (), {"free": 10})())
+    run("RUN", 6)
+    assert not r.active and bags[0].closed and r.failed
+
+
+def test_forgotten_manual_session_ends(rec):
+    r, run, bags, root = rec
+    r.start()
+    r.t0 -= int((tr.MANUAL_MAX_S - 1) * S)
+    run(None, 0.5)
+    assert r.active
+    run(None, 1)
+    assert not r.active and not r.failed and ts.load_sessions(root)[0]["result"] == "manual"
+
+
 def test_broken_info_is_skipped(tmp_path):
     for n, t in (("a", "{"), ("b", "{}"), ("c", '{"dur": 1, "start": "2026-12-25T17:00:00"}')):
         (tmp_path / n).mkdir()

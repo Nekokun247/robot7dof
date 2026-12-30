@@ -27,6 +27,7 @@ from pathlib import Path
 from robot7dof_bridge import twin_session as ts
 
 PRE_S, END_S, SILENT_S = 2.0, 1.0, 3.0
+MANUAL_MAX_S = 1800.0            # ghi tay dài nhất
 ALWAYS = (ts.JOINTS, ts.DESIRED, ts.SERVO, ts.INFO, ts.TASK, ts.PATH, ts.TWIN)       # nghe liên tục để có phần trước khi bắt đầu
 MIN_FREE = 500 * 1024 * 1024
 
@@ -45,6 +46,7 @@ class Recorder:
         self.pre, self.w, self.info = deque(), None, {}
         self.task, self.t_task, self.t_idle = {}, 0, None
         self.sim, self.sig = False, 0                            # sig tăng khi danh sách phiên đổi
+        self.failed, self.t_disk = False, 0                      # failed: phiên vừa rồi bị cắt vì không ghi được ra đĩa
         self.ignore_task = False                                 # người vận hành bấm dừng ghi giữa chu trình: không tự ghi lại chu trình đó
 
     @property
@@ -56,7 +58,10 @@ class Recorder:
 
     def feed(self, topic, data, t_ns):
         if self.active:
-            self.w.write(topic, data, t_ns)
+            try:
+                self.w.write(topic, data, t_ns)
+            except Exception as e:                               # noqa: BLE001 - đĩa đầy giữa chừng: giữ phần đã ghi, node phải sống tiếp
+                self.abandon(f"{type(e).__name__}: {e}")
         else:
             self.pre.append((t_ns, topic, data))
             while self.pre and t_ns - self.pre[0][0] > PRE_S * 1e9:
@@ -82,7 +87,13 @@ class Recorder:
             if run and self.auto_on and not self.ignore_task:
                 self.start(auto=True)
             return
+        if t - self.t_disk > 5e9:
+            self.t_disk = t
+            if shutil.disk_usage(self.root).free < MIN_FREE:
+                return self.abandon("đĩa sắp đầy")
         if not self.info["auto"]:
+            if self.seconds() > MANUAL_MAX_S:                    # quên bấm dừng: khoảng 5 MB mỗi phút, để qua đêm là vài GB
+                self.stop()
             return
         if run:
             self.t_idle = None
@@ -119,6 +130,15 @@ class Recorder:
             self.t0 = min(self.t0, t)
             self.w.write(topic, data, t)
         self.pre.clear()
+
+    def abandon(self, why):
+        """Không ghi tiếp được: đóng phiên với phần đã có, thôi tự ghi cho tới khi mở lại node."""
+        print(f"dừng phiên ghi: {why}")
+        self.auto_on, self.failed = False, True
+        try:
+            self.stop()
+        except Exception as e:                                   # noqa: BLE001
+            print(f"không đóng được phiên ghi: {type(e).__name__}: {e}")
 
     def stop(self, by_user=False):
         if not self.active:
@@ -356,6 +376,9 @@ def main():
                 self.get_logger().error(f"không tự ghi được phiên ({e.code}): đĩa đầy hoặc không có quyền ghi vào {self.root}")
             except Exception as e:                               # noqa: BLE001 - lỗi ghi không được làm chết node
                 self.get_logger().error(f"lỗi khi ghi phiên: {type(e).__name__}: {e}")
+            if self.rec.failed:
+                self.rec.failed = False
+                self.last = dict(last_id="", last_ok=False, last_code="REC_DISK")
             if self.rec.active != was or (self.rec.active and self.sub_clear is None) or (not self.rec.active and self.sub_clear is not None):
                 self.switch()
             if self.rec.active:

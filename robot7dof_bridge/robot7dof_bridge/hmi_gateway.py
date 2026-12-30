@@ -178,6 +178,11 @@ class Core:
         with self.lock:
             return "BUSY" if self.job else ("CYCLE" if self.robot.cycle_active() else "")
 
+    def adopt(self, task):
+        """Node vừa được mở lại giữa một chu trình đang tạm dừng: nhận lại trạng thái đó để màn hình hiện nút Tiếp tục, không phát lệnh gì."""
+        with self.lock:
+            self.paused = self.paused or (task.get("state") in ("RUN", "DETECT") and bool(task.get("paused")))
+
     def set_pause(self, on):
         self.paused = bool(on)
         self.robot.set_pause(self.paused)
@@ -306,7 +311,7 @@ def main():
             self.pub_ans = node.create_publisher(String, "/hmi/pick_answer", 10)
             self.pub_pause = node.create_publisher(Bool, "/hmi/pause", QoSProfile(
                 depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-            self.set_pause(False)
+            # KHÔNG phát "hết tạm dừng" ở đây: launch tự mở lại node này khi nó chết, lúc đó robot có thể đang tạm dừng giữa chu trình
             self.fk_cli = mp.create_client(GetPositionFK, "compute_fk")
             node.create_subscription(String, "/robot/info", self.on_info, 5)
             node.create_subscription(String, "/task/state", self.on_task, 10)
@@ -323,8 +328,13 @@ def main():
         def on_info(self, m):
             self.info, self.t_info = self.parse(m), time.monotonic()
 
+        on_first_task = None                                     # main() đặt; gọi một lần với tin /task/state đầu tiên
+
         def on_task(self, m):
             self.task, self.t_task = self.parse(m), time.monotonic()
+            f, self.on_first_task = self.on_first_task, None
+            if f is not None:
+                f(self.task)
             if self.task.get("state") == "FAIL":
                 self.t_fail = self.t_task
 
@@ -477,6 +487,7 @@ def main():
 
     core = Core(robot, send)
     robot.busy = core.busy_code
+    robot.on_first_task = core.adopt
     pub_p = node.create_publisher(String, "/hmi/preview_reply", 5)
     robot.preview = Preview(robot, lambda r: pub_p.publish(String(data=json.dumps(r, ensure_ascii=False))), Refuse)
     node.create_subscription(String, "/hmi/preview", lambda m: robot.preview.ask(m.data), 5)

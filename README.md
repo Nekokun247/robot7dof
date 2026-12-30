@@ -43,4 +43,5 @@ Từ firmware v0.35, **nhả nút trên robot là E-STOP** (dừng và khoá, kh
 `/robot/park` trước. Bảng đầy đủ: `firmware/history/CHANGES_v0.35.md`.
 Thử STOP lúc đang chạy trực tuyến: `ros2 run robot7dof_bridge stop_online` (tự canh lúc bấm và chấm điểm).
 
-Cổng nối Unity: `ros2 run robot7dof_bridge unity_endpoint` (thay `ros_tcp_endpoint default_server_endpoint`: bản gốc cắt kết nối khi đổi kênh ảnh và có thể sập khi Unity nối lại).
+Cổng nối Unity: `ros2 run robot7dof_bridge unity_endpoint`, hoặc thêm `unity:=true` vào `robot.launch.py` (chết thì tự mở lại). Không dùng `ros_tcp_endpoint default_server_endpoint`: bản gốc
+cắt kết nối khi đổi kênh ảnh, và chiếm trọn một nhân CPU mỗi lần Unity hỏi cảnh từ MoveIt, làm góc khớp trên màn hình trễ thêm hàng chục ms.

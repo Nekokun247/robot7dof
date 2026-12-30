@@ -176,6 +176,7 @@ class YoloDetector(Node):
         self.declare_parameter("rate_hz", 15.0)         # trần tần số chạy (0 = nhanh nhất có thể)
         self.declare_parameter("debug_jpeg_hz", 10.0)   # trần tần số /targets/debug/compressed (0 = tắt)
         self.declare_parameter("debug_jpeg_quality", 80)
+        self.declare_parameter("debug_jpeg_width", 960)     # Unity hiện rộng nhất khoảng 640 px và giải nén ở luồng vẽ: 1280 chỉ tốn thêm; 0 = giữ nguyên cỡ
         self.declare_parameter("max_dt_s", 0.12)        # lệch thời gian tối đa giữa ảnh màu và độ sâu
         self.declare_parameter("world_frame", "world")
         self.declare_parameter("color_topic", "/camera/color_enhanced/image_raw")
@@ -536,7 +537,9 @@ class YoloDetector(Node):
         if jpg:
             self._t_jpg = max(self._t_jpg + 1.0 / hz, now - 1.0 / hz)     # giữ nhịp trung bình: nguồn 15 Hz, trần 10 Hz -> 10 Hz, không tụt còn 7.5
             q = min(100, max(10, int(self.get_parameter("debug_jpeg_quality").value)))
-            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q])
+            w = int(self.get_parameter("debug_jpeg_width").value)
+            small = cv2.resize(img, (w, round(img.shape[0] * w / img.shape[1])), interpolation=cv2.INTER_AREA) if 0 < w < img.shape[1] else img
+            ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, q])
             if ok:
                 self.pub_jpg.publish(CompressedImage(header=header, format="jpeg", data=array.array("B", buf.tobytes())))
 

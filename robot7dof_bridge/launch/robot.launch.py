@@ -6,6 +6,8 @@ robot.launch.py - MoveIt2 + node cầu nối + scene_tools (C++), KHÔNG có ros
     ros2 launch robot7dof_bridge robot.launch.py workcell:=false           # chỉ robot, không có khung camera
     ros2 launch robot7dof_bridge robot.launch.py sim:=true vision:=true    # robot ảo + vật cản camera (dyn_obstacle_sim)
 
+unity:=true: chạy kèm cổng nối Unity (unity_endpoint), khỏi mở thêm terminal.
+
 vision (auto | true | false): chạy kèm vision_scene_sync (/obstacles/json -> Planning Scene). auto = bật với robot thật,
 tắt với sim:=true — nếu bật mà không có camera, /vision_scene_sync/status báo ok = false và pick_place (--vision-gate
 auto) sẽ chặn chuyển động. Tham số riêng: vision_params:=<file yaml> (mặc định: giá trị trong vision_scene_sync.py).
@@ -52,17 +54,22 @@ def setup(context):
                     mc.joint_limits],
     )
 
+    # Các node phục vụ màn hình Unity: chết thì tự mở lại. Không áp dụng cho bridge: phần điều khiển robot dừng thì phải có người xem
+    again = dict(respawn=True, respawn_delay=2.0)
+
     # khoảng cách robot – vật cản cho bản sao số Unity; chỉ tính khi có node nghe /robot/clearance
-    hmi_monitor = Node(package="robot7dof_bridge", executable="hmi_monitor", name="hmi_monitor", output="screen")
+    hmi_monitor = Node(package="robot7dof_bridge", executable="hmi_monitor", name="hmi_monitor", output="screen", **again)
 
     # nhận lệnh vận hành từ Unity (FK, IK, Home, tay kẹp, chạy chu trình...), trả lời từng lệnh; tham số: config/hmi.yaml
     hmi_gateway = Node(package="robot7dof_bridge", executable="hmi_gateway", name=None, output="screen",
-                       parameters=[LaunchConfiguration("hmi_params")])
+                       parameters=[LaunchConfiguration("hmi_params")], **again)
 
     # ghi từng chu trình thành một phiên và phát lại cho Unity (topic /replay/...), xem twin_recorder.py
-    recorder = Node(package="robot7dof_bridge", executable="twin_recorder", name="twin_recorder", output="screen")
+    recorder = Node(package="robot7dof_bridge", executable="twin_recorder", name="twin_recorder", output="screen", **again)
 
     out = [bridge, scene_tools, hmi_monitor, hmi_gateway, recorder]
+    if context.launch_configurations.get("unity", "false").lower() in ("1", "true", "yes"):
+        out.append(Node(package="robot7dof_bridge", executable="unity_endpoint", output="screen", **again))
 
     vis = context.launch_configurations.get("vision", "auto").lower()
     sim = context.launch_configurations.get("sim", "false").lower() in ("1", "true", "yes")
@@ -88,6 +95,7 @@ def generate_launch_description():
                               description="true = khung + camera theo CAD trong mô tả robot (hiện + kiểm va chạm)"),
         DeclareLaunchArgument("vision", default_value="auto",
                               description="vision_scene_sync: auto (bật với robot thật, tắt với sim) | true | false"),
+        DeclareLaunchArgument("unity", default_value="false", description="true = chạy kèm unity_endpoint (cổng nối màn hình Unity, 10000)"),
         DeclareLaunchArgument("vision_params", default_value="", description="file yaml tham số vision_scene_sync"),
         DeclareLaunchArgument("params", default_value=PathJoinSubstitution(
             [FindPackageShare("robot7dof_bridge"), "config", "bridge.yaml"]), description="file tham số của node"),

@@ -2,6 +2,7 @@
 
 Chỉ để HIỂN THỊ và GHI LẠI, không ra lệnh cho robot:
   Safety    có thấy vật động không, chức năng né vật động có đang bật không, robot có bị giảm tốc hay dừng vì nó không.
+  tcp_pose() tư thế đầu công cụ theo góc khớp đo.
   moving()  vật cản đang chuyển động, vị trí dự đoán tới lúc gửi.
 """
 from __future__ import annotations
@@ -11,6 +12,7 @@ from collections import deque
 
 import numpy as np
 
+from robot7dof_bridge import kin
 from robot7dof_bridge.safety import REDUCED, STOP, SSMConfig
 
 class OnlineCommand:
@@ -106,6 +108,15 @@ class Safety:
                 self.t_level = t
             self.level, self.pct = lv, pct
         return dict(level=self.level, pct=self.pct, online=online, moving=t - self.t_moving < self.SEEN_S, seen=bool(seen))
+
+
+def tcp_pose(q, T_wb):
+    """[x, y, z (mm), roll, pitch, yaw (độ)] của tool_link trong world, tính từ góc khớp ĐO bằng đúng mô hình động học mà robot dùng.
+    Unity hiện số này; lấy từ mô hình 3D thì lẫn sai số của bộ giải vật lý."""
+    T = np.asarray(T_wb, float) @ kin.fk_frames(np.asarray(q, float))[-1]
+    R = T[:3, :3]
+    rpy = (math.atan2(R[2, 1], R[2, 2]), math.asin(min(1.0, max(-1.0, -R[2, 0]))), math.atan2(R[1, 0], R[0, 0]))
+    return [round(1000.0 * float(v), 2) for v in T[:3, 3]] + [round(math.degrees(v), 2) for v in rpy]
 
 
 def moving(obstacles, t):
