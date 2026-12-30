@@ -214,12 +214,15 @@ class YoloDetector(Node):
         self._pub_mk_ids = set()
         self._t_align = 0.0
 
-        self.add_on_set_parameters_callback(self._check_model_params)
-        self.add_post_set_parameters_callback(self._after_set)
-        self.perf = PerfProbe(self)
+        # Jazzy also invokes on-set callbacks during declaration. Declare
+        # startup-only parameters before installing the runtime guards.
         directory = self.declare_parameter("vision_evidence_dir", "").value
         if directory and not self.v0413:
             raise ValueError("vision_evidence_dir requires vision_v0413")
+
+        self.add_on_set_parameters_callback(self._check_model_params)
+        self.add_post_set_parameters_callback(self._after_set)
+        self.perf = PerfProbe(self)
         self.evidence = TargetEvidence(directory, self.perf.count) if directory else None
         self.pub_json = self.create_publisher(String, "/targets/json", 10)
         self.pub_mk = self.create_publisher(MarkerArray, "/targets/markers", 10)
