@@ -1,0 +1,190 @@
+"""Các lỗi tìm ra ở lần rà soát 31/12/2026. Mỗi kiểm thử dựng lại đúng tình huống gây lỗi; mã trước ngày đó trượt."""
+import os
+import sys
+import threading
+import time
+import types
+
+import numpy as np
+import pytest
+
+from robot7dof_bridge import kin
+from robot7dof_bridge.cbf_qp import CBFParams, barrier_rows, solve_qp
+from robot7dof_bridge.dyn_obstacles import DynObstacle, ObstacleStore
+from robot7dof_bridge.online_cbf import OnlineParams, OnlineTracker
+from robot7dof_bridge.online_exec import McuLink, tight_pairs
+from robot7dof_bridge.servo_guard import ServoGuard
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+Q_A = np.array([0.61, 0.67, -0.28, -0.36, 0.08, -0.53, 0.37])
+Q_B = np.array([-0.39, 0.38, -0.09, 0.14, -0.10, -0.76, 0.50])
+
+
+# ---------------------------------------------------------------- 1. tầng giám sát ghi đè lệnh khi còn điểm đang bay
+def _person_steps_in(delay, T=4.0):
+    """Tay đang chạy A -> B; người ở gần từ 0.8 s tới 2.0 s. delay: số nhịp 10 ms từ lúc máy tính gửi điểm tới lúc bridge xử lý."""
+    store = ObstacleStore(0.5, True)
+    tr = OnlineTracker([Q_A, Q_B], OnlineParams(), q0=Q_A)
+    guard = ServoGuard(store=store, T_base_world=np.eye(4), dt=0.01)
+    guard.reset(Q_A)
+    link, wire, back, st, Q = McuLink(0.01, 0), [], [], None, []
+    p = kin.fk(Q_A + 0.4 * (Q_B - Q_A))[:3, 3]
+    for k in range(int(T / 0.01)):
+        t = k * 0.01
+        if k % 3 == 0:
+            store.update([DynObstacle("1", p + [0.0, -0.45, -0.1], np.array([0.06, 0.06, 0.4]), 0.0, np.array([0.0, 0.05, 0.0]), 0.01, t, True,
+                                      "entering")] if 0.8 < t < 2.0 else [], t)
+        while back and back[0][0] <= k:
+            st = back.pop(0)[1]
+        hold, _, shift = link.on_state(st)
+        if shift is not None:
+            tr.resync(tr.q + shift, link.qd_sent)
+        q, _ = tr.step(t, hold=hold)
+        wire.append((k + delay, link.push(q), q))
+        while wire and wire[0][0] <= k:
+            _, seq, q = wire.pop(0)
+            qo, inf = guard.filter(q, t)
+            back.append((k + 1, dict(seq=str(seq), lead=8, mode=inf["mode"], override=inf["override"], q_sent=list(qo), qd_sent=list(guard.qd), ok=True)))
+            Q.append(qo)
+    V = np.degrees(np.diff(np.array(Q)[:, :6], axis=0)) / 0.01
+    return V, np.degrees(np.array(Q)), link.n_override
+
+
+@pytest.mark.parametrize("delay", [0, 1, 2, 4])
+def test_override_is_applied_once_whatever_the_delay(delay):
+    V, Q, n = _person_steps_in(delay)
+    assert n > 50                                                   # tầng giám sát có bắt dừng
+    assert np.abs(V).max() < 25.0                                   # trước: 126 °/s từ độ trễ 2 nhịp
+    assert np.abs(np.diff(V, axis=0)).max() / 0.01 < 250.0          # trước: 3175 °/s² (1 nhịp), 25 200 °/s² (2 nhịp)
+    assert V[:, 0].max() < 1.0                                      # J1 đi theo chiều âm, không được giật lùi
+    assert Q[-1, 0] > np.degrees(Q_B[0]) - 0.5                       # không vọt quá đích
+
+
+# ---------------------------------------------------------------- 2. QP suy biến
+@pytest.mark.parametrize("seed", [93, 488, 548, 646, 654, 1, 2, 3])
+def test_qp_at_the_boundary_with_every_row_active(seed):
+    """b = 0: đứng đúng ở biên với nhiều vật. Năm hạt đầu: trước đây hết 100 vòng lặp mà trả về x = 0 dù có nghiệm khác 0 (robot tưởng kẹt)."""
+    rng = np.random.default_rng(seed)
+    J, W = rng.normal(size=(6, 7)), np.diag([1, 1, 1, 0.01, 0.01, 0.01])
+    H, f = J.T @ W @ J + 1e-5 * np.eye(7), -J.T @ W @ rng.normal(size=6) * 0.3
+    A = np.vstack([rng.normal(size=(9, 7)) * 0.3, np.eye(7), -np.eye(7)])
+    b = np.concatenate([np.zeros(9), -np.full(14, 0.4)])
+    x, lam, it, act = solve_qp(H, f, A, b)
+    assert it < 60 and np.min(A @ x - b) > -1e-8
+    # điều kiện KKT: đủ để là nghiệm tối ưu của bài toán lồi
+    assert np.min(lam) > -1e-8 and np.max(np.abs(H @ x + f - A.T @ lam)) < 1e-7
+    assert np.max(np.abs(lam * (A @ x - b))) < 1e-7
+
+
+# ---------------------------------------------------------------- 3. bản sao cảnh
+def test_swapping_the_sides_of_a_box_is_a_scene_change():
+    pytest.importorskip("coal")
+    from dyn_bench import setup
+    from moveit_msgs.msg import PlanningScene
+
+    from robot7dof_bridge.scene import make_object
+    sg, d = setup(), []
+    for size in ([300, 40, 200], [40, 300, 200]):
+        s = PlanningScene()
+        s.world.collision_objects = [make_object("hop", "box", size, [420, 250, 100], 0.0)]
+        sg.load_scene(s)
+        d.append((sg.version, min(r[0] for r in sg.distances(np.zeros(7), 1.0, False))))
+    fresh = setup()
+    fresh.load_scene(s)
+    assert d[1][0] == d[0][0] + 1
+    assert d[1][1] == pytest.approx(min(r[0] for r in fresh.distances(np.zeros(7), 1.0, False)), abs=1e-6)
+
+
+def test_failed_scene_read_is_asked_again():
+    geom = pytest.importorskip("robot7dof_bridge.geom")
+    pytest.importorskip("moveit_msgs")
+
+    def wait(_fut, timeout):
+        raise TimeoutError("x")
+    m = object.__new__(geom.SceneMirror)
+    m._rlock, m.lock, m.dirty, m.t_load, m.t_msg, m.timeout = threading.Lock(), threading.RLock(), True, time.time(), time.time(), 1.0
+    m.node = types.SimpleNamespace(wait=wait, ps_cli=types.SimpleNamespace(call_async=lambda r: None))
+    with pytest.raises(TimeoutError):
+        m.refresh()
+    assert m.dirty and m.stale()
+
+
+# ---------------------------------------------------------------- 4. tầng canh hỏng thì phải dừng robot
+def _runner(mods, fail):
+    x = object.__new__(mods.MotionExec)
+    calls = []
+    x._mirror, x.vision_gate, x.online, x.scene_evt = None, None, None, threading.Event()
+    x.scene_evt_t, x.arm_q = time.time(), lambda: np.zeros(7)
+    x.halt, x.wait_reached = lambda: calls.append("halt") or True, lambda *a, **k: None
+    x.wait = lambda fut, timeout=0: None
+    x._ask_sig = lambda: types.SimpleNamespace(done=lambda: False)             # MoveIt không trả lời
+
+    def risk(*_a, **_k):
+        raise fail
+    x.path_risk = risk
+    path = mods.PathProgress(np.linspace(np.zeros(7), np.ones(7), 20))
+    w = mods._Watch("thử", (), path, np.linspace(0, 5, 20), 0.01, None, False)
+    fut = types.SimpleNamespace(done=lambda: False)
+    gh = types.SimpleNamespace(cancel_goal_async=lambda: calls.append("cancel"))
+    return x, w, gh, fut, calls
+
+
+@pytest.mark.parametrize("fail", [TimeoutError("hết giờ"), RuntimeError("mất dịch vụ")])
+def test_watch_that_cannot_check_stops_the_robot(fail):
+    mods = pytest.importorskip("robot7dof_bridge.motion_exec")
+    x, w, gh, fut, calls = _runner(mods, fail)
+    x._detect_change = lambda w: setattr(w, "t_change", time.time())           # cảnh vừa đổi, phải kiểm đường
+    assert x._watch(gh, fut, w, 5.0) == mods.REPLAN and calls[0] == "halt"
+
+
+def test_programming_error_stops_the_robot_then_surfaces():
+    mods = pytest.importorskip("robot7dof_bridge.motion_exec")
+    x, w, gh, fut, calls = _runner(mods, ValueError("lỗi mã"))
+    x._detect_change = lambda w: setattr(w, "t_change", time.time())
+    with pytest.raises(ValueError):
+        x._watch(gh, fut, w, 5.0)
+    assert calls == ["halt"]
+
+
+def test_silent_moveit_stops_the_robot_in_about_a_second(monkeypatch):
+    mods = pytest.importorskip("robot7dof_bridge.motion_exec")
+    monkeypatch.setattr(mods, "WATCH_TIMEOUT_S", 0.3)
+    x, w, gh, fut, calls = _runner(mods, None)
+    t = time.time()
+    assert x._watch(gh, fut, w, 5.0) == mods.REPLAN and calls[0] == "halt"
+    assert time.time() - t < 0.8
+
+
+def test_object_whose_id_keeps_changing_does_not_hang_the_robot(monkeypatch):
+    mods = pytest.importorskip("robot7dof_bridge.motion_exec")
+    monkeypatch.setattr(mods, "JUST_SEEN_MAX_S", 0.2)
+    x = object.__new__(mods.MotionExec)
+    x.online = types.SimpleNamespace(use_scale=True, scale_stop_ms=100, just_seen=lambda: True, has_moving=lambda: False)
+    x._stop_ms, x._traj_scale = lambda w: 100, lambda r, ramp=None: None
+    t = time.time()
+    assert not x._moving_or_wait(None) and time.time() - t < 0.5
+
+
+# ---------------------------------------------------------------- 5. đích sát một vật: chỉ nới biên của riêng cặp đó
+def test_only_the_tight_pair_gets_a_smaller_margin():
+    q = np.radians([0, 30, 0, -60, 0, -30, 0])
+    F = kin.fk_frames(q)
+    p = kin.fk(q)[:3, 3]
+    prox = [kin.Proximity(0.012, 7, p, np.array([1.0, 0, 0]), -1, p - [0.012, 0, 0], "tay", n) for n in ("sát", "khác")]
+    c = CBFParams(tight={"tay–sát": 0.004})
+    _, _, h = barrier_rows(q, F, prox, c)
+    assert h == pytest.approx([0.008, 0.002])
+    rows = [(0.006, "tay", "", 7, "sát"), (0.05, "tay", "", 7, "khác")]
+    assert tight_pairs([q, q], lambda x: rows, 0.01) == {"tay–sát": pytest.approx(0.004)}
+
+
+def test_path_closer_than_its_margin_is_rejected():
+    far = pytest.importorskip("robot7dof_bridge.far_move")
+    fm = types.SimpleNamespace(_goal_clearance=far.FarMove._goal_clearance)
+    ends = {0.0: 0.05, 1.0: 0.02}
+    fn = lambda q: [types.SimpleNamespace(d=ends[float(q[0])])]                              # noqa: E731
+    qs, prm = [np.zeros(7), np.ones(7)], CBFParams()
+    assert far.FarMove._short(fm, qs, 0.0095, prm, fn) == 0.0                                 # trong sai số 1 mm
+    assert far.FarMove._short(fm, qs, 0.006, prm, fn) == pytest.approx(0.003)
+    ends[1.0] = 0.006                                                                         # chính đích đã sát vật
+    assert far.FarMove._short(fm, qs, 0.006, prm, fn) == 0.0

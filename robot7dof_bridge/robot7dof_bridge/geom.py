@@ -148,6 +148,18 @@ def mesh_from_msg(msh):
     return _as_convex_if_possible(m)
 
 
+def _spec_key(b):
+    """Khoá so sánh hình của một thân (hình cơ bản: loại + kích thước; mesh: nội dung)."""
+    s = b.spec
+    if s is None:
+        return None
+    if s[0] == "mesh":
+        return s[0], hash(np.asarray(s[1], float).round(5).tobytes()), hash(np.asarray(s[2]).tobytes())
+    if s[0] == "mesh_file":
+        return s[0], s[1], tuple(float(v) for v in s[2])
+    return s[0], tuple(round(float(v), 5) for v in s[1])
+
+
 def primitive_spec(kind, dims):
     """SolidPrimitive -> mô tả cho lõi C++ (cùng tham số như primitive_shape)."""
     if kind == 1:
@@ -573,7 +585,9 @@ class SceneGeom:
     @staticmethod
     def _signature(world, att, touch, acm):
         def body(b):
-            return (b.name, b.owner, b.kind, tuple(np.round(b.T[:3, :], 5).ravel()), round(b.r, 5))
+            # b.spec = hình và kích thước. Trước 31/12/2026 chỉ có bán kính bao: đổi hộp 300x40 thành 40x300 (cùng tâm) thì bán kính không đổi,
+            # lõi C++ giữ hộp cũ và báo cách -5 mm thay vì 48 mm (hoặc ngược lại)
+            return (b.name, b.owner, b.kind, tuple(np.round(b.T[:3, :], 5).ravel()), round(b.r, 5), _spec_key(b))
         return (tuple(body(b) for b in world), tuple(body(b) for b in att),
                 tuple(sorted((k, tuple(sorted(v))) for k, v in touch.items())),
                 tuple(sorted(acm.e.items())), tuple(sorted(acm.d.items())))
@@ -735,21 +749,35 @@ class SceneGeom:
         return out
 
     # ---------------- kiểm nhanh một tư thế có giữ đủ khoảng cách không (dùng khi làm mượt đường)
-    def clear_of(self, q, d_world, d_self, ignore=()):
+    @staticmethod
+    def _tight(st, ia, ib, thr, tight):
+        """Hạ ngưỡng của riêng các cặp có tên trong tight (kin.Proximity.name)."""
+        for n, (i, j) in enumerate(zip(ia, ib)):
+            d = tight.get(f"{st.bodies[i].name}–{st.bodies[j].name}")
+            if d is not None:
+                thr[n] = min(thr[n], d)
+        return thr
+
+    def clear_of(self, q, d_world, d_self, ignore=(), tight=None):
         """True nếu ở q: không cặp khâu–vật cản nào gần hơn d_world và không cặp khâu–khâu nào gần hơn d_self
-        (va chạm = khoảng cách ≤ 0 cũng bị loại). Chỉ xét các khâu do nhóm arm làm chuyển động (như distances)."""
+        (va chạm = khoảng cách ≤ 0 cũng bị loại). Chỉ xét các khâu do nhóm arm làm chuyển động (như distances).
+        tight: {tên cặp: ngưỡng riêng} (cbf_qp.CBFParams.tight)."""
         if self._core_ready():
             st = self._static_st()
             ia, ib = self._pairs(st, ignore, True, True, True)
             if len(ia) == 0:
                 return True
             thr = np.where(np.array(st.k)[ib] < 0, d_world, d_self).astype(float)
+            if tight:
+                thr = self._tight(st, ia, ib, thr, tight)
             return bool(self.core.clear_of(self._L(q), ia, ib, thr))
         st = self.place(q)
         ia, ib = self._pairs(st, ignore, True, True, True)
         if len(ia) == 0:
             return True
-        thr = np.where(np.array(st.k)[ib] < 0, d_world, d_self)
+        thr = np.where(np.array(st.k)[ib] < 0, d_world, d_self).astype(float)
+        if tight:
+            thr = self._tight(st, ia, ib, thr, tight)
         lb = self._lb(st, ia, ib)
         for i, j, l, t in zip(ia, ib, lb, thr):
             if l >= t:
@@ -916,6 +944,7 @@ class SceneMirror:
         self.t_load = 0.0
         self.t_msg = 0.0             # lúc nhận tin gần nhất trên topic, kể cả tin chỉ có góc khớp
         self.n_load = 0
+        self.timeout = 5.0           # s: chờ /get_planning_scene; tầng canh lúc robot đang chạy hạ xuống (motion_exec.WATCH_TIMEOUT_S)
         urdf = self._param("robot_description")
         robot = RobotModel(urdf, arm_joints)
         try:                                       # FK nhanh qua bảng DH (kin) nếu khớp với URDF
@@ -969,7 +998,11 @@ class SceneMirror:
             rq = GetPlanningScene.Request()
             rq.components.components = (C.WORLD_OBJECT_NAMES | C.WORLD_OBJECT_GEOMETRY | C.ROBOT_STATE
                                          | C.ROBOT_STATE_ATTACHED_OBJECTS | C.ALLOWED_COLLISION_MATRIX)
-            sc = self.node.wait(self.node.ps_cli.call_async(rq), timeout=5.0).scene
+            try:
+                sc = self.node.wait(self.node.ps_cli.call_async(rq), timeout=self.timeout).scene
+            except BaseException:
+                self.dirty = True               # chưa đọc được: lần sau phải hỏi lại, không dùng bản sao cũ như thể còn mới
+                raise
             with self.lock:
                 self.geom.load_scene(sc)
                 self.t_load, self.n_load = time.time(), self.n_load + 1
@@ -988,7 +1021,7 @@ class SceneMirror:
             self._sync_fingers()
             return self.geom.distances(q, max_distance, include_self, ignore)
 
-    def clear_fn(self, d_world, d_self, ignore=()):
+    def clear_fn(self, d_world, d_self, ignore=(), tight=None):
         """Hàm q -> bool (geom.SceneGeom.clear_of) với cảnh và ngón kẹp đã đồng bộ, dùng cho smooth.py."""
         self.refresh()
         with self.lock:
@@ -997,7 +1030,7 @@ class SceneMirror:
 
         def ok(q):
             with self.lock:
-                return g.clear_of(q, d_world, d_self, ignore)
+                return g.clear_of(q, d_world, d_self, ignore, tight)
         return ok
 
     def valid_fn(self, ignore=()):

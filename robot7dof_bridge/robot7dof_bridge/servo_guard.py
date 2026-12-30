@@ -9,7 +9,7 @@ Mỗi điểm đặt q_cmd đến từ bộ điều khiển (100 Hz) đi qua Ser
        stop   : vật cản theo hồ sơ NGƯỜI (đi vào từ mép ảnh, K = 2 m/s) ⇒ dừng loại 2 (giảm tốc a_brake rồi giữ yên);
                 vật cản thường ⇒ chỉ cấm tiến lại (cho lùi ra xa, bộ điều khiển đang né).
   4. Mất luồng vật cản (stale) khi đang có vật cản động ⇒ giới hạn tốc độ v_reduced (không còn thấy vật cản mới).
-Bộ điều khiển đọc lại q_sent (/robot/servo_state) và đồng bộ khi bị ghi đè.
+Bộ điều khiển đọc lại q_sent, qd_sent (/robot/servo_state) và đồng bộ khi bị ghi đè.
 """
 from __future__ import annotations
 

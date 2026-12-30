@@ -478,6 +478,7 @@ class RobotBridgeNode(Node):
                 ok, why = False, self.br.hold
             # SLS trên MCU (firmware ≥ v0.21) khi có NGƯỜI trong tầm (hồ sơ người, ISO 13855): lớp chặn tốc độ thứ ba,
             # độc lập với PC. Vật cản thường thì không: robot cần tốc độ để lùi tránh.
+            qd_out = [round(float(x), 5) for x in self.guard.qd] if info.get("override") else None
             va, mode = info.get("v_allow"), info.get("mode")
             if info.get("human") and mode == "stop":
                 self.br.servo_vlim(5)
@@ -490,6 +491,7 @@ class RobotBridgeNode(Node):
             self._servo_err_t = time.time()
             self.get_logger().warn(f"điểm đặt trực tuyến bị bỏ: {why}")
         out = {"seq": msg.header.frame_id, "t": t, "q_sent": [round(float(x), 6) for x in q_out], "ok": bool(ok),
+               "qd_sent": qd_out,
                "mode": info.get("mode"), "override": bool(info.get("override")), "v_allow": info.get("v_allow"),
                "d_min": info.get("d_min"), "stale": bool(info.get("stale", False)),
                "lead": st.get("lead", 0) + st.get("queued", 0),

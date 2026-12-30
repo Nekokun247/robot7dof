@@ -34,12 +34,20 @@ QD_MAX = np.array([0.6981, 0.6981, 0.8727, 1.0472, 1.5708, 1.5708, 1.5708])
 
 
 # ---------------------------------------------------------------- bộ giải QP
+QP_EPS = 2e-10                   # m/s, rad/s: nới mỗi hàng một lượng khác nhau cỡ này
+
+
 def solve_qp(H, f, A, b, x0=None, max_iter=100, tol=1e-10):
     """min ½xᵀHx + fᵀx  s.t.  A x ≥ b  (H đối xứng xác định dương). Phương pháp tập hoạt động nguyên thủy.
-    x0 phải khả thi (mặc định 0, cần b ≤ 0). Trả về (x, λ, số lần lặp, tập hoạt động)."""
+    x0 phải khả thi (mặc định 0, cần b ≤ 0). Trả về (x, λ, số lần lặp, tập hoạt động).
+
+    Suy biến: nhiều hàng cùng chạm một lúc (đúng ở biên an toàn thì b = 0 nên MỌI hàng đều hoạt động tại x = 0; hai mặt tách trùng nhau;
+    khớp sát giới hạn) làm KKT kỳ dị, nhân tử không duy nhất: bộ giải bỏ nhầm hàng rồi quay vòng tới hết max_iter, trả về x = 0 (robot tưởng
+    kẹt) hoặc lấn hàng 4e-3 m/s. Nới mỗi hàng một lượng rất nhỏ và KHÁC NHAU thì không còn hai hàng chạm cùng lúc."""
     n = H.shape[0]
     x = np.zeros(n) if x0 is None else np.asarray(x0, float).copy()
     m = A.shape[0]
+    b = b - QP_EPS * (1.0 + (0.6180339887498949 * np.arange(1, m + 1)) % 1.0)
     W = [i for i in range(m) if abs(A[i] @ x - b[i]) <= 1e-12]
     lam, full = np.zeros(m), False
     for it in range(max_iter):
@@ -107,11 +115,16 @@ class CBFParams:
     k_lim: float = 0.5           # mỗi chu kỳ chỉ đi tối đa k_lim × khoảng còn lại tới giới hạn vị trí
     qd_scale: float = 0.5        # tỉ lệ vận tốc khớp lớn nhất được dùng
     qd_max: np.ndarray = field(default_factory=lambda: QD_MAX.copy())
+    tight: dict = field(default_factory=dict)   # tên cặp -> d_s riêng (m) của cặp vốn đã sát nhau hơn d_s ở tư thế đích
 
     @property
     def d_safe(self):
         """d_s = d₀ + biên sai số bám."""
         return self.d0 + self.e_track
+
+    def ds(self, name):
+        """Biên an toàn của một cặp (Proximity.name)."""
+        return min(self.d_safe, self.tight.get(name, math.inf))
 
     @property
     def alpha_eff(self):
@@ -145,12 +158,13 @@ def barrier_rows(q, F, prox, p: CBFParams, planes=()):
     rows, rhs, hs = [], [], []
     al = p.alpha_eff
     covered = {(c.k, c.name) for c in planes}
-    for _, k, p_loc, p_o, n, _ in planes:
+    for _, k, p_loc, p_o, n, name in planes:
         # vật cản lồi O, mặt phẳng tách qua p_O pháp tuyến n: dist(p, O) ≥ nᵀ(p − p_O) với mọi p ⇒ ràng buộc trên
         # khoảng cách tới mặt phẳng là bảo thủ (an toàn); p gắn cứng trên khâu k (p_loc trong hệ {k})
         pw = F[k][:3, :3] @ p_loc + F[k][:3, 3]
-        h = float(n @ (pw - p_o)) - p.d_safe
-        if h + p.d_safe >= p.d_act:
+        ds = p.ds(name)
+        h = float(n @ (pw - p_o)) - ds
+        if h + ds >= p.d_act:
             continue
         a = n @ kin.jacobian(F, upto=k, point=pw)[:3]
         if np.linalg.norm(a) < 1e-9:
@@ -166,7 +180,7 @@ def barrier_rows(q, F, prox, p: CBFParams, planes=()):
             a = a - x.n @ kin.jacobian(F, upto=x.k2, point=x.p2)[:3]
         if np.linalg.norm(a) < 1e-9:                    # cặp không đổi khoảng cách theo q (vd. hai phần cùng khâu)
             continue
-        h = x.d - p.d_safe
+        h = x.d - p.ds(x.name)
         rows.append(a)
         # đã ở trong biên (h < 0, chỉ xảy ra nếu bắt đầu ở đó): không cho lại gần thêm (ḣ ≥ 0) để q̇ = 0 vẫn khả thi
         rhs.append(min(-al * h, 0.0))
@@ -414,7 +428,7 @@ def follow_path(path, dist_fn, params: CBFParams | None = None, *, dt=0.02, v_pa
             if x.d < d_min:
                 d_min, d_pair = x.d, x.name
             if x.d < params.d_act and (x.k > 0 or (x.is_self and x.k2 > 0)):
-                h_min = min(h_min, x.d - params.d_safe)
+                h_min = min(h_min, x.d - params.ds(x.name))
         mo = kin.min_obstacle(prox)
         if mo is not None and mo.d < arm_min:
             arm_min, arm_pair = mo.d, mo.name

@@ -26,11 +26,14 @@ def test_change_found_by_polling_also_refreshes_the_collision_copy(monkeypatch):
     x = object.__new__(motion_exec.MotionExec)
     x._mirror, x.scene_evt = mirror(0.05, 9.0), threading.Event()
     sigs = iter([("a",), ("a", "b")])
-    x.scene_sig = lambda: next(sigs)
+    x._sig_of = lambda sc: next(sigs)
+    x._ask_sig = lambda: types.SimpleNamespace(done=lambda: True, result=lambda: types.SimpleNamespace(scene=None))
     now = time.time()
-    w = types.SimpleNamespace(dynamic=False, t_change=-1e9, t_sig=0.0, sig=None, t0=now - 5.0)
-    x._detect_change(w)
+    w = types.SimpleNamespace(dynamic=False, t_change=-1e9, t_sig=0.0, sig=None, sig_fut=None, t0=now - 5.0)
+    x._detect_change(w)                                    # hỏi
+    x._detect_change(w)                                    # nhận trả lời
     assert not x._mirror.dirty
     w.t_sig = now - 0.15                                   # đường bình thường 0.5 s mới hỏi lại; topic im thì 0.1 s
+    x._detect_change(w)
     x._detect_change(w)
     assert x._mirror.dirty and w.t_change >= now

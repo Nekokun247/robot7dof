@@ -84,6 +84,11 @@ def _dmin(dist_fn, q):
     return min((x.d for x in dist_fn(q)), default=math.inf)
 
 
+def _room(dist_fn, q, cbf):
+    """min (d − d_s của cặp) ở q: ≥ 0 là giữ đủ biên với mọi cặp."""
+    return min((x.d - cbf.ds(x.name) for x in dist_fn(q)), default=math.inf)
+
+
 def _slerp(Ra, Rb, u):
     return kin.rot_exp(u * kin.rot_log(Rb @ Ra.T)) @ Ra
 
@@ -160,7 +165,7 @@ def steer(q, q_to, dist_fn, cbf: cbf_qp.CBFParams, prm: PlanParams, kmax=60, ok=
     ok(q): phép kiểm rẻ "cách mọi vật >= d_s". Có nó thì ở chỗ trống nhánh đi thẳng (không giải QP), chỉ khi bước thẳng bị chặn mới gọi CBF-QP
     để trượt; nhanh hơn nhiều lần vì phần lớn nhánh nằm ở chỗ trống.
     Dừng khi khoảng cách tới q_to thôi giảm, hoặc khi mẫu vừa đi tới nằm dưới biên (kiểm lại vì bước lớn)."""
-    floor = min(cbf.d_safe, _dmin(dist_fn, q)) - 1e-3
+    floor = min(0.0, _room(dist_fn, q, cbf)) - 1e-3
     Q, best, k_best, planes = [q.copy()], float(np.linalg.norm(q_to - q)), 0, []
     for k in range(kmax):
         e = q_to - q
@@ -179,7 +184,7 @@ def steer(q, q_to, dist_fn, cbf: cbf_qp.CBFParams, prm: PlanParams, kmax=60, ok=
         planes = cbf_qp.update_planes(planes, prox, F, k, prm.dt, cbf)
         qd, _ = cbf_qp.joint_step(q, F, e / n * min(prm.v, n / prm.dt), prox, prm.dt, cbf, planes)
         q_new = np.clip(q + prm.dt * qd, kin.Q_MIN, kin.Q_MAX)
-        if _dmin(dist_fn, q_new) < floor:
+        if _room(dist_fn, q_new, cbf) < floor:
             break
         q = q_new
         Q.append(q.copy())
@@ -271,7 +276,7 @@ def plan(q0, q1, dist_fn, cbf: cbf_qp.CBFParams, boxes=(), hang=0.0, ok=None, se
     only_tree: bỏ tầng 1, 2 (lần thử lại sau khi tầng dưới đã cho đường không dùng được)."""
     prm = prm or PlanParams()
     q0, q1 = np.asarray(q0, float), np.asarray(q1, float)
-    ok = ok or (lambda q: _dmin(dist_fn, q) >= cbf.d_safe - 1e-4)
+    ok = ok or (lambda q: _room(dist_fn, q, cbf) >= -1e-4)
     t0 = time.perf_counter()
     out = Plan(None)
 

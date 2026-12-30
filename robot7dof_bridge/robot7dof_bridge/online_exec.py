@@ -310,9 +310,11 @@ class OnlineExec:
         p = copy.deepcopy(self.p)
         if start is not None:
             p.dt = float(start["dt"])
-        # vật cản tĩnh: như tầng giám sát bán tĩnh, đường được phép sát hơn d_s nếu lúc lập đã sát như vậy
+        # vật cản tĩnh: cặp nào trên đường lúc lập đã sát hơn d_s thì riêng cặp đó được sát như vậy. Trước 31/12/2026 hạ d_s của mọi cặp, kể cả
+        # biên với vật cản động (d_s động = d_s + z_d)
         if d_plan is not None and d_plan < p.cbf.d_safe:
-            p.cbf.d0 = max(0.0, d_plan - 0.001 - p.cbf.e_track)
+            with mir.lock:                                   # đọc thẳng bản sao đang có: đang né thì không chờ hỏi lại MoveIt
+                p.cbf.tight = tight_pairs(qs, lambda q: mir.geom.distances(q, p.cbf.d_safe, True, tuple(exclude)), p.cbf.d_safe)
         if start is None:
             q0, qs = join_start(qs, node.arm_q(), self.q_cmd)
         else:
@@ -395,6 +397,7 @@ class McuLink:
         self.t0 = self.t_state = self.rep_t = now            # lúc bắt đầu; lúc có trạng thái mới gần nhất
         self.rep_seq, self.rep_lead = None, 0
         self.lead_hist, self.modes, self.n_override = [], {}, 0
+        self.qd_sent = None                                  # vận tốc sau tầng giám sát ở lần ghi đè gần nhất (bridge cũ không báo: None)
 
     def silent(self):
         return time.perf_counter() - self.t_state
@@ -428,7 +431,11 @@ class McuLink:
             dq = np.asarray(st["q_sent"], float) - q_k
             if np.max(np.abs(dq)) > 1e-6:
                 shift = dq
-        self.sent = {i: q for i, q in self.sent.items() if i > k}
+        # Các điểm còn đang bay được tính trước khi biết độ lệch này, nên trạng thái của chúng sẽ báo lại đúng độ lệch đó lần nữa. Không trừ ra
+        # thì bên gọi cộng dồn: với D điểm đang bay, sai số theo z^(D+1) − z^D + 1 = 0, phân kỳ từ D = 2 (mô phỏng 31/12: lệch tới 150°).
+        self.sent = {i: q if shift is None else q + shift for i, q in self.sent.items() if i > k}
+        qd = st.get("qd_sent")
+        self.qd_sent = np.asarray(qd, float) if shift is not None and qd is not None else None
         err = st["err"] if st.get("err") and not st.get("ok", True) else None
         return mode == "stop", err, shift
 
@@ -452,6 +459,17 @@ class McuLink:
         if self.seq == self.seq0 or self.silent() > KEEPALIVE_S:
             n = max(n, 1)                                    # điểm đầu / lâu không có trạng thái: vẫn gửi 1 điểm
         return n
+
+
+def tight_pairs(qs, dist_fn, d_safe, n_max=20):
+    """dist_fn: như SceneGeom.distances. {tên cặp: biên riêng (m)} của các cặp gần nhau hơn d_safe ở đâu đó trên đường qs (xét ≤ n_max điểm, luôn có hai đầu)."""
+    out = {}
+    for i in np.unique(np.linspace(0, len(qs) - 1, min(n_max, len(qs))).round().astype(int)):
+        for r in dist_fn(np.asarray(qs[i], float)):
+            d, name = r[0], f"{r[1]}–{r[4]}"                 # như kin.Proximity.name
+            if d < d_safe:
+                out[name] = min(out.get(name, d_safe), max(d - 0.002, 0.0))
+    return out
 
 
 def stop_ramp_ms(speed_dps, obs, base_ms):
@@ -545,7 +563,7 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
             code, reason = MoveItErrorCodes.CONTROL_FAILED, "mất /robot/servo_state từ bridge"
             break
         if shift is not None:                                # tầng giám sát đã ghi đè: đồng bộ lại
-            tr.resync(tr.q + shift, None)
+            tr.resync(tr.q + shift, link.qd_sent)
             n_resync += 1
         if err is not None:
             code, reason = MoveItErrorCodes.CONTROL_FAILED, err

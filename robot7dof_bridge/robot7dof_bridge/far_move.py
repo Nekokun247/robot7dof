@@ -24,6 +24,7 @@ MAX_REPLANS = 3           # số lần lập lại NGAY vì vật cản mới tr
 BLOCK_WAIT_S = 30.0       # s: tổng thời gian đứng chờ vật cản đi trong một đoạn, hết thì mới báo lỗi
 QUIET_S = 1.0             # s: Planning Scene không đổi chừng này thì coi là đã yên
 WAIT_STEP_S = 6.0         # s: cảnh cứ đổi mãi (camera nhiễu, vật đi qua đi lại) thì sau chừng này vẫn thử lập lại một lần
+CLEAR_TOL = 0.001         # m: sai số cho phép khi kiểm lại biên an toàn của cả đường (bằng path_monitor.path_invalid)
 GOAL_MIN = 0.008          # m: vật cản XUẤT HIỆN lúc đang chạy mà cách điểm đích ít hơn mức này (= d₀) thì bỏ điểm đích đó
 
 
@@ -86,9 +87,10 @@ class FarMove:
                 n_bad += 1
                 continue
             # kiểm va chạm + khoảng cách cả đường một lần; lúc bắt đầu chạy, giám sát dùng lại kết quả này
-            _d, coll, pair = self.path_risk(np.asarray(r.qs, float), exclude)
-            if coll:
-                log(f"  đường đã lọc va chạm ({pair}) -> bỏ")
+            d, coll, pair = self.path_risk(np.asarray(r.qs, float), exclude)
+            miss = 0.0 if coll else self._short(r.qs, d, prm, fn)
+            if coll or miss > 0.0:
+                log(f"  đường đã lọc {'va chạm' if coll else f'chỉ cách vật cản {1000 * d:.1f} mm'} ({pair}) -> bỏ")
                 stat["ok"], n_bad = False, n_bad + 1
                 continue
             code = self.exec_joint_path(r.qs, speed, monitor={"exclude": exclude, "what": f"đi xa ({mode})",
@@ -153,20 +155,30 @@ class FarMove:
         log(f"  đã chờ {budget:.0f} s mà vật cản vẫn chắn đường")
         return None
 
+    def _short(self, qs, d, prm, fn):
+        """Đường đã lập có chỗ sát vật hơn biên của nó không (m thiếu, 0 = đủ). Hai đầu vốn sát vật thì chỉ đòi bằng chính hai đầu."""
+        if d is None or d >= prm.d_safe - CLEAR_TOL:
+            return 0.0
+        ends = min(self._goal_clearance(qs[0], fn), self._goal_clearance(qs[-1], fn))
+        need = min([prm.d_safe, ends, *prm.tight.values()]) - CLEAR_TOL
+        return max(0.0, need - d)
+
     @staticmethod
     def _goal_clearance(q, fn):
         """Khoảng cách nhỏ nhất (m) ở tư thế đích, kể cả giữa các khâu; vô cùng khi không có gì trong tầm của fn."""
         return min((x.d for x in fn(q)), default=math.inf)
 
     def _far_params(self, q, params, exclude, log=lambda _s: None):
-        """(tham số CBF, dist_fn) của đoạn đi xa tới q. Đích đã nằm trong biên d_s (cảnh rất chật): hạ biên của đoạn này cho tới được đích."""
+        """(tham số CBF, dist_fn) của đoạn đi xa tới q. Cặp nào ở đích đã nằm trong biên d_s (cảnh rất chật) thì hạ biên của RIÊNG cặp đó cho
+        tới được đích. Trước 31/12/2026 hạ biên của cả đường với mọi vật: đích sát một vật 5 mm thì tay đi ngang các vật khác cũng chỉ giữ 3 mm."""
         prm = copy.copy(params or self.cbf_params)
         fn = self.dist_fn(exclude, max_distance=prm.d_act)
-        d = self._goal_clearance(q, fn)
-        if d < prm.d_safe:
-            d_new = max(d - 0.002, 0.002)
-            log(f"  đích cách vật cản {d * 1000:.1f} mm < d_s {prm.d_safe * 1000:.0f} mm: đoạn này dùng d_s = {d_new * 1000:.1f} mm")
-            prm.d0, prm.e_track = d_new, 0.0
+        near, prm.tight = [x for x in fn(q) if x.d < prm.d_safe], {}
+        for x in near:
+            prm.tight[x.name] = min(prm.tight.get(x.name, prm.d_safe), max(x.d - 0.002, 0.002))
+        if near:
+            log(f"  đích cách vật cản {1000 * min(x.d for x in near):.1f} mm < d_s {prm.d_safe * 1000:.0f} mm: riêng "
+                + ", ".join(f"{n} dùng d_s = {1000 * d:.1f} mm" for n, d in prm.tight.items()))
         return prm, fn
 
     def _dump_far(self, q, mode, exclude):
@@ -228,7 +240,7 @@ class FarMove:
         g, T = self.mirror.geom, self.T_base(self.mirror.geom.robot.root)
         boxes = [cbf_plan.Box(n, T[:3, :3] @ c + T[:3, 3], T[:3, :3] @ R, h)
                  for n, c, R, h in g.world_boxes() if n not in exclude]
-        ok = self.mirror.clear_fn(prm.d_safe - 1e-4, prm.d_safe - 1e-4, exclude)
+        ok = self.mirror.clear_fn(prm.d_safe - 1e-4, prm.d_safe - 1e-4, exclude, prm.tight)
         shape = None
         if self.smooth_far:
             m_min = min(0.5, kin.manip_rel(q0), kin.manip_rel(q)) - 0.02     # không sát điểm kỳ dị hơn hai đầu (và không cần hơn 0.5)
@@ -273,6 +285,10 @@ class FarMove:
             return
         dw = min([d for d in c.min_distance if np.isfinite(d)], default=prm.d_safe)
         ds_ = min([d for d in c.min_self_distance if np.isfinite(d)], default=prm.d_safe)
+        if prm.tight:                                # cặp vốn sát ở đích có ngưỡng riêng, không kéo ngưỡng của các vật khác xuống theo
+            fn = self.dist_fn(exclude, max_distance=prm.d_safe)
+            rest = [(x.d, x.is_self) for q in qs for x in fn(q) if x.name not in prm.tight]
+            dw, ds_ = (min((d for d, s in rest if s == want), default=prm.d_safe) for want in (False, True))
         d_w, d_s = min(prm.d_safe, dw) - 1e-4, min(prm.d_safe, ds_) - 1e-4
         # khả năng thao tác: đường mới không được sát điểm kỳ dị hơn đường cũ (và không cần hơn manip_on = 0.5)
         # (gần hai đầu đường — 10 % chiều dài — chỉ cần ≥ min cả đường: tư thế đầu / đích có thể vốn thấp)
@@ -283,8 +299,8 @@ class FarMove:
         inner = (dq0 > 0.1 * L) & (dq1 > 0.1 * L)
         m_all = min(0.5, float(mr.min())) - 1e-3
         m_in = min(0.5, float(mr[inner].min())) - 1e-3 if inner.any() else m_all
-        c_ok = self.mirror.clear_fn(d_w, d_s, exclude)
-        c_strict = self.mirror.clear_fn(d_w + SMOOTH_SLACK, d_s + SMOOTH_SLACK, exclude)
+        c_ok = self.mirror.clear_fn(d_w, d_s, exclude, prm.tight)
+        c_strict = self.mirror.clear_fn(d_w + SMOOTH_SLACK, d_s + SMOOTH_SLACK, exclude, prm.tight)
 
         def m_ok(x):
             near_end = min(np.linalg.norm(x - qs[0]), np.linalg.norm(x - qs[-1])) <= 0.1 * L
