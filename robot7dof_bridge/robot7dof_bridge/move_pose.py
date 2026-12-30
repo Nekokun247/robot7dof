@@ -530,7 +530,7 @@ class MovePose(FarMove, MotionExec, Node):
         return (q1, d0, d1) if d1 > d0 + 1e-3 else None
 
     def line_own(self, frame, p, R, start_q=None, exclude=(), check=True, every=1, partial=False, smooth=True, lock=(),
-                 one_way=None, quiet=True):
+                 one_way=None, quiet=True, give_up=None):
         """Lập đường thẳng (own: IK vi phân tự viết kin.follow_line, Thuật toán 4; cbf / paper: luật vận tốc khớp của
         giai đoạn 5, cbf_qp.track_line — theo self.line_method), rồi kiểm tra va chạm mọi điểm
         trong một lần gọi scene_tools/check_states. Trả về kin.LineResult: ok = bám được hết đường VÀ không va chạm.
@@ -548,10 +548,10 @@ class MovePose(FarMove, MotionExec, Node):
             prm = self.cbf_params if self.line_method == "cbf" else self.paper_params
             fn = self.dist_fn(exclude, max_distance=prm.d_act)
             if self.line_method == "cbf" and quiet:
-                r = cbf_qp.quiet_line(q0, Tg, fn, prm, v_lin=0.05, secondary=w, lock=lock, one_way=one_way)
+                r = cbf_qp.quiet_line(q0, Tg, fn, prm, v_lin=0.05, secondary=w, lock=lock, one_way=one_way, give_up=give_up)
             else:
                 r = cbf_qp.track_line(q0, Tg, fn, self.line_method, prm, v_lin=0.05,
-                                      secondary=w if self.line_method == "cbf" else None, lock=lock, one_way=one_way)
+                                      secondary=w if self.line_method == "cbf" else None, lock=lock, one_way=one_way, give_up=give_up)
         else:
             # smooth: làm trơn đường khớp (kin.smooth_line) cho đường sẽ chạy thật; đường chỉ để kiểm tra trước thì bỏ qua
             fn = self.dist_fn(exclude) if kin.needs_distance(w) else None

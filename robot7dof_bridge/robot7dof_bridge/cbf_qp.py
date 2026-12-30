@@ -509,7 +509,7 @@ def min_jerk(tau):
 
 def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_ang=0.3, dt=0.02,
                settle_s=2.0, tol_p=2e-4, tol_o=0.1 * kin.DEG, secondary: kin.NullWeights | None = None,
-               max_points=80, stuck_s=1.5, accept_p=5e-4, accept_o=0.5 * kin.DEG, lock=(), one_way=None):
+               max_points=80, stuck_s=1.5, accept_p=5e-4, accept_o=0.5 * kin.DEG, lock=(), one_way=None, give_up=None):
     """Đi thẳng từ fk(q0) tới T_goal bằng luật vận tốc khớp `method` ("cbf" | "paper"), mô phỏng vòng kín trên mô hình
     động học với chu kỳ dt (cùng chu kỳ phát quỹ đạo của MCU). Tham chiếu: nội suy vị trí thẳng, hướng theo trục quay,
     luật thời gian min-jerk, vận tốc đỉnh v_lin (m/s) / w_ang (rad/s). Trả về kin.LineResult; info gồm h_min (CBF),
@@ -520,7 +520,8 @@ def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_
     ("không hội tụ") và tầng chọn tư thế chuyển sang tư thế nghiêng 15° (lỗi S09). 0.3° ở đầu tool 138 mm ≈ 0.7 mm,
     nhỏ hơn độ lặp lại của servo J7 (±10 µs).
     lock (chỉ với "cbf"): các khớp giữ nguyên góc suốt đoạn, vd. (0,) = khoá J1 để độ rơ hộp số không đổi phía.
-    one_way (chỉ với "cbf"): {khớp: ±1}, khớp chỉ quay một chiều."""
+    one_way (chỉ với "cbf"): {khớp: ±1}, khớp chỉ quay một chiều.
+    give_up (m): tụt sau tham chiếu quá mức này thì thôi ngay (thử lock / one_way: khớp bị khoá không theo được đường thì đi hết cũng hỏng)."""
     if params is None:
         params = CBFParams() if method == "cbf" else PaperParams()
     q = np.clip(np.asarray(q0, float), kin.Q_MIN, kin.Q_MAX)
@@ -552,6 +553,9 @@ def track_line(q0, T_goal, dist_fn, method="cbf", params=None, *, v_lin=0.03, w_
         e = kin.pose_error(Td, F[-1])
         if k * dt <= Tdur:
             ep_max, eo_max = max(ep_max, float(np.linalg.norm(e[:3]))), max(eo_max, float(np.linalg.norm(e[3:])))
+        if give_up is not None and np.linalg.norm(e[:3]) > give_up:
+            reason = "không theo được đường thẳng"
+            break
         prox = dist_fn(q) if dist_fn is not None else []
         for x in prox:                                      # số liệu khoảng cách dọc đường (mọi cặp, kể cả tự va chạm)
             if x.d < d_min:

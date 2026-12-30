@@ -29,9 +29,14 @@ EVAL_TRIES = 3                      # --grasp auto: số lần gieo IK mỗi hư
 RANK_TOP = 2
 BACK_GAIN_DEG = 0.3                 # đoạn hạ: đổi từ khoá J1 sang J1 một chiều khi bớt được chừng này độ quay đi quay lại
 DEFER_TIME_S = 15.0
-SEARCH_S = 10.0                     # tìm quá chừng này mà đã có tư thế để dành còn cách giới hạn khớp >= WEAK_OK_DEG thì dùng luôn. 26/12: hộp đặt
+SCORE_S = 1.5                       # chấm điểm các hướng: đã có hướng tốt thì không xét thêm quá chừng này
+TURN_S = 2.5                        # đã có tư thế dùng được, chỉ kém ở chỗ J1 phải đổi chiều khi hạ (~2 mm): tìm tư thế hơn tối đa tới đây
+GIVE_UP_M = 0.005                   # khoá J1 / J1 một chiều mà tụt sau đường thẳng quá 5 mm: hỏng, khỏi chạy nốt
+SEARCH_S = 5.0                     # tìm quá chừng này mà đã có tư thế để dành còn cách giới hạn khớp >= WEAK_OK_DEG thì dùng luôn. 26/12: hộp đặt
 WEAK_OK_DEG = 5.0                   # sát vật làm robot đứng yên 55 s để thử hết 54 tư thế rồi mới lấy tư thế để dành từ trước
 OUT_OF_REACH = "chạm giới hạn khớp"
+DRAFT_NOTE = "chưa tính đủ"
+TURN_NOTE = "J1 phải đổi chiều khi hạ"
 PREFETCH_TOL = np.radians([2.0] * 6 + [4.0])
 
 
@@ -82,6 +87,21 @@ class Prefetch:
             self.t_used = time.time() - self.t0
             self.done.set()
 
+    def _still_good(self, pp):
+        """Cảnh đã đổi: tư thế đã chọn có còn dùng được không. Cảnh hay đổi vặt (khối camera nhích vài mm, vật vừa gắn vào tay) mà bỏ hết đi thì robot
+        đứng tìm lại từ đầu. Đường đi xa vẫn được kiểm lại với cảnh mới ngay trước khi chạy như mọi khi."""
+        path, lift = self.first[7], self.first[11][0]
+        if pp.line != "cbf" or not path:
+            return False
+        try:
+            for qs in (path, lift) if lift else (path,):
+                d, coll, _ = self.mp.path_risk(np.asarray(qs, float), pp.excl)
+                if coll or (d is not None and d < self.mp.cbf_params.d_safe):
+                    return False
+        except (RuntimeError, TimeoutError):
+            return False
+        return True
+
     def take(self, pp):
         t_w = time.time()
         self.done.wait()
@@ -96,7 +116,7 @@ class Prefetch:
         else:
             if self.mp.geom_mode == "inproc":
                 self.mp.mirror.refresh()
-            if self.mp.mirror.geom.version != self.version:
+            if self.mp.mirror.geom.version != self.version and not self._still_good(pp):
                 why = "Planning Scene đã đổi trong lúc lập trước"
             dq = np.abs(self.mp.arm_q() - self.q)
             if not why and np.any(dq > PREFETCH_TOL):
@@ -135,17 +155,20 @@ class PickAccess:
         d, coll, _ = self.mp.path_risk(np.asarray(qs), excl)
         return not coll and (d is None or d >= self.mp.cbf_params.d_safe)
 
-    def precise_line(self, p, R, excl, start_q=None, partial=False, up=False):
+    def precise_line(self, p, R, excl, start_q=None, partial=False, up=False, draft=False):
         """line_own giữ phía ăn khớp của J1: khoá J1; không được thì J1 chỉ quay theo chiều lấy rơ; không được nữa thì J1 tự do.
+        draft: chỉ đang chọn tư thế; J1 phải tự do thì trả luôn đường nháp, ai chọn tư thế đó sẽ gọi line_own để có đường êm.
         up: đường lập ngược từ đích lên (lúc chạy thật sẽ đi ngược lại). Trả về (kết quả, có giữ được phía ăn khớp)."""
         step = self.j1_step()
         free = self.mp.line_own(FRAME, p, R, start_q=start_q, exclude=excl, partial=partial, quiet=not step)
         if not step or not free.ok:              # J1 tự do còn không đi được: khỏi tốn thời gian thử hai kiểu chặt hơn
             return free, False
+        if draft and free.min_margin_deg < kin.M_HARD_DEG:
+            return free, False                   # đã sát giới hạn khớp: khoá thêm J1 không cứu được, bên gọi để dành tư thế này
         sgn = (1 if step > 0 else -1) * (-1 if up else 1)
         best = None                              # khoá J1 đôi khi bắt J2, J7 đi vòng: khi đó J1 quay một chiều êm hơn
         for kw in ({"lock": (J1,)}, {"one_way": {J1: sgn}}):
-            r = self.mp.line_own(FRAME, p, R, start_q=start_q, exclude=excl, **kw)
+            r = self.mp.line_own(FRAME, p, R, start_q=start_q, exclude=excl, give_up=GIVE_UP_M, **kw)
             if r.ok:
                 back = float(back_deg(r.qs)[:6].sum())
                 if best is None or back < best[0] - BACK_GAIN_DEG:
@@ -154,6 +177,8 @@ class PickAccess:
                     break
         if best is not None:
             return best[1], True
+        if draft:
+            return free, False
         r = self.mp.line_own(FRAME, p, R, start_q=start_q, exclude=excl, partial=partial)
         return (r if r.ok else free), False
 
@@ -198,7 +223,10 @@ class PickAccess:
             return n_ok[k] >= EVAL_FIRST or (len(n_ok) > 1 and n_seen[k] >= EVAL_CAP)
 
         scored, rest, missed, good, any0 = [], list(cands), [], False, False
+        t_score = time.time() + SCORE_S
         while rest:
+            if good and len(n_ok) == 1 and time.time() > t_score:
+                break
             short = {k for k in n_ok if not enough(k)}
             i = next((i for i, c in enumerate(rest) if kind(c[1]) in short), None)
             if i is None:                    # mọi kiểu đã đủ: chỉ xét thêm khi chưa có hướng nào tốt
@@ -279,6 +307,7 @@ class PickAccess:
         excl = tuple(self.excl if excl is None else excl)
         weak = []
         lazy, siblings, final = [], [], [False]
+        t_turn = time.time() + TURN_S
         t_open = [time.time() + SEARCH_S]    # hết giờ tìm tư thế tốt hẳn; không tính lúc bên gọi đang chạy robot
         fn_goal = self.mp.dist_fn(excl) if self.line == "cbf" else None
         auto = grasp is not None and grasp.auto
@@ -328,9 +357,11 @@ class PickAccess:
             if ready is not None and time.time() > t_open[0]:
                 print(f"  (đã tìm {SEARCH_S:.0f} s: dùng tư thế để dành, khớp cách giới hạn {ready[0]:.0f}°)")
                 weak.remove(ready)
-                t = time.time()
-                yield ready[1]
-                t_open[0] += time.time() - t
+                opt = self._complete(ready[1], after_mm, excl, weak)
+                if opt is not None:
+                    t = time.time()
+                    yield opt
+                    t_open[0] += time.time() - t
             deferred_here, turning = [], []      # turning: J1 phải đổi chiều khi hạ -> nhường các nghiệm khác của CÙNG hướng kẹp
             while qi < len(queue):
                 q_dn, polished = queue[qi]
@@ -343,8 +374,25 @@ class PickAccess:
                 after_ok, approach_path, approach_info, approach_goal, j1_note = None, None, None, None, ""
                 lift = (None, None)
                 if self.line != "moveit":
-                    r_up, kept = self.precise_line(up, Rc, excl, start_q=q_dn, up=True)
+                    r_up, kept = self.precise_line(up, Rc, excl, start_q=q_dn, up=True, draft=True)
                     cnt.tried += 1
+                    if r_up.ok and r_up.min_margin_deg < kin.M_HARD_DEG:
+                        # loại ngay, khỏi tính đường nhấc và các kiểu giữ J1 (30/12: ~4 s một tư thế, CPU bận ~15 s); thật sự phải dùng thì _complete tính đủ
+                        pm, why_w = r_up.min_margin_deg, ""
+                        ok_r, why_r = self.mp.robust_valid(q_dn, ignore=excl, ghosts=self.low_ghosts(excl))
+                        d_up = (r_up.info or {}).get("d_min")
+                        print(f"  tư thế thứ {cnt.tried} ({label}): sát giới hạn khớp ({pm:.0f}°) -> để dành")
+                        if not ok_r:                         # cùng thứ bậc với các tư thế để dành khác ở dưới
+                            pm, why_w = pm - 1000.0, why_r
+                        elif d_up is not None and d_up < self.mp.cbf_params.d_safe - 1e-4:
+                            pm = d_up * 1000 - 500.0
+                        weak.append((pm, (cnt.tried, label, Rc, p_up_mm, p_dn_mm, data, r_up.qs[-1], list(reversed(r_up.qs)), r_up,
+                                          (dn, Rc), None, (None, None), DRAFT_NOTE), why_w))
+                        left = [q for q, done in queue[qi:] if not done]
+                        if left and not final[0]:
+                            siblings.append((c_, left))      # nghiệm khác của cùng hướng kẹp thường cũng sát giới hạn: xét sau các hướng khác
+                            break
+                        continue
                     if not r_up.ok:
                         print(
                             f"  tư thế thứ {cnt.tried} ({label}): đi thẳng tới {what} chỉ được "
@@ -368,7 +416,7 @@ class PickAccess:
                         else:
                             j1_note = "không đủ chỗ quay lấy rơ J1"
                     else:
-                        j1_note = "J1 phải đổi chiều khi hạ" if self.j1_step() else ""
+                        j1_note = TURN_NOTE if self.j1_step() else ""
                     f_dn = 1.0
                 else:
                     q_up = self.mp.solve_ik(FRAME, up, Rc, tries=3, seed=q_dn, perturb=0.1)
@@ -444,6 +492,11 @@ class PickAccess:
                         break
                     if j1_note:
                         turning.append(opt)
+                        if time.time() > t_turn:
+                            left = [q for q, done in queue[qi:] if not done]
+                            if left and not final[0]:
+                                siblings.append((c_, left))      # chưa xét, để dành phòng khi tư thế này không tới được
+                            break
                         continue
                     t = time.time()
                     yield opt
@@ -455,11 +508,17 @@ class PickAccess:
             for opt in turning:
                 if stop(Rc):
                     break
-                yield opt
+                t = time.time()
+                yield self._quiet_approach(opt, excl)
+                t_open[0] += time.time() - t
+                t_turn += time.time() - t
             if deferred_here:
                 lazy.append((c_, deferred_here))
         for pm, opt, why in sorted(weak, key=lambda w: -w[0]):
             if stop(opt[2]):
+                continue
+            opt = self._complete(opt, after_mm, excl)
+            if opt is None:
                 continue
             if pm < -1900:
                 print("  CẢNH BÁO: dùng kiểu cầm chưa tìm được nghiệm IK ở chỗ thả")
@@ -468,6 +527,56 @@ class PickAccess:
             elif pm < -400:
                 print(f"  CẢNH BÁO: dùng tư thế đoạn thẳng cách vật cản < d_s ({pm + 500:.0f} mm)")
             yield opt
+
+    def _complete(self, opt, after_mm, excl, weak=None):
+        """Tư thế để dành sớm vì sát giới hạn khớp: tính nốt đường hạ giữ J1 và đường nhấc. None = không dùng được
+        (weak: còn đang tìm, tư thế hoá ra quá sát vật cản thì trả lại danh sách để dành)."""
+        if opt[12] != DRAFT_NOTE:
+            return opt
+        n, label, Rc, p_up_mm, p_dn_mm, data, path = opt[:6] + (opt[7],)
+        q_dn, up, dn = path[-1], np.asarray(p_up_mm, float) / 1000.0, np.asarray(p_dn_mm, float) / 1000.0
+        r_up, kept = self.precise_line(up, Rc, excl, start_q=q_dn, up=True)
+        if not r_up.ok:
+            return None
+        ds, dists = self.mp.cbf_params.d_safe, [(r_up.info or {}).get("d_min")]
+        q_up, path, note = r_up.qs[-1], list(reversed(r_up.qs)), TURN_NOTE if self.j1_step() else ""
+        if kept:
+            sweep = self.j1_sweep(q_up, self.j1_step())
+            note = "không đủ chỗ quay lấy rơ J1"
+            if self.j1_sweep_ok(sweep, excl):
+                q_up, path, note = sweep[0], sweep[:-1] + path, ""
+        after_ok, lift = None, (None, None)
+        if after_mm is not None:
+            a_v = np.asarray(after_mm, float)
+            r_af = self.mp.line_own(FRAME, dn + a_v / 1000.0, Rc, start_q=q_dn, exclude=excl)
+            full = float(np.linalg.norm(a_v))
+            after_ok = full if r_af.ok else min(full, r_af.fraction * full - 5.0)
+            if after_ok < self.p["min_lift"]:
+                print(f"  tư thế thứ {n} ({label}): nhấc thẳng chỉ {max(after_ok, 0):.0f} mm (cần >= {self.p['min_lift']} mm), bỏ")
+                return None
+            if r_af.ok:
+                lift = (list(r_af.qs), r_af)
+                dists.append((r_af.info or {}).get("d_min"))
+        out = (n, label, Rc, p_up_mm, p_dn_mm, data, q_up, path, r_up, opt[9], after_ok, lift, note)
+        d = min([x for x in dists if x is not None], default=None)
+        if self.line == "cbf" and d is not None and d < ds - 1e-4:
+            if weak is not None:
+                weak.append((d * 1000 - 500.0, out, ""))
+                return None
+            print(f"  CẢNH BÁO: dùng tư thế đoạn thẳng cách vật cản < d_s ({d * 1000:.0f} mm)")
+        return out
+
+    def _quiet_approach(self, opt, excl):
+        """Tư thế được chọn đang mang đường nháp (precise_line draft): lập lại đường ít đổi chiều khớp để chạy thật. Không được thì giữ đường nháp."""
+        Rc, p_up, path = opt[2], np.asarray(opt[3], float) / 1000.0, opt[7]
+        if self.line == "moveit" or not path or opt[12] != TURN_NOTE:
+            return opt
+        r = self.mp.line_own(FRAME, p_up, Rc, start_q=path[-1], exclude=excl)
+        d = (r.info or {}).get("d_min")
+        if (not r.ok or r.min_margin_deg < kin.M_HARD_DEG or 0 < r.min_manip < kin.MANIP_MIN_REL * kin.W_HOME
+                or (self.line == "cbf" and d is not None and d < self.mp.cbf_params.d_safe - 1e-4)):
+            return opt
+        return opt[:6] + (r.qs[-1], list(reversed(r.qs)), r) + opt[9:]
 
     def access(self, cands, speed, what, after_mm=None, pre=None, grasp=None):
         self.vision.require(f"tới {what}")
