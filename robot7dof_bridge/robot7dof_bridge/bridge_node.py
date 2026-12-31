@@ -18,7 +18,7 @@ nên moveit_controllers.yaml giữ nguyên.
   /robot/halt         chỉ dừng chuyển động đang chạy, không giữ: cho tầng giám sát vật cản (dừng rồi lập lại đường)
   /robot/ready        (std_srvs/Trigger)             v0.29: chạy được quỹ đạo không; message = vì sao không
   /robot/blackbox     (std_srvs/Trigger)             v0.30: tải hộp đen MCU (~5 s gần nhất) về ~/robot7dof_logs; sự cố thì tự tải
-  /robot/servo_cmd    (sensor_msgs/JointState, rad)  giai đoạn 3: điểm đặt trực tuyến 100 Hz của online_exec
+  /robot/servo_cmd    (sensor_msgs/JointState, rad)  giai đoạn 3: điểm đặt trực tuyến 100 Hz của online_exec; effort = [ack], xem servo_guard
   /robot/servo_state  (std_msgs/String JSON)         q_sent (sau tầng giám sát SSM), mode, lead bộ đệm MCU, ...
   /obstacles/json     (std_msgs/String JSON)         vật cản động cho tầng giám sát SSM (servo_guard.py)
 
@@ -441,6 +441,8 @@ class RobotBridgeNode(Node):
             seq = int(msg.header.frame_id)
         except ValueError:
             seq = None
+        eff = list(msg.effort)                                     # [trạng thái mới nhất bộ điều khiển đã bù], xem servo_guard; trống: bên gửi không theo dõi
+        ack = int(eff[0]) if len(eff) == 1 and math.isfinite(eff[0]) else None
         t = self._now()
         refuse = self.br.hold                                      # đã STOP: báo cho bộ điều khiển trực tuyến dừng hẳn
         if not refuse and not np.all(np.isfinite(q)) and not self.br.online_active():
@@ -468,7 +470,7 @@ class RobotBridgeNode(Node):
                     self.guard.set_dt(self.on_dt_ms / 1000.0)
                     self.guard.reset(q)                            # phiên mới: tầng giám sát bắt đầu từ điểm đầu
             try:
-                q_out, info = self.guard.filter(q, t)
+                q_out, info = self.guard.filter(q, t, seq, ack)
             except Exception as e:                             # noqa: BLE001 - tầng giám sát lỗi: giữ yên (an toàn)
                 q_out = self.guard.hold()
                 info = {"mode": "stop", "override": True, "err": str(e)}

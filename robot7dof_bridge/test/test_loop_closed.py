@@ -11,8 +11,8 @@ for m in ("coal", "rclpy", "moveit_msgs", "cv2"):
 
 @pytest.fixture(scope="module")
 def env():
-    from robot7dof_bridge import far_move, geom, motion_exec, online_exec, pick_place
-    old, acm, path = [(m, m.time) for m in (far_move, geom, motion_exec, online_exec, pick_place)], geom.ACM.__dict__["from_msg"], list(sys.path)
+    from robot7dof_bridge import far_move, geom, motion_exec, online_exec, online_worker, pick_place, pick_safety
+    old, acm, path = [(m, m.time) for m in (far_move, geom, motion_exec, online_exec, online_worker, pick_place, pick_safety)], geom.ACM.__dict__["from_msg"], list(sys.path)
     import loop_sim
     yield loop_sim.setup()
     for m, t in old:

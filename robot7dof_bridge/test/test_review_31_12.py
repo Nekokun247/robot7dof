@@ -242,7 +242,7 @@ def test_waiting_for_a_silent_move_group_still_watches_moving_objects():
     x, n = object.__new__(mods.MotionExec), []
     x.halt, x.wait_reached, x.guard_here = lambda: True, lambda *a, **k: None, lambda: n.append(1) or False
     x._stop_and_wait(types.SimpleNamespace(cancel_goal_async=lambda: None), types.SimpleNamespace(done=lambda: len(n) >= 5))
-    assert len(n) == 5
+    assert len(n) >= 5                                            # lượt 3: còn canh thêm trong lúc robot lắng hẳn
 
 
 def test_standing_robot_gets_out_of_the_way_unless_told_to_stand():

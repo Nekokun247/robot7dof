@@ -95,6 +95,8 @@ class FarMove:
         Không bao giờ chạy đường không giữ biên d_s. Trả về (mã lỗi, dict số liệu)."""
         q = np.asarray(q, float)
         self._excl_last = tuple(exclude)
+        self.scene_alive()
+        judged = self.mark()                            # đích va chạm (trả về ngay dưới đây) cũng là kết luận dựa trên bản cảnh này
         prm, fn = self._far_params(q, params, exclude, log)
         stat = {"mode": mode, "replans": 0}
         cg = self.check_states([q], exclude)
@@ -107,8 +109,9 @@ class FarMove:
         n_try, n_bad = {"ompl+cbf": tries, "cbf+plan": 2}.get(mode, 1), 0      # n_bad: số đường đã bị bỏ trên CÙNG một cảnh
         waited, t_begin = 0.0, time.time()
         while True:
-            if n_bad >= n_try:                          # hết đường trên cảnh này. Do vật cản mới thì chờ nó đi, không bỏ cả chu trình
-                t = self._wait_scene(BLOCK_WAIT_S - waited, need_change=True, log=log) if stat["replans"] and mode != "ompl+cbf" else None
+            if n_bad >= n_try:                          # hết đường trên cảnh này. Do vật cản mới, hoặc cảnh đã đổi trong lúc đang lập, thì chờ: không bỏ cả chu trình
+                again = stat["replans"] or self._scene_version() != judged
+                t = self._wait_scene(BLOCK_WAIT_S - waited, need_change=True, log=log) if again and mode != "ompl+cbf" else None
                 if t is None:
                     break
                 waited, n_bad = waited + t, 0
@@ -123,6 +126,7 @@ class FarMove:
                 stat.update(prep["stat"])
             else:
                 t_plan = time.time()
+                judged = self.mark()
                 r, moved = self._plan_guarded(q, speed, mode, prm, fn, stat, log, exclude, n_bad)
                 waited += (time.time() - t_plan) if waited else 0.0       # đang trong lúc chờ: thời gian lập đường cũng tính vào hạn mức
                 if moved:                               # vừa phải né: đường này xuất phát từ chỗ cũ
@@ -150,6 +154,7 @@ class FarMove:
                         return code, stat
                     waited += t
                 stat["replans"] += 1                    # vật cản mới chắn đường: lập lại từ vị trí đang đứng
+                self.scene_alive()
                 log(f"  -> lập lại đoạn đi xa từ vị trí đang đứng (lần {stat['replans']})")
                 d = self._goal_clearance(q, fn)
                 if d < min(prm.d_safe, GOAL_MIN):       # vật mới nằm sát chính điểm đích: để tầng trên chọn đích khác
@@ -171,18 +176,44 @@ class FarMove:
 
     _spawn = staticmethod(_Job)
 
-    def _plan_guarded(self, q, speed, mode, prm, fn, stat, log, exclude, retry):
-        """(kết quả _plan_cbf_once, có phải né giữa chừng không). Lập ở luồng nền, luồng này canh vật động lao tới chỗ robot đang đứng."""
-        self._plan_stop.clear()
+    def guarded(self, fn, exclude=None, on_move=lambda: None):
+        """(fn(), có phải né giữa chừng không). fn chỉ tính toán hoặc chờ, robot đứng yên: chạy nó ở luồng nền, luồng gọi canh vật động lao tới chỗ robot
+        đang đứng. on_move: gọi mỗi khi vừa né, tức là robot có thể không còn ở chỗ cũ. Không có chế độ trực tuyến thì chạy thẳng."""
         if self.online is None:
-            return self._plan_cbf_once(q, speed, mode, prm, fn, stat, log, exclude=exclude, retry=retry), False
-        job, moved = self._spawn(lambda: self._plan_cbf_once(q, speed, mode, prm, fn, stat, log, exclude=exclude, retry=retry)), False
+            return fn(), False
+        job, moved = self._spawn(fn), False
         while not job.done(GUARD_S):
             if self.guard_here(exclude):
                 moved = True
-                self._plan_stop.set()                   # đường đang lập xuất phát từ chỗ cũ: thôi
-        self._plan_stop.clear()                         # luồng lập trước (prefetch) cũng xem cờ này
+                on_move()
         return job.result(), moved
+
+    def scene_alive(self):
+        """Robot đang đứng yên và việc kế tiếp cần cảnh mới: đọc cảnh ở luồng nền, luồng này vẫn canh vật động; MoveIt treo thì chờ như wait_moveit. True khi đã
+        phải né giữa chừng. Tới lượt 3 (31/12/2026) đọc ngay ở luồng chính: MoveIt treo thì 5 s không ai canh trước khi biết là nó treo."""
+        if self.online is None or self._mirror is None or not self._mirror.stale():
+            return False
+        try:
+            return self.guarded(self._mirror.refresh)[1]
+        except TimeoutError:
+            self.wait_moveit()
+            return True
+
+    def _plan_guarded(self, q, speed, mode, prm, fn, stat, log, exclude, retry):
+        """(kết quả _plan_cbf_once, có phải né giữa chừng không). Đã né thì đường đang lập xuất phát từ chỗ cũ: bảo nó thôi."""
+        self._plan_stop.clear()
+        try:
+            return self.guarded(lambda: self._plan_cbf_once(q, speed, mode, prm, fn, stat, log, exclude=exclude, retry=retry), exclude, self._plan_stop.set)
+        finally:
+            self._plan_stop.clear()                     # luồng lập trước (prefetch) cũng xem cờ này
+
+    def mark(self, v=None):
+        """Ghi lại bản cảnh mà việc xét sắp làm (lập đường, tìm tư thế, đường thẳng) dựa vào; v: đặt lại bản đã ghi trước. Việc đó hỏng thì _wait_scene chờ cảnh
+        KHÁC bản này, chứ không khác bản lúc bắt đầu chờ: vật cản đi khỏi ngay trong lúc đang tính (tìm tư thế gắp mất tới hơn 10 s) thì cảnh đã đổi rồi. Tới
+        lượt 3 (31/12/2026) thay đổi đó bị bỏ lỡ: robot đứng chờ hết 45 s một thay đổi không tới nữa rồi báo hỏng, dù bàn đã trống."""
+        v = self._scene_version() if v is None else v
+        self.__dict__.setdefault("_judged", {})[threading.get_ident()] = v             # theo luồng: luồng lập trước không đè lên của luồng chính
+        return v
 
     def _wait_scene(self, budget, need_change=False, log=print):
         self.wait_leave = True
@@ -193,7 +224,8 @@ class FarMove:
 
     def _wait_scene_quiet(self, budget, need_change, log):
         """Đứng yên chờ Planning Scene không đổi trong QUIET_S. need_change: cảnh đang yên mà vẫn bị chắn, phải đổi trước đã.
-        Trả về số giây đã chờ; None khi hết hạn mức (budget, s). Người dùng STOP trong lúc chờ: robot_problem ném Stopped."""
+        Trả về số giây đã chờ; None khi hết hạn mức (budget, s), hoặc khi camera đã mất quá thời gian chờ của VisionGate: lúc đó cảnh không thể tự đổi nữa.
+        Người dùng STOP trong lúc chờ: robot_problem ném Stopped."""
         if budget <= 0.0:
             return None
         log(f"  vật cản còn chắn đường: đứng yên chờ, tối đa {budget:.0f} s")
@@ -201,8 +233,19 @@ class FarMove:
         if self.wait_since is None:
             self.wait_since = t0
         v0 = v = self._version_or_wait()
+        if need_change:
+            v0 = self.__dict__.get("_judged", {}).pop(threading.get_ident(), None)
+            v0 = v if v0 is None else v0
+            if v0 != v:
+                log("  (cảnh đã đổi trong lúc đang tính: chờ yên rồi thử lại)")
+        t_seen, gate = t0, self.vision_gate
         while time.time() - t0 < budget:
             time.sleep(0.1)
+            if gate is None or gate.state()[0]:
+                t_seen = time.time()
+            elif time.time() - t_seen > gate.wait_s:
+                log(f"  mất camera ({gate.state()[1]}): không biết vật cản đã đi chưa, thôi chờ")
+                return None
             if self.guard_here():
                 t_change = time.time()
             now, v2 = time.time(), self._version_or_wait()
@@ -415,6 +458,7 @@ class FarMove:
         self._prepared = dict(q0=self.arm_q(), q=q, mode=mode, excl=tuple(exclude), r=r, stat=stat, logs=logs, version=self._scene_version())
 
     def _version_or_wait(self):
+        self.scene_alive()
         try:
             return self._scene_version()
         except TimeoutError:

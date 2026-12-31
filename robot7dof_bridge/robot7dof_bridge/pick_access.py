@@ -579,8 +579,12 @@ class PickAccess:
         return opt[:6] + (r.qs[-1], list(reversed(r.qs)), r) + opt[9:]
 
     def access(self, cands, speed, what, after_mm=None, pre=None, grasp=None):
+        """Chọn tư thế rồi đưa tay tới điểm chờ. Robot đứng yên suốt lúc tìm tư thế (0.7 s tới hơn 10 s) nên phần đó chạy ở luồng nền, luồng này canh vật động.
+        Trước lượt 3 (31/12/2026) chỉ canh lúc lập đường và lúc chờ: vật lao vào lúc đang tìm tư thế là chạm (robot ảo 3/3 lần, test/exp_search.sh)."""
         self.vision.require(f"tới {what}")
-        taken = pre.take(self) if pre is not None else None
+        seen = self.mp.mark()
+        stay = self._global_excl(self.excl, self._ghost_ids)                 # né tại chỗ thì vật sắp gắp vẫn là vật cản
+        taken = self.mp.guarded(lambda: pre.take(self), stay)[0] if pre is not None else None
         if taken is not None:
             gen, first, cnt = taken
             options = itertools.chain([first] if first is not None else [], gen)
@@ -588,7 +592,10 @@ class PickAccess:
             cnt = new_count()
             options = self.access_options(cands, what, after_mm, cnt, excl=self.excl, grasp=grasp)
 
-        for opt in options:
+        while True:
+            opt = self.mp.guarded(lambda: next(options, None), stay)[0]
+            if opt is None:
+                break
             n, label, Rc, p_up_mm, p_dn_mm, data, q_up, path, r_up, goal, a_ok, lift, j1_note = opt
             self.approach_path, self.approach_info, self.approach_goal, self.after_ok_mm = path, r_up, goal, a_ok
             self.lift_path, self.lift_info = lift
@@ -604,6 +611,7 @@ class PickAccess:
             k = grasp.kind(Rc) if grasp is not None else ""
             cnt.by_kind[k] = cnt.by_kind.get(k, 0) + 1
             print(f"    -> {self.glob_name()} không đưa được tay tới tư thế này ({cnt.last_err}), thử tư thế kế tiếp")
+        self.mp.mark(seen)                                                   # hỏng thì chờ cảnh khác cảnh lúc BẮT ĐẦU tìm
         tried, plan_fail, last_err, n_ik = cnt.tried, cnt.plan_fail, cnt.last_err, cnt.n_ik
         if plan_fail:
             raise PlanFail(

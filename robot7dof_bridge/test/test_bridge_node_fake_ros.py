@@ -249,7 +249,7 @@ def test_user_stop_holds_until_resume(node):
     assert node._goal_gripper(g) == 0
     grip = node.br.state().gripper_us
     node._grip_topic(Msg(data=2300))
-    m = Msg(name=node.names, position=list(np.radians(node.br.state().position_deg)))
+    m = Msg(name=node.names, position=list(np.radians(node.br.state().position_deg)), effort=[])
     m.header.frame_id = "7"
     node._servo_cmd(m)
     import json

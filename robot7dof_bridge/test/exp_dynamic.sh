@@ -10,6 +10,9 @@
 #   hand     cẳng tay người 80×300×120 thò vào từ mép ảnh (motion=entering), giữ 2 s, rút ra: tầng SSM coi là NGƯỜI
 #            (K = 2 m/s, ISO 13855) ⇒ dừng bảo vệ loại 2, tự chạy lại khi tay đã rút
 #   charge   khối 50 mm lao thẳng vào khuỷu tay, dừng cách tâm khuỷu 90 mm, giữ 2 s, rút ra
+#            charge_phai nằm sát giới hạn của tay: ở dáng gắp thường gặp, khuỷu cách trục đế ~150 mm, chỗ đó khâu 2-3 chỉ lùi được ~0.1 m/s. 31/12/2026, robot ảo
+#            0.2 m/s: chạm 9/20 lượt (1424a6a), 11/20 (lượt 3); vật hiện ra xa hơn (SIMX="--dist 420") chạm 8/8, và ở đó cả 162 cách né một hướng cố định đã thử
+#            đều chạm (chưa thử né hai giai đoạn). Dùng để đo mức độ, không để xét đạt / hỏng
 #   pick     khối 60×60×200 tới sát chỗ gắp (470, 400) lúc tay đang cúi, đứng 2.5 s rồi rút ra: STEP="[3]" (mặc định) hạ xuống, "[5]" đang kẹp, "[6]" nhấc lên
 #   place_phai   như pick_phai nhưng ở chỗ thả (175, 25): STEP="[8]" (mặc định) hạ, "[9]" nhả, "[11]" rút lên
 #   static   khối 60×60×200 bất ngờ xuất hiện và ĐỨNG YÊN trên cuối đường mang vật, (430, 160) (đối chứng: bán tĩnh; không có phía)

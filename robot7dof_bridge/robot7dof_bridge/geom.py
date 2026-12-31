@@ -981,6 +981,7 @@ class SceneMirror:
         self.dirty = True
 
     t_ask = None
+    _asking = False              # một luồng đang chờ MoveIt trả lời: bản sao CHƯA phải cảnh mới
 
     def lost(self, sec=LOST_S):
         """move_group không trả lời câu hỏi cảnh quá sec giây: bản sao này có thể đã cũ."""
@@ -990,7 +991,7 @@ class SceneMirror:
         return time.time() - self.t_msg > sec
 
     def stale(self):
-        return self.dirty or time.time() - self.t_load > (self.SILENT_AGE_S if self.silent() else self.REFRESH_MAX_AGE_S)
+        return self.dirty or self._asking or time.time() - self.t_load > (self.SILENT_AGE_S if self.silent() else self.REFRESH_MAX_AGE_S)
 
     def on_scene_msg(self, msg):
         """Gọi từ callback /monitored_planning_scene: chỉ tin có đổi vật cản / vật cầm / ACM mới đánh dấu."""
@@ -1002,11 +1003,16 @@ class SceneMirror:
     def refresh(self, force=False):
         # Hỏi dịch vụ NGOÀI khoá self.lock (giai đoạn 3: vòng điều khiển 100 Hz đọc self.geom dưới khoá này, không
         # được đứng chờ một lần hỏi Planning Scene); chỉ giữ khoá lúc nạp cảnh mới. _rlock: một lần hỏi tại một thời điểm.
+        # Luồng khác đang hỏi thì CHỜ nó nạp xong rồi mới dùng bản sao. Trước lượt 3 (31/12/2026) dirty đã tắt từ lúc gửi câu hỏi nên luồng thứ hai
+        # tưởng cảnh còn mới: hộp đặt lên đường đúng lúc sắp chạy được kiểm trên cảnh cũ, robot chạy thẳng qua (loop_suite dat_dung_luc).
         if not (force or self.stale()):
             return
-        with self._rlock:
+        if not self._rlock.acquire(timeout=self.timeout):       # có hạn: người hỏi trước đang chờ một move_group treo
+            raise TimeoutError(f"move_group không trả lời cảnh quá {self.timeout:.1f} s")
+        try:
             if not (force or self.stale()):
                 return                          # luồng khác vừa nạp xong
+            self._asking = True
             from moveit_msgs.msg import PlanningSceneComponents as C
             from moveit_msgs.srv import GetPlanningScene
             self.dirty = False                  # đặt trước khi hỏi: tin đến trong lúc hỏi sẽ đánh dấu lại
@@ -1022,6 +1028,9 @@ class SceneMirror:
             with self.lock:
                 self.geom.load_scene(sc)
                 self.t_load, self.n_load, self.t_ask = time.time(), self.n_load + 1, None
+        finally:
+            self._asking = False
+            self._rlock.release()
 
     def _sync_fingers(self):
         if self.node.js is None:

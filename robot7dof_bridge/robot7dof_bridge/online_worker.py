@@ -23,7 +23,10 @@ import traceback
 
 READY_TIMEOUT_S = 40.0
 REASK_S = 3.0             # s: câu hỏi cảnh không có trả lời lâu hơn mức này thì hỏi lại
-PREPARED_S = 1.0          # s: cảnh đọc trước lúc chuyển giao còn dùng được trong chừng này
+SCENE_WAIT_S = 0.3        # s: đầu mỗi việc chờ cảnh mới lâu nhất ngần này (bình thường vài ms tới 50 ms); quá thì vừa né vừa chờ, không tiến dọc đường
+URGENT_WAIT_S = 0.05      # s: như trên khi vật động đang tới (đã hỏi từ lúc bắt đầu dừng để chuyển giao, bình thường có rồi)
+BEAT_S = 0.5              # s: đang chạy thì tiến trình con báo còn sống mỗi ngần này
+BEAT_LOST = 25            # số lần chờ 0.2 s liên tiếp không có tin gì (5 s): coi tiến trình con đã treo
 
 
 # ============================================================ phía tiến trình cha
@@ -84,10 +87,17 @@ class WorkerHandle:
                 self.conn.send(("run", job))
             except (BrokenPipeError, OSError):
                 return None
+            mute = 0
             while True:
                 try:
                     if not self.conn.poll(0.2):
+                        mute += 1                            # đếm lần chờ, không so giờ: cả máy đứng hình (WSL) thì chỉ tính một lần
+                        if mute > BEAT_LOST:                 # MCU đã tự dừng khi hết điểm; trước lượt 3 (31/12/2026) chương trình chờ mãi ở đây
+                            self.proc.kill()
+                            self.ready = False
+                            return _failed(job, "tiến trình điều khiển riêng treo")
                         continue
+                    mute = 0
                 except (EOFError, OSError):
                     return _failed(job, "tiến trình điều khiển riêng dừng giữa chừng")
                 try:
@@ -145,8 +155,9 @@ class _Runtime:
         node.create_subscription(JointState, "joint_states", self._on_js, 10)
         node.create_subscription(PlanningScene, "/monitored_planning_scene", self._on_scene, 10)
         self.ps_cli = node.create_client(GetPlanningScene, "get_planning_scene")
-        self._fut = None
+        self._fut, self._t_fut, self.t_req = None, 0.0, 0.0      # câu hỏi đang chờ; lúc gửi nó; lúc gửi câu hỏi của cảnh ĐANG dùng
         self.n_load = 0
+        self.conn, self._t_beat = None, 0.0                      # conn: chỉ có trong lúc chạy một việc
         # SceneMirror chỉ dùng để dựng mô hình robot + giữ geom/_sync_fingers; việc đọc cảnh làm KHÔNG chặn ở đây.
         node.wait = self.wait
         node.js = None
@@ -195,18 +206,22 @@ class _Runtime:
         return self.node.get_clock().now().nanoseconds * 1e-9
 
     def state(self):
+        if self.conn is not None and time.time() - self._t_beat > BEAT_S:
+            self._t_beat = time.time()
+            self.conn.send(("beat", None))
         return self._state
 
     def reset_state(self):
         self._state = None
 
-    def publish(self, q, seq):
+    def publish(self, q, seq, ack=None):
         from sensor_msgs.msg import JointState
         m = JointState()
         m.header.stamp = self.node.get_clock().now().to_msg()
         m.header.frame_id = str(seq)
         m.name = [f"joint{i}" for i in range(1, 8)]
         m.position = [float(x) for x in q]
+        m.effort = [] if ack is None else [float(ack)]       # xem servo_guard
         self.pub.publish(m)
 
     def idle(self, sec):
@@ -234,7 +249,7 @@ class _Runtime:
     def _load(self, sc):
         with self.mir.lock:
             self.mir.geom.load_scene(sc)
-        self.mir.t_load, self.mir.t_ask, self.n_load = time.time(), None, self.n_load + 1
+        self.mir.t_load, self.mir.t_ask, self.n_load, self.t_req = time.time(), None, self.n_load + 1, self._t_fut
 
     def _poll_scene(self):
         m = self.mir
@@ -252,11 +267,33 @@ class _Runtime:
             self._fut = self._request()
 
     def refresh_now(self, timeout=3.0):
-        """Đọc cảnh và CHỜ (đầu mỗi việc: cha vừa có thể gắn / tháo vật)."""
-        if self._fut is not None:
-            self.wait(self._fut, timeout)
-            self._fut = None
+        """Đọc cảnh và CHỜ. Chỉ dùng lúc khởi động."""
+        self._fut = None
         self._load(self.wait(self._request(), timeout).scene)
+
+    def prepare(self):
+        """Cha sắp giao việc (robot đang dừng để chuyển giao): hỏi cảnh ngay, không chờ."""
+        self._fut = self._request()
+
+    def ready_for(self, job):
+        """Đầu mỗi việc cần cảnh được hỏi SAU lúc cha phát hiện vật cản / giao việc (cha có thể vừa gắn, tháo vật). MoveIt trả lời chậm hay treo thì
+        không bỏ việc: coi như mất cảnh, control_loop giữ chỗ và vẫn né, có trả lời mới đi tiếp. Trước lượt 3 (31/12/2026) chờ 3 s rồi 3 s nữa rồi báo hỏng:
+        MoveIt treo đúng lúc vật động tới thì robot đứng yên không né, chu trình hỏng (robot ảo, test/exp_standing.sh DELAY=0.9).
+        Né tại chỗ (guard): không cần cảnh mới, không chờ."""
+        if job.get("guard"):
+            return
+        need = job.get("t_det") or time.time()
+        if self.t_req >= need:
+            return
+        if self._fut is None or self._t_fut < need:
+            self._fut = self._request()
+        try:
+            sc = self.wait(self._fut, URGENT_WAIT_S if job.get("t_det") else SCENE_WAIT_S).scene
+        except TimeoutError:
+            self.mir.t_ask = min(self.mir.t_ask, time.time() - self.mir.LOST_S - 0.01)
+            return
+        self._fut = None
+        self._load(sc)
 
 
 def _main(conn, cfg):
@@ -294,7 +331,7 @@ def _main(conn, cfg):
         return
     from robot7dof_bridge.online_exec import control_loop
     ppid = os.getppid()
-    why, t_ready = "rclpy dừng", 0.0
+    why = "rclpy dừng"
     while rclpy.ok():
         if os.getppid() != ppid:                            # cha đã chết
             why = "tiến trình cha đã thoát"
@@ -315,25 +352,21 @@ def _main(conn, cfg):
             why = "cha yêu cầu dừng"
             break
         if kind == "prepare":
-            try:
-                rt.refresh_now()
-                t_ready = time.time()
-            except Exception:                                   # noqa: BLE001 - lúc chạy sẽ đọc lại
-                rt.mir.dirty = True
+            rt.prepare()
             continue
         if kind != "run":
             continue
         try:
-            # né tại chỗ: không chờ đọc cảnh (MoveIt có thể đang treo); lúc rảnh tiến trình này vẫn tự đọc lại mỗi khi cảnh đổi
-            if not job.get("guard") and (job.get("t_det") is None or time.time() - t_ready > PREPARED_S):
-                rt.refresh_now()                                # vừa đọc xong lúc chuyển giao thì thôi, vòng điều khiển tự đọc tiếp khi cảnh đổi
-            rt.t_det = job.get("t_det")
+            rt.ready_for(job)
+            rt.conn, rt.t_det = conn, job.get("t_det")
             rt.qt = float(job.get("qt", 0.0))
             res = control_loop(rt, job["qs"], job["p"], job["exclude"], job["what"], job["d_plan"], job["timeout"],
                                job["start"], job["q0"], job["T"], job["secondary"], job["cam_prefix"], job.get("rail"), job.get("guard", False))
+            rt.conn = None
             res[3]["where"] = f", tiến trình riêng (đọc cảnh {rt.n_load} lần)"
             conn.send(("done", res))
         except Exception as e:                                  # noqa: BLE001
+            rt.conn = None
             try:
                 conn.send(("error", f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=4)}"))
             except (BrokenPipeError, OSError):

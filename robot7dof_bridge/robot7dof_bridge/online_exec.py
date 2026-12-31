@@ -39,6 +39,7 @@ CLEAR_WAIT_S = 6.0         # kẹt vì vật cản động: giữ an toàn tại
 ENGAGE_M = 0.15            # chế độ lai: vật cản động sẽ cách robot < 15 cm trong 0.6 s tới -> chuyển sang trực tuyến
 COMING_M = 0.05           # coming(): gần hơn mức này là tới sát
 ENGAGE_HUMAN_M = 0.40      # vật đi vào từ mép ảnh (có thể là người)
+BLIND_GIVE_S = 5.0         # s: mất camera / mất cảnh lâu hơn mức này thì thôi giữ chỗ chờ, trả về cho bên gọi xử lý
 T_TTC = float(os.environ.get("ROBOT7DOF_HYBRID_TTC", "1.0"))   # còn < T_TTC giây tới ngưỡng -> chuyển sang trực tuyến
 # v0.23 vùng CHẬM (như trường cảnh báo của robot tự hành): vật cản động dự đoán cách robot < ngưỡng chuyển giao + SLOW_M
 # -> MCU phát quỹ đạo chậm lại (TRAJ_SCALE) tỉ lệ theo khoảng cách, thấp nhất SLOW_MIN (thời lượng ≤ 1/SLOW_MIN lần,
@@ -54,7 +55,7 @@ LEAD_TARGET = int(os.environ.get("ROBOT7DOF_ONLINE_LEAD", "8"))
 # tham số /robot_bridge mà bộ điều khiển trực tuyến phải theo; SSM_PARAMS: tên tham số -> thuộc tính của safety.SSMConfig
 SSM_PARAMS = {"ssm_T_r": "T_r", "ssm_a_stop": "a_stop", "ssm_t_s0": "t_s0", "ssm_Z_d": "Z_d", "ssm_Z_r": "Z_r",
               "ssm_v_reduced": "v_reduced", "ssm_entering_is_human": "entering_is_human"}
-STOP_ACC, STOP_MAX_MS, STOP_SLOW_MPS = 80.0, 300, 0.15      # °/s², ms, m/s: xem stop_ramp_ms
+STOP_ACC, STOP_MAX_MS, STOP_SLOW_MPS, STOP_NEAR_M = 80.0, 300, 0.15, 0.12      # °/s², ms, m/s, m: xem stop_ramp_ms
 BRIDGE_PARAMS = ("online_dt_ms", "online_f1_vel_pct", "online_f1_acc_dps2", "handoff_seamless_mode3", "scale_ramp_ms", "scale_stop_ms",
                  "ssm_human_speed", *SSM_PARAMS)
 
@@ -173,9 +174,10 @@ class OnlineExec:
                    for o in obs for h in np.linspace(0.0, horizon, 11))
 
     def threat_here(self, q):
-        """Robot đang đứng yên ở q: có vật động (không phải người) sắp tới sát không. Người thì đứng yên là đúng (dừng loại 2)."""
+        """Robot đang đứng yên ở q: có vật động (không phải người) sắp tới sát không. Người thì đứng yên là đúng (dừng loại 2). Camera đã mất quá BLIND_GIVE_S:
+        chỗ thấy lần cuối không còn nói lên điều gì, để chương trình đi tiếp tới chỗ báo lỗi camera."""
         obs = self.store.snapshot()[0]
-        return bool(obs) and not any(self.p.ssm.profile_for(o.motion).name == "human" for o in obs) and self.threat([(h, q) for h in (0.0, 0.5, 1.0)])
+        return bool(obs) and self.store.blind_s(self.now()) < BLIND_GIVE_S and not any(self.p.ssm.profile_for(o.motion).name == "human" for o in obs) and self.threat([(h, q) for h in (0.0, 0.5, 1.0)])
 
     def just_seen(self):
         """Có vật vừa hiện ra, camera chưa kịp đo vận tốc."""
@@ -273,15 +275,17 @@ class OnlineExec:
     def idle(self, sec):
         time.sleep(sec)
 
-    def publish(self, q, seq):
-        self._publish(q, seq)
+    def publish(self, q, seq, ack=None):
+        self._publish(q, seq, ack)
 
-    def _publish(self, q, seq):
+    def _publish(self, q, seq, ack=None):
+        """effort = [ack]: trạng thái mới nhất đã bù lúc tính điểm này, xem servo_guard."""
         m = JointState()
         m.header.stamp = self.node.get_clock().now().to_msg()
         m.header.frame_id = str(seq)
         m.name = [f"joint{i}" for i in range(1, 8)]
         m.position = [float(x) for x in q]
+        m.effort = [] if ack is None else [float(ack)]
         self.pub.publish(m)
 
     # ---------------- chạy một đường
@@ -381,10 +385,11 @@ class McuLink:
         self.dt, self.lead0 = dt, lead0
         self.seq0 = self.seq = int(time.time() * 1000) % 1_000_000_000
         self.sent = {}                                       # số thứ tự -> q đã gửi, chưa được báo lại
+        self.ack = self.seq0                                 # trạng thái mới nhất đã bù; gửi kèm mỗi điểm để tầng giám sát biết điểm nào còn thiếu bù
         self.t0 = self.t_state = self.rep_t = now            # lúc bắt đầu; lúc có trạng thái mới gần nhất
         self.rep_seq, self.rep_lead = None, 0
         self.lead_hist, self.modes, self.n_override = [], {}, 0
-        self.qd_sent = None                                  # vận tốc sau tầng giám sát ở lần ghi đè gần nhất (bridge cũ không báo: None)
+        self.qd_sent = None                                  # vận tốc sau tầng giám sát, chỉ khi tin mới nhất là ghi đè
 
     def silent(self):
         return time.perf_counter() - self.t_state
@@ -413,13 +418,16 @@ class McuLink:
         self.lead_hist.append(self.rep_lead)
         self.modes[mode] = self.modes.get(mode, 0) + 1
         shift = None
-        if st.get("override"):
-            self.n_override += 1
+        self.n_override += bool(st.get("override"))
+        # So với điểm robot thật sự nhận, kể cả khi điểm này không bị ghi đè: trạng thái đọc theo nhịp nên tin báo ghi đè ngay trước đó có thể đã bị tin
+        # này đè mất, và lúc thôi hãm tầng giám sát cho vận tốc tăng lại dần. Tin từ chối (ok = False) không có điểm nào được gửi.
+        if st.get("q_sent") is not None and (st.get("override") or st.get("ok", True)):
             dq = np.asarray(st["q_sent"], float) - q_k
-            if np.max(np.abs(dq)) > 1e-6:
+            if np.max(np.abs(dq)) > 2e-6:                    # bridge làm tròn 1e-6
                 shift = dq
-        # Các điểm còn đang bay được tính trước khi biết độ lệch này, nên trạng thái của chúng sẽ báo lại đúng độ lệch đó lần nữa. Không trừ ra
-        # thì bên gọi cộng dồn: với D điểm đang bay, sai số theo z^(D+1) − z^D + 1 = 0, phân kỳ từ D = 2 (mô phỏng 31/12: lệch tới 150°).
+        self.ack = k
+        # Các điểm còn đang bay được tính trước khi biết độ lệch này; tầng giám sát cộng nó vào chúng (theo ack), nên trạng thái của chúng sẽ có sẵn
+        # độ lệch đó. Không trừ ra thì bên gọi cộng dồn: với D điểm đang bay, sai số theo z^(D+1) − z^D + 1 = 0, phân kỳ từ D = 2 (mô phỏng 31/12: 150°).
         self.sent = {i: q if shift is None else q + shift for i, q in self.sent.items() if i > k}
         qd = st.get("qd_sent")
         self.qd_sent = np.asarray(qd, float) if shift is not None and qd is not None else None
@@ -448,6 +456,13 @@ class McuLink:
         return n
 
 
+def slower(qd, qd_sent):
+    """Vận tốc của bộ điều khiển sau khi bị ghi đè. qd_sent là vận tốc của một điểm gửi từ vài nhịp trước: lấy khi nó chậm hơn (đang bị hãm), không lấy khi nó
+    nhanh hơn hay ngược chiều, nếu không thì mỗi lần ghi đè xoá mất phần bộ điều khiển đã hãm hoặc đã đổi hướng được trong mấy nhịp đó."""
+    qd, qs = np.asarray(qd, float), np.asarray(qd_sent, float)
+    return np.where((qd * qs >= 0.0) & (np.abs(qs) < np.abs(qd)), qs, qd)
+
+
 def tight_pairs(qs, dist_fn, d_safe, n_max=20):
     """dist_fn: như SceneGeom.distances. {tên cặp: biên riêng (m)} của các cặp gần nhau hơn d_safe ở đâu đó trên đường qs (xét ≤ n_max điểm, luôn có hai đầu)."""
     out = {}
@@ -459,10 +474,12 @@ def tight_pairs(qs, dist_fn, d_safe, n_max=20):
     return out
 
 
-def stop_ramp_ms(speed_dps, obs, base_ms):
+def stop_ramp_ms(speed_dps, obs, base_ms, gap=math.inf):
     """Thời gian dừng trên đường lúc chuyển giao (ms). base_ms cố định làm tay đang chạy 30 °/s bị hãm 300 °/s². Mọi vật đều chậm thì kéo dài để
-    gia tốc hãm quanh STOP_ACC; có vật nhanh hoặc là người thì giữ base_ms: chậm thêm 0.2 s làm tăng số ca chạm ở 0.2-0.3 m/s (dyn_bench, slowho)."""
-    if any(float(np.linalg.norm(o.vel)) > STOP_SLOW_MPS or o.motion in ("entering", "human") for o in obs):
+    gia tốc hãm quanh STOP_ACC; có vật nhanh hoặc là người thì giữ base_ms: chậm thêm 0.2 s làm tăng số ca chạm ở 0.2-0.3 m/s (dyn_bench, slowho).
+    gap (m): vật gần nhất đang cách robot bao xa. Vật chậm mà đã ở sát (đang đứng cạnh đường bỗng chuyển động) thì không còn giờ để hãm êm: lượt 3
+    (31/12/2026), vật 0.1 m/s bắt đầu lao vào khi còn 0.45-1.3 s tới lúc chạm, xem test/loop_suite.py nhóm tinh_dong."""
+    if gap < STOP_NEAR_M or any(float(np.linalg.norm(o.vel)) > STOP_SLOW_MPS or o.motion in ("entering", "human") for o in obs):
         return int(base_ms)
     return int(min(max(1000.0 * speed_dps / STOP_ACC, base_ms), STOP_MAX_MS))
 
@@ -530,7 +547,7 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
         ign = (excl_flee if tr is not None and tr.fleeing else excl) + tuple(f"{cam_prefix}{o.oid}" for o in rt.store.snapshot()[0])
         with mir.lock:
             mir._sync_fingers()
-            rows = mir.geom.distances(q, p.cbf.d_act, True, ign)
+            rows = mir.geom.distances(q, p.cbf.d_act if tr is None else tr.reach, True, ign)
         return [kin.Proximity(d, int(k), Rb @ pp + tb, Rb @ n, int(ko), Rb @ po + tb, body, other)
                 for d, body, _l, k, other, ko, pp, po, n in rows]
 
@@ -569,7 +586,7 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
         wait.start(rt.now())
     qf = open(rt.qlog, "a", encoding="utf-8") if rt.qlog else None
     rt.reset_state()
-    t_start, t_loop, stop, coming = rt.now(), time.perf_counter(), False, False
+    t_start, t_loop, stop, coming, t_blind = rt.now(), time.perf_counter(), False, False, None
     while not stop:
         t = rt.now()
         if t - t_start > t_lim:
@@ -582,7 +599,7 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
             code, reason = MoveItErrorCodes.CONTROL_FAILED, "mất /robot/servo_state từ bridge"
             break
         if shift is not None:                                # tầng giám sát đã ghi đè: đồng bộ lại
-            tr.resync(tr.q + shift, link.qd_sent)
+            tr.resync(tr.q + shift, tr.qd if link.qd_sent is None else slower(tr.qd, link.qd_sent))
             n_resync += 1
         if err is not None:
             code, reason = MoveItErrorCodes.CONTROL_FAILED, err
@@ -593,6 +610,13 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
         # 31/12/2026 vòng này dùng mãi cảnh cũ mà không biết
         blind = (p.hold_when_blind and rt.store.blind(t)) or mir.lost()
         n_blind += blind
+        t_blind = (t if t_blind is None else t_blind) if blind else None
+        if not guard and t_blind is not None and t - t_blind > BLIND_GIVE_S and float(np.max(np.abs(tr.qd))) < STILL_RAD_S:
+            # đứng yên mà vẫn mù: trả về để bên gọi chờ có hạn và báo đúng lý do. Tới lượt 3 (31/12/2026) đứng ở đây tới hết giờ (90 s) rồi báo TIMED_OUT
+            cam = p.hold_when_blind and rt.store.blind(t)
+            if cam or not rt.store.snapshot()[0]:                # MoveIt im mà vật động còn đó thì ở lại né tiếp
+                code, reason = MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE, "mất luồng camera" if cam else "MoveIt không trả lời cảnh"
+                break
         # 3. Tính đủ số điểm để bộ đệm MCU đầy
         lead = link.lead()
         n_make = link.to_make(lead)
@@ -604,7 +628,7 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
                 break
             lead += 1
             seq = link.push(q_cmd)
-            rt.publish(q_cmd, seq)
+            rt.publish(q_cmd, seq, link.ack)
             if t_first is None:
                 t_first = time.time()
             if qf is not None:

@@ -171,6 +171,10 @@ class ObstacleStore:
                 return None
             return min(self._period + (self._age or 0.0) + T_ACT_S, REACT_MAX_S)
 
+    def blind_s(self, t_now):
+        """Luồng vật cản không có dữ liệu mới đã bao lâu (s). Chưa từng có luồng: 0."""
+        return max(0.0, t_now - self._t_new) if self.n_msgs else 0.0
+
     def blind(self, t_now):
         """Đã từng có luồng vật cản và luồng đó đã mất: không còn thấy vật cản mới. Chưa từng có luồng (chạy không camera): False."""
         return self.t_recv > 0.0 and self.stale(t_now)

@@ -43,6 +43,8 @@ RAIL_SPEED, RAIL_CALM = 1.0, 0.5     # × trần vận tốc: tốc độ rút d
 SOFT_LIMIT_ACC = 0.5 # vận tốc đích giảm dần từ xa hơn khi tới gần giới hạn khớp, để không chạm trần trên một cách đột ngột
 HURRY_JERK = 3.0     # x độ giật thường, khi ràng buộc vật cản động đang bị thiếu nhiều (HURRY_SLACK)
 HURRY_SLACK = 0.03   # m/s
+BRAKE_SHARE = 0.5    # x gia tốc Descartes lớn nhất mà các khớp cộng lại hãm được: phần chắc chắn có khi hãm trước vật tĩnh / khâu khác
+REACH_ACC, REACH_MAX = 0.6, 0.20     # m/s², m: tầm xét vật tĩnh dài thêm theo tốc độ đang chạy, để còn đủ chỗ hãm
 LIMIT_ACC = 0.85     # hãm trước giới hạn khớp với chừng này x a_max: chừa phần cho sai số rời rạc của chu kỳ 10 ms
 
 
@@ -157,6 +159,23 @@ def _solve(H, f, A_c, b_c, S, lo, hi, qd_prev, kind):
     return x, it, act, time.perf_counter() - t0
 
 
+def brake_rows(F, prox, p: OnlineParams):
+    """Cặp tĩnh / tự va chạm còn xa hơn d_act: chỉ được tiến lại nhanh tới mức còn hãm kịp về α (d_act − d_s) khi tới d_act, v² = v₀² + 2 a (d − d_act). Không có
+    hàng này thì ràng buộc bật lên ở d_act lúc tay đang né 0.3 m/s, đòi chậm còn 0.1 m/s ngay lập tức, khớp hãm không kịp và gripper trôi vào khâu 1."""
+    c, A, b = p.cbf, [], []
+    for x in prox:
+        if x.d < c.d_act or not (x.k > 0 or (x.is_self and x.k2 > 0)):
+            continue
+        a = x.n @ kin.jacobian(F, upto=x.k, point=x.p)[:3]
+        if x.is_self:
+            a = a - x.n @ kin.jacobian(F, upto=x.k2, point=x.p2)[:3]
+        v = math.sqrt((c.alpha_eff * (c.d_act - c.ds(x.name))) ** 2 + 2.0 * BRAKE_SHARE * float(np.abs(a) @ p.a_max) * (x.d - c.d_act))
+        if float(np.abs(a) @ c.qd_max) * c.qd_scale > v:      # không thể nhanh tới mức đó thì khỏi thêm hàng
+            A.append(a)
+            b.append(-v)
+    return A, b
+
+
 def online_qp(q, qd_prev, v_ref, prox_static, prox_dyn, p: OnlineParams, planes=(), speed_scale=1.0, F=None, qdd_prev=None, jerk=None):
     """Một chu kỳ QP. Trả về (q̇, info). qdd_prev: gia tốc lệnh chu kỳ trước, để giới hạn độ giật; None: không giới hạn.
     jerk: độ giật cho phép (rad/s³), mặc định a_max / t_jerk."""
@@ -169,6 +188,11 @@ def online_qp(q, qd_prev, v_ref, prox_static, prox_dyn, p: OnlineParams, planes=
     fq = -M @ v_ref
     Ab, bb, hs = barrier_rows(q, F, prox_static, c, planes)
     rows, rhs, kinds = [Ab], [bb], [np.zeros(len(bb), int)]
+    A_far, b_far = brake_rows(F, prox_static, p)
+    if A_far:
+        rows.append(np.array(A_far))
+        rhs.append(np.array(b_far))
+        kinds.append(np.zeros(len(b_far), int))
     al = c.alpha_eff
     d_s_dyn = c.d_safe + p.z_d
     h_dyn, v_allow_min, n_dyn = math.inf, math.inf, 0
@@ -331,6 +355,7 @@ class OnlineTracker:
         self.smooth = Smoother(self.p.a_max / self.p.t_jerk, self.p.dt) if self.p.t_jerk > 0 else None
         self.sec_w = 0.0                                  # trọng số mục tiêu phụ, 0..1
         self.planes = []
+        self.reach = self.p.cbf.d_act                     # m: static_fn nên trả về các cặp gần hơn mức này
         self.stats = {"d_dyn_min": math.inf, "d_static_min": math.inf, "slack_max": 0.0, "n_ssm_active": 0,
                       "n_dyn_active": 0, "t_wait": 0.0, "dev_max": 0.0, "t_step_max": 0.0, "t_step_sum": 0.0,
                       "v_allow_min": math.inf, "pair_dyn": "", "pair_static": "", "a_cmd": np.zeros(kin.N)}
@@ -504,7 +529,7 @@ class OnlineTracker:
         dw = dt / max(p.sec_ramp_s, dt)
         self.sec_w = min(want, self.sec_w + dw) if want > self.sec_w else max(want, self.sec_w - dw)
         if self.secondary is not None and self.sec_w > 0.0:
-            g = p.sec_gain * kin.null_gradient(q, F, self.secondary, [x for x in ps if x.is_self])
+            g = p.sec_gain * kin.null_gradient(q, F, self.secondary, [x for x in ps if x.is_self and x.d < p.cbf.d_act])
             gn = float(np.linalg.norm(g))
             if gn > p.sec_cap:
                 g *= p.sec_cap / gn
@@ -522,6 +547,9 @@ class OnlineTracker:
             self.smooth.accept((qd_new - self.qd) / dt)
         self.qd = qd_new
         self.q = q_new
+        v2 = max(float(np.sum((kin.jacobian(F, upto=k, point=F[-1 if k == kin.N else k + 1][:3, 3])[:3] @ qd_new) ** 2)) for k in (3, 5, kin.N))
+        c = p.cbf
+        self.reach = min(REACH_MAX, c.d_act + max(0.0, v2 - (c.alpha_eff * (c.d_act - c.d_safe)) ** 2) / (2.0 * REACH_ACC))
         self.k += 1
         # tới đích? (vẫn chạy QP mỗi chu kỳ: đang giữ ở đích mà vật cản lao tới thì robot vẫn né, rồi quay về)
         if self.s >= self.L - 1e-9 and float(np.max(np.abs(self.q_end - q_new))) < p.tol \

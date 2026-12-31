@@ -25,6 +25,8 @@ from robot7dof_bridge import kin
 from robot7dof_bridge.safety import SPHERE_CHAIN, _n_spheres
 
 HORIZON = np.array([0.2, 0.5, 0.9, 1.4, 2.0, 2.6])     # s: các mốc kiểm khoảng cách của mỗi mẫu. Tới 27/12 là 1.3 s: né chậm thì nhìn vậy quá gần
+SUB_S = 0.21               # s: giữa hai mốc cách nhau hơn mức này thì nội suy thêm. Tới lượt 3 (31/12/2026) chỉ xét đúng 6 mốc: vật 0.3 m/s đi 15-18 cm giữa hai mốc,
+#                            hơn bề dày tay + vật, nên có mẫu "cách 30 mm" mà thật ra vật đi xuyên qua tay ở giữa (dự đoán hơn thật tới 85 mm, 1/10 số lần > 43 mm)
 D_OK = 0.12                # m: xa hơn mức này là đủ, không cần xa thêm
 D_ON = 0.08                # m: đứng yên / đi tiếp mà dự đoán còn gần hơn mức này thì mới né
 D_KEEP = 0.012             # m: mẫu khác phải tốt hơn mẫu đang chạy chừng này mới đổi, tránh lắc qua lại
@@ -33,6 +35,7 @@ W_DV = 0.03                # m trên rad/s: phạt đổi vận tốc khớp
 W_V = 0.02                 # m trên rad/s: phạt tốc độ, để vật chậm thì né chậm
 SCALES = (0.2, 0.4, 0.7)   # các mức chậm hơn được thử cho N_SLOW hướng tốt nhất
 N_SLOW = 8
+REFINE_N = 12              # số mẫu đầu bảng được tính thêm các điểm giữa hai mốc trong một lượt
 SOON_S = 1.4               # s: sẽ tới sát (< D_HURRY) trong ngần này giây thì phải gấp
 CLEAR_N = 40               # số lần chọn liên tiếp (30 ms) thấy đường trống mới thôi né: tránh chạy - dừng - chạy. Tới 31/12/2026 là 10 (0.3 s = 3 khung
 #                            ảnh): dự đoán xa 2.6 s rung theo nhiễu vận tốc camera nên vừa thôi né lại né. 40 (1.2 s): số lần chạy lại 3.5 / 2.8 / 2.5 ->
@@ -48,6 +51,20 @@ LIM_RAD, W_LIM = 0.35, 0.10     # còn cách giới hạn khớp dưới LIM_RAD
 W_CBF = 0.5                # m trên m/s: phạt mẫu đi ngược ràng buộc CBF đang có. Không có phần này thì mẫu kéo một đằng, QP kéo một nẻo, tay lùi chậm hẳn
 N_STATIC = 16              # số mẫu đầu bảng được kiểm thêm vật tĩnh và tự va chạm (mesh)
 STAND, GO = 0, 1           # chỉ số hai mẫu đầu: đứng yên; chạy nhanh về đích
+
+
+def _between(times):
+    """(mốc trước, tỉ lệ) của các điểm xét thêm GIỮA hai mốc, và điểm đầu tiên của mỗi mốc (điểm giữa mốc j-1 và j thuộc mốc j)."""
+    a, w, first = [], [], [0]
+    for j in range(1, len(times)):
+        first.append(len(a))
+        n = max(int(math.ceil((times[j] - times[j - 1]) / SUB_S)), 1)
+        for i in range(1, n):
+            a.append(j - 1), w.append(i / n)
+    return np.array(a), np.array(w), first + [len(a)]
+
+
+_MID_A, _MID_W, _MID_FIRST = _between(HORIZON)
 
 
 def primitives():
@@ -84,18 +101,15 @@ def batch_spheres(Q, chain):
     th = Q + kin._OFF
     ct, st = np.cos(th), np.sin(th)
     O = np.zeros(Q.shape[:-1] + (9, 3))                       # gốc hệ 0..7 và đầu công cụ
-    R, p = np.broadcast_to(np.eye(3), Q.shape[:-1] + (3, 3)), np.zeros(Q.shape[:-1] + (3,))
+    x, y, z = (np.broadcast_to(e, Q.shape[:-1] + (3,)) for e in np.eye(3))            # ba cột của ma trận xoay
+    p = np.zeros(Q.shape[:-1] + (3,))
     for i in range(kin.N):
-        ca, sa = kin._CA[i], kin._SA[i]
-        p = p + np.einsum("...ij,j->...i", R, np.array([kin._A[i], -sa * kin._D[i], ca * kin._D[i]]))
-        L = np.zeros(Q.shape[:-1] + (3, 3))
-        c, s = ct[..., i], st[..., i]
-        L[..., 0, 0], L[..., 0, 1] = c, -s
-        L[..., 1, 0], L[..., 1, 1], L[..., 1, 2] = s * ca, c * ca, -sa
-        L[..., 2, 0], L[..., 2, 1], L[..., 2, 2] = s * sa, c * sa, ca
-        R = R @ L
+        ca, sa, c, s = kin._CA[i], kin._SA[i], ct[..., i, None], st[..., i, None]
+        p = p + kin._A[i] * x + kin._D[i] * (ca * z - sa * y)
+        w = ca * y + sa * z
+        x, y, z = c * x + s * w, c * w - s * x, ca * z - sa * y
         O[..., i + 1, :] = p
-    O[..., 8, :] = p + kin.D_TOOL * R[..., :, 2]
+    O[..., 8, :] = p + kin.D_TOOL * z
     a, b, u, _ = chain
     return (1.0 - u) * O[..., a, :] + u * O[..., b, :]
 
@@ -139,6 +153,7 @@ class EscapePlanner:
         self.set_pace(self.a_max if a_soft is None else a_soft, t_jerk)
         self.names, self.U = primitives()
         self.chain = _chain()
+        self._r32 = self.chain[3].astype(np.float32)
         self.cur = None                    # chỉ số mẫu đang chạy
         self.n_clear = 0
 
@@ -149,15 +164,45 @@ class EscapePlanner:
     def reset(self):
         self.cur, self.n_clear = None, 0
 
+    def _spheres(self, Q):
+        """Tâm mặt cầu xếp theo toạ độ trước: (3, n, mốc, m), số thực đơn (sai số < 0.1 µm)."""
+        return np.moveaxis(batch_spheres(Q, self.chain), -1, 0).astype(np.float32)
+
+    def _at(self, C, c, half, R):
+        """Khoảng cách nhỏ nhất từ các mặt cầu C (3, n, k, m) tới một vật có tâm c (k, 3) ở k thời điểm -> (n, k)."""
+        X = [C[i] - c[None, :, None, i].astype(np.float32) for i in range(3)]
+        P = []
+        for j in range(3):                                    # toạ độ trong hệ của hộp; bỏ các số 0 (hộp chỉ xoay quanh trục đứng)
+            v = sum(X[i] * np.float32(R[i, j]) for i in range(3) if abs(R[i, j]) > 1e-9)
+            P.append(np.abs(v) - half[None, :, None, j].astype(np.float32))
+        out = [np.maximum(v, 0.0) for v in P]
+        d = np.sqrt(out[0] ** 2 + out[1] ** 2 + out[2] ** 2) + np.minimum(np.maximum(np.maximum(P[0], P[1]), P[2]), 0.0) - self._r32
+        return d.min(axis=2)
+
+    def _marks(self, C, boxes):
+        """Khoảng cách ở đúng các mốc: (n, mốc)."""
+        return np.minimum.reduce([np.full(C.shape[1:3], math.inf)] + [self._at(C, c, h, R) for c, h, R in boxes])
+
+    def _mids(self, C, boxes):
+        """Khoảng cách nhỏ nhất ở các điểm xét thêm trước mỗi mốc: (n, mốc), vô cùng ở mốc không có điểm nào."""
+        n = C.shape[2]
+        out, k = np.full(C.shape[1:3], math.inf), _MID_FIRST[min(n, len(HORIZON))]
+        if k == 0:
+            return out
+        a, w = _MID_A[:k], _MID_W[:k]
+        C0 = C[:, :, a]
+        Cm = C0 + (C[:, :, a + 1] - C0) * w[None, None, :, None].astype(np.float32)
+        D = np.minimum.reduce([self._at(Cm, c[a] + (c[a + 1] - c[a]) * w[:, None], h[a] + (h[a + 1] - h[a]) * w[:, None], R) for c, h, R in boxes])
+        for j in range(1, n):
+            if _MID_FIRST[j + 1] > _MID_FIRST[j]:
+                out[:, j] = D[:, _MID_FIRST[j]:_MID_FIRST[j + 1]].min(axis=1)
+        return out
+
     def distances(self, Q, boxes):
-        """Khoảng cách của từng mẫu ở từng mốc giờ. Q (n, mốc, 7) -> (n, mốc)."""
-        C, r = batch_spheres(Q, self.chain), self.chain[3]
-        best = np.full(Q.shape[:2], math.inf)
-        for c, half, R in boxes:
-            P = np.abs((C - c[None, :, None, :]) @ R) - half[None, :, None, :]
-            d = np.linalg.norm(np.maximum(P, 0.0), axis=-1) + np.minimum(P.max(axis=-1), 0.0) - r
-            best = np.minimum(best, d.min(axis=2))
-        return best
+        """Khoảng cách nhỏ nhất của từng mẫu trong khoảng từ mốc trước tới mỗi mốc. Q (n, mốc, 7) -> (n, mốc). Giữa hai mốc nội suy thẳng tâm mặt cầu và
+        vật (cung tay quét trong 0.6 s lệch dây cung vài mm), không tính lại động học."""
+        C = self._spheres(Q)
+        return np.minimum(self._marks(C, boxes), self._mids(C, boxes)) if boxes else np.full(Q.shape[:2], math.inf)
 
     def distance(self, Q, boxes):
         """Khoảng cách nhỏ nhất theo thời gian của từng mẫu. Q (n, mốc, 7) -> (n,)."""
@@ -205,26 +250,43 @@ class EscapePlanner:
         return self.names[pick], v, acc
 
     def _best(self, q, qd, V, acc, boxes, static, goal, rows, calm):
-        """(chỉ số hướng, vận tốc, khoảng cách dự đoán) tốt nhất khi chạy với gia tốc acc."""
-        Q = rollout(q, qd, V, acc, self.times)
-        D = self.distances(Q, boxes)
-        d, s = D.min(axis=1), self._score(q, qd, V, Q, D, goal, rows, calm)
-        if self.cur is not None:
-            s[self.cur] += D_KEEP
-        order = np.argsort(-s)
-        top = [k for k in order[:N_SLOW] if k != STAND]
-        idx = np.concatenate([np.arange(len(V)), np.repeat(top, len(SCALES)).astype(int)])
-        if top:                                                # các mức chậm hơn của những hướng tốt nhất
-            Vs = (V[top][:, None, :] * np.asarray(SCALES)[None, :, None]).reshape(-1, kin.N)
-            Qs = rollout(q, qd, Vs, acc, self.times)
-            D = self.distances(Qs, boxes)
-            ds, ss = D.min(axis=1), self._score(q, qd, Vs, Qs, D, goal, rows, calm) + np.where(idx[len(V):] == self.cur, D_KEEP, 0.0)
-            V, Q, d, s = np.vstack([V, Vs]), np.concatenate([Q, Qs]), np.concatenate([d, ds]), np.concatenate([s, ss])
-            order = np.argsort(-s)
-        pick = order[0]
+        """(chỉ số hướng, vận tốc, khoảng cách dự đoán) tốt nhất khi chạy với gia tốc acc.
+        Các điểm xét thêm giữa hai mốc chỉ làm điểm số giảm, nên chỉ cần tính chúng cho mẫu đang đứng đầu tới khi mẫu đứng đầu đã được tính đủ: kết quả
+        đúng như tính đủ cho mọi mẫu, tốn thêm khoảng 1/3 thời gian thay vì gấp đôi."""
+        def rate(V, idx):
+            Q = rollout(q, qd, V, acc, self.times)
+            C = self._spheres(Q)
+            D = self._marks(C, boxes)
+            keep = D_KEEP * (idx == self.cur) if self.cur is not None else np.zeros(len(V))
+            return [V, idx, Q, C, D, self._score(q, qd, V, Q, D, goal, rows, calm) + keep, np.ones(len(V), bool), keep]
+
+        def leader(t):
+            """Mẫu điểm cao nhất, đã tính đủ. t: bảng của rate()."""
+            V, _idx, Q, C, D, s, todo, keep = t
+            while True:
+                k = int(np.argmax(np.where(np.isnan(s), -np.inf, s)))
+                if not todo[k] or not np.isfinite(s[k]):            # điểm số hỏng (NaN): thôi, không lặp mãi
+                    return k
+                m = np.argsort(-np.where(todo, s, -np.inf))[:REFINE_N]
+                m = m[todo[m]]
+                D[m] = np.minimum(D[m], self._mids(C[:, m], boxes))
+                s[m] = np.where(np.isfinite(s[m]), self._score(q, qd, V[m], Q[m], D[m], goal, rows, calm) + keep[m], s[m])
+                todo[m] = False
+        t = rate(V, np.arange(len(V)))
+        leader(t)
+        top = np.array([k for k in np.argsort(-t[5])[:N_SLOW] if k != STAND], int)
+        if len(top):                                                # các mức chậm hơn của những hướng tốt nhất
+            t = [np.concatenate(x, axis=1 if i == 3 else 0) for i, x in enumerate(zip(t, rate((V[top][:, None, :] * np.asarray(SCALES)[None, :, None]).reshape(-1, kin.N), np.repeat(top, len(SCALES)))))]
+        pick = k = leader(t)
+        idx, Q, s = t[1], t[2], t[5]
         if static is not None:                                # đi hướng đó mà vướng vật tĩnh / tự va chạm thì QP sẽ chặn: lấy mẫu kế tiếp
-            pick = next((k for k in order[:N_STATIC] if k == STAND or static(Q[k, 2]) >= self.d_static), order[0])
-        return int(idx[pick]), V[pick], float(d[pick])
+            for _ in range(N_STATIC):
+                if k == STAND or static(Q[k, 2]) >= self.d_static:
+                    pick = k
+                    break
+                s[k] = -np.inf
+                k = leader(t)
+        return int(idx[pick]), t[0][pick], float(t[4][pick].min())
 
     def _score(self, q, qd, V, Q, D, goal, rows, calm):
         end = Q[:, -1]

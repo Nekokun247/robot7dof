@@ -10,6 +10,11 @@ Mỗi điểm đặt q_cmd đến từ bộ điều khiển (100 Hz) đi qua Ser
                 vật cản thường ⇒ chỉ cấm tiến lại (cho lùi ra xa, bộ điều khiển đang né).
   4. Mất luồng vật cản (stale) khi đang có vật cản động ⇒ giới hạn tốc độ v_reduced (không còn thấy vật cản mới).
 Bộ điều khiển đọc lại q_sent, qd_sent (/robot/servo_state) và đồng bộ khi bị ghi đè.
+
+Điểm đang bay. Bộ điều khiển chỉ biết điểm k bị sửa sau một vòng đi về; các điểm tính trong lúc đó nằm trên đường cũ. Mỗi điểm mang theo ack = số thứ tự
+trạng thái mới nhất bộ điều khiển đã bù, nên ở đây biết điểm nào còn thiếu những độ lệch nào và cộng vào. Trước lượt 3 (31/12/2026) các điểm đó được cho qua
+nguyên vẹn: tay nhảy tới đường cũ rồi nhảy về đường mới ở mức trần 1.4 x vmax (55 °/s), hãm tiếp từ vận tốc giả đó và đu qua lại; đường tin trễ 25-40 ms thì có
+lượt gripper đập vào khâu 1 sâu 21 mm.
 """
 from __future__ import annotations
 
@@ -23,6 +28,7 @@ from robot7dof_bridge.safety import FULL, REDUCED, STOP, SSMConfig, SSMMonitor, 
     robot_spheres
 
 
+RELEASE_ACC = 1.25           # x a_brake: thôi hãm thì vận tốc đổi không gấp hơn mức này. Luồng bình thường <= 1.0 nên không bị đụng tới
 LOST_DEG = 10.0              # °, J1..J6: điểm đặt xa chỗ robot đang ở hơn mức này thì hãm, không đuổi theo (lệch bình thường lúc bị hãm <= 3°)
 
 
@@ -42,6 +48,7 @@ class ServoGuard:
         self.max_step = np.radians(DEFAULT_VMAX) * dt * 1.4
         self.d_min = math.inf
         self.last = {}
+        self._shift, self._in = {}, None                      # {số thứ tự điểm: độ lệch đã sửa, bộ điều khiển chưa bù}; (số thứ tự, điểm vào đã bù) đang xét
 
     def set_dt(self, dt):
         from robot7dof_bridge.trajectory import DEFAULT_VMAX
@@ -51,6 +58,26 @@ class ServoGuard:
     def reset(self, q, qd=None):
         self.q = np.asarray(q, float).copy()
         self.qd = np.zeros(kin.N) if qd is None else np.asarray(qd, float).copy()
+        self._shift, self._in = {}, None
+
+    def _take(self, q_cmd, seq, ack):
+        """Điểm vào, cộng các độ lệch mà bộ điều khiển chưa biết lúc tính nó. Bên gửi không báo ack: để nguyên."""
+        if seq is None or ack is None:
+            self._shift, self._in = {}, None
+            return q_cmd
+        self._shift = {j: d for j, d in self._shift.items() if j > ack}
+        q = q_cmd + sum(self._shift.values(), np.zeros(kin.N))
+        self._in = (seq, q)
+        return q
+
+    def _set(self, q_out):
+        """Ghi điểm vừa gửi; nhớ độ lệch so với điểm vào."""
+        self.qd, self.q = (q_out - self.q) / self.dt, q_out.copy()
+        if self._in is not None:
+            seq, q = self._in
+            if np.all(np.isfinite(q)) and np.max(np.abs(q_out - q)) > 1e-6:
+                self._shift[seq] = q_out - q
+        return q_out
 
     def _items(self, q, t):
         """[(d, v_h, C, human, n_all (m×3), d_all (m))] cho từng vật cản động trong tầm."""
@@ -88,9 +115,7 @@ class ServoGuard:
 
     def hold(self):
         """Một nhịp hãm dần về đứng yên, bỏ qua điểm đặt. Trả về q gửi xuống MCU."""
-        q_out = np.clip(self._brake(), kin.Q_MIN, kin.Q_MAX)
-        self.qd, self.q = (q_out - self.q) / self.dt, q_out.copy()
-        return q_out
+        return self._set(np.clip(self._brake(), kin.Q_MIN, kin.Q_MAX))
 
     def _lost(self, q_cmd):
         """Điểm đặt không thể là của một luồng 100 Hz đang bám robot: lý do, hoặc "". Luồng đúng chỉ lệch vài độ (điểm đang bay lúc bị hãm). Trước
@@ -100,13 +125,15 @@ class ServoGuard:
         far = math.degrees(float(np.max(np.abs(q_cmd - self.q)[:6])))
         return f"điểm đặt cách chỗ robot đang ở {far:.0f}°" if far > LOST_DEG else ""
 
-    def filter(self, q_cmd, t):
-        """Trả về (q gửi xuống MCU, info)."""
+    def filter(self, q_cmd, t, seq=None, ack=None):
+        """Trả về (q gửi xuống MCU, info). seq, ack: số thứ tự của điểm này và của trạng thái mới nhất mà bên gửi đã bù (đầu tệp)."""
+        self._in = None
         q_cmd = np.asarray(q_cmd, float)
         if self.q is None:
             self.reset(q_cmd)
             self.last = {"mode": FULL, "scale": 1.0, "v_allow": None, "d_min": None, "override": False}
             return q_cmd, self.last
+        q_cmd = self._take(q_cmd, seq, ack)
         lost = self._lost(q_cmd)
         if lost:
             self.last = {"mode": STOP, "scale": 0.0, "v_allow": None, "d_min": None, "override": True, "lost": lost}
@@ -148,14 +175,16 @@ class ServoGuard:
             q_out = self._brake()
             override = True
             self.n_braked += 1
+        if self._in is not None:                                # vận tốc đổi dần sau khi thôi hãm; chính tầng này bắt chậm lại thì không hạn chế
+            dv, z = RELEASE_ACC * self.a_brake * self.dt, 0.0 if override else self.qd
+            q_out = self.q + np.clip((q_out - self.q) / self.dt, np.minimum(self.qd, z) - dv, np.maximum(self.qd, z) + dv) * self.dt
         q_out = np.clip(q_out, kin.Q_MIN, kin.Q_MAX)
         # không bao giờ gửi bước nhảy quá giới hạn kiểm tra của MCU (1.5 × vmax × dt): co lại, robot chậm đi một nhịp
         step = np.clip(q_out - self.q, -self.max_step, self.max_step)
         if np.any(step != q_out - self.q):
             self.n_clamped += 1
             q_out = self.q + step
-        self.qd = (q_out - self.q) / self.dt
-        self.q = q_out.copy()
+        self._set(q_out)
         self.last = {"mode": mode, "scale": scale, "v_allow": v_allow, "v_dir": v_dir, "stale": bool(stale),
                      "human": any(h for _, _, _, h, _, _ in items),
                      "d_min": min([it[0] for it in items]) if items else None, "override": override,

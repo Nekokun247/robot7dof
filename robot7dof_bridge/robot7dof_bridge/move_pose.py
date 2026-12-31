@@ -539,6 +539,8 @@ class MovePose(FarMove, MotionExec, Node):
         lock: khớp giữ nguyên góc suốt đoạn; one_way = {khớp: ±1}: chỉ quay một chiều (chỉ có tác dụng với luật "cbf").
         quiet: đường ít đổi chiều khớp nhất (cbf_qp.quiet_line, giải 1-3 lần); False = giải một lần, đủ để biết có đi được không."""
         q0 = self.arm_q() if start_q is None else np.asarray(start_q, float)
+        if start_q is None:                                              # lập để chạy ngay từ chỗ đang đứng: hỏng thì _wait_scene so với cảnh này
+            self.mark()
         Tg = np.eye(4)
         Tg[:3, :3], Tg[:3, 3] = R, p
         Tg = self.T_base(frame) @ Tg
@@ -695,7 +697,10 @@ class MovePose(FarMove, MotionExec, Node):
         gh = self.wait(self.grip_cli.send_goal_async(g))
         if not gh.accepted:
             return self._unless_stopped(self._explain_control_failed(MoveItErrorCodes.CONTROL_FAILED))
-        res = self.wait(gh.get_result_async(), timeout=dur + 30.0).result
+        fut = gh.get_result_async()
+        if q > q0 and not (self.geom_mode == "inproc" and self.mirror.geom.attached):       # mở kẹp, tay không cầm gì: cánh tay vẫn né được vật động
+            self.guarded(lambda: self.wait(fut, timeout=dur + 30.0))
+        res = self.wait(fut, timeout=dur + 30.0).result
         if res.error_code == FollowJointTrajectory.Result.SUCCESSFUL:
             return MoveItErrorCodes.SUCCESS
         if res.error_string:
