@@ -1,7 +1,7 @@
 """Bộ kịch bản vòng kín (loop_sim): vật động, vật đặt thêm lúc đang chạy, camera và MoveIt trục trặc, máy chậm. Không cần ROS đang chạy.
 
     python3 test/loop_suite.py -n 12                        # tập PHÁT TRIỂN (seed 1): dùng khi sửa thuật toán
-    python3 test/loop_suite.py -n 12 --seed 12              # tập ĐÁNH GIÁ, chỉ chạy lúc kết thúc, không dùng để chỉnh. Đã dùng: 2 - 11. Lần sau lấy số mới
+    python3 test/loop_suite.py -n 12 --seed 13              # tập ĐÁNH GIÁ, chỉ chạy lúc kết thúc, không dùng để chỉnh. Đã dùng: 2 - 12. Lần sau lấy số mới
     python3 test/loop_suite.py --groups hai_ben -n 30 --csv kq.csv     |  --only dong:7 (một ca, in chi tiết)
 
 Vật động chỉ vào từ bên trái / phải (lệch tối đa 15° so với trục y), 0.10 - 0.30 m/s; đứng lại giữa chừng 2-4 s rồi đi tiếp hoặc rút ra.
