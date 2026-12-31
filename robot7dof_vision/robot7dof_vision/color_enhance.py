@@ -11,6 +11,8 @@ import time
 
 import cv2
 import numpy as np
+
+from . import scheduler_probe
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import (
@@ -56,6 +58,7 @@ class ColorEnhance(Node):
             raise ValueError("max_hz must be finite and nonnegative")
         self.v049 = self.declare_parameter("vision_v049", False).value
         self.v0410 = self.declare_parameter("vision_v0410", False).value
+        self.v0414 = self.declare_parameter("vision_v0414", False).value
         self.rate_gate = CaptureRateGate(adaptive=self.v049)
         self.declare_parameter("mode", "reference")
         self.declare_parameter(
@@ -114,7 +117,7 @@ class ColorEnhance(Node):
         )
         self.perf = PerfProbe(self)
         self.perf.enable_ingress(self.get_parameter("input").value, self.guard)
-        self.perf.metadata.update(vision_v049=self.v049, input_max_age_s=self.guard.input_limit_s,
+        self.perf.metadata.update(vision_v0414=self.v0414, vision_v049=self.v049, input_max_age_s=self.guard.input_limit_s,
                                   output_max_age_s=self.guard.output_limit_s,
                                   max_hz=self.max_hz, image_history_depth=1)
         self.create_subscription(
@@ -239,6 +242,7 @@ class ColorEnhance(Node):
 
     def _on_img(self, msg):
         t0 = time.perf_counter()
+        probe = scheduler_probe.start(self.v0414 and self.perf.enabled())
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         if not self.perf.admit(self.guard, msg.header):
             self.perf.count("stale_input_skip")
@@ -328,7 +332,7 @@ class ColorEnhance(Node):
             return
         self.pub.publish(outgoing)
         end = time.perf_counter()
-        self.perf.frame(msg.header, total_ms=(end-t0)*1000, convert_ms=(converted-t0)*1000,
+        self.perf.frame(msg.header, **scheduler_probe.finish(probe, "color"), total_ms=(end-t0)*1000, convert_ms=(converted-t0)*1000,
                         normalize_ms=(normalized-converted)*1000, denoise_ms=(denoised-normalized)*1000,
                         publish_ms=(end-denoised)*1000)
 

@@ -23,6 +23,8 @@ import time
 
 import cv2
 import numpy as np
+
+from . import scheduler_probe
 import rclpy
 from rclpy.node import Node
 from rcl_interfaces.msg import SetParametersResult
@@ -127,6 +129,9 @@ class YoloDetector(Node):
         self.v0411 = self.declare_parameter("vision_v0411", False).value
         self.v0412 = self.declare_parameter("vision_v0412", False).value
         self.v0413 = self.declare_parameter("vision_v0413", False).value
+        self.v0414 = self.declare_parameter("vision_v0414", False).value
+        if self.v0414 and not self.v0413:
+            raise ValueError("vision_v0414 requires vision_v0413")
         if self.v0413 and not self.v0412:
             raise ValueError("vision_v0413 requires vision_v0412")
         if self.v0412 and not self.v0411:
@@ -257,7 +262,7 @@ class YoloDetector(Node):
     def _check_model_params(self, params):
         # Fixed-size engines must not accept a different shape at runtime.
         for prm in params:
-            if prm.name in ("vision_v0413", "vision_evidence_dir") or (self.v0413 and prm.name in (
+            if prm.name in ("vision_v0414", "vision_v0413", "vision_evidence_dir") or (self.v0413 and prm.name in (
                     "color_box_mm", "smooth_enabled", "confirm_stable", "smooth_hold")):
                 return SetParametersResult(successful=False, reason=f"{prm.name}: restart node")
             if prm.name in ("model", "model_backend", "device", "half", "pipeline_overlap"):
@@ -386,7 +391,7 @@ class YoloDetector(Node):
             device=str(getattr(backend, "device", self.device)),
             imgsz=self.imgsz, pipeline_overlap=self.pipeline_overlap,
             capture_max_age_s=self.capture_max_age_s,
-            vision_v049=self.v049, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=self.v0410, pair_preferred_dt_s=self.frames.preferred_dt_s, pair_grace_s=self.frames.grace_s,
+            vision_v049=self.v049, vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=self.v0410, pair_preferred_dt_s=self.frames.preferred_dt_s, pair_grace_s=self.frames.grace_s,
             inference_start_max_age_s=self.inference_start_max_age_s)
         self.get_logger().info(
             f"mô hình {path}, lớp {self.model.names}, imgsz {self.imgsz}, thiết bị {self.device}, "
@@ -543,6 +548,7 @@ class YoloDetector(Node):
     def infer_pair(self, cmsg, dmsg, capture_age_at_start=None):
         """Only this worker accesses the model / GPU result objects."""
         start = time.perf_counter()
+        probe = scheduler_probe.start(self.v0414 and self.perf.enabled())
         dmsg = self.same_size(cmsg, dmsg)
         pair_wait_ms = self.frames.last_wait_ms
         img, enc = color_view(cmsg)
@@ -583,12 +589,14 @@ class YoloDetector(Node):
             value = speed.get(key)
             if isinstance(value, (int, float)) and math.isfinite(value):
                 backend_metrics["model_" + key + "_ms"] = float(value)
+        backend_metrics.update(scheduler_probe.finish(probe, "inference"))
         self.perf.count("inference_done")
         return (cmsg, dmsg, bgr, dets, start, t0, t1, postprocess_done, pair_wait_ms, backend_metrics)
 
     def measure_pair(self, job):
         cmsg, dmsg, bgr, dets, start, t0, t1, postprocess_done, pair_wait_ms, backend_metrics = job
         measure_start = time.perf_counter()
+        probe = scheduler_probe.start(self.v0414 and self.perf.enabled())
         age_at_measure = self._pair_age(cmsg, dmsg)
         if age_at_measure is None:
             self.perf.count("stale_measure_skip")
@@ -675,6 +683,7 @@ class YoloDetector(Node):
         debug_start = time.perf_counter()
         self._publish_debug(cmsg.header, bgr, targets)
         end = time.perf_counter()
+        backend_metrics.update(scheduler_probe.finish(probe, "measure_worker"))
         self.perf.frame(cmsg.header, infer_ms=(t1-t0)*1000, measure_ms=(t2-measure_start+postprocess_done-t1)*1000,
                         measurement_cpu_ms=(t2-measure_start)*1000,
                         color_refine_ms=color_ms, postprocess_ms=(postprocess_done-t1)*1000,

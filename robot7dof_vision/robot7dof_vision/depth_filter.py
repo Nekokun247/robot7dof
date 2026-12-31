@@ -32,6 +32,8 @@ import time
 
 import cv2
 import numpy as np
+
+from . import scheduler_probe
 import rclpy
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
@@ -404,6 +406,7 @@ class DepthFilterNode(Node):
             raise ValueError(f"unsupported depth encoding: {msg.encoding}")
         if msg.width <= 0 or msg.height <= 0 or msg.step < 2 * msg.width or msg.step % 2:
             raise ValueError("invalid depth image shape/stride")
+        probe = scheduler_probe.start(self.budget is not None and self.budget.early and self.perf.enabled())
         d = depth16_view(msg)
         if (self.k == 2 and getattr(self, "min2", None) is not None
                 and d.flags.c_contiguous and d.flags.aligned and d.dtype == np.uint16):
@@ -463,12 +466,13 @@ class DepthFilterNode(Node):
                 self.budget.overrun()
             self.perf.count("stale_register_skip")
             return
+        stage = scheduler_probe.finish(probe, "registration")
         with self.cv:                                   # giao cho luồng lọc; khung cũ chưa xử lý thì bỏ
             if self.slot is not None:
                 self.perf.count("slot_overwrite")
                 if self.k > 1 and self.budget is not None and self.budget.windowed:
                     self.budget.overwritten()
-            self.slot = (d, header, t0, time.perf_counter())
+            self.slot = (d, header, t0, time.perf_counter(), stage)
             self.cv.notify()
 
     def configure_hd_priority(self, role):
@@ -487,21 +491,21 @@ class DepthFilterNode(Node):
                     self.cv.wait(0.5)
                 if not self.running:
                     return
-                d, header, t0, queued = self.slot
+                d, header, t0, queued, stage = self.slot
                 self.slot = None
             try:
                 # Lane configuration is complete before the first enqueue.
                 if first:
                     self.configure_hd_priority("filter")
                     first = False
-                self._filter_frame(d, header, t0, queued)
+                self._filter_frame(d, header, t0, queued, stage)
             except Exception as e:
                 self.perf.count("error")
                 with self._filt_lock:
                     self.filt.reset()
                 self.get_logger().error(f"lỗi lọc độ sâu: {e!r}", throttle_duration_sec=5.0)
 
-    def _filter_frame(self, d, header, t0, queued):
+    def _filter_frame(self, d, header, t0, queued, stage):
         t1 = time.perf_counter()
         if self.k > 1 and self.budget is not None and self.budget.queued(t1 - queued):
             self.perf.count("fast_queue_relief")
@@ -523,12 +527,17 @@ class DepthFilterNode(Node):
                 self.perf.count("filter_budget_skip")
                 return
             stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
+            if (self.k == 1 and self.budget is not None and self.budget.early
+                    and self.budget.yield_hd(time.monotonic(), time.perf_counter() - queued)):
+                self.perf.count("hd_yield_fast")
+                return
             prev = self._last_filtered_stamp
             if (t1 - self._t_last_out > 0.5 or
                     (prev is not None and (stamp <= prev or stamp - prev > 0.5))):
                 self.filt.reset()
             self._t_last_out = t1
             self._last_filtered_stamp = stamp
+            probe = scheduler_probe.start(bool(stage))
             out = self.filt.apply_mm(d)
         t2 = time.perf_counter()
         if not self._accept_capture(header, output=True):
@@ -553,7 +562,10 @@ class DepthFilterNode(Node):
             self.budget.published(self.get_clock().now().nanoseconds * 1e-9 - stamp, time.monotonic())
         self.times["lọc"].append((t2 - t1) * 1000)
         self.times["tổng"].append((time.perf_counter() - t0) * 1000)
-        self.perf.frame(header, preprocess_ms=(queued-t0)*1000, queue_ms=(t1-queued)*1000,
+        if stage:
+            stage.update(scheduler_probe.finish(probe, "filter_worker"))
+            stage["pressure_level"] = self.budget.pressure(time.monotonic())
+        self.perf.frame(header, **stage, preprocess_ms=(queued-t0)*1000, queue_ms=(t1-queued)*1000,
                         filter_ms=(t2-t1)*1000, publish_ms=(time.perf_counter()-t2)*1000,
                         total_ms=(time.perf_counter()-t0)*1000)
 

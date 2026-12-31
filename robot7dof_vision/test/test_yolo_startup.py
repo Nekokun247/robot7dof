@@ -39,7 +39,7 @@ class ModelBoundary(Exception):
 
 
 class StartupTests(unittest.TestCase):
-    def startup(self, enabled, directory):
+    def startup(self, enabled, directory, *, v0414=False):
         names = ("rclpy", "rclpy.node", "rclpy.qos", "rclpy.time", "rcl_interfaces.msg",
                  "sensor_msgs.msg", "std_msgs.msg", "visualization_msgs.msg", "tf2_ros",
                  "robot7dof_vision.perf_probe", "cv2")
@@ -54,6 +54,7 @@ class StartupTests(unittest.TestCase):
             cls = module.YoloDetector
             cls.overrides = dict.fromkeys(("vision_v049", "vision_v0410", "vision_v0411",
                                            "vision_v0412", "vision_v0413"), enabled)
+            cls.overrides["vision_v0414"] = v0414
             if directory is not None:
                 cls.overrides["vision_evidence_dir"] = directory
             cls.load_model = MagicMock(side_effect=ModelBoundary)
@@ -76,3 +77,12 @@ class StartupTests(unittest.TestCase):
     def test_directory_requires_profile(self):
         with self.assertRaisesRegex(ValueError, "requires vision_v0413"):
             self.startup(False, "/tmp/t20")
+
+    def test_t21_with_and_without_evidence(self):
+        for directory in ("", "/tmp/t21"):
+            with self.subTest(directory=directory):
+                self.startup(True, directory, v0414=True)
+
+    def test_t21_requires_t20(self):
+        with self.assertRaisesRegex(ValueError, "requires vision_v0413"):
+            self.startup(False, "", v0414=True)

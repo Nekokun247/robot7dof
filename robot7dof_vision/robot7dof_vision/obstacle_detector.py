@@ -34,6 +34,8 @@ import time
 
 import cv2
 import numpy as np
+
+from . import scheduler_probe
 import rclpy
 from geometry_msgs.msg import Point
 from rclpy.duration import Duration
@@ -161,6 +163,9 @@ class ObstacleDetectorNode(Node):
         self.v0411 = self.declare_parameter("vision_v0411", False).value
         self.v0412 = self.declare_parameter("vision_v0412", False).value
         self.v0413 = self.declare_parameter("vision_v0413", False).value
+        self.v0414 = self.declare_parameter("vision_v0414", False).value
+        if self.v0414 and not self.v0413:
+            raise ValueError("vision_v0414 requires vision_v0413")
         if self.v0413 and not self.v0412:
             raise ValueError("vision_v0413 requires vision_v0412")
         if self.v0412 and not self.v0411:
@@ -270,9 +275,9 @@ class ObstacleDetectorNode(Node):
         self._t_incomplete = None      # mốc ảnh bắt đầu thiếu khâu; -inf = chưa từng đủ
         self._ever_complete = False
 
-        self.perf.metadata.update(vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
+        self.perf.metadata.update(vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
         self.tracker = Tracker(
-            local_dilation=v0410,
+            local_dilation=v0410, reassociate=self.v0414,
             match_m=float(p("match_m")),
             confirm=int(p("confirm")),
             confirm_moving=int(p("confirm_moving")),
@@ -741,6 +746,7 @@ class ObstacleDetectorNode(Node):
                 return
 
         t0 = time.perf_counter()
+        probe = scheduler_probe.start(self.v0414 and self.perf.enabled())
         d16 = depth16_view(msg)
         ex_rob = self.exclude_robot_mask(msg.header, d16, t_track)
         ex_tgt = self.exclude_targets_mask((msg.height, msg.width), ex_rob)
@@ -767,7 +773,7 @@ class ObstacleDetectorNode(Node):
                                       empty_fn=lambda sl: self.det.empty_patch(d16, sl))
         if self.v0413:
             tracked = distinct_boxes(tracked, self.tracker.tracks, self.perf.count,
-                                     self.tracker.K, self.tracker.D)
+                                     self.tracker.K, self.tracker.D, compact=self.v0414)
         self.times.append((time.perf_counter() - t0) * 1000.0)
         track_done = time.perf_counter()
         # A dropped measurement is not an empty scene. Do not publish an
@@ -778,12 +784,15 @@ class ObstacleDetectorNode(Node):
         if self.pub_mask.get_subscription_count() and self.det.last_mask is not None:
             self.pub_mask.publish(array_to_msg(self.det.last_mask, "mono8", msg.header))
         end = time.perf_counter()
-        evidence = {}
+        evidence = scheduler_probe.finish(probe, "obstacle")
         if self.v0412 and self.perf.enabled():
             # Join by capture_ns in the benchmark. Never alter scene geometry.
             ids = {i for i, _ in tracked}
             evidence["held_ids"] = [t["id"] for t in self.tracker.tracks
                                     if t["miss"] and t["id"] in ids][:32]
+        if self.v0414:
+            evidence["association_repairs"] = self.tracker.repairs
+            evidence["static_id_restores"] = self.tracker.restored
         self.perf.frame(msg.header, **evidence, mask_ms=(mask_done-t0)*1000, background_ms=(detect_start-mask_done)*1000,
                         detect_ms=(detect_done-detect_start)*1000, track_ms=(track_done-detect_done)*1000,
                         publish_ms=(end-track_done)*1000, total_ms=(end-t0)*1000,

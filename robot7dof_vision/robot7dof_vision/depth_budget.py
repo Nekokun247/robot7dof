@@ -11,12 +11,14 @@ class DepthBudget:
     """
     CAPS = (0.0, 12.0, 8.0)
 
-    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False):
+    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False):
         self.windowed = dynamic and windowed
         self.balanced = self.windowed and balanced
         self.redistribute = self.balanced and redistribute
         self.fast_priority = self.redistribute and fast_priority
         self.rapid = self.fast_priority and rapid
+        self.early = self.rapid and early
+        self.warning_until = self.last_hd_start = None
         self.burst = self.recovered = 0
         self.last_output = None
         self.relief_until = None
@@ -38,6 +40,35 @@ class DepthBudget:
             self.burst = max(level, self.burst)
             self.recovered = 0
             self.headroom = False
+
+    def ingress(self, now, age):
+        """Before lane fan-out, flag a callback already half a Fast period late."""
+        if not self.early or not age >= 1. / 60:
+            return False
+        with self.lock:
+            self.warning_until = now + 1. / 30
+            self._stress_locked(3 if age >= 1. / 30 else 2)
+        return True
+
+    def yield_hd(self, now, queue_s):
+        """Check again AFTER registration, before starting the HD band workers.
+
+        An admitted frame can already be costly by the time filtering starts.
+        Shed only while Fast is active. Permit a probe after 180 ms even if
+        pressure persists. The normal rate and freshness gates still apply.
+        """
+        if not self.early:
+            return False
+        with self.lock:
+            active = self.last is not None and 0 <= now - self.last < .1
+            warning = self.warning_until is not None and now < self.warning_until
+            gap = self.last_output is not None and now - self.last_output > .045
+            if active and (warning or gap or queue_s > .010):
+                self._stress_locked(3 if gap else 2)
+                if self.last_hd_start is not None and 0 <= now - self.last_hd_start < .180:
+                    return True
+            self.last_hd_start = now
+            return False
 
     def stalled(self):
         with self.lock:
@@ -74,7 +105,7 @@ class DepthBudget:
                 self.last_output = now
                 if gap or not 0 <= age < .075:
                     self._stress_locked(3)
-                elif age >= .050:
+                elif age >= (.033 if self.early else .050):
                     self._stress_locked(2)
                 elif self.burst:
                     self.recovered += 1
