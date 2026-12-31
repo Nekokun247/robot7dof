@@ -39,7 +39,7 @@ class ModelBoundary(Exception):
 
 
 class StartupTests(unittest.TestCase):
-    def startup(self, enabled, directory, *, v0414=False, v0415=False):
+    def startup(self, enabled, directory, *, v0414=False, v0415=False, v0416=False):
         names = ("rclpy", "rclpy.node", "rclpy.qos", "rclpy.time", "rcl_interfaces.msg",
                  "sensor_msgs.msg", "std_msgs.msg", "visualization_msgs.msg", "tf2_ros",
                  "robot7dof_vision.perf_probe", "cv2")
@@ -56,6 +56,7 @@ class StartupTests(unittest.TestCase):
                                            "vision_v0412", "vision_v0413"), enabled)
             cls.overrides["vision_v0414"] = v0414
             cls.overrides["vision_v0415"] = v0415
+            cls.overrides["vision_v0416"] = v0416
             if directory is not None:
                 cls.overrides["vision_evidence_dir"] = directory
             cls.load_model = MagicMock(side_effect=ModelBoundary)
@@ -93,3 +94,9 @@ class StartupTests(unittest.TestCase):
         self.startup(True, "/tmp/t22", v0414=True, v0415=True)
         with self.assertRaisesRegex(ValueError, "requires vision_v0414"):
             self.startup(True, "", v0415=True)
+
+    def test_t23(self):
+        self.startup(True, "", v0414=True, v0415=True, v0416=True)
+        self.startup(True, "/tmp/t23", v0414=True, v0415=True, v0416=True)
+        with self.assertRaisesRegex(ValueError, "requires vision_v0415"):
+            self.startup(True, "", v0414=True, v0416=True)

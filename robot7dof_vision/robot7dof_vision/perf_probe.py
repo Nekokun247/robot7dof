@@ -28,6 +28,7 @@ class PerfProbe:
         mode = os.environ.get("ROBOT7DOF_VISION_DDS_RX")
         self.metadata = {"dds_rx_profile": mode if mode in (
             "bundled", "custom", "skipped_rmw", "skipped_existing") else "inherited"}
+        self.compact_frames = False
         self.seq = 0
         self.ingress = None
         self.ingress_state = None
@@ -63,7 +64,9 @@ class PerfProbe:
             with self.lock:
                 self.seq += 1
                 data.update(node=self.node.get_fully_qualified_name(), session=self.session,
-                            seq=self.seq, counts=dict(self.counts), metadata=dict(self.metadata))
+                            seq=self.seq, counts=dict(self.counts))
+                if not self.compact_frames or data["kind"] != "frame":
+                    data["metadata"] = dict(self.metadata)
             self.pub.publish(self.msg(data=json.dumps(data, separators=(",", ":"), allow_nan=False)))
         except Exception:
             pass

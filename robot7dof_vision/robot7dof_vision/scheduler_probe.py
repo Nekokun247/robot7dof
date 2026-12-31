@@ -14,10 +14,10 @@ def _runqueue_ns():
         return None
 
 
-def start(enabled):
+def start(enabled, *, runqueue=True):
     if not enabled:
         return None
-    return (threading.get_ident(), time.perf_counter_ns(), time.thread_time_ns(), _runqueue_ns())
+    return (threading.get_ident(), time.perf_counter_ns(), time.thread_time_ns(), _runqueue_ns() if runqueue else None)
 
 
 def finish(begin, prefix):

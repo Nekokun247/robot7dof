@@ -117,6 +117,9 @@ def setup(context):
     v0413 = lc("vision_v0413") == "true"
     v0414 = lc("vision_v0414") == "true"
     v0415 = lc("vision_v0415") == "true"
+    v0416 = lc("vision_v0416") == "true"
+    if v0416 and not v0415:
+        raise RuntimeError("vision_v0416 requires vision_v0415")
     if v0415 and not v0414:
         raise RuntimeError("vision_v0415 requires vision_v0414")
     if v0414 and (not v0413 or not fast):
@@ -214,7 +217,7 @@ def setup(context):
     # ---- lọc độ sâu (+ căn bằng phần mềm khi align:=sw)
     if shared:
         actions.append(Node(package="robot7dof_vision", executable="depth_pipeline", name="depth_pipeline", additional_env=worker_env,
-                            parameters=[dict(isolated=isolated, dynamic_obstacles=dynamic, vision_v0415=v0415, vision_v0414=v0414, vision_v0412=v0412, vision_v0411=v0411, vision_v049=v049, vision_v0410=v0410,
+                            parameters=[dict(isolated=isolated, dynamic_obstacles=dynamic, band_schedstat_every=int(lc("band_schedstat_every")), vision_v0416=v0416, vision_v0415=v0415, vision_v0414=v0414, vision_v0412=v0412, vision_v0411=v0411, vision_v049=v049, vision_v0410=v0410,
                                              vision_v048=lc("vision_v048") == "true", filter_config=lc("filter_params"), register=align == "sw",
                                              inv_offset=float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
                                              auto_offset=lc("auto_offset") == "true", hd_rate=float(lc("hd_rate")),
@@ -236,7 +239,7 @@ def setup(context):
     if lc("enhance") == "true":
         ep = lc("enhance_params") or os.path.join(here, "config", f"color_enhance_{profile}.yaml")
         if dynamic and lc("vision_v048") == "true":
-            ep = [ep, {"cv_threads": 1, "vision_v049": v049, "vision_v0410": v0410, "vision_v0414": v0414, "vision_v0415": v0415}]
+            ep = [ep, {"cv_threads": 1, "vision_v049": v049, "vision_v0410": v0410, "vision_v0414": v0414, "vision_v0416": v0416, "vision_v0415": v0415}]
         else:
             ep = [ep]
         actions.append(Node(package="robot7dof_vision", executable="color_enhance", name="color_enhance", additional_env=worker_env,
@@ -261,6 +264,7 @@ def setup(context):
             od["vision_v0410"] = True
             od["vision_v0411"] = v0411
             od["vision_v0414"] = v0414
+            od["vision_v0416"] = v0416
             od["vision_v0415"] = v0415
             od["vision_v0413"] = v0413
             od["vision_v0412"] = v0412
@@ -273,7 +277,7 @@ def setup(context):
         if isolated:
             yp["limit_rgb_fallback"] = True
         if v049:
-            yp.update(vision_v0415=v0415, vision_v0414=v0414, vision_v0413=v0413, vision_v0412=v0412, vision_v0411=v0411, vision_v049=True, vision_v0410=v0410, debug_jpeg_hz=5.0)
+            yp.update(vision_v0416=v0416, vision_v0415=v0415, vision_v0414=v0414, vision_v0413=v0413, vision_v0412=v0412, vision_v0411=v0411, vision_v049=True, vision_v0410=v0410, debug_jpeg_hz=5.0)
         if lc("vision_evidence_dir"):
             yp["vision_evidence_dir"] = lc("vision_evidence_dir")
         if v0412 and lc("yolo_fresh_pairing") != "false":
@@ -318,6 +322,10 @@ def generate_launch_description():
          DeclareLaunchArgument("obstacles", default_value="false"),
          DeclareLaunchArgument("vision_evidence_dir", default_value="",
                                description="Optional directory for anomalous hop frames"),
+         DeclareLaunchArgument("vision_v0416", default_value="false", choices=["true", "false"],
+                               description="T23 deadline pressure, bounded diagnostics and tracking"),
+         DeclareLaunchArgument("band_schedstat_every", default_value="8",
+                               description="T23: sample per-band Linux runqueue every N frames; 0 disables"),
          DeclareLaunchArgument("vision_v0415", default_value="false", choices=["true", "false"],
                                description="T22 depth scheduling, RGB-D evidence and tracking"),
          DeclareLaunchArgument("vision_v0414", default_value="false", choices=["true", "false"],

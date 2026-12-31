@@ -394,6 +394,9 @@ class DepthFilterNode(Node):
         if reason:
             self.perf.count(reason)
             return
+        if self.k == 1 and self.budget is not None and self.budget.defer_hd_registration(now):
+            self.perf.count("hd_pre_register_yield")
+            return
         busy = self.pub.get_subscription_count() > 0 or (
             self.pub_aligned is not None and self.pub_aligned.get_subscription_count() > 0)
         idle = self.skip_idle and not busy
@@ -544,10 +547,15 @@ class DepthFilterNode(Node):
                 pressure = self.budget.pressure(time.monotonic())
                 if stage:
                     stage["admission_pressure"] = pressure
-                serial = self.k == 1 and pressure >= 3
+                serial = self.budget.serial_filter(self.k > 1, pressure, self.filt.last_work_ms)
                 if serial:
-                    self.perf.count("hd_serial_probe")
-                out = self.filt.apply_mm(d, metrics=stage if stage else None, serial=serial)
+                    self.perf.count("hd_serial_probe" if self.k == 1 else "fast_serial_recovery")
+                runqueue = True
+                if self.budget.latency:
+                    self.band_frame += 1
+                    every = self.band_schedstat_every
+                    runqueue = bool(every and (self.band_frame - 1) % every == 0)
+                out = self.filt.apply_mm(d, metrics=stage if stage else None, serial=serial, runqueue=runqueue)
             else:
                 out = self.filt.apply_mm(d)
         t2 = time.perf_counter()

@@ -36,13 +36,14 @@ class MinuteWindows:
     """One summary per minute. Attribute a gap to its end, including final silence."""
     RESOURCE_KEYS = ("cpu_pct", "memory_used_mib", "gpu0_memory_mib", "benchmark_rss_mib")
 
-    def __init__(self, expected):
+    def __init__(self, expected, span=60):
         self.expected = expected
+        self.span = span
         self.rows = defaultdict(Counter)
         self.previous = (0., 0.)
 
     def target(self, elapsed, count):
-        row = self.rows[int(elapsed // 60)]
+        row = self.rows[int(elapsed // self.span)]
         row["targets"] += 1
         row["count_errors"] += int(self.expected is not None and count != self.expected)
 
@@ -53,13 +54,13 @@ class MinuteWindows:
         row["over_200ms"] += int(peak > 200.)
 
     def obstacle(self, elapsed, age):
-        row = self.rows[int(elapsed // 60)]
+        row = self.rows[int(elapsed // self.span)]
         self._gap(row, elapsed)
         row["obstacles"] += 1
         self.previous = elapsed, age
 
     def system(self, elapsed, metrics):
-        row = self.rows[int(elapsed // 60)]
+        row = self.rows[int(elapsed // self.span)]
         for key in self.RESOURCE_KEYS:
             value = metrics.get(key)
             if isinstance(value, (int, float)) and math.isfinite(value):
@@ -68,13 +69,13 @@ class MinuteWindows:
 
     def finish(self, duration):
         out = []
-        for i in range(math.ceil(duration / 60)):
+        for i in range(math.ceil(duration / self.span)):
             row = self.rows[i].copy()
-            end = min(duration, (i+1)*60)
+            end = min(duration, (i+1)*self.span)
             if end == duration:
                 self._gap(row, end)
-            span = end - i*60
-            data = dict(start_s=i*60, duration_s=span, target_hz=row["targets"]/span,
+            span = end - i*self.span
+            data = dict(start_s=i*self.span, duration_s=span, target_hz=row["targets"]/span,
                         obstacle_hz=row["obstacles"]/span, target_count_errors=row["count_errors"],
                         obstacle_peak_ms=row["peak_ms"], intervals_over_200ms=row["over_200ms"])
             for key in self.RESOURCE_KEYS:
@@ -175,7 +176,7 @@ def motion_metrics(items):
 
 
 def integration_checks(streams, duration, end, *, expect_yolo, expect_obstacles, camera_only,
-                       interrupted=False, errors=False, dynamic=False, expected_targets=None):
+                       interrupted=False, errors=False, dynamic=False, expected_targets=None, minute_windows=None):
     """Single stationary target, optionally with moving obstacles, not a motion-safety certificate."""
     checks = {}
     def chk(key, value, limit, predicate):
@@ -241,6 +242,11 @@ def integration_checks(streams, duration, end, *, expect_yolo, expect_obstacles,
             o=streams.get("/obstacle_detector")
             chk("robot_tf_complete_fraction", o.states.get("robot_tf_complete=True",0)/o.n if o and o.n else None,
                 1., lambda a,b:a>=b)
+    if minute_windows is not None:
+        full = [w for w in minute_windows if w["duration_s"] == 60]
+        chk("full_minute_count", len(full), int(duration//60), lambda a,b:a==b and a>=5)
+        for field, limit in (("target_hz", 12.), ("obstacle_hz", 25.)):
+            chk("min_minute_"+field, min((w[field] for w in full), default=None), limit, lambda a,b:a>=b)
     system=streams.get("system")
     cpu=system.samples.get("cpu_pct",[]) if system else []
     chk("cpu_mean_pct", statistics.mean(cpu) if cpu else None, 65, lambda a,b:a<=b)
@@ -441,6 +447,7 @@ def main(args=None):
     p.add_argument("--out", default=str(Path.home()/"vision_bench"/datetime.now().strftime("%Y%m%d_%H%M%S_%f")))
     p.add_argument("--label", default="")
     p.add_argument("--gpu", action="store_true")
+    p.add_argument("--minute-gates", action="store_true", help="Require >=12 target Hz and >=25 obstacle Hz in each complete minute.")
     p.add_argument("--processes", action="store_true", help="Sample Linux process CPU, RSS and threads once per resource interval.")
     p.add_argument("--images", action="store_true", help="Active image subscriptions add DDS load and may wake idle lanes.")
     p.add_argument("--expected-targets", type=int, default=None,
@@ -453,6 +460,8 @@ def main(args=None):
     if a.expected_targets is not None and (a.expected_targets < 1 or not a.expect_yolo
                                            or not a.expect_obstacles or a.camera_only):
         p.error("--expected-targets requires a positive count and a full YOLO + obstacle benchmark")
+    if a.minute_gates and (not a.expect_yolo or not a.expect_obstacles or a.camera_only or a.seconds < 300):
+        p.error("--minute-gates requires a full benchmark of at least 300 seconds")
     if a.dynamic_obstacles and not a.expect_obstacles:
         p.error("--dynamic-obstacles requires --expect-obstacles")
     if not math.isfinite(a.seconds) or not math.isfinite(a.warmup) or a.seconds <= 0 or a.warmup < 0:
@@ -479,6 +488,7 @@ def main(args=None):
     from .vision_diagnostics import Tracks, depth_rates, SceneEvidence, PeakTrace
     evidence, trace = SceneEvidence(), PeakTrace()
     windows = MinuteWindows(a.expected_targets)
+    short_windows = MinuteWindows(a.expected_targets, span=10)
     tracks = Tracks()
     node_metadata = {}
     nominals = {"/color_enhance":30, "/depth_filter_fast":30, "/yolo_detector":15,
@@ -562,6 +572,7 @@ def main(args=None):
                             m["oldest_capture_age_ms"] = age
             if topic == "/targets/json":
                 windows.target(t-begin, len(items))
+                short_windows.target(t-begin, len(items))
             emit(topic,d,t)
             if stamp is None:
                 streams[topic].event(t, m)
@@ -573,6 +584,7 @@ def main(args=None):
                         streams[topic].sample(key, value)
                 if topic == "/obstacles/json" and stamp > 0 and 0 <= received_ns - stamp <= 60000000000:
                     windows.obstacle(t-begin, (received_ns-stamp)/1e6)
+                    short_windows.obstacle(t-begin, (received_ns-stamp)/1e6)
                     trace.update(t-begin, (received_ns-stamp)/1e6)
                     evidence.obstacles(items, float(d.get("stamp", 0)), t-begin)
         except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
@@ -604,6 +616,7 @@ def main(args=None):
             streams["system"].event(t,d)
             rss = next((r["rss_mib"] for r in rows if r["pid"] == os.getpid()), None) if a.processes else None
             windows.system(t-begin, dict(d, benchmark_rss_mib=rss))
+            short_windows.system(t-begin, dict(d, benchmark_rss_mib=rss))
             if a.processes:
                 emit("processes",rows,t)
                 process_stats.update(rows)
@@ -637,7 +650,8 @@ def main(args=None):
             package_version = None
         net_final=network_snapshot()
         checks=integration_checks(streams,duration,end,expect_yolo=a.expect_yolo,expect_obstacles=a.expect_obstacles,
-                                  camera_only=a.camera_only,interrupted=interrupted,errors=errors, dynamic=a.dynamic_obstacles, expected_targets=a.expected_targets) if a.dynamic_obstacles or (a.expect_yolo and a.expect_obstacles and not a.camera_only) else None
+                                  camera_only=a.camera_only,interrupted=interrupted,errors=errors, dynamic=a.dynamic_obstacles, expected_targets=a.expected_targets,
+                                  minute_windows=windows.finish(duration) if a.minute_gates else None) if a.dynamic_obstacles or (a.expect_yolo and a.expect_obstacles and not a.camera_only) else None
         report={"schema":1,"vision_package_version":package_version,"camera_only":a.camera_only,"label":a.label,"duration_s":duration,"interrupted":interrupted,
                 "active_image_probe":a.images,"errors":dict(errors),
                 "missing_expected":[s for s in expected if streams[s].n==0],
@@ -658,6 +672,8 @@ def main(args=None):
             report["network"]["udp_sockets"] = socket_stats.summary()
         report["tracking"] = tracks.summary()
         report["minute_windows"] = windows.finish(duration)
+        report["short_windows"] = short_windows.finish(duration)
+        report["minute_gates"] = a.minute_gates
         report["expected_targets"] = a.expected_targets
         report["scene_evidence"] = evidence.summary()
         obs = streams.get("/obstacles/json")

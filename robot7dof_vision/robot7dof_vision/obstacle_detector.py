@@ -36,6 +36,7 @@ import cv2
 import numpy as np
 
 from . import scheduler_probe
+from .depth_budget import obstacle_pressure
 import rclpy
 from geometry_msgs.msg import Point
 from rclpy.duration import Duration
@@ -43,7 +44,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import Image
-from std_msgs.msg import String
+from std_msgs.msg import String, UInt8
 from visualization_msgs.msg import Marker, MarkerArray
 
 from .board_ref import offset_to_mm
@@ -165,6 +166,9 @@ class ObstacleDetectorNode(Node):
         self.v0413 = self.declare_parameter("vision_v0413", False).value
         self.v0414 = self.declare_parameter("vision_v0414", False).value
         self.v0415 = self.declare_parameter("vision_v0415", False).value
+        self.v0416 = self.declare_parameter("vision_v0416", False).value
+        if self.v0416 and not self.v0415:
+            raise ValueError("vision_v0416 requires vision_v0415")
         if self.v0415 and not self.v0414:
             raise ValueError("vision_v0415 requires vision_v0414")
         if self.v0414 and not self.v0413:
@@ -263,6 +267,13 @@ class ObstacleDetectorNode(Node):
         self.add_post_set_parameters_callback(self._after_set)
 
         self.perf = PerfProbe(self)
+        self.perf.compact_frames = self.v0416
+        self._pressure_sent_at = -float("inf")
+        self._pressure_sent_level = 0
+        if self.v0416:
+            qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
+                             lifespan=Duration(seconds=.12))
+            self.pub_pressure = self.create_publisher(UInt8, "/vision/obstacle_pressure", qos)
         self.pub_json = self.create_publisher(String, "/obstacles/json", 10)
         self.pub_mk = self.create_publisher(MarkerArray, "/obstacles/markers", 10)
         self.pub_mask = self.create_publisher(Image, "/obstacles/mask", qos_profile_sensor_data)
@@ -278,9 +289,9 @@ class ObstacleDetectorNode(Node):
         self._t_incomplete = None      # mốc ảnh bắt đầu thiếu khâu; -inf = chưa từng đủ
         self._ever_complete = False
 
-        self.perf.metadata.update(vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
+        self.perf.metadata.update(vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
         self.tracker = Tracker(
-            local_dilation=v0410, reassociate=self.v0414, robust=self.v0415,
+            local_dilation=v0410, reassociate=self.v0414, robust=self.v0415, efficient=self.v0416,
             match_m=float(p("match_m")),
             confirm=int(p("confirm")),
             confirm_moving=int(p("confirm_moving")),
@@ -598,7 +609,7 @@ class ObstacleDetectorNode(Node):
         sig = bg.meta.get("depth_bias")
         if sig is not None and sig != depth_bias_signature():
             self.get_logger().warning("bản đồ hiệu chỉnh độ sâu (depth_flatfield) đã đổi sau khi chụp ảnh nền: hãy chụp lại nền")
-        self.det = ObstacleDetector(bg, self.params(), ws)
+        self.det = ObstacleDetector(bg, self.params(), ws, compact=self.v0416)
         self.tracker.set_camera(bg.K, bg.D, (self.det.e1, self.det.e2, self.det.n))
         refit = " (khớp lại theo cách mới)" if bg.meta.get("plane_refit") else ""
         refit += f"; vùng làm việc {roi}" if ws is not None else "; chưa khoanh vùng làm việc (pick_workspace)"
@@ -716,6 +727,22 @@ class ObstacleDetectorNode(Node):
                                        throttle_duration_sec=5.0)
         self._robot_complete = complete
 
+    def notify_pressure(self, header, compute):
+        if not getattr(self, "v0416", False):
+            return
+        stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
+        age = self.get_clock().now().nanoseconds * 1e-9 - stamp
+        level = obstacle_pressure(age if stamp > 0 and age >= 0 else 0., compute)
+        now = time.monotonic()
+        if level and (level > self._pressure_sent_level or now - self._pressure_sent_at >= .075):
+            try:
+                self.pub_pressure.publish(UInt8(data=level))
+            except Exception:
+                self.perf.count("pressure_publish_error")
+                return
+            self._pressure_sent_at, self._pressure_sent_level = now, level
+            self.perf.count(f"pressure_sent_{level}")
+
     def on_depth(self, msg):
         self.perf.count("input")
         now = time.monotonic()
@@ -725,6 +752,7 @@ class ObstacleDetectorNode(Node):
         msg_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         if fresh_age(msg_stamp, self.get_clock().now().nanoseconds * 1e-9, self.capture_max_age_s) is None:
             self.perf.count("stale_input_skip")
+            self.notify_pressure(msg.header, 0.)
             return
         reason = self._rate_gate.check(msg_stamp, now, self.rate_hz)
         if reason:
@@ -748,6 +776,7 @@ class ObstacleDetectorNode(Node):
             if self.det is None:
                 return
 
+        self.notify_pressure(msg.header, 0.)
         t0 = time.perf_counter()
         probe = scheduler_probe.start(self.v0414 and self.perf.enabled())
         d16 = depth16_view(msg)
@@ -783,7 +812,9 @@ class ObstacleDetectorNode(Node):
         # empty valid JSON message or refresh the consumer's freshness clock.
         if not self.publish(msg.header, tracked):
             self.perf.count("stale_output_skip")
+            self.notify_pressure(msg.header, time.perf_counter() - t0)
             return
+        self.notify_pressure(msg.header, time.perf_counter() - t0)
         if self.pub_mask.get_subscription_count() and self.det.last_mask is not None:
             self.pub_mask.publish(array_to_msg(self.det.last_mask, "mono8", msg.header))
         end = time.perf_counter()
@@ -799,6 +830,8 @@ class ObstacleDetectorNode(Node):
         if self.v0415:
             evidence.update(edge_velocity_updates=self.tracker.edge_updates,
                             shape_conflicts=self.tracker.shape_conflicts)
+        if self.v0416:
+            evidence["edge_shape_updates"] = self.tracker.edge_shape_updates
         self.perf.frame(msg.header, **evidence, mask_ms=(mask_done-t0)*1000, background_ms=(detect_start-mask_done)*1000,
                         detect_ms=(detect_done-detect_start)*1000, track_ms=(track_done-detect_done)*1000,
                         publish_ms=(end-track_done)*1000, total_ms=(end-t0)*1000,

@@ -11,7 +11,7 @@ class DepthBudget:
     """
     CAPS = (0.0, 12.0, 8.0)
 
-    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False, protect=False):
+    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False, protect=False, latency=False):
         self.windowed = dynamic and windowed
         self.balanced = self.windowed and balanced
         self.redistribute = self.balanced and redistribute
@@ -19,6 +19,10 @@ class DepthBudget:
         self.rapid = self.fast_priority and rapid
         self.early = self.rapid and early
         self.protect = self.early and protect
+        self.latency = self.protect and latency
+        self.last_hd_registration = None
+        self.obstacle_until = 0.
+        self.obstacle_level = 0
         self.warning_until = self.last_hd_start = None
         self.burst = self.recovered = 0
         self.last_output = None
@@ -50,6 +54,41 @@ class DepthBudget:
             self.warning_until = now + 1. / 30
             self._stress_locked(3 if age >= 1. / 30 else 2)
         return True
+
+    def report_obstacle(self, level, now):
+        """Advisory only: one short lease, no change to capture validity."""
+        if self.latency and level in (2, 3):
+            with self.lock:
+                # A lower severity must not cancel a still-active severe lease.
+                if now >= self.obstacle_until or level >= self.obstacle_level:
+                    self.obstacle_level = level
+                    self.obstacle_until = now + .12
+
+    def defer_hd_registration(self, now):
+        """Avoid spending registration time on a likely deferred HD frame."""
+        if not self.latency:
+            return False
+        with self.lock:
+            active = self.last is not None and 0 <= now - self.last < .1
+            pressure = self._pressure_locked(now)
+            recent = max((x for x in (self.last_hd_start, self.last_hd_registration)
+                          if x is not None), default=-float("inf"))
+            if active and pressure >= 2:
+                # At level 2 retain 8Hz opportunity; at level 3 retain recovery probes.
+                interval = .11 if pressure == 2 else .18
+                if now - recent < interval:
+                    return True
+            self.last_hd_registration = now
+            return False
+
+    def serial_filter(self, fast, pressure, work_ms):
+        if not self.latency:
+            return not fast and pressure >= 3
+        # Parallel remains faster in a dense/noisy scene; only trade parallelism
+        # for fewer thread handoffs when recent Fast CPU work fits a 12ms budget.
+        if fast:
+            return pressure >= 2 and work_ms is not None and 0 <= work_ms <= 12.
+        return pressure >= 3 or (pressure == 2 and work_ms is not None and 0 <= work_ms <= 32.)
 
     def yield_hd(self, now, queue_s):
         """Check again AFTER registration, before starting the HD band workers.
@@ -107,11 +146,12 @@ class DepthBudget:
             self.outputs += 1
             self.slow += int(age > .075)
             if self.rapid:
-                gap = self.last_output is not None and now is not None and now - self.last_output > .067
+                output_dt = now - self.last_output if now is not None and self.last_output is not None else 0.
+                gap = output_dt > .067
                 self.last_output = now
                 if gap or not 0 <= age < .075:
                     self._stress_locked(3)
-                elif age >= (.033 if self.early else .050):
+                elif age >= (.040 if self.latency else (.033 if self.early else .050)) or (self.latency and output_dt > .045):
                     self._stress_locked(2)
                 elif self.burst:
                     self.recovered += 1
@@ -203,7 +243,8 @@ class DepthBudget:
         # interval even if the Fast worker is blocked in native filtering.
         if self.rapid and self.last_output is not None and now - self.last_output > .067:
             return 3
-        return max(self.level, self.burst)
+        obstacle = self.obstacle_level if self.latency and now < self.obstacle_until else 0
+        return max(self.level, self.burst, obstacle)
 
     def pressure(self, now):
         with self.lock:
@@ -214,7 +255,8 @@ class DepthBudget:
             level = self._pressure_locked(now) if self.dynamic and now is not None else self.level
             level = max(level, self.burst)
             cap = self.caps[level]
-            if self.balanced and not self.burst and self.headroom and level in (1, 2):
+            if (self.balanced and not self.burst and self.headroom and level in (1, 2)
+                    and not (self.latency and now is not None and now < self.obstacle_until)):
                 # Reinvest at most 1 Hz of the released color work. Never
                 # change the overload caps (12/8/4) or the operator's ceiling.
                 cap = (0., 15., 14.)[level] if self.redistribute else (0., 14., 13.)[level]
@@ -227,6 +269,15 @@ class DepthBudget:
         if not cap:
             return requested
         return min(requested, cap) if requested > 0 else cap
+
+
+def obstacle_pressure(age, compute):
+    """Seconds from capture and local compute; advisory, not a safety gate."""
+    if age >= .150 or compute >= .060:
+        return 3
+    if age >= .090 or compute >= .033:
+        return 2
+    return 0
 
 
 class RGBFallback:

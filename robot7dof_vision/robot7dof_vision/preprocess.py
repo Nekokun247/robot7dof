@@ -384,12 +384,15 @@ class BandedDepthFilter:
         self.last_stats = {}
         self.candidate_filter = None
         self.direct_mm = False
+        self.measure_work = False
+        self.last_work_ms = None
         self._shared_lut = None
         self._shared_lut_key = None
 
     def _setup(self, shape):
         from concurrent.futures import ThreadPoolExecutor
 
+        self.last_work_ms = None
         h = shape[0]
         edges = np.linspace(0, h, self.bands + 1).astype(int)
         self.cuts = [(int(edges[i]), int(edges[i + 1])) for i in range(self.bands)]
@@ -408,6 +411,7 @@ class BandedDepthFilter:
 
     def reset(self):
         """Quên trạng thái lọc thời gian (gọi khi luồng vừa nghỉ một lúc: khung cũ không còn liên quan)."""
+        self.last_work_ms = None
         for f in self.subs:
             f.reset()
 
@@ -424,28 +428,47 @@ class BandedDepthFilter:
         np.rint(band, out=out[a:b], casting="unsafe")
         return stats
 
-    def _timed_band(self, i, d16, lut, out, submitted):
+    def _timed_band(self, i, d16, lut, out, submitted, runqueue=True):
         begin = time.perf_counter()
-        probe = scheduler_probe.start(True)
+        probe = scheduler_probe.start(True, runqueue=runqueue)
+        if self.measure_work:
+            work_start = time.perf_counter()
+            cpu_start = time.thread_time_ns()
         stats = self._write_band(i, d16, lut, out)
+        if self.measure_work:
+            work_cpu = (time.thread_time_ns() - cpu_start) / 1e6
+            work_ms = (time.perf_counter() - work_start) * 1000
         prefix = f"band{i}"
         metrics = scheduler_probe.finish(probe, prefix)
         metrics[prefix + "_ms"] = (time.perf_counter() - begin) * 1000
+        if self.measure_work:
+            metrics[prefix + "_work_ms"] = work_ms
+            metrics[prefix + "_work_cpu_ms"] = work_cpu
+            metrics[prefix + "_probe_ms"] = max(0., metrics[prefix + "_ms"] - work_ms)
         metrics[prefix + "_dispatch_ms"] = (begin - submitted) * 1000
         return stats, metrics
 
-    def _direct_bands(self, d16, lut, out, metrics=None, serial=False):
+    def _direct_bands(self, d16, lut, out, metrics=None, serial=False, runqueue=True):
         from concurrent.futures import wait
 
         pending = []
         try:
             def run(i, submitted):
-                if metrics is None:
+                if metrics is None and not self.measure_work:
                     return self._write_band(i, d16, lut, out), {}
-                return self._timed_band(i, d16, lut, out, submitted)
+                if metrics is None:
+                    cpu = time.thread_time_ns()
+                    stats = self._write_band(i, d16, lut, out)
+                    return stats, {f"band{i}_work_cpu_ms": (time.thread_time_ns()-cpu)/1e6}
+                return self._timed_band(i, d16, lut, out, submitted, runqueue)
+
+            work_cpu = 0.
 
             def merge(result):
+                nonlocal work_cpu
                 band_stats, timing = result
+                if self.measure_work:
+                    work_cpu += sum(v for k,v in timing.items() if k.endswith("_work_cpu_ms"))
                 if metrics is not None:
                     metrics.update(timing)
                 for key, value in band_stats.items():
@@ -463,15 +486,19 @@ class BandedDepthFilter:
             if metrics is not None:
                 metrics["band_join_ms"] = (time.perf_counter() - joined) * 1000 if pending else 0.
                 metrics["band_serial"] = int(serial)
+                if self.measure_work:
+                    metrics.update(band_work_cpu_ms=work_cpu, band_schedstat_sample=int(runqueue))
         except BaseException:
             # A reset after an error must not race a temporal update.
             if pending:
                 wait(pending)
             raise
         self.last_stats = stats
+        if self.measure_work:
+            self.last_work_ms = work_cpu
         return out
 
-    def _apply_bands(self, d16, output_mm, metrics=None, serial=False):
+    def _apply_bands(self, d16, output_mm, metrics=None, serial=False, runqueue=True):
         d16 = np.ascontiguousarray(d16, dtype=np.uint16)
         if self.shape != d16.shape:
             self._setup(d16.shape)
@@ -485,7 +512,7 @@ class BandedDepthFilter:
         lut = self._shared_lut
         out = np.empty(d16.shape, np.uint16 if output_mm else np.float32)
         if output_mm and self.direct_mm:
-            return self._direct_bands(d16, lut, out, metrics, serial)
+            return self._direct_bands(d16, lut, out, metrics, serial, runqueue)
         st = {}
         res = (
             self.pool.map(lambda i: self._one(i, d16, lut), range(len(self.cuts)))
@@ -505,8 +532,8 @@ class BandedDepthFilter:
     def apply_f32(self, d16):
         return self._apply_bands(d16, output_mm=False)
 
-    def apply_mm(self, d16, *, metrics=None, serial=False):
-        return self._apply_bands(d16, output_mm=True, metrics=metrics, serial=serial)
+    def apply_mm(self, d16, *, metrics=None, serial=False, runqueue=True):
+        return self._apply_bands(d16, output_mm=True, metrics=metrics, serial=serial, runqueue=runqueue)
 
     def apply(self, d_m):
         d16 = np.clip(np.rint(np.asarray(d_m, np.float32) * 1000.0), 0, 65535).astype(
