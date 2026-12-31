@@ -582,6 +582,13 @@ class SceneGeom:
                 z.append(T[2, :3] @ b.c + T[2, 3] - np.abs(T[2, :3]) @ self._half(b))
         return max(0.0, float(p_tool[2] - min(z))) if z else 0.0
 
+    def world_centers(self):
+        """{vật cản: tâm (m)}; vật nhiều hình: trung bình các tâm."""
+        out = {}
+        for b in self.world:
+            out.setdefault(b.name, []).append(b.T[:3, :3] @ b.c + b.T[:3, 3])
+        return {k: np.mean(v, axis=0) for k, v in out.items()}
+
     @staticmethod
     def _signature(world, att, touch, acm):
         def body(b):
@@ -935,6 +942,7 @@ class SceneMirror:
     # MoveIt có lúc ngừng phát /monitored_planning_scene dù vẫn nhận vật cản (27/12/2026, robot ảo; không rõ vì sao). Khi đó bản sao cũ tới 2 s,
     # vật đang cầm đã chạm hộp mới đặt rồi robot mới dừng. Topic im quá SILENT_S thì tự hỏi lại cảnh dày hơn (nội dung không đổi: chỉ tốn vài ms).
     SILENT_S, SILENT_AGE_S = 0.5, 0.2
+    LOST_S = 1.0
 
     def __init__(self, node, arm_joints):
         self.node = node
@@ -944,6 +952,7 @@ class SceneMirror:
         self.t_load = 0.0
         self.t_msg = 0.0             # lúc nhận tin gần nhất trên topic, kể cả tin chỉ có góc khớp
         self.n_load = 0
+        self.t_ask = None            # lúc gửi câu hỏi cảnh chưa được trả lời; None = không có câu nào đang chờ
         self.timeout = 5.0           # s: chờ /get_planning_scene; tầng canh lúc robot đang chạy hạ xuống (motion_exec.WATCH_TIMEOUT_S)
         urdf = self._param("robot_description")
         robot = RobotModel(urdf, arm_joints)
@@ -970,6 +979,12 @@ class SceneMirror:
 
     def invalidate(self):
         self.dirty = True
+
+    t_ask = None
+
+    def lost(self, sec=LOST_S):
+        """move_group không trả lời câu hỏi cảnh quá sec giây: bản sao này có thể đã cũ."""
+        return self.t_ask is not None and time.time() - self.t_ask > sec
 
     def silent(self, sec=SILENT_S):
         return time.time() - self.t_msg > sec
@@ -998,6 +1013,7 @@ class SceneMirror:
             rq = GetPlanningScene.Request()
             rq.components.components = (C.WORLD_OBJECT_NAMES | C.WORLD_OBJECT_GEOMETRY | C.ROBOT_STATE
                                          | C.ROBOT_STATE_ATTACHED_OBJECTS | C.ALLOWED_COLLISION_MATRIX)
+            self.t_ask = self.t_ask or time.time()
             try:
                 sc = self.node.wait(self.node.ps_cli.call_async(rq), timeout=self.timeout).scene
             except BaseException:
@@ -1005,7 +1021,7 @@ class SceneMirror:
                 raise
             with self.lock:
                 self.geom.load_scene(sc)
-                self.t_load, self.n_load = time.time(), self.n_load + 1
+                self.t_load, self.n_load, self.t_ask = time.time(), self.n_load + 1, None
 
     def _sync_fingers(self):
         if self.node.js is None:

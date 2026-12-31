@@ -24,6 +24,7 @@ def main():
     ap.add_argument("--step", default="[7]")
     ap.add_argument("--hang", type=float, default=6.0)
     ap.add_argument("--delay", type=float, default=0.8)
+    ap.add_argument("--online", action="store_true", help="chế độ lai: MoveIt trễ 0.3 s thì robot đứng lại trên đường trước khi bỏ quỹ đạo")
     ap.add_argument("--log", default="/tmp/exp_fault.log")
     a = ap.parse_args()
     pids = subprocess.run(["pgrep", "-f", "moveit_ros_move_group/move_group"], capture_output=True, text=True).stdout.split()
@@ -39,7 +40,7 @@ def main():
     n.create_subscription(JointState, "/joint_states", js, 50)
     threading.Thread(target=rclpy.spin, args=(n,), daemon=True).start()
     env = dict(os.environ, PYTHONUNBUFFERED="1")
-    p = subprocess.Popen(["ros2", "run", "robot7dof_bridge", "pick_place", "--scene", "D01_ban_tinh", "--vision-gate", "off"], stdout=subprocess.PIPE,
+    p = subprocess.Popen(["ros2", "run", "robot7dof_bridge", "pick_place", "--scene", "D01_ban_tinh", "--vision-gate", "off", *(["--online"] if a.online else [])], stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True, env=env)
     seen, t_hang, out = False, None, open(a.log, "w", encoding="utf-8")
 

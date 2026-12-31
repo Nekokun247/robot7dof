@@ -22,6 +22,7 @@ import time
 import traceback
 
 READY_TIMEOUT_S = 40.0
+REASK_S = 3.0             # s: câu hỏi cảnh không có trả lời lâu hơn mức này thì hỏi lại
 PREPARED_S = 1.0          # s: cảnh đọc trước lúc chuyển giao còn dùng được trong chừng này
 
 
@@ -226,12 +227,14 @@ class _Runtime:
         rq.components.components = (C.WORLD_OBJECT_NAMES | C.WORLD_OBJECT_GEOMETRY | C.ROBOT_STATE
                                      | C.ROBOT_STATE_ATTACHED_OBJECTS | C.ALLOWED_COLLISION_MATRIX)
         self.mir.dirty = False
+        self.mir.t_ask = self.mir.t_ask or time.time()
+        self._t_fut = time.time()
         return self.ps_cli.call_async(rq)
 
     def _load(self, sc):
         with self.mir.lock:
             self.mir.geom.load_scene(sc)
-        self.mir.t_load, self.n_load = time.time(), self.n_load + 1
+        self.mir.t_load, self.mir.t_ask, self.n_load = time.time(), None, self.n_load + 1
 
     def _poll_scene(self):
         m = self.mir
@@ -242,6 +245,8 @@ class _Runtime:
                     self._load(f.result().scene)
                 except Exception:                                  # noqa: BLE001
                     m.dirty = True
+            elif time.time() - self._t_fut > REASK_S:              # move_group chết rồi mở lại thì câu cũ không bao giờ có trả lời
+                self._fut, m.dirty = None, True
             return
         if m.stale():
             self._fut = self._request()
@@ -319,12 +324,13 @@ def _main(conn, cfg):
         if kind != "run":
             continue
         try:
-            if job.get("t_det") is None or time.time() - t_ready > PREPARED_S:
+            # né tại chỗ: không chờ đọc cảnh (MoveIt có thể đang treo); lúc rảnh tiến trình này vẫn tự đọc lại mỗi khi cảnh đổi
+            if not job.get("guard") and (job.get("t_det") is None or time.time() - t_ready > PREPARED_S):
                 rt.refresh_now()                                # vừa đọc xong lúc chuyển giao thì thôi, vòng điều khiển tự đọc tiếp khi cảnh đổi
             rt.t_det = job.get("t_det")
             rt.qt = float(job.get("qt", 0.0))
             res = control_loop(rt, job["qs"], job["p"], job["exclude"], job["what"], job["d_plan"], job["timeout"],
-                               job["start"], job["q0"], job["T"], job["secondary"], job["cam_prefix"], job.get("rail"))
+                               job["start"], job["q0"], job["T"], job["secondary"], job["cam_prefix"], job.get("rail"), job.get("guard", False))
             res[3]["where"] = f", tiến trình riêng (đọc cảnh {rt.n_load} lần)"
             conn.send(("done", res))
         except Exception as e:                                  # noqa: BLE001

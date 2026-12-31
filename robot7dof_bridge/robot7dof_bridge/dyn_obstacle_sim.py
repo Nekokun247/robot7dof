@@ -14,8 +14,9 @@ Kịch bản (toạ độ world, mm; đế robot ở (70, 250, 0)):
            tầng SSM coi là người (K = 2 m/s, ISO 13855) ⇒ dừng bảo vệ, tự chạy lại khi tay đã rút.
 Trên mô hình thật vật chỉ vào được từ bên PHẢI (y < 0, --dir 90) hoặc bên TRÁI (y > 500, --dir -90): phía sau là đế robot,
 phía trước là cột nhôm của khung camera ở (590, 250). Các ca dựng sẵn: test/exp_dynamic.sh.
-Đo cảm biến như camera thật: --rate (Hz), --latency (s) giữa lúc đo và lúc phát, nhiễu vị trí --noise-mm, vận tốc ước
-lượng bằng sai phân có lọc (vel_std ước lượng). Ghi trạng thái THẬT (không nhiễu, không trễ) vào --log CSV để đánh giá.
+Đo cảm biến như camera thật: --rate (Hz), --latency (s) giữa lúc đo và lúc phát, nhiễu vị trí --noise-mm; vận tốc do đúng bộ bám của
+obstacle_detector ước lượng (robot7dof_vision/obstacles.Tracker). Trước 31/12/2026, hoặc với --crude, hoặc khi thiếu gói đó: sai phân có lọc thô, ở 30 Hz
+rung khoảng 0.04 m/s mỗi trục, dự đoán 2.6 s lệch cả chục cm nên robot đổi hướng né liên tục. Ghi trạng thái THẬT (không nhiễu, không trễ) vào --log CSV để đánh giá.
 
 --gz: đồng thời đặt một khối thật trong Gazebo (robot7dof_gazebo, world workcell) và dời nó theo kịch bản, để camera ảo
 thấy vật cản; thêm --no-json để KHÔNG phát /obstacles/json (lúc đó obstacle_detector của robot7dof_vision phát, tức
@@ -127,6 +128,20 @@ class GzMover:
         self.del_cli.call_async(req)
 
 
+class RealTracker:
+    """Bộ bám của obstacle_detector: update(tâm m, cạnh mm, t) -> (tâm m, vận tốc m/s, độ lệch chuẩn m/s, đang chạy)."""
+
+    def __init__(self, rate):
+        from robot7dof_vision.obstacles import Obstacle, Tracker
+        self.Obstacle, self.tr = Obstacle, Tracker(match_m=0.03, confirm=3, confirm_moving=2, hold=5, default_dt=1.0 / rate)
+
+    def update(self, c, size, t):
+        """None: chưa đủ khung để tin là có vật."""
+        o = self.Obstacle(c, c + [0, 0, size[2] / 2000.0], tuple(float(x) for x in size), 0.0, np.eye(3), 4000, False, None)
+        got = [x for _, x in self.tr.update([o], t)]
+        return (got[0].center_cam, got[0].vel_cam, got[0].vel_std_mps, bool(got[0].is_moving)) if got else None
+
+
 class DynObstacleSim(Node):
     def __init__(self, a):
         super().__init__("dyn_obstacle_sim")
@@ -143,6 +158,11 @@ class DynObstacleSim(Node):
         self.queue = []                         # (t_phát, bản tin) để mô phỏng trễ
         self.prev_meas = None
         self.v_est = np.zeros(3)
+        try:
+            self.trk = None if a.crude else RealTracker(a.rate)
+        except Exception as e:                       # noqa: BLE001 - chưa cài gói thị giác
+            self.trk = None
+            print(f"(không dùng được bộ bám của robot7dof_vision: {e}; ước lượng vận tốc thô)", flush=True)
         self.log = open(a.log, "w") if a.log else None
         if self.log:
             self.log.write("t,x_mm,y_mm,z_mm,vx_mps,vy_mps,vz_mps,lx_mm,ly_mm,lz_mm\n")
@@ -251,8 +271,12 @@ class DynObstacleSim(Node):
         speed = float(np.linalg.norm(self.v_est))
         moving = speed >= 0.03 or float(np.linalg.norm(v)) > 1e-6
         vstd = max(0.01, a.noise_mm / 1000.0 * a.rate * 0.5)       # độ lệch chuẩn vận tốc sai phân có lọc
+        obs = [self._obs_dict(meas, self.v_est if moving else np.zeros(3), vstd, moving)]
+        if self.trk is not None:
+            r = self.trk.update(meas / 1000.0, self.size, t)
+            obs = [] if r is None else [self._obs_dict(1000.0 * r[0], r[1] if r[3] else np.zeros(3), r[2], r[3])]
         out = {"stamp": t, "frame_id": "sim", "world_frame": "world", "predict_s": 0.0,
-               "obstacles": [self._obs_dict(meas, self.v_est if moving else np.zeros(3), vstd, moving)],
+               "obstacles": obs,
                "robot_polys_px": []}
         if not a.no_json:
             self.queue.append((t + a.latency, json.dumps(out)))
@@ -305,6 +329,7 @@ def parser():
     ap.add_argument("--rate", type=float, default=30.0, help="Hz (camera)")
     ap.add_argument("--latency", type=float, default=0.06, help="s: trễ đo -> phát (camera + xử lý)")
     ap.add_argument("--noise-mm", type=float, default=2.0)
+    ap.add_argument("--crude", action="store_true", help="ước lượng vận tốc thô như trước 31/12/2026")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--oid", default="900")
     ap.add_argument("--topic", default="/obstacles/json")

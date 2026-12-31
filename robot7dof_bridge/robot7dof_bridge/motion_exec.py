@@ -15,6 +15,7 @@ import contextlib
 import json
 import math
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -28,23 +29,31 @@ from std_srvs.srv import Trigger
 
 from robot7dof_bridge import kin
 from robot7dof_bridge.arm_const import ARM_JOINTS, REACH_QUIET_S, REACH_TIMEOUT_S, REACH_TOL
+from robot7dof_bridge.online_cbf import Rail
 from robot7dof_bridge.online_exec import stop_ramp_ms
 from robot7dof_bridge.path_monitor import PathProgress, monitor_base, path_invalid
 from robot7dof_bridge.pick_safety import STOP_TAG, Stopped
 from robot7dof_bridge.path_timing import run_law
 
 REPLAN = MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE
+CLEAR_TOL = 1e-3          # m: sai số mesh / FCL khi so khoảng cách với biên
+MOVED_M = 0.015           # m: vật cùng tên dời ít hơn mức này là nhiễu camera (khối cam_obs_* gửi lại khi lệch > 8 mm)
 MONITOR_FAST_S = 0.03     # chu kỳ canh khi cảnh vừa đổi hoặc đang có vật cản động
 MONITOR_IDLE_S = 0.1      # chu kỳ canh lúc yên
 RECHECK_S = 1.5           # sau mỗi lần cảnh đổi, kiểm lại liên tục trong ngần này giây: các bản sao cảnh cập nhật lệch nhau vài chục ms
-SIG_PERIOD_S = 0.5        # dự phòng: hỏi lại chữ ký cảnh, phòng khi mất tin trên topic
+SIG_PERIOD_S = 0.2        # dự phòng: hỏi lại chữ ký cảnh, phòng khi mất tin trên topic và để biết move_group còn sống (0.5 tới 31/12/2026)
 SIG_SILENT_S = 0.1        # như trên, khi topic im hẳn (robot đang chạy thì MoveIt phải phát góc khớp liên tục, im là hỏng)
 WATCH_TIMEOUT_S = 1.0     # robot đang chạy mà MoveIt không trả lời cảnh quá ngần này: coi như không còn canh được, dừng (bình thường vài ms tới 50 ms)
+PAUSE_ASK_S = 0.3         # mới trễ ngần này: đứng lại trên đường (TRAJ_SCALE 0, cần --online), có trả lời thì đi tiếp ngay. Đo trên robot ảo: trả lời
+#                           trung vị 1-2 ms, chậm nhất 10 ms khi 4 việc nặng tranh 2 nhân CPU
+MOVEIT_WAIT_S = 30.0      # MoveIt treo: đứng yên chờ nó sống lại lâu nhất ngần này rồi mới bỏ
 BLIND_STOP_S = 0.5        # luồng camera báo hỏng liên tục ngần này giây (sau ngưỡng 0.5 s của chính nó) thì dừng robot
 JUST_SEEN_MAX_S = 1.0     # chờ camera đo vận tốc của vật vừa hiện ra lâu nhất ngần này
 AHEAD_S = (0.0, 0.3, 0.6, 1.0)     # các mốc dự đoán robot - vật cản động
 # công cụ thử: ép chuyển giao một lần sau X giây của đoạn đầu tiên đủ dài (kiểm tra TRAJ_TRIM không cần vật cản)
 HANDOFF_QUIET_S = 0.045   # s: J1..J6 không đổi qua hai lần /joint_states (20 ms) là đã đứng; chờ lâu hơn chỉ làm chậm lúc né
+HANDOFF_FUT_S = 0.3
+SEND_GOAL_S = 5.0
 FORCE_HANDOFF_S = float(os.environ.get("ROBOT7DOF_FORCE_HANDOFF_S", "0") or 0)
 DEBUG = os.environ.get("MONITOR_DEBUG", "")
 
@@ -56,7 +65,7 @@ class _Watch:
     exclude: tuple
     path: PathProgress
     ts: np.ndarray                        # mốc thời gian lập sẵn của từng điểm (s)
-    base: float                           # ngưỡng khoảng cách của phần đường còn lại (m)
+    floors: dict                          # vật nào vốn đã sát đường hơn d_s lúc bắt đầu, và sát bao nhiêu (path_floors)
     d_plan: float | None
     dynamic: bool                         # chế độ lai: canh cả vật cản động
     rail: tuple | None = None             # (away, keep): đoạn thẳng quanh vật gắp, xem online_cbf.Rail
@@ -68,6 +77,7 @@ class _Watch:
     sig: tuple | None = None
     t_blind: float | None = None          # luồng camera hỏng từ lúc nào
     scale: float = 1.0                    # hệ số tốc độ đã ra lệnh (TRAJ_SCALE)
+    t_mute: float | None = None           # đang đứng trên đường vì MoveIt chưa trả lời, từ lúc nào
     handed: bool = False                  # đã giao cho CBF-QP trực tuyến: lỗi từ đây là của phần đó, không phải của việc canh
 
     def advance(self, q):
@@ -80,7 +90,7 @@ class _Watch:
 class MotionExec:
     """Mixin của MovePose: cần arm_q(), check_states(), mirror, wait() và các client / publisher tạo trong MovePose.__init__."""
 
-    _warned_silent = False
+    _warned_silent, paused, online, _guard_t = False, False, None, 0.0
 
     # ------------------------------------------------ cảnh
     def _on_scene(self, msg):
@@ -113,26 +123,20 @@ class MotionExec:
                                 for pp in o.primitive_poses)))
         return tuple(sorted(items))
 
-    def path_risk(self, qs, exclude, quick=False):
+    def path_risk(self, qs, exclude):
         """Kiểm cả đường qs trong MỘT lần gọi check_states (C++/FCL): có va chạm không và khoảng cách nhỏ nhất
         robot (gồm gripper, vật đang cầm) – vật cản. Trả về (d_min m hoặc None, có_va_chạm, cặp)."""
         qs = np.asarray(qs, float)
         if len(qs) == 0:
             return None, False, ""
         key = None
-        if not quick and self.geom_mode == "inproc":
+        if self.geom_mode == "inproc":
             # cùng đường, cùng cảnh -> dùng lại kết quả (đường vừa kiểm khi lập được kiểm lại lúc bắt đầu chạy)
             self.mirror.refresh()
             key = (hash(qs.tobytes()), qs.shape, tuple(exclude), self.mirror.geom.version)
             hit = self._risk_cache.get(key)
             if hit is not None:
                 return hit
-        if quick:                                   # giám sát: kiểm va chạm trước (nhanh, dừng ở điểm đầu tiên)
-            c = self.check_states(list(qs), exclude, stop_at_first=True, compute_distance=False)
-            if c.first_invalid >= 0:
-                return 0.0, True, c.contact[c.first_invalid]
-            if len(qs) > 30:                        # khoảng cách: lấy mẫu ≤ 30 điểm
-                qs = qs[np.unique(np.linspace(0, len(qs) - 1, 30).round().astype(int))]
         r = self.check_states(list(qs), exclude, stop_at_first=False, compute_distance=True)
         coll = not all(r.valid)
         d = np.asarray(r.min_distance, float) if len(r.min_distance) else np.array([np.inf])
@@ -144,6 +148,83 @@ class MotionExec:
                 self._risk_cache.clear()
             self._risk_cache[key] = (d_min, coll, pair)
         return d_min, coll, pair
+
+    def _near_objects(self, qs, exclude):
+        """[(khoảng cách m, vật cản, tên cặp)] các vật cản gần hơn d_s ở ≤ 30 tư thế dọc qs. Lấy mẫu đủ dày: so với xét mọi điểm lệch ≤ 0.2 mm."""
+        qs = np.asarray(qs, float)
+        qs = qs[np.unique(np.linspace(0, len(qs) - 1, min(len(qs), 30)).round().astype(int))]
+        d_s = self.cbf_params.d_safe
+        if self.geom_mode != "inproc":                           # dịch vụ C++ chỉ trả cặp gần nhất của mỗi tư thế
+            r = self.check_states(list(qs), exclude, stop_at_first=False, compute_distance=True)
+            return [(float(d), p.split(" ")[-1], p) for d, p in zip(r.min_distance, r.min_pair) if d < d_s]
+        return [(r[0], r[4], f"{r[1]}–{r[4]}") for q in qs for r in self.mirror.distances(q, d_s, False, tuple(exclude))]
+
+    def _centers(self):
+        """{vật cản: tâm} trong bản sao cảnh, để biết một vật cùng tên có còn ở chỗ cũ không."""
+        return self.mirror.geom.world_centers() if self.geom_mode == "inproc" else {}
+
+    def path_floors(self, qs, exclude):
+        """{vật cản: (tâm, khoảng cách)} của các vật vốn đã sát đường hơn d_s. Tầng canh chỉ đòi các vật ĐÓ không sát hơn mức này; vật mới, hoặc
+        vật cũ đã bị dời quá MOVED_M, vẫn phải cách đủ d_s. Trước 31/12/2026 dùng một số nhỏ nhất chung cho mọi vật: đường có một chỗ sát 4 mm (đích trong góc
+        chật) thì vật mới đặt cách đường 5 mm không làm robot dừng."""
+        near, c, out = self._near_objects(qs, exclude), self._centers(), {}
+        for d, name, _ in near:
+            out[name] = (c.get(name), min(d, out.get(name, (None, d))[1]))
+        return out
+
+    def path_tight(self, qs, exclude, floors):
+        """(khoảng cách, cặp) sát hơn biên nhiều nhất trên qs, hoặc None khi mọi vật còn đủ biên của mình."""
+        near, c, worst = self._near_objects(qs, exclude), self._centers(), None
+        for d, name, pair in near:
+            f, need = floors.get(name), self.cbf_params.d_safe
+            if f is not None and (f[0] is None or name not in c or np.linalg.norm(f[0] - c[name]) < MOVED_M):
+                need = f[1]
+            if d < need - CLEAR_TOL and (worst is None or d < worst[0]):
+                worst = (max(d, 0.0), pair)
+        return worst
+
+    # ------------------------------------------------ lúc robot đứng yên
+    _rail_last, _excl_last = None, ()                             # đoạn thẳng vừa chạy (đang ôm quanh vật thì chỉ được rút dọc nó); exclude của đoạn đó
+
+    def guard_here(self, exclude=None):
+        """Robot đang đứng yên (chờ vật rời đi, sắp lập hoặc đang lập đường) mà vật động sắp tới sát: né tại chỗ bằng CBF-QP trực tuyến tới khi vật đi
+        khỏi. True khi đã né, tức là robot có thể đã ở chỗ khác. Trước 31/12/2026 chỉ né khi đang chạy: vật lao vào lúc robot chờ là chạm.
+        Đang tạm dừng (HMI) thì không: người vận hành bảo đứng yên. Bridge không nhận điểm (sau STOP: ném Stopped) thì 1 s sau mới thử lại."""
+        on = self.online
+        if on is None or self.paused or time.time() < self._guard_t or not on.threat_here(self.arm_q()):
+            return False
+        q, rail = self.arm_q(), None
+        if self._rail_last is not None:
+            qs, away, keep = self._rail_last
+            at = Rail(qs, away, keep).locate(q)
+            rail = (qs, away, keep) if at is not None and at[2] < keep else None
+        print("  >> vật cản động tới gần lúc robot đang đứng chờ: né tại chỗ" + (" (rút dọc đường thẳng)" if rail else ""))
+        code = on.run([q], self._excl_last if exclude is None else tuple(exclude), "né tại chỗ", None, t_det=time.time(), rail=rail, guard=True)
+        if code != REPLAN:
+            self.robot_problem()
+            self._guard_t = time.time() + 1.0
+        return True
+
+    def wait_moveit(self, budget=MOVEIT_WAIT_S):
+        """Đứng yên chờ move_group trả lời lại, vẫn né vật động (luồng camera không đi qua MoveIt). Trả về số giây đã chờ; quá budget thì ném
+        RuntimeError. STOP trong lúc chờ: ném Stopped."""
+        t0 = t_ask = time.time()
+        fut = self._ask_sig()
+        while not fut.done():
+            time.sleep(0.03)
+            self.guard_here()
+            now = time.time()
+            if now - t0 > budget:
+                raise RuntimeError(f"move_group không trả lời {budget:.0f} s")
+            if now - t_ask > 2.0:                                   # nó chết rồi mở lại thì câu cũ không bao giờ có trả lời
+                self.robot_problem()
+                t_ask, fut = now, self._ask_sig()
+        dt = time.time() - t0
+        if dt > 1.0:
+            print(f"  move_group trả lời lại sau {dt:.1f} s")
+        if self._mirror is not None:
+            self._mirror.invalidate()
+        return dt
 
     # ------------------------------------------------ chạy
     def execute(self, goal, duration, monitor=None):
@@ -233,6 +314,9 @@ class MotionExec:
         """Gửi ExecuteTrajectory, chờ kết quả, rồi chờ góc đọc về tới đích. Trả về mã lỗi MoveIt.
         monitor = {"qs", "ts", "exclude", "what", "d_plan"}: canh vật cản trong lúc chạy (xem đầu file)."""
         jt = goal.trajectory.joint_trajectory
+        m = monitor or {}
+        self._excl_last = tuple(m.get("exclude", ()))
+        self._rail_last = None if m.get("rail") is None or len(m.get("qs", ())) < 2 else (np.asarray(m["qs"], float), *m["rail"])
         if monitor is not None and self.vision_gate is not None:
             self.vision_gate.require(monitor.get("what", ""))             # camera đang hỏng: chờ, quá hạn thì ném Fail
         if self.online is not None and jt.points and all(j in jt.joint_names for j in ARM_JOINTS):
@@ -247,11 +331,7 @@ class MotionExec:
                 return REPLAN
         if not self.exe.wait_for_server(timeout_sec=10.0):
             raise RuntimeError("không thấy action execute_trajectory của move_group")
-        try:
-            gh = self.wait(self.exe.send_goal_async(goal))
-        except (RuntimeError, TimeoutError):
-            self.halt()                                       # không rõ quỹ đạo đã được nhận hay chưa: đừng để robot tự chạy
-            raise
+        gh = self._send_goal(goal)
         if not gh.accepted:
             raise RuntimeError("move_group từ chối quỹ đạo")
         fut = gh.get_result_async()
@@ -270,6 +350,22 @@ class MotionExec:
             if all(j in end for j in ARM_JOINTS):
                 self.wait_reached([end[j] for j in ARM_JOINTS])
         return code
+
+    def _send_goal(self, goal):
+        """Gửi quỹ đạo cho move_group. Không trả lời: ném TimeoutError; lệnh vẫn nằm trong hàng đợi của nó, nên khi nó sống lại và nhận lệnh cũ thì
+        huỷ và dừng ngay (nếu không robot tự chạy một đường không ai canh)."""
+        sent = self.exe.send_goal_async(goal)
+        try:
+            return self.wait(sent, timeout=SEND_GOAL_S)
+        except (RuntimeError, TimeoutError):
+            def late(f):
+                with contextlib.suppress(Exception):
+                    if f.result().accepted:
+                        f.result().cancel_goal_async()
+                        self.halt()
+            sent.add_done_callback(lambda f: threading.Thread(target=late, args=(f,), daemon=True).start())      # halt() chờ dịch vụ, không chạy trong executor
+            self.halt()                                       # không rõ quỹ đạo đã được nhận hay chưa: đừng để robot tự chạy
+            raise
 
     def _online_or_watch(self, jt, monitor):
         """Chế độ trực tuyến (--online): (monitor, None) = chạy quỹ đạo nạp trước rồi canh vật cản động; (_, mã) = đã xử lý xong."""
@@ -294,13 +390,18 @@ class MotionExec:
         qs, excl, d_s = np.asarray(monitor["qs"], float), monitor.get("exclude", ()), self.cbf_params.d_safe
         what, d_plan, sig = monitor.get("what", ""), monitor.get("d_plan"), self.scene_sig()
         d0, coll, pair = self.path_risk(qs, excl)
-        if coll or (d_plan is not None and path_invalid(False, d0, monitor_base(d_s, d_plan, None))):
+        old = monitor.get("floors")                              # khoảng cách từng vật lúc lập; không có thì chỉ biết số nhỏ nhất d_plan
+        near = None if coll or old is None else self.path_tight(qs, excl, old)
+        if near is not None:
+            d0, pair = near
+        if coll or near is not None or (old is None and d_plan is not None and path_invalid(False, d0, monitor_base(d_s, d_plan, None))):
             self.monitor_events.append(dict(what=what, t_detect_s=0.0, t_check_ms=0.0, collision_ahead=coll, pair=pair, d_stop_mm=None,
                                             d_ahead_mm=None if d0 is None else d0 * 1000, pair_stop="", progress=0.0))
             print("  !! Planning Scene đã đổi sau khi lập đường: đường "
                   + ("va chạm" if coll else f"chỉ cách vật cản {d0 * 1000:.0f} mm") + f" ({pair}) -> không chạy, lập lại")
             return None
-        return _Watch(what, excl, PathProgress(qs), np.asarray(monitor["ts"], float), monitor_base(d_s, None, d0), d_plan,
+        floors = {} if d0 is None or d0 >= d_s else self.path_floors(qs, excl)
+        return _Watch(what, excl, PathProgress(qs), np.asarray(monitor["ts"], float), floors, d_plan,
                       bool(monitor.get("dynamic")), monitor.get("rail"), sig=sig)
 
     def _watch(self, gh, fut, w, duration):
@@ -310,7 +411,7 @@ class MotionExec:
         self.scene_evt.clear()
         old, m = None, self._mirror
         if m is not None:
-            old, m.timeout = m.timeout, WATCH_TIMEOUT_S
+            old, m.timeout = m.timeout, PAUSE_ASK_S
         try:
             while not fut.done() and time.time() < w.t0 + duration + 60.0:
                 w.advance(self.arm_q())
@@ -318,7 +419,12 @@ class MotionExec:
                 if code is None and w.dynamic:
                     code = self._watch_moving(gh, fut, w)
                 if code is None:
-                    code = self._watch_scene(gh, fut, w)
+                    try:
+                        code = self._watch_scene(gh, fut, w)
+                    except TimeoutError:
+                        self._pause_mute(w)
+                    else:
+                        self._resume_mute(w)
                 if code is not None:
                     return code
         except Stopped:
@@ -331,6 +437,7 @@ class MotionExec:
             # ra ngoài, pick_place in "lỗi" rồi thoát mà robot vẫn chạy hết đường.
             print(f"  !! không canh được vật cản nữa ({e}) ở {100 * w.path.fraction:.0f} % đường -> DỪNG, lập lại")
             self._stop_and_wait(gh, fut)
+            self.wait_moveit()                                      # lập lại ngay thì cũng chỉ gặp đúng lỗi đó
             return REPLAN
         except BaseException:                                       # lỗi lập trình, Ctrl+C: dừng robot trước rồi mới báo
             self.halt()
@@ -339,6 +446,26 @@ class MotionExec:
             if m is not None:
                 m.timeout = old
         return None
+
+    def _pause_mute(self, w):
+        """MoveIt trả lời trễ: đứng lại trên đường thay vì đi mù tới hết WATCH_TIMEOUT_S. Quá hạn đó: ném TimeoutError, bỏ quỹ đạo."""
+        now = time.time()
+        if w.t_mute is None:
+            w.t_mute = now - PAUSE_ASK_S
+            if self.online is not None and self.online.use_scale:
+                w.scale = 0.0
+                self._traj_scale(0, self._stop_ms(w))
+        if now - w.t_mute > WATCH_TIMEOUT_S:
+            raise TimeoutError(f"move_group không trả lời cảnh quá {WATCH_TIMEOUT_S:.0f} s")
+
+    def _resume_mute(self, w):
+        """Đã trả lời (không còn câu hỏi nào đang chờ) thì đi tiếp."""
+        if w.t_mute is None or w.sig_fut is not None or (self._mirror is not None and self._mirror.t_ask is not None):
+            return
+        w.t_mute = None
+        if self.online is not None and self.online.use_scale:
+            w.scale = 1.0
+            self._traj_scale(1.0)
 
     def _watch_vision(self, gh, fut, w):
         """Mất camera: không còn thấy vật cản MỚI, robot không được đi tiếp trên đường cũ."""
@@ -364,7 +491,7 @@ class MotionExec:
             if self.online.use_scale:                       # dừng TRÊN đường ngay (1 khung UART), rồi mới chuyển giao
                 self._traj_scale(0, self._stop_ms(w))
             return self._handoff_online(gh, fut, w)
-        if self.online.use_scale:
+        if self.online.use_scale and w.t_mute is None:
             tgt = self.online.slow_scale(self.online.clearance(ahead))
             if abs(tgt - w.scale) >= 0.05 or (tgt == 1.0 and w.scale < 1.0):
                 w.scale = tgt
@@ -379,12 +506,13 @@ class MotionExec:
         t_check = time.time()
         k = w.advance(self.arm_q())
         rem = w.path.remaining(self.arm_q())
-        d_rem, coll, pair = self.path_risk(rem, w.exclude, quick=True)
+        c = self.check_states(list(rem), w.exclude, stop_at_first=True, compute_distance=False)       # va chạm trước: nhanh, dừng ở điểm đầu tiên
+        coll = c.first_invalid >= 0
+        d_rem, pair = (0.0, c.contact[c.first_invalid]) if coll else self.path_tight(rem, w.exclude, w.floors) or (None, "")
         if DEBUG:
             print(f"  [giám sát] cảnh đổi ở {t_check - w.t0:.2f} s, còn {len(rem)} điểm (từ {k}), va chạm={coll}, "
-                  f"d={None if d_rem is None else round(d_rem * 1000, 1)} mm, nền={w.base * 1000:.1f} mm, "
-                  f"kiểm mất {1000 * (time.time() - t_check):.0f} ms")
-        if not path_invalid(coll, d_rem, w.base):
+                  f"sát hơn biên={None if d_rem is None else round(d_rem * 1000, 1)} mm {pair}, kiểm mất {1000 * (time.time() - t_check):.0f} ms")
+        if not coll and d_rem is None:
             return None
         if w.dynamic and self._moving_or_wait(w):
             # cảnh đổi vì vật cản ĐỘNG: né trực tuyến thay vì dừng rồi lập lại (đường lập trên ảnh chụp của vật đang chạy sẽ sai ngay)
@@ -426,8 +554,8 @@ class MotionExec:
         # Hỏi không chờ: đứng chờ ở đây (trước 31/12/2026: tới 5 s) thì camera và vật cản động cũng không ai canh.
         if w.sig_fut is not None:
             if not w.sig_fut.done():
-                if time.time() - w.t_sig > WATCH_TIMEOUT_S:
-                    raise TimeoutError(f"move_group không trả lời cảnh quá {WATCH_TIMEOUT_S:.0f} s")
+                if time.time() - w.t_sig > PAUSE_ASK_S:
+                    raise TimeoutError
                 return
             fut, w.sig_fut = w.sig_fut, None
             sig = self._sig_of(fut.result().scene)
@@ -443,9 +571,12 @@ class MotionExec:
         self.halt()
         t_stop = time.time()
         gh.cancel_goal_async()
-        with contextlib.suppress(RuntimeError, TimeoutError):
-            self.wait(fut, timeout=10.0)
         self.wait_reached(None, timeout=10.0)
+        # chờ move_group kết thúc lệnh cũ, robot đã đứng yên nhưng vẫn né vật động. MoveIt đang treo thì chờ hết hạn: trước 31/12/2026 chờ mù 10 s, vật lao
+        # vào lúc đó là chạm (robot ảo, test/exp_standing.sh)
+        while not fut.done() and time.time() - t_stop < 10.0:
+            time.sleep(0.02)
+            self.guard_here()
         return t_stop
 
     def _stop_for_change(self, gh, fut, w, d_rem, coll, pair):
@@ -490,8 +621,8 @@ class MotionExec:
             how = f"nối tiếp (MCU giữ {info['kept']} điểm)"
         else:
             how = f"dừng êm dọc đường sau {info['kept']} điểm"
-        with contextlib.suppress(RuntimeError, TimeoutError):
-            self.wait(fut, timeout=10.0)
+        with contextlib.suppress(RuntimeError, TimeoutError):           # bình thường xong sau vài ms; MoveIt treo thì không chờ, bridge đã kết thúc quỹ đạo
+            self.wait(fut, timeout=HANDOFF_FUT_S)
         if start is None:
             self.wait_reached(None, timeout=3.0, quiet=HANDOFF_QUIET_S, poll=0.01)
         w.advance(self.arm_q() if start is None else start["q"])

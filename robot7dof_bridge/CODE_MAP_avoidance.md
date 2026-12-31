@@ -16,6 +16,7 @@ camera ─ obstacle_detector ─ /obstacles/json ─┬─ vision_scene_sync ─
 | A'. Đoạn thẳng gắp/thả | tiến, nhấc, hạ, lùi | `pick_place._straight` | `cbf_qp.quiet_line` (ít đổi chiều khớp) → `track_line` |
 | B. Giám sát lúc chạy | cảnh đổi khi robot đang đi | `motion_exec._watch` | `path_monitor.py` |
 | C. Trực tuyến | có vật cản động ở gần | `motion_exec._handoff_online` | `online_exec.control_loop`, `online_cbf.OnlineTracker` |
+| C'. Né lúc đứng yên | robot đang chờ, đang lập đường hoặc chờ MoveIt mà vật động lao tới | `motion_exec.guard_here` (cần `--online`) | như C, không có đường nào để đi |
 | D. Chặn cuối | mọi điểm của tầng C | `bridge_node._servo_cmd` | `servo_guard.py`, `safety.py` (ISO 10218-2) |
 
 Khoảng cách và pháp tuyến của cả bốn tầng đều từ `geom.py` (mesh thật, bản sao Planning Scene) và `kin.py`; vật cản động thêm `dyn_obstacles.py`.
@@ -30,7 +31,7 @@ Khoảng cách và pháp tuyến của cả bốn tầng đều từ `geom.py` (
 | `online_cbf.py` | QP có giới hạn gia tốc và biến nới, đồng hồ đường đi | `online_qp` → `OnlineTracker.step` |
 | `online_exec.py` | vòng 100 Hz, bộ đệm MCU (`McuLink`), chờ vật đi (`ClearWait`) | `control_loop` |
 | `online_worker.py` | chạy `control_loop` trong tiến trình riêng | |
-| `escape.py` | thử trước 82 cách chuyển động khớp trong 1.3 s, chọn hướng né rồi giao cho QP | `EscapePlanner.step` |
+| `escape.py` | thử trước 82 cách chuyển động khớp trong 2.6 s, chọn hướng né rồi giao cho QP | `EscapePlanner.step` |
 | `dyn_obstacles.py` | đọc `/obstacles/json`, giữ vật cản khi mất camera, đo thời gian phản ứng | `ObstacleStore` |
 | `safety.py`, `servo_guard.py` | khoảng cách bảo vệ SSM, hãm hoặc dừng điểm lệnh | `SSMMonitor` |
 | `far_move.py` | chọn bộ lập đường, lập lại, dùng đường đã lập trước | `go_joints_cbf` |
@@ -70,6 +71,8 @@ Tầng C lấy các tham số này từ `/robot_bridge` lúc khởi động nên
 | `bộ đệm MCU thấp nhất 0 điểm`, `tính bù` nhiều | máy tính khựng | `online_exec.McuLink` |
 | `chủ động né N s (J1+ J2-)` | tầng C đang theo một hướng né đã chọn; trong ngoặc là hướng cuối cùng | `escape.py` |
 | `từ lúc phát hiện tới lệnh né đầu tiên N ms` | robot dừng quỹ đạo nạp trước rồi mở phiên trực tuyến; robot ảo 176-243 ms | `motion_exec._handoff_online` |
+| `vật cản động tới gần lúc robot đang đứng chờ: né tại chỗ` | tầng C', né xong thì lập lại đường từ chỗ mới | `motion_exec.guard_here` |
+| `không canh được vật cản nữa (...)`, `move_group trả lời lại sau … s` | MoveIt treo: robot đứng lại trên đường sau 0.3 s (có `--online`), quá 1 s thì bỏ quỹ đạo, chờ tối đa 30 s rồi lập lại | `motion_exec._pause_mute`, `wait_moveit` |
 | `giám sát ghi đè N` | tầng D sửa lệnh của tầng C | `servo_guard.py` |
 
 Biến môi trường ghi dữ liệu:
@@ -86,7 +89,7 @@ Biến môi trường ghi dữ liệu:
 |---|---|
 | `cbf_qp`, `cbf_plan`, `shape_opt` | `python3 -m pytest -q test/test_quiet_line.py test/test_cbf.py test/test_cbf_plan.py test/test_shape_opt.py` |
 | `online_*`, `dyn_obstacles`, `safety`, `servo_guard` | `python3 -m pytest -q test/test_online.py test/test_escape.py test/test_mcu_link.py` |
-| `motion_exec`, `path_monitor`, `far_move` | `python3 -m pytest -q test/test_monitor.py test/test_phase2.py test/test_stop_hold.py test/test_block_wait.py` |
+| `motion_exec`, `path_monitor`, `far_move` | `python3 -m pytest -q test/test_monitor.py test/test_phase2.py test/test_stop_hold.py test/test_block_wait.py test/test_review_31_12.py test/test_loop_closed.py` |
 | chọn hướng gắp | `python3 -m pytest -q test/test_grasp_auto.py` |
 | cả hệ, có robot ảo | `bash test/exp_semistatic.sh approach cbfplan`, `bash test/exp_dynamic.sh cross_phai online 0.2` |
 
@@ -100,4 +103,7 @@ Biến môi trường ghi dữ liệu:
 | Gia tốc dừng, thời gian dừng | `stop_test --joint 1 --deg 40 --dur 2.5 --repeat 6` |
 | So cách xử lý vật cản động trên robot ảo | `bash test/run_dynamic.sh 3` (`METHODS="online noesc offline moveit"`) |
 | Hàng trăm vật cản động ngẫu nhiên, không cần ROS | `python3 test/dyn_bench.py -n 100 --csv kq.csv` |
+| Vòng kín, không cần ROS: vật động, hai vật, camera và MoveIt trục trặc, vật đặt thêm (15 nhóm) | `python3 test/loop_suite.py -n 12 --csv kq.csv`, một ca: `--only treo:0` |
+| Bộ lập đường tĩnh, 8 nhóm cảnh ngẫu nhiên | `python3 test/avoid_suite.py -n 25 --csv kq.csv` |
+| MoveIt treo lúc robot đang chạy (chỉ robot ảo) | `python3 test/exp_fault.py --hang 12 --online` |
 | Nhịp camera, `T_r` | `ros2 run robot7dof_vision camera_rate` |

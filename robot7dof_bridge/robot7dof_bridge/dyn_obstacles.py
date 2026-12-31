@@ -70,8 +70,8 @@ def parse_obstacles_json(data: dict, t_recv: float, clock_offset: float = 0.0, m
     (camera thật: stamp ROS; mô phỏng: cùng đồng hồ). Thiếu stamp: dùng t_recv.
     Phần tử hỏng (NaN, thiếu tâm / cỡ, sai kiểu) không có trong kết quả; bad: nơi ghi lại lý do, để ObstacleStore.feed không coi chỗ đó là trống."""
     bad = [] if bad is None else bad
-    if not isinstance(data, dict) or not isinstance(data.get("obstacles") or [], list):
-        bad.append("tin không đúng dạng")
+    if not isinstance(data, dict) or not isinstance(data.get("obstacles"), list):       # thiếu khoá hoặc null KHÔNG phải là bàn trống ([])
+        bad.append("tin không có danh sách vật cản")
         return []
     st = data.get("stamp")
     try:

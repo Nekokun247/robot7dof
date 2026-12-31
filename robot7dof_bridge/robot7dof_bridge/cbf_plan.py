@@ -210,14 +210,14 @@ def _branch(tree, i):
     return out
 
 
-def tree_search(q0, q1, dist_fn, cbf, poses, prm: PlanParams, rng, t_end, ok=None):
+def tree_search(q0, q1, dist_fn, cbf, poses, prm: PlanParams, rng, t_end, ok=None, stop=lambda: False):
     """Một lần tìm. Trả về (đường N×7 hoặc None, số mẫu).
     Chỉ prm.p_slide số nhánh được trượt bằng CBF-QP. Trượt giúp chui qua khe mà RRT thuần không vào được, nhưng tốn 60..150 bước mỗi nhánh:
     cho mọi nhánh trượt thì chỉ kịp ~20 mẫu/s và cây không phủ được không gian. 31/12/2026, tay phải chui qua vòm hẹp (8 cảnh giải được x 2 lần,
     tối đa 16 s): mọi nhánh trượt giải 7/16, 30 % giải 12/16, 10 % giải 10/16; RRT thuần (0 %) 0/3 ở cảnh đã thử, sau 9000 mẫu."""
     trees = [[(q0, -1, [q0])], [(q1, -1, [q1])]]
     a, n = 0, 0
-    while time.perf_counter() < t_end:
+    while time.perf_counter() < t_end and not stop():
         n += 1
         qs, slide = None, ok is None or rng.random() < prm.p_slide
         if poses and rng.random() < prm.p_via:
@@ -280,9 +280,10 @@ def _as_result(qs, dist_fn, cbf, r1):
 
 # ------------------------------------------------------------------ ghép ba tầng
 def plan(q0, q1, dist_fn, cbf: cbf_qp.CBFParams, boxes=(), hang=0.0, ok=None, secondary=None, prm: PlanParams | None = None,
-         seed=0, only_tree=False, shape: Shape | None = None):
+         seed=0, only_tree=False, shape: Shape | None = None, stop=lambda: False):
     """Đường từ q0 tới q1 cách mọi vật cản >= d_s. ok(q): hợp lệ nhanh (khoảng cách >= d_s); None: suy từ dist_fn.
     shape: có thì uốn đường (xem đầu file) và chọn theo thời gian chạy.
+    stop() -> bool: bên gọi không cần đường này nữa, trả về sớm (r = None).
     only_tree: bỏ tầng 1, 2 (lần thử lại sau khi tầng dưới đã cho đường không dùng được)."""
     prm = prm or PlanParams()
     q0, q1 = np.asarray(q0, float), np.asarray(q1, float)
@@ -317,6 +318,8 @@ def plan(q0, q1, dist_fn, cbf: cbf_qp.CBFParams, boxes=(), hang=0.0, ok=None, se
         ts, best = time.perf_counter(), None
         seeds = [("thẳng", [q0, q1])] + [(n, [q0, qv, q1]) for _, n, qv in via_candidates(q0, q1, poses, dist_fn, cbf.d_safe, ok)]
         for name, P in seeds[:prm.max_shape]:
+            if stop():
+                return done(None, 0, "bỏ")
             out.n_shape += 1
             q, inf = shape_opt.optimise(smooth.densify(P), dist_fn, cbf, shape.path_ok, shape.cost, valid=False, bound=bound)
             if q is not None and (best is None or inf["cost_out"] < best[0]):
@@ -333,7 +336,7 @@ def plan(q0, q1, dist_fn, cbf: cbf_qp.CBFParams, boxes=(), hang=0.0, ok=None, se
         t2 = time.perf_counter()
         try:
             for _, name, qv in via_candidates(q0, q1, poses, dist_fn, cbf.d_safe, ok)[:prm.max_via]:
-                if time.perf_counter() - t2 > prm.t_via:
+                if stop() or time.perf_counter() - t2 > prm.t_via:
                     return None
                 out.n_via += 1
                 r = follow([q0, qv, q1], stuck_s=0.8)
@@ -349,7 +352,7 @@ def plan(q0, q1, dist_fn, cbf: cbf_qp.CBFParams, boxes=(), hang=0.0, ok=None, se
         t3, best_t = time.perf_counter(), None
         sols, t_end = [], t3 + prm.t_tree
         while len(sols) < (1 if shape is not None and shape.urgent else prm.n_sol) and time.perf_counter() < t_end:
-            P, n = tree_search(q0, q1, dist_fn, cbf, poses, prm, rng, t_end, ok)
+            P, n = tree_search(q0, q1, dist_fn, cbf, poses, prm, rng, t_end, ok, stop)
             out.n_sample += n
             if P is None:
                 break

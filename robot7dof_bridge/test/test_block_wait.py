@@ -66,6 +66,9 @@ class Arm(far_move.FarMove):
         if self.stop_at is not None and self.clk.t >= self.stop_at:
             raise move_pose.Stopped("STOP")
 
+    def guard_here(self, _exclude=None):
+        return False
+
     def _scene_version(self):
         return int(min(self.clk.t, self.busy_until) / 0.1)
 

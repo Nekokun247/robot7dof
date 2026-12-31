@@ -770,7 +770,7 @@ def test_camera_box_of_moving_obstacle_is_ignored_from_the_first_cycle(monkeypat
     geom = types.SimpleNamespace(distances=lambda _q, _d, _s, ign: ignored.append(ign) or [])
     st = ObstacleStore(dynamic_only=True)
     st.update([_ob("5")], time.time())
-    rt = types.SimpleNamespace(mir=types.SimpleNamespace(lock=contextlib.nullcontext(), geom=geom, _sync_fingers=lambda: None), store=st, qlog=None,
+    rt = types.SimpleNamespace(mir=types.SimpleNamespace(lock=contextlib.nullcontext(), geom=geom, _sync_fingers=lambda: None, lost=lambda: False), store=st, qlog=None,
                                qt=0.0, now=time.time, state=lambda: None, reset_state=lambda: None, publish=lambda *_a: None, idle=time.sleep)
     oe.control_loop(rt, [Q_A, Q_B], OnlineParams(), (), "thử", None, None, None, Q_A, np.eye(4), None, "cam_obs_")
     assert ignored and all("cam_obs_5" in ign for ign in ignored)

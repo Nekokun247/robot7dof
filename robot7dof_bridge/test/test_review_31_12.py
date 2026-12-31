@@ -117,14 +117,14 @@ def _runner(mods, fail):
     x.scene_evt_t, x.arm_q = time.time(), lambda: np.zeros(7)
     x.halt, x.wait_reached = lambda: calls.append("halt") or True, lambda *a, **k: None
     x.wait = lambda fut, timeout=0: None
-    x._ask_sig = lambda: types.SimpleNamespace(done=lambda: False)             # MoveIt không trả lời
+    x._ask_sig = lambda: types.SimpleNamespace(done=lambda: bool(calls))       # MoveIt không trả lời tới khi robot đã dừng
 
     def risk(*_a, **_k):
         raise fail
-    x.path_risk = risk
+    x.check_states = risk
     path = mods.PathProgress(np.linspace(np.zeros(7), np.ones(7), 20))
-    w = mods._Watch("thử", (), path, np.linspace(0, 5, 20), 0.01, None, False)
-    fut = types.SimpleNamespace(done=lambda: False)
+    w = mods._Watch("thử", (), path, np.linspace(0, 5, 20), {}, None, False)
+    fut = types.SimpleNamespace(done=lambda: bool(calls))
     gh = types.SimpleNamespace(cancel_goal_async=lambda: calls.append("cancel"))
     return x, w, gh, fut, calls
 
@@ -180,19 +180,108 @@ def test_only_the_tight_pair_gets_a_smaller_margin():
 
 def test_path_closer_than_its_margin_is_rejected():
     far = pytest.importorskip("robot7dof_bridge.far_move")
-    fm = types.SimpleNamespace(_goal_clearance=far.FarMove._goal_clearance)
-    ends = {0.0: 0.05, 1.0: 0.02}
-    fn = lambda q: [types.SimpleNamespace(d=ends[float(q[0])])]                              # noqa: E731
-    qs, prm = [np.zeros(7), np.ones(7)], CBFParams()
-    assert far.FarMove._short(fm, qs, 0.0095, prm, fn) == 0.0                                 # trong sai số 1 mm
-    assert far.FarMove._short(fm, qs, 0.006, prm, fn) == pytest.approx(0.003)
-    ends[1.0] = 0.006                                                                         # chính đích đã sát vật
-    assert far.FarMove._short(fm, qs, 0.006, prm, fn) == 0.0
+    pair = lambda d, name: types.SimpleNamespace(d=d, name=name)                              # noqa: E731
+    near = {0: [pair(0.05, "a")], 1: [pair(0.05, "a")], 2: [pair(0.02, "a")]}
+    fn = lambda q: near[int(q[0])]                                                            # noqa: E731
+    qs, prm = [np.full(7, float(k)) for k in range(3)], CBFParams()
+    short = lambda d: far.FarMove._too_close(None, qs, d, prm, fn)                            # noqa: E731
+    assert short(None) is None and short(0.0095) is None                                      # trong sai số 1 mm
+    near[1] = [pair(0.006, "a")]
+    assert short(0.006) == (0.006, "a")
+    near[2] = [pair(0.006, "a")]                                                              # chính đích đã sát vật a
+    assert short(0.006) is None
+    near[1] = [pair(0.006, "b")]                                                              # vật KHÁC cũng sát 6 mm: bản 31/12 sáng cho qua
+    assert short(0.006) == (0.006, "b")
+
+
+def _exec_near(mods, near, centers):
+    x = object.__new__(mods.MotionExec)
+    x.cbf_params, x._near_objects, x._centers = CBFParams(), lambda _q, _e: near, lambda: centers
+    return x
+
+
+def test_new_object_needs_full_margin_even_if_the_path_was_tight_elsewhere():
+    """Đường vốn sát 4 mm với hộp a. Vật mới b cách đường 5 mm: phải dừng. Hộp a bị dời tới chỗ khác thì cũng phải đủ biên."""
+    mods, P = pytest.importorskip("robot7dof_bridge.motion_exec"), np.array
+    qs, near, at = np.zeros((3, 7)), [(0.004, "a", "tay–a")], dict(a=P([0.4, 0.2, 0.1]))
+    x = _exec_near(mods, near, at)
+    floors = x.path_floors(qs, ())
+    assert x.path_tight(qs, (), floors) is None
+    near.append((0.005, "b", "tay–b"))
+    at["b"] = P([0.3, 0.2, 0.1])
+    assert x.path_tight(qs, (), floors) == (0.005, "tay–b")
+    near.pop()
+    at["a"] = at["a"] + P([0.010, 0, 0])                                          # nhiễu camera
+    assert x.path_tight(qs, (), floors) is None
+    at["a"] = at["a"] + P([0.030, 0, 0])
+    assert x.path_tight(qs, (), floors) == (0.004, "tay–a")
+
+
+def test_goal_accepted_late_is_cancelled(monkeypatch):
+    """MoveIt treo đúng lúc nhận lệnh: khi sống lại nó nhận quỹ đạo CŨ, robot không được tự chạy."""
+    mods = pytest.importorskip("robot7dof_bridge.motion_exec")
+    x, calls, cb = object.__new__(mods.MotionExec), [], []
+    x.halt = lambda: calls.append("halt")
+
+    def wait(_f, timeout):
+        raise TimeoutError
+    x.wait = wait
+    gh = types.SimpleNamespace(accepted=True, cancel_goal_async=lambda: calls.append("cancel"))
+    f = types.SimpleNamespace(add_done_callback=cb.append, result=lambda: gh)
+    x.exe = types.SimpleNamespace(send_goal_async=lambda _g: f)
+    with pytest.raises(TimeoutError):
+        x._send_goal(None)
+    assert calls == ["halt"]
+    cb[0](f)
+    time.sleep(0.2)
+    assert calls == ["halt", "cancel", "halt"]
+
+
+def test_waiting_for_a_silent_move_group_still_watches_moving_objects():
+    mods = pytest.importorskip("robot7dof_bridge.motion_exec")
+    x, n = object.__new__(mods.MotionExec), []
+    x.halt, x.wait_reached, x.guard_here = lambda: True, lambda *a, **k: None, lambda: n.append(1) or False
+    x._stop_and_wait(types.SimpleNamespace(cancel_goal_async=lambda: None), types.SimpleNamespace(done=lambda: len(n) >= 5))
+    assert len(n) == 5
+
+
+def test_standing_robot_gets_out_of_the_way_unless_told_to_stand():
+    mods = pytest.importorskip("robot7dof_bridge.motion_exec")
+    x, runs, code = object.__new__(mods.MotionExec), [], [mods.REPLAN]
+    x.arm_q, x.robot_problem = lambda: np.zeros(7), lambda: runs.append("hỏi bridge")
+    x.online = types.SimpleNamespace(threat_here=lambda _q: True, run=lambda *a, **k: runs.append(k["guard"]) or code[0])
+    assert x.guard_here() and runs == [True]
+    x.paused = True                                                     # HMI bấm tạm dừng
+    assert not x.guard_here() and len(runs) == 1
+    x.paused, code[0] = False, mods.REPLAN + 1                          # bridge không nhận điểm: hỏi lý do (sau STOP thì ném Stopped), không thử lại dồn dập
+    assert x.guard_here() and runs[1:] == [True, "hỏi bridge"]
+    assert not x.guard_here() and len(runs) == 3
+
+
+def test_online_copy_of_the_scene_knows_moveit_is_silent():
+    w = pytest.importorskip("robot7dof_bridge.online_worker")
+    from robot7dof_bridge.geom import SceneMirror
+    rt, m = object.__new__(w._Runtime), object.__new__(SceneMirror)
+    rt._fut, rt.n_load, rt.mir, asked = None, 0, m, []
+    m.dirty, m.lock, m.t_load, m.t_msg = True, threading.RLock(), time.time(), time.time()
+    rt.ps_cli = types.SimpleNamespace(call_async=lambda _r: asked.append(1) or types.SimpleNamespace(done=lambda: False))
+    rt._poll_scene()
+    assert asked and not m.lost()
+    m.t_ask -= 1.5
+    assert m.lost()                                                    # control_loop: như mất camera, đứng yên
 
 
 # ---------------------------------------------------------------- 6. dữ liệu hỏng, camera treo, điểm đặt vô lý
 GOOD = dict(id=1, center_world_mm=[400, 150, 100], size_mm=[60, 60, 200], yaw_world_deg=0.0, vel_world_mps=[0, 0.2, 0], vel_std_mps=0.01,
             is_moving=True, motion="moving")
+
+
+@pytest.mark.parametrize("m", [dict(stamp=1.1), dict(stamp=1.1, obstacles=None), dict(stamp=1.1, obstacles="x")])
+def test_message_without_a_list_is_not_an_empty_table(m):
+    s = ObstacleStore(0.5, True)
+    s.feed(dict(stamp=1.0, obstacles=[GOOD]), 1.0)
+    assert s.feed(m, 1.1) and len(s.snapshot()[0]) == 1
+    assert s.feed(dict(stamp=1.2, obstacles=[]), 1.2) == "" and not s.snapshot()[0]            # bảng trống thật thì xoá
 
 
 @pytest.mark.parametrize("broken", [dict(center_world_mm=[float("nan"), 1, 1]), dict(center_world_mm=None), dict(size_mm=[-1, 60, 200]),

@@ -6,7 +6,7 @@ Muốn thoát phải chọn SỚM một hướng đi hẳn ra ngoài, ví dụ n
 
     với mỗi mẫu u (đứng yên, chạy nhanh về đích, mọi tổ hợp -1 / 0 / +1 của J1..J4):
         cho robot chạy theo u với đúng trần vận tốc và gia tốc trong HORIZON giây, vật cản đi thẳng đều
-        điểm(u) = min(khoảng cách nhỏ nhất trên cả đoạn, D_OK) - phạt quãng đi - phạt xa đích - phạt sát giới hạn khớp
+        điểm(u) = min(khoảng cách nhỏ nhất trên cả đoạn, D_OK) + thưởng chạm muộn hơn - phạt quãng đi - phạt xa đích - phạt sát giới hạn khớp
 Né ÊM (28/12/2026): robot thật giật mạnh vì mẫu nào cũng chạy hết tốc độ và 30 ms lại có thể đổi hướng. Nay:
     1. chọn hướng, có phạt đổi vận tốc so với vận tốc đang có (W_DV) nên không đổi hướng khi hướng cũ vẫn dùng được;
     2. với vài hướng tốt nhất, thử thêm các mức chậm hơn (SCALES) và lấy mức chậm vẫn giữ đủ khoảng cách: vật chậm thì né chậm;
@@ -37,6 +37,11 @@ SOON_S = 1.4               # s: sẽ tới sát (< D_HURRY) trong ngần này gi
 CLEAR_N = 40               # số lần chọn liên tiếp (30 ms) thấy đường trống mới thôi né: tránh chạy - dừng - chạy. Tới 31/12/2026 là 10 (0.3 s = 3 khung
 #                            ảnh): dự đoán xa 2.6 s rung theo nhiễu vận tốc camera nên vừa thôi né lại né. 40 (1.2 s): số lần chạy lại 3.5 / 2.8 / 2.5 ->
 #                            3.2 / 2.5 / 2.0 mỗi lượt ở 0.1 / 0.2 / 0.3 m/s, khoảng cách không đổi, lượt chạy dài thêm 0.1-0.8 s (40 ca mỗi tốc độ)
+D_TOUCH = 0.02             # m: gần hơn mức này coi như bị chạm, khi tính giờ bị chạm
+W_LATE = 0.10              # m trên s: thưởng mỗi giây chưa bị chạm. Mẫu nào không bị chạm trong cả tầm nhìn đều được như nhau, nên còn né được thì không đổi gì.
+#                            Vật lao vào vai / khuỷu thì đường đi thẳng dự đoán của nó xuyên qua đế, mẫu nào cũng "bị chạm": trước 31/12/2026 chúng chỉ hơn kém
+#                            nhau tiền phạt quãng đi, "đứng yên" thắng và robot đứng nhìn vật tới gần 0.6 s. Đo trên 175 ca loop_suite: hơn > 5 mm ở 46 ca,
+#                            kém ở 15 ca, số ca chạm 7 -> 5, số ca gần hơn 40 mm 39 -> 26
 W_MOVE = 0.010             # m trên rad: phạt quãng khớp phải đi
 W_GOAL = 0.015             # m trên rad: phạt rời xa đích, để còn đường quay lại
 LIM_RAD, W_LIM = 0.35, 0.10     # còn cách giới hạn khớp dưới LIM_RAD thì phạt W_LIM (m trên rad): chạy vào góc cùng là hết đường né
@@ -144,15 +149,29 @@ class EscapePlanner:
     def reset(self):
         self.cur, self.n_clear = None, 0
 
-    def distance(self, Q, boxes):
-        """Khoảng cách nhỏ nhất theo thời gian của từng mẫu. Q (n, mốc, 7) -> (n,)."""
+    def distances(self, Q, boxes):
+        """Khoảng cách của từng mẫu ở từng mốc giờ. Q (n, mốc, 7) -> (n, mốc)."""
         C, r = batch_spheres(Q, self.chain), self.chain[3]
-        best = np.full(len(Q), math.inf)
+        best = np.full(Q.shape[:2], math.inf)
         for c, half, R in boxes:
             P = np.abs((C - c[None, :, None, :]) @ R) - half[None, :, None, :]
             d = np.linalg.norm(np.maximum(P, 0.0), axis=-1) + np.minimum(P.max(axis=-1), 0.0) - r
-            best = np.minimum(best, d.min(axis=(1, 2)))
+            best = np.minimum(best, d.min(axis=2))
         return best
+
+    def distance(self, Q, boxes):
+        """Khoảng cách nhỏ nhất theo thời gian của từng mẫu. Q (n, mốc, 7) -> (n,)."""
+        return self.distances(Q, boxes).min(axis=1)
+
+    @staticmethod
+    def late(D):
+        """Giờ bị chạm (s) của từng mẫu, D (n, mốc) từ distances(); không chạm trong cả tầm nhìn: mốc cuối."""
+        hit, i = D < D_TOUCH, np.arange(len(D))
+        k = np.where(hit.any(axis=1), hit.argmax(axis=1), D.shape[1] - 1)
+        j = np.maximum(k - 1, 0)
+        a, b = D[i, j], D[i, k]                               # chạm giữa hai mốc: nội suy
+        u = np.where(hit[i, k] & (a > b), np.clip((a - D_TOUCH) / np.maximum(a - b, 1e-9), 0.0, 1.0), 1.0)
+        return HORIZON[j] + u * (HORIZON[k] - HORIZON[j])
 
     def idle_distance(self, q, qd, v_path, boxes):
         """Khoảng cách nhỏ nhất dự đoán nếu đứng yên, hoặc cứ đi theo v_path: lấy cái nhỏ hơn. Trả về (trên cả tầm nhìn, trong SOON_S giây tới)."""
@@ -188,8 +207,8 @@ class EscapePlanner:
     def _best(self, q, qd, V, acc, boxes, static, goal, rows, calm):
         """(chỉ số hướng, vận tốc, khoảng cách dự đoán) tốt nhất khi chạy với gia tốc acc."""
         Q = rollout(q, qd, V, acc, self.times)
-        d = self.distance(Q, boxes)
-        s = self._score(q, qd, V, Q, d, goal, rows, calm)
+        D = self.distances(Q, boxes)
+        d, s = D.min(axis=1), self._score(q, qd, V, Q, D, goal, rows, calm)
         if self.cur is not None:
             s[self.cur] += D_KEEP
         order = np.argsort(-s)
@@ -198,8 +217,8 @@ class EscapePlanner:
         if top:                                                # các mức chậm hơn của những hướng tốt nhất
             Vs = (V[top][:, None, :] * np.asarray(SCALES)[None, :, None]).reshape(-1, kin.N)
             Qs = rollout(q, qd, Vs, acc, self.times)
-            ds = self.distance(Qs, boxes)
-            ss = self._score(q, qd, Vs, Qs, ds, goal, rows, calm) + np.where(idx[len(V):] == self.cur, D_KEEP, 0.0)
+            D = self.distances(Qs, boxes)
+            ds, ss = D.min(axis=1), self._score(q, qd, Vs, Qs, D, goal, rows, calm) + np.where(idx[len(V):] == self.cur, D_KEEP, 0.0)
             V, Q, d, s = np.vstack([V, Vs]), np.concatenate([Q, Qs]), np.concatenate([d, ds]), np.concatenate([s, ss])
             order = np.argsort(-s)
         pick = order[0]
@@ -207,9 +226,9 @@ class EscapePlanner:
             pick = next((k for k in order[:N_STATIC] if k == STAND or static(Q[k, 2]) >= self.d_static), order[0])
         return int(idx[pick]), V[pick], float(d[pick])
 
-    def _score(self, q, qd, V, Q, d, goal, rows, calm):
+    def _score(self, q, qd, V, Q, D, goal, rows, calm):
         end = Q[:, -1]
-        s = np.minimum(d, D_OK) - W_MOVE * np.linalg.norm(end - q, axis=1) \
+        s = np.minimum(D.min(axis=1), D_OK) + W_LATE * self.late(D) - W_MOVE * np.linalg.norm(end - q, axis=1) \
             - calm * (W_DV * np.linalg.norm(V - qd, axis=1) + W_V * np.linalg.norm(V, axis=1))
         if goal is not None:
             s = s - W_GOAL * np.linalg.norm(end - goal, axis=1)

@@ -10,6 +10,7 @@ import copy
 import json
 import math
 import os
+import threading
 import time
 
 import numpy as np
@@ -25,7 +26,33 @@ BLOCK_WAIT_S = 30.0       # s: tổng thời gian đứng chờ vật cản đi 
 QUIET_S = 1.0             # s: Planning Scene không đổi chừng này thì coi là đã yên
 WAIT_STEP_S = 6.0         # s: cảnh cứ đổi mãi (camera nhiễu, vật đi qua đi lại) thì sau chừng này vẫn thử lập lại một lần
 CLEAR_TOL = 0.001         # m: sai số cho phép khi kiểm lại biên an toàn của cả đường (bằng path_monitor.path_invalid)
+GUARD_S = 0.03            # s: chu kỳ canh vật động trong lúc lập đường
+GUARD_MAX_S = 60.0        # s: cứ lập lại vì phải né tại chỗ mãi thì bỏ đoạn này sau chừng này
 GOAL_MIN = 0.008          # m: vật cản XUẤT HIỆN lúc đang chạy mà cách điểm đích ít hơn mức này (= d₀) thì bỏ điểm đích đó
+
+
+class _Job:
+    """Một việc chạy ở luồng nền."""
+
+    def __init__(self, fn):
+        self.val, self.err = None, None
+
+        def work():
+            try:
+                self.val = fn()
+            except BaseException as e:                       # noqa: BLE001 - ném lại ở luồng gọi
+                self.err = e
+        self.th = threading.Thread(target=work, daemon=True)
+        self.th.start()
+
+    def done(self, timeout):
+        self.th.join(timeout)
+        return not self.th.is_alive()
+
+    def result(self):
+        if self.err is not None:
+            raise self.err
+        return self.val
 
 
 class FarMove:
@@ -35,6 +62,8 @@ class FarMove:
     # wait_leave: đang chờ vật rời đi (True) hay đang tìm đường / tư thế khác (False). wait_cam: đứng lại vì mất camera, không phải vì vật cản.
     # _wait0: wait_since ngay trước chuyển động đang gửi.
     wait_since, wait_leave, wait_cam, _wait0, vision_gate = None, False, False, None, None
+    online = None
+    _plan_stop = threading.Event()                       # đặt khi đường đang lập không còn dùng được: cbf_plan dừng sớm
 
     def blocked(self):
         """dict(wait, wait_leave, wait_cam): đã đứng vì vật cản hoặc vì mất camera bao lâu (s), -1 = không."""
@@ -47,6 +76,17 @@ class FarMove:
         return dict(wait=round(max(0.0, time.time() - t), 1), wait_leave=self.wait_leave and not cam, wait_cam=cam)
 
     def go_joints_cbf(self, q, speed, mode, exclude=(), params=None, tries=3, log=print):
+        """_go_joints_cbf, có chờ khi MoveIt treo giữa chừng (robot đang đứng yên): trước 31/12/2026 lỗi này làm hỏng cả chu trình."""
+        for k in range(3):
+            try:
+                return self._go_joints_cbf(q, speed, mode, exclude, params, tries, log)
+            except TimeoutError as e:
+                if k == 2:
+                    raise
+                log(f"  {e}: đứng yên chờ rồi lập lại")
+                self.wait_moveit()
+
+    def _go_joints_cbf(self, q, speed, mode, exclude, params, tries, log):
         """Tới bộ góc q bằng đường đã qua CBF-QP (cbf_qp.follow_path), chạy bằng exec_joint_path.
         mode "cbf":      CBF-QP một mình bám đường thẳng trong không gian khớp q_hiện_tại -> q (KHÔNG dùng OMPL);
         mode "cbf+plan": ba tầng của cbf_plan (CBF-QP thẳng -> điểm vòng -> CBF-RRT), KHÔNG dùng OMPL;
@@ -54,6 +94,7 @@ class FarMove:
         Bị chặn: "ompl+cbf" lập OMPL lại (tối đa `tries`), vẫn chặn thì chuyển sang "cbf+plan"; các chế độ khác trả về lỗi.
         Không bao giờ chạy đường không giữ biên d_s. Trả về (mã lỗi, dict số liệu)."""
         q = np.asarray(q, float)
+        self._excl_last = tuple(exclude)
         prm, fn = self._far_params(q, params, exclude, log)
         stat = {"mode": mode, "replans": 0}
         cg = self.check_states([q], exclude)
@@ -64,7 +105,7 @@ class FarMove:
         if os.environ.get("ROBOT7DOF_DUMP_FAR") and self._assumed() is None:
             self._dump_far(q, mode, exclude)
         n_try, n_bad = {"ompl+cbf": tries, "cbf+plan": 2}.get(mode, 1), 0      # n_bad: số đường đã bị bỏ trên CÙNG một cảnh
-        waited = 0.0
+        waited, t_begin = 0.0, time.time()
         while True:
             if n_bad >= n_try:                          # hết đường trên cảnh này. Do vật cản mới thì chờ nó đi, không bỏ cả chu trình
                 t = self._wait_scene(BLOCK_WAIT_S - waited, need_change=True, log=log) if stat["replans"] and mode != "ompl+cbf" else None
@@ -72,6 +113,7 @@ class FarMove:
                     break
                 waited, n_bad = waited + t, 0
                 prm, fn = self._far_params(q, params, exclude, log)
+            self.guard_here(exclude)
             q0, first = self.arm_q(), n_bad == 0 and stat["replans"] == 0
             prep = self._take_prepared(q, mode, exclude, q0) if first else None
             if prep is not None:                        # đã lập trước trong lúc robot chạy bước trước
@@ -81,20 +123,26 @@ class FarMove:
                 stat.update(prep["stat"])
             else:
                 t_plan = time.time()
-                r = self._plan_cbf_once(q, speed, mode, prm, fn, stat, log, exclude=exclude, retry=n_bad)
+                r, moved = self._plan_guarded(q, speed, mode, prm, fn, stat, log, exclude, n_bad)
                 waited += (time.time() - t_plan) if waited else 0.0       # đang trong lúc chờ: thời gian lập đường cũng tính vào hạn mức
+                if moved:                               # vừa phải né: đường này xuất phát từ chỗ cũ
+                    if time.time() - t_begin > GUARD_MAX_S:
+                        break
+                    prm, fn = self._far_params(q, params, exclude, log)
+                    continue
             if r is None or not r.ok:
                 n_bad += 1
                 continue
             # kiểm va chạm + khoảng cách cả đường một lần; lúc bắt đầu chạy, giám sát dùng lại kết quả này
             d, coll, pair = self.path_risk(np.asarray(r.qs, float), exclude)
-            miss = 0.0 if coll else self._short(r.qs, d, prm, fn)
-            if coll or miss > 0.0:
-                log(f"  đường đã lọc {'va chạm' if coll else f'chỉ cách vật cản {1000 * d:.1f} mm'} ({pair}) -> bỏ")
+            near = None if coll else self._too_close(r.qs, d, prm, fn)
+            if coll or near is not None:
+                log(f"  đường đã lọc {f'va chạm ({pair})' if coll else f'chỉ cách vật cản {1000 * near[0]:.1f} mm ({near[1]})'} -> bỏ")
                 stat["ok"], n_bad = False, n_bad + 1
                 continue
             code = self.exec_joint_path(r.qs, speed, monitor={"exclude": exclude, "what": f"đi xa ({mode})",
-                                                              "d_plan": r.info.get("d_min")})
+                                                              "d_plan": r.info.get("d_min"),
+                                                              "floors": {} if d is None or d >= prm.d_safe else self.path_floors(r.qs, exclude)})
             if code == MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE:
                 if stat["replans"] >= MAX_REPLANS:      # vật còn qua lại: lập lại ngay thì lại bị chắn
                     t = self._wait_scene(BLOCK_WAIT_S - waited, log=log)
@@ -121,6 +169,21 @@ class FarMove:
             return code, {**st2, "mode": mode, "fallback": True, "replans": stat["replans"] + st2["replans"]}
         return MoveItErrorCodes.PLANNING_FAILED, stat
 
+    _spawn = staticmethod(_Job)
+
+    def _plan_guarded(self, q, speed, mode, prm, fn, stat, log, exclude, retry):
+        """(kết quả _plan_cbf_once, có phải né giữa chừng không). Lập ở luồng nền, luồng này canh vật động lao tới chỗ robot đang đứng."""
+        self._plan_stop.clear()
+        if self.online is None:
+            return self._plan_cbf_once(q, speed, mode, prm, fn, stat, log, exclude=exclude, retry=retry), False
+        job, moved = self._spawn(lambda: self._plan_cbf_once(q, speed, mode, prm, fn, stat, log, exclude=exclude, retry=retry)), False
+        while not job.done(GUARD_S):
+            if self.guard_here(exclude):
+                moved = True
+                self._plan_stop.set()                   # đường đang lập xuất phát từ chỗ cũ: thôi
+        self._plan_stop.clear()                         # luồng lập trước (prefetch) cũng xem cờ này
+        return job.result(), moved
+
     def _wait_scene(self, budget, need_change=False, log=print):
         self.wait_leave = True
         try:
@@ -137,10 +200,12 @@ class FarMove:
         t0 = t_change = t_ask = time.time()
         if self.wait_since is None:
             self.wait_since = t0
-        v0 = v = self._scene_version()
+        v0 = v = self._version_or_wait()
         while time.time() - t0 < budget:
             time.sleep(0.1)
-            now, v2 = time.time(), self._scene_version()
+            if self.guard_here():
+                t_change = time.time()
+            now, v2 = time.time(), self._version_or_wait()
             if v2 != v:
                 v, t_change = v2, now
             elif now - t_change >= QUIET_S and not (need_change and v == v0):
@@ -155,13 +220,21 @@ class FarMove:
         log(f"  đã chờ {budget:.0f} s mà vật cản vẫn chắn đường")
         return None
 
-    def _short(self, qs, d, prm, fn):
-        """Đường đã lập có chỗ sát vật hơn biên của nó không (m thiếu, 0 = đủ). Hai đầu vốn sát vật thì chỉ đòi bằng chính hai đầu."""
+    def _too_close(self, qs, d, prm, fn):
+        """(khoảng cách, tên cặp) đầu tiên sát hơn biên của CHÍNH cặp đó trên đường đã lập; None = đủ biên. d: khoảng cách nhỏ nhất đã biết.
+        Biên của một cặp là d_s; cặp vốn đã sát hơn ở một trong hai đầu, hoặc có trong prm.tight, thì chỉ không được sát hơn mức đó.
+        Bản đầu (31/12/2026, _short) so với một số nhỏ nhất chung: có một cặp sát 5 mm ở đích là mọi vật khác cũng được phép sát 5 mm."""
         if d is None or d >= prm.d_safe - CLEAR_TOL:
-            return 0.0
-        ends = min(self._goal_clearance(qs[0], fn), self._goal_clearance(qs[-1], fn))
-        need = min([prm.d_safe, ends, *prm.tight.values()]) - CLEAR_TOL
-        return max(0.0, need - d)
+            return None
+        may = dict(prm.tight)
+        for q in (qs[0], qs[-1]):
+            for x in fn(np.asarray(q, float)):
+                may[x.name] = min(may.get(x.name, prm.d_safe), x.d)
+        for q in qs:
+            for x in fn(np.asarray(q, float)):
+                if x.d < min(prm.d_safe, may.get(x.name, prm.d_safe)) - CLEAR_TOL:
+                    return x.d, x.name
+        return None
 
     @staticmethod
     def _goal_clearance(q, fn):
@@ -251,7 +324,7 @@ class FarMove:
                                    and smooth.path_ok_ends(p, ok, ds, d0, d1, lambda d: self.mirror.clear_fn(d, d, exclude)),
                                    lambda p: float(run_law(p, speed)[0][-1]), urgent=stat.get("replans", 0) > 0)
         pl = cbf_plan.plan(q0, q, fn, prm, boxes, hang=g.hang_below(q0, kin.fk(q0)[:3, 3], T), ok=ok, secondary=self.far_secondary,
-                           seed=retry, only_tree=retry > 0, shape=shape)
+                           seed=retry, only_tree=retry > 0, shape=shape, stop=self._plan_stop.is_set)
         r = pl.r if pl.r is not None else pl.r1
         stat.update({"t_filter_s": pl.t, "ok": pl.r is not None, "reason": "" if pl.r is not None else r.reason, "progress": r.fraction,
                      "clear_mm": None if r.min_clear is None else r.min_clear * 1000, "clear_pair": r.min_clear_pair,
@@ -324,7 +397,7 @@ class FarMove:
         log(f"  làm mượt đường đi xa: dài {np.degrees(info['len_in']):.0f}° -> {np.degrees(info['len_out']):.0f}°, "
             f"tổng góc đổi hướng {info['turn_in']:.0f}° -> {info['turn_out']:.0f}°, góc gấp lớn nhất "
             f"{info['kink_in']:.0f}° -> {info['kink_out']:.0f}°, {info['n_vertex']} đỉnh, bo góc "
-            f"{'Chaikin %d lần' % info['chaikin'] if info['chaikin'] else '%d góc (Bézier)' % info['blend']}, cách vật cản ≥ {1000 * (d_new if d_new is not None else 0):.0f} mm "
+            f"{'Chaikin %d lần' % info['chaikin'] if info['chaikin'] else '%d góc (Bézier)' % info['blend']}, {'không vật nào gần' if d_new is None else f'cách vật cản ≥ {1000 * d_new:.0f} mm'} "
             f"({1000 * info['t_s']:.0f} ms)")
 
     def prepare_joints_cbf(self, q, speed, mode, exclude=(), params=None):
@@ -340,6 +413,13 @@ class FarMove:
         if r is None or not r.ok:
             return
         self._prepared = dict(q0=self.arm_q(), q=q, mode=mode, excl=tuple(exclude), r=r, stat=stat, logs=logs, version=self._scene_version())
+
+    def _version_or_wait(self):
+        try:
+            return self._scene_version()
+        except TimeoutError:
+            self.wait_moveit()
+            return self._scene_version()
 
     def _scene_version(self):
         if self.geom_mode != "inproc":

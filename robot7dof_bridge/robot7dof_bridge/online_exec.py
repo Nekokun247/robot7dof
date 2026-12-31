@@ -32,6 +32,7 @@ from robot7dof_bridge.online_cbf import CONTROLLER_REV, OnlineParams, OnlineTrac
 from robot7dof_bridge.safety import box_distance, robot_spheres
 
 MAX_BURST = 6              # tính bù tối đa ngần này điểm trong một lần thức
+STILL_RAD_S = math.radians(1.0)      # lệnh chậm hơn mức này mới được ngắt vòng điều khiển
 CLEAR_WAIT_S = 6.0         # kẹt vì vật cản động: giữ an toàn tại chỗ tối đa ngần này giây chờ nó rời đi
 # số điểm muốn có sẵn trong bộ đệm MCU (8 × 10 ms): chịu được Python / WSL khựng ~50 ms. Robot hay hụt điểm (TRAJ_STATUS
 # underruns tăng) thì tăng lên (ROBOT7DOF_ONLINE_LEAD=8), đổi lại trễ phản ứng tăng thêm 10 ms mỗi điểm.
@@ -171,6 +172,11 @@ class OnlineExec:
         return any(float(np.min(box_distance(C, Rb @ (o.center + o.vel * (t - o.stamp + h)) + tb, o.size / 2.0, Rb @ o.R())[0] - r)) < COMING_M
                    for o in obs for h in np.linspace(0.0, horizon, 11))
 
+    def threat_here(self, q):
+        """Robot đang đứng yên ở q: có vật động (không phải người) sắp tới sát không. Người thì đứng yên là đúng (dừng loại 2)."""
+        obs = self.store.snapshot()[0]
+        return bool(obs) and not any(self.p.ssm.profile_for(o.motion).name == "human" for o in obs) and self.threat([(h, q) for h in (0.0, 0.5, 1.0)])
+
     def just_seen(self):
         """Có vật vừa hiện ra, camera chưa kịp đo vận tốc."""
         return self.store.just_seen(self.now())
@@ -191,27 +197,7 @@ class OnlineExec:
         if self._T is None:
             mir = self.node.mirror
             self._T = self.node.T_base(mir.geom.robot.root)
-        Rb, tb = self._T[:3, :3], self._T[:3, 3]
-        # Kích hoạt theo THỜI GIAN TỚI VA CHẠM: d_h = khoảng cách dự đoán sau h giây; vận tốc khép lại ước lượng
-        # (d_0 − d_h)/h. Chuyển sang trực tuyến khi d_h < ngưỡng, hoặc khi với vận tốc khép lại đó robot chỉ còn
-        # < T_TTC giây trước khi chạm ngưỡng -> vật lao nhanh được phát hiện sớm hơn vật đi chậm (đủ thời gian lùi).
-        for ob in obs:
-            lim = ENGAGE_HUMAN_M if ob.motion in ("entering", "human") else ENGAGE_M
-            d0 = None
-            for h, q in poses:
-                C, r, _ = robot_spheres(kin.fk_frames(q))
-                c = Rb @ ob.center_at(t + h) + tb
-                d, _ = box_distance(C, c, ob.size / 2.0, Rb @ ob.R())
-                dh = float(np.min(d - r))
-                if dh < lim:
-                    return True
-                if d0 is None:
-                    d0 = dh
-                elif h > 0:
-                    closing = (d0 - dh) / h
-                    if closing > 1e-3 and (d0 - lim) / closing < T_TTC:
-                        return True
-        return False
+        return approaching(obs, t, self._T, poses)
 
     def clearance(self, poses):
         """Khoảng cách dự đoán nhỏ nhất (m) từ robot (mô hình cầu) tới vật cản động, TRỪ ngưỡng chuyển giao của từng
@@ -299,7 +285,7 @@ class OnlineExec:
         self.pub.publish(m)
 
     # ---------------- chạy một đường
-    def run(self, qs, exclude=(), what="", d_plan=None, timeout=None, start=None, t_det=None, rail=None):
+    def run(self, qs, exclude=(), what="", d_plan=None, timeout=None, start=None, t_det=None, rail=None, guard=False):
         """start (chế độ lai, firmware ≥ v0.22): tiếp quản quỹ đạo nạp trước KHÔNG dừng — dict q (rad, điểm cuối MCU còn
         giữ), qd (rad/s), dt (s, chu kỳ của phiên đang chạy), kept (số điểm MCU còn giữ). t_det: lúc phát hiện vật cản động (time.time())."""
         node = self.node
@@ -325,14 +311,14 @@ class OnlineExec:
         if self.worker is not None:
             res = self.worker.run(dict(qs=[np.asarray(x, float) for x in qs], p=p, exclude=tuple(exclude), what=what,
                                        d_plan=d_plan, timeout=timeout, start=start, q0=q0, T=T,
-                                       secondary=node.far_secondary, cam_prefix=self.cam_prefix, qt=self.qt, t_det=t_det, rail=rail))
+                                       secondary=node.far_secondary, cam_prefix=self.cam_prefix, qt=self.qt, t_det=t_det, rail=rail, guard=guard))
             if res is None:                                  # tiến trình riêng hỏng: chạy trong tiến trình từ giờ
                 self.log("  (tiến trình điều khiển riêng không trả lời — chuyển sang chạy trong tiến trình)")
                 self.worker = None
         if res is None:
             self.mir = mir
             res = control_loop(self, qs, p, exclude, what, d_plan, timeout, start, q0, T, node.far_secondary,
-                               self.cam_prefix, rail)
+                               self.cam_prefix, rail, guard)
         code, reason, q_last, rec = res
         self.q_cmd = None if q_last is None else np.asarray(q_last, float).copy()
         self.qt = rec.pop("qt", self.qt)
@@ -481,9 +467,36 @@ def stop_ramp_ms(speed_dps, obs, base_ms):
     return int(min(max(1000.0 * speed_dps / STOP_ACC, base_ms), STOP_MAX_MS))
 
 
+def approaching(obs, t, T, poses):
+    """Có vật cản động nào sắp tới sát không. poses, ngưỡng: xem OnlineExec.threat. T: world -> base."""
+    Rb, tb = T[:3, :3], T[:3, 3]
+    # Kích hoạt theo THỜI GIAN TỚI VA CHẠM: d_h = khoảng cách dự đoán sau h giây; vận tốc khép lại ước lượng
+    # (d_0 − d_h)/h. Chuyển sang trực tuyến khi d_h < ngưỡng, hoặc khi với vận tốc khép lại đó robot chỉ còn
+    # < T_TTC giây trước khi chạm ngưỡng -> vật lao nhanh được phát hiện sớm hơn vật đi chậm (đủ thời gian lùi).
+    for ob in obs:
+        lim = ENGAGE_HUMAN_M if ob.motion in ("entering", "human") else ENGAGE_M
+        d0 = None
+        for h, q in poses:
+            C, r, _ = robot_spheres(kin.fk_frames(q))
+            c = Rb @ ob.center_at(t + h) + tb
+            d, _ = box_distance(C, c, ob.size / 2.0, Rb @ ob.R())
+            dh = float(np.min(d - r))
+            if dh < lim:
+                return True
+            if d0 is None:
+                d0 = dh
+            elif h > 0:
+                closing = (d0 - dh) / h
+                if closing > 1e-3 and (d0 - lim) / closing < T_TTC:
+                    return True
+    return False
+
+
 class ClearWait:
     """Bị kẹt vì vật cản động: vẫn chạy QP giữ yên hoặc lùi, chờ vật cách xa đủ 0.5 s (hoặc quá CLEAR_WAIT_S) rồi mới
-    trả về để lập lại đường trên cảnh sạch."""
+    trả về để lập lại đường trên cảnh sạch.
+    Robot còn đang lùi thì chưa trả về: lệnh cắt ngang lúc đang chạy, rồi gần 1 s không ai canh. Trước 31/12/2026 chỉ xét vật trong 20 cm, nên
+    vật lao nhanh còn ở xa 25-45 cm (đã phải né) bị coi là đã đi khỏi."""
 
     def __init__(self):
         self.t_block = self.t_free = None
@@ -495,15 +508,17 @@ class ClearWait:
     def start(self, t):
         self.t_block, self.t_free = t, None
 
-    def over(self, t, near):
-        self.t_free = None if near else (t if self.t_free is None else self.t_free)
-        return (self.t_free is not None and t - self.t_free > 0.5) or t - self.t_block > CLEAR_WAIT_S
+    def over(self, t, near, busy=False):
+        """near: còn vật ở gần hoặc đang tới. busy: robot đang né hoặc chưa đứng yên."""
+        self.t_free = None if near or busy else (t if self.t_free is None else self.t_free)
+        return (self.t_free is not None and t - self.t_free > 0.5) or (t - self.t_block > CLEAR_WAIT_S and not busy)
 
 
-def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, secondary, cam_prefix, rail=None):
+def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, secondary, cam_prefix, rail=None, guard=False):
     """Vòng điều khiển trực tuyến (một đường). rt: môi trường chạy — now(), state(), reset_state(), publish(q, seq),
     store (ObstacleStore), mir (lock, geom, _sync_fingers), idle(giây), qlog, qt. Dùng chung cho chạy trong tiến
-    trình (OnlineExec) và tiến trình riêng (online_worker). Trả về (code, reason, q_last, rec)."""
+    trình (OnlineExec) và tiến trình riêng (online_worker). Trả về (code, reason, q_last, rec).
+    guard: robot đang đứng chờ, không có đường nào để đi: chỉ né tại chỗ tới khi vật đi khỏi (ClearWait) rồi trả về."""
     mir = rt.mir
     Rb, tb = T[:3, :3], T[:3, 3]
     excl = tuple(exclude)
@@ -549,9 +564,12 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
     t_det, t_first = getattr(rt, "t_det", None), None
     lead_min = 99
     code, reason = MoveItErrorCodes.SUCCESS, ""
+    if guard:
+        code, reason = MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE, "né tại chỗ"
+        wait.start(rt.now())
     qf = open(rt.qlog, "a", encoding="utf-8") if rt.qlog else None
     rt.reset_state()
-    t_start, t_loop, stop = rt.now(), time.perf_counter(), False
+    t_start, t_loop, stop, coming = rt.now(), time.perf_counter(), False, False
     while not stop:
         t = rt.now()
         if t - t_start > t_lim:
@@ -571,7 +589,9 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
             break
         # 2. Camera: thời gian phản ứng đo được, mất luồng thì đứng yên
         p.ssm.T_r = max(T_r0, rt.store.reaction_s() or 0.0)
-        blind = p.hold_when_blind and rt.store.blind(t)
+        # MoveIt im thì vật TĨNH mới không vào được bản sao cảnh (luồng camera ở đây chỉ giữ vật đang động): cũng là không thấy. Trước
+        # 31/12/2026 vòng này dùng mãi cảnh cũ mà không biết
+        blind = (p.hold_when_blind and rt.store.blind(t)) or mir.lost()
         n_blind += blind
         # 3. Tính đủ số điểm để bộ đệm MCU đầy
         lead = link.lead()
@@ -597,9 +617,12 @@ def control_loop(rt, qs, p, exclude, what, d_plan, timeout, start, q0, T, second
                     code = MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE
                     reason = info.get("reason", "kẹt")
                     wait.start(t)
-            if wait.active and wait.over(t, near=info.get("n_dyn", 0) > 0):
-                stop = True
-                break
+            if wait.active:
+                if tr.k % 5 == 0:
+                    coming = approaching(rt.store.snapshot()[0], t, T, [(h, q_cmd) for h in (0.0, 0.5, 1.0)])
+                if wait.over(t, info.get("n_dyn", 0) > 0 or coming, tr.fleeing or float(np.max(np.abs(tr.qd))) > STILL_RAD_S):
+                    stop = True
+                    break
         if stop:
             break
         n_late += n_make > 1                                 # lần thức này phải tính bù
