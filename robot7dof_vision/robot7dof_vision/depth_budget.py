@@ -11,13 +11,14 @@ class DepthBudget:
     """
     CAPS = (0.0, 12.0, 8.0)
 
-    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False):
+    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False, protect=False):
         self.windowed = dynamic and windowed
         self.balanced = self.windowed and balanced
         self.redistribute = self.balanced and redistribute
         self.fast_priority = self.redistribute and fast_priority
         self.rapid = self.fast_priority and rapid
         self.early = self.rapid and early
+        self.protect = self.early and protect
         self.warning_until = self.last_hd_start = None
         self.burst = self.recovered = 0
         self.last_output = None
@@ -63,6 +64,11 @@ class DepthBudget:
             active = self.last is not None and 0 <= now - self.last < .1
             warning = self.warning_until is not None and now < self.warning_until
             gap = self.last_output is not None and now - self.last_output > .045
+            # During recovery retain the existing probe cadence. A deferred
+            # probe must not itself restart the Fast recovery counter.
+            if (self.protect and self._pressure_locked(now) >= 3
+                    and self.last_hd_start is not None and 0 <= now - self.last_hd_start < .180):
+                return True
             if active and (warning or gap or queue_s > .010):
                 self._stress_locked(3 if gap else 2)
                 if self.last_hd_start is not None and 0 <= now - self.last_hd_start < .180:

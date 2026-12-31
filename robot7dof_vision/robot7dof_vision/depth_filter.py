@@ -538,7 +538,18 @@ class DepthFilterNode(Node):
             self._t_last_out = t1
             self._last_filtered_stamp = stamp
             probe = scheduler_probe.start(bool(stage))
-            out = self.filt.apply_mm(d)
+            if self.budget is not None and self.budget.protect:
+                # Process HD recovery probes on the existing low-priority
+                # thread. Preserve band boundaries and temporal history.
+                pressure = self.budget.pressure(time.monotonic())
+                if stage:
+                    stage["admission_pressure"] = pressure
+                serial = self.k == 1 and pressure >= 3
+                if serial:
+                    self.perf.count("hd_serial_probe")
+                out = self.filt.apply_mm(d, metrics=stage if stage else None, serial=serial)
+            else:
+                out = self.filt.apply_mm(d)
         t2 = time.perf_counter()
         if not self._accept_capture(header, output=True):
             if self.budget is not None and self.k > 1:

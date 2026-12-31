@@ -130,6 +130,9 @@ class YoloDetector(Node):
         self.v0412 = self.declare_parameter("vision_v0412", False).value
         self.v0413 = self.declare_parameter("vision_v0413", False).value
         self.v0414 = self.declare_parameter("vision_v0414", False).value
+        self.v0415 = self.declare_parameter("vision_v0415", False).value
+        if self.v0415 and not self.v0414:
+            raise ValueError("vision_v0415 requires vision_v0414")
         if self.v0414 and not self.v0413:
             raise ValueError("vision_v0414 requires vision_v0413")
         if self.v0413 and not self.v0412:
@@ -228,7 +231,7 @@ class YoloDetector(Node):
         self.add_on_set_parameters_callback(self._check_model_params)
         self.add_post_set_parameters_callback(self._after_set)
         self.perf = PerfProbe(self)
-        self.evidence = TargetEvidence(directory, self.perf.count) if directory else None
+        self.evidence = TargetEvidence(directory, self.perf.count, burst=self.v0415) if directory else None
         self.pub_json = self.create_publisher(String, "/targets/json", 10)
         self.pub_mk = self.create_publisher(MarkerArray, "/targets/markers", 10)
         self.pub_dbg = self.create_publisher(Image, "/targets/debug", qos_profile_sensor_data)
@@ -262,7 +265,7 @@ class YoloDetector(Node):
     def _check_model_params(self, params):
         # Fixed-size engines must not accept a different shape at runtime.
         for prm in params:
-            if prm.name in ("vision_v0414", "vision_v0413", "vision_evidence_dir") or (self.v0413 and prm.name in (
+            if prm.name in ("vision_v0415", "vision_v0414", "vision_v0413", "vision_evidence_dir") or (self.v0413 and prm.name in (
                     "color_box_mm", "smooth_enabled", "confirm_stable", "smooth_hold")):
                 return SetParametersResult(successful=False, reason=f"{prm.name}: restart node")
             if prm.name in ("model", "model_backend", "device", "half", "pipeline_overlap"):
@@ -391,7 +394,7 @@ class YoloDetector(Node):
             device=str(getattr(backend, "device", self.device)),
             imgsz=self.imgsz, pipeline_overlap=self.pipeline_overlap,
             capture_max_age_s=self.capture_max_age_s,
-            vision_v049=self.v049, vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=self.v0410, pair_preferred_dt_s=self.frames.preferred_dt_s, pair_grace_s=self.frames.grace_s,
+            vision_v049=self.v049, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=self.v0410, pair_preferred_dt_s=self.frames.preferred_dt_s, pair_grace_s=self.frames.grace_s,
             inference_start_max_age_s=self.inference_start_max_age_s)
         self.get_logger().info(
             f"mô hình {path}, lớp {self.model.names}, imgsz {self.imgsz}, thiết bị {self.device}, "
@@ -641,7 +644,8 @@ class YoloDetector(Node):
                     raw = targets
                     targets = validated(raw, self.color_box, self.perf.count)
                     if self.evidence and (len(raw) != 1 or not targets):
-                        self.evidence.capture(stamp, stamp_s(dmsg.header), bgr, raw, self.color_box)
+                        self.evidence.capture(stamp, stamp_s(dmsg.header), bgr, raw, self.color_box,
+                                              depth=depth if self.v0415 else None)
                 self._refine(targets, bgr)
                 color_ms = (time.perf_counter()-refine_start)*1000
                 measured = sum(t.pose_src == "color" for t in targets)

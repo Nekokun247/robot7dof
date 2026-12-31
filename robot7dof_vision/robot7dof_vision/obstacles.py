@@ -850,10 +850,12 @@ class Tracker:
                  occ_frac=0.03, occ_hold_s=60.0, occ_grow_mm=15.0, occ_absorb_mm=20.0,
                  free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5, contam_frac=0.02,
                  hold_s=0.3, free_s=0.2, empty_frac=0.15, e0_win_s=1.0, ring_px=6,
-                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False, reassociate=False):
+                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False, reassociate=False, robust=False):
         self._retired = deque(maxlen=32)
         self.restored = 0
         self.reassociate = reassociate
+        self.robust = robust and reassociate
+        self.edge_updates = self.shape_conflicts = 0
         self.repairs = 0
         self.local_dilation = local_dilation
         self.match = float(match_m)
@@ -1179,6 +1181,7 @@ class Tracker:
         """occlusion: mặt nạ bool (cỡ ảnh) thân robot, hoặc None (không có mặt nạ: không giữ/không xác nhận).
         empty_fn(sl) -> bool: điểm thấy nền trống trong khung cắt sl (ObstacleDetector.empty_patch); None = chỉ dùng quy tắc
         tỷ lệ che occ_hold_frac."""
+        self.edge_updates = self.shape_conflicts = 0
         self.repairs = self.restored = 0
         if stamp is None:
             self._clock += self.default_dt
@@ -1254,6 +1257,16 @@ class Tracker:
                         float(np.linalg.norm(sz_o - sz_tr)),
                         float(np.linalg.norm(sz_o[[1, 0, 2]] - sz_tr)),
                     ) * 0.001
+                    # A confirmed static fragment can disappear behind a
+                    # taller cluster. Do not transfer its ID to that cluster
+                    # even without a gap. Keep the old box through normal hold.
+                    if (self.robust and tr["seen"] >= self.confirm
+                            and not tr.get("was_moving") and not tr["obs"].occluded
+                            and ti not in occ and not tr["obs"].touches_edge and not o.touches_edge
+                            and sz_o[2] > 2 * sz_tr[2] and max(sz_o[:2]) > 2 * max(sz_tr[:2])
+                            and (near_frac is None or near_frac[oi] < self.contam_frac)):
+                        self.shape_conflicts += 1
+                        continue
                     cost = dd + 0.25 * dsz
                     if (self.reassociate and not occ and not tr["obs"].occluded
                             and (near_frac is None or near_frac[oi] < self.contam_frac)):
@@ -1344,7 +1357,8 @@ class Tracker:
             y = base_o - p_pred
             y2 = float(np.dot(y, y))
             S = p00_p + r2
-            if y2 / S > 16.0:
+            nis = y2 / S
+            if nis > 16.0:
                 dv = min(math.sqrt(y2) / dt, self.max_speed)
                 dv2 = dv * dv
                 p00_p += dv2 * (dt * dt)
@@ -1354,8 +1368,17 @@ class Tracker:
 
             K0 = p00_p / S
             K1 = p01_p / S
+            # A clipped silhouette shifts its centroid. Retain the position
+            # correction, but bound the influence of a single >4 sigma
+            # edge innovation on velocity. Repeated motion still updates.
+            velocity_gain = K1
+            if (self.robust and raw.touches_edge and prev.touches_edge
+                    and tr["seen"] >= self.confirm and not tr["miss"]
+                    and not prev.occluded and nis > 16. and dt_obs <= .1):
+                velocity_gain *= 4. / math.sqrt(nis)
+                self.edge_updates += 1
             p_new = p_pred + K0 * y
-            v_new = tr["v"] + K1 * y
+            v_new = tr["v"] + velocity_gain * y
             spd = float(np.linalg.norm(v_new))
             if spd > self.max_speed:
                 v_new = v_new * (self.max_speed / spd)
@@ -1366,6 +1389,9 @@ class Tracker:
             det_p = max(p00_p * p11_p - p01_p * p01_p, 0.0)
             p11_new = max((det_p + r2 * p11_p) / S, 1e-8)
 
+            # Joseph update for non-optimal velocity gain. With optimal
+            # position gain the cross term is unchanged.
+            p11_new += S * (velocity_gain - K1) ** 2
             sv_prev = tr["sv"]
             # Ngắt đà nhanh (dập cả v, p01 và sv) nếu vật đứng yên 2 khung liên tiếp
             raw_disp = float(np.linalg.norm(base_o - tr["p_raw"]))

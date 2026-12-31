@@ -164,6 +164,9 @@ class ObstacleDetectorNode(Node):
         self.v0412 = self.declare_parameter("vision_v0412", False).value
         self.v0413 = self.declare_parameter("vision_v0413", False).value
         self.v0414 = self.declare_parameter("vision_v0414", False).value
+        self.v0415 = self.declare_parameter("vision_v0415", False).value
+        if self.v0415 and not self.v0414:
+            raise ValueError("vision_v0415 requires vision_v0414")
         if self.v0414 and not self.v0413:
             raise ValueError("vision_v0414 requires vision_v0413")
         if self.v0413 and not self.v0412:
@@ -275,9 +278,9 @@ class ObstacleDetectorNode(Node):
         self._t_incomplete = None      # mốc ảnh bắt đầu thiếu khâu; -inf = chưa từng đủ
         self._ever_complete = False
 
-        self.perf.metadata.update(vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
+        self.perf.metadata.update(vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
         self.tracker = Tracker(
-            local_dilation=v0410, reassociate=self.v0414,
+            local_dilation=v0410, reassociate=self.v0414, robust=self.v0415,
             match_m=float(p("match_m")),
             confirm=int(p("confirm")),
             confirm_moving=int(p("confirm_moving")),
@@ -793,6 +796,9 @@ class ObstacleDetectorNode(Node):
         if self.v0414:
             evidence["association_repairs"] = self.tracker.repairs
             evidence["static_id_restores"] = self.tracker.restored
+        if self.v0415:
+            evidence.update(edge_velocity_updates=self.tracker.edge_updates,
+                            shape_conflicts=self.tracker.shape_conflicts)
         self.perf.frame(msg.header, **evidence, mask_ms=(mask_done-t0)*1000, background_ms=(detect_start-mask_done)*1000,
                         detect_ms=(detect_done-detect_start)*1000, track_ms=(track_done-detect_done)*1000,
                         publish_ms=(end-track_done)*1000, total_ms=(end-t0)*1000,

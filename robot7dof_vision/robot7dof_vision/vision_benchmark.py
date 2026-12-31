@@ -1,5 +1,7 @@
 """Read-only benchmark: JSONL trace and summary JSON, using stdlib + ROS 2."""
 import argparse
+from array import array
+from itertools import chain
 from collections import Counter, defaultdict
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
@@ -30,11 +32,63 @@ def percentiles(values):
             "p95": q(.95), "p99": q(.99), "max": a[-1]}
 
 
+class MinuteWindows:
+    """One summary per minute. Attribute a gap to its end, including final silence."""
+    RESOURCE_KEYS = ("cpu_pct", "memory_used_mib", "gpu0_memory_mib", "benchmark_rss_mib")
+
+    def __init__(self, expected):
+        self.expected = expected
+        self.rows = defaultdict(Counter)
+        self.previous = (0., 0.)
+
+    def target(self, elapsed, count):
+        row = self.rows[int(elapsed // 60)]
+        row["targets"] += 1
+        row["count_errors"] += int(self.expected is not None and count != self.expected)
+
+    def _gap(self, row, elapsed):
+        t, age = self.previous
+        peak = age + max(0., elapsed - t) * 1000
+        row["peak_ms"] = max(row["peak_ms"], peak)
+        row["over_200ms"] += int(peak > 200.)
+
+    def obstacle(self, elapsed, age):
+        row = self.rows[int(elapsed // 60)]
+        self._gap(row, elapsed)
+        row["obstacles"] += 1
+        self.previous = elapsed, age
+
+    def system(self, elapsed, metrics):
+        row = self.rows[int(elapsed // 60)]
+        for key in self.RESOURCE_KEYS:
+            value = metrics.get(key)
+            if isinstance(value, (int, float)) and math.isfinite(value):
+                row[key] += value
+                row[key + "_n"] += 1
+
+    def finish(self, duration):
+        out = []
+        for i in range(math.ceil(duration / 60)):
+            row = self.rows[i].copy()
+            end = min(duration, (i+1)*60)
+            if end == duration:
+                self._gap(row, end)
+            span = end - i*60
+            data = dict(start_s=i*60, duration_s=span, target_hz=row["targets"]/span,
+                        obstacle_hz=row["obstacles"]/span, target_count_errors=row["count_errors"],
+                        obstacle_peak_ms=row["peak_ms"], intervals_over_200ms=row["over_200ms"])
+            for key in self.RESOURCE_KEYS:
+                n = row[key + "_n"]
+                data[key] = row[key]/n if n else None
+            out.append(data)
+        return out
+
+
 class Stream:
     """Metrics are bounded; every event is also retained in the JSONL trace."""
     def __init__(self, limit=200000):
         self.limit = limit
-        self.samples = defaultdict(list)
+        self.samples = defaultdict(lambda: array("d"))
         self.counts = Counter()
         self.states = Counter()
         self.last_recv = self.last_stamp = self.first_recv = None
@@ -157,21 +211,21 @@ def integration_checks(streams, duration, end, *, expect_yolo, expect_obstacles,
             .99, lambda a,b:a>=b)
     if expect_obstacles:
         obs = metrics("/obstacles/json", "obstacle", 25, 100)
+        # Age of the last available observation immediately BEFORE the
+        # next one arrives, including the final silence. Start with the
+        # wait for the first sample since pre-window history is unknown.
+        ages = obs.samples.get("receive_age_ms", []) if obs else []
+        intervals = obs.samples.get("interval_ms", []) if obs else []
+        peak = None
+        if obs and obs.n and len(ages) == obs.n and len(intervals) == obs.n - 1:
+            waits = chain(intervals, (max(0., end-obs.last_recv)*1000,))
+            peak = max((obs.first_recv-end+duration)*1000,
+                       max(age+wait for age, wait in zip(ages, waits)))
+        chk("obstacle_peak_age_ms", peak, 200, lambda a,b:a<=b)
+        invalid = sum(obs.counts[k] for k in ("missing_stamp", "duplicate_stamp",
+                      "backward_stamp", "invalid_clock_age")) if obs and obs.n else None
+        chk("obstacle_stamp_errors", invalid, 0, lambda a,b:a==b)
         if dynamic:
-            # Age of the last available observation immediately BEFORE the
-            # next one arrives, including the final silence. Start with the
-            # wait for the first sample since pre-window history is unknown.
-            ages = obs.samples.get("receive_age_ms", []) if obs else []
-            intervals = obs.samples.get("interval_ms", []) if obs else []
-            peak = None
-            if obs and obs.n and len(ages) == obs.n and len(intervals) == obs.n - 1:
-                waits = intervals + [max(0., end-obs.last_recv)*1000]
-                peak = max((obs.first_recv-end+duration)*1000,
-                           max(age+wait for age, wait in zip(ages, waits)))
-            chk("obstacle_peak_age_ms", peak, 200, lambda a,b:a<=b)
-            invalid = sum(obs.counts[k] for k in ("missing_stamp", "duplicate_stamp",
-                          "backward_stamp", "invalid_clock_age")) if obs and obs.n else None
-            chk("obstacle_stamp_errors", invalid, 0, lambda a,b:a==b)
             moving = obs.samples.get("visible_moving", []) if obs else []
             chk("visible_motion_frames", sum(v>0 for v in moving), 30, lambda a,b:a>=b)
             chk("invalid_motion_frames", obs.states["invalid_motion=True"] if obs and obs.n else None,
@@ -424,6 +478,7 @@ def main(args=None):
     errors = Counter()
     from .vision_diagnostics import Tracks, depth_rates, SceneEvidence, PeakTrace
     evidence, trace = SceneEvidence(), PeakTrace()
+    windows = MinuteWindows(a.expected_targets)
     tracks = Tracks()
     node_metadata = {}
     nominals = {"/color_enhance":30, "/depth_filter_fast":30, "/yolo_detector":15,
@@ -505,6 +560,8 @@ def main(args=None):
                         age = (node.get_clock().now().nanoseconds-oldest_ns)/1e6
                         if 0 <= age <= 60000:
                             m["oldest_capture_age_ms"] = age
+            if topic == "/targets/json":
+                windows.target(t-begin, len(items))
             emit(topic,d,t)
             if stamp is None:
                 streams[topic].event(t, m)
@@ -515,6 +572,7 @@ def main(args=None):
                     for key, value in evidence.target_frame(items, t-begin).items():
                         streams[topic].sample(key, value)
                 if topic == "/obstacles/json" and stamp > 0 and 0 <= received_ns - stamp <= 60000000000:
+                    windows.obstacle(t-begin, (received_ns-stamp)/1e6)
                     trace.update(t-begin, (received_ns-stamp)/1e6)
                     evidence.obstacles(items, float(d.get("stamp", 0)), t-begin)
         except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
@@ -544,6 +602,8 @@ def main(args=None):
             last_resource_seq = seq
             emit("system",d,t)
             streams["system"].event(t,d)
+            rss = next((r["rss_mib"] for r in rows if r["pid"] == os.getpid()), None) if a.processes else None
+            windows.system(t-begin, dict(d, benchmark_rss_mib=rss))
             if a.processes:
                 emit("processes",rows,t)
                 process_stats.update(rows)
@@ -597,6 +657,7 @@ def main(args=None):
         if a.processes:
             report["network"]["udp_sockets"] = socket_stats.summary()
         report["tracking"] = tracks.summary()
+        report["minute_windows"] = windows.finish(duration)
         report["expected_targets"] = a.expected_targets
         report["scene_evidence"] = evidence.summary()
         obs = streams.get("/obstacles/json")

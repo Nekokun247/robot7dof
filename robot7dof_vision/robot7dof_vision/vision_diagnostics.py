@@ -156,7 +156,7 @@ class PeakTrace:
         if name in ("/depth_filter_fast", "/depth_filter", "/obstacle_detector",
                     "/color_enhance", "/yolo_detector"):
             values = {k: v for k, v in metrics.items()
-                if (k.endswith(("_runqueue_ms", "_offcpu_ms", "_cpu_ms")) or k in ("preprocess_ms", "queue_ms", "filter_ms", "detect_ms", "track_ms",
+                if (k.startswith("band") or k == "admission_pressure" or k.endswith(("_runqueue_ms", "_offcpu_ms", "_cpu_ms")) or k in ("preprocess_ms", "queue_ms", "filter_ms", "detect_ms", "track_ms",
                          "total_ms", "publish_age_ms", "pair_wait_ms", "infer_ms", "pressure_level"))
                 and type(v) in (int, float) and math.isfinite(v)}
             if name in self.last_stage:
