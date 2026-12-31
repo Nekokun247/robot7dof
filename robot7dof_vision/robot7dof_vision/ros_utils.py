@@ -242,3 +242,17 @@ def stop_spin(ex, thread):
     except TypeError:
         ex.shutdown()
     thread.join(timeout=2.0)
+
+def protect_startup_profile(node, extra=()):
+    """Register only after startup parameter declarations (Jazzy calls on-set
+    callbacks during declaration). Never report success for an inactive profile.
+    """
+    from rcl_interfaces.msg import SetParametersResult
+
+    def check(params):
+        for prm in params:
+            if prm.name.startswith("vision_v") or prm.name in extra:
+                return SetParametersResult(successful=False, reason=f"{prm.name}: restart node")
+        return SetParametersResult(successful=True)
+
+    node.add_on_set_parameters_callback(check)

@@ -52,7 +52,7 @@ from .geometry import R_to_quat, R_to_rpy_deg, tf_msg_to_T
 from .obstacles import distinct_boxes
 from .obstacles import Background, DetectParams, ObstacleDetector, Tracker, background_decimated, scale_px
 from .robot_mask import DEFAULT_SKIP_LINKS, RobotMasker
-from .ros_utils import DATA_DIR, array_to_msg, depth16_view, depth_bias_signature
+from .ros_utils import DATA_DIR, array_to_msg, depth16_view, depth_bias_signature, protect_startup_profile
 from .targets import exclusion_mask
 
 LATEST_ONLY = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -267,6 +267,7 @@ class ObstacleDetectorNode(Node):
         self.heal_checks = int(p("heal_checks"))
         self.exclude_all = bool(p("exclude_all_targets"))
         self.known_max_age_s = float(p("known_max_age_s"))
+        protect_startup_profile(self)
         self.add_post_set_parameters_callback(self._after_set)
 
         self.perf = PerfProbe(self)
@@ -753,7 +754,11 @@ class ObstacleDetectorNode(Node):
         stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
         age = fresh_age(stamp, self.get_clock().now().nanoseconds * 1e-9,
                         self.capture_max_age_s)
-        if self._work_budget.accepts(age, self.capture_max_age_s, tail=tail):
+        reserve_before = self._work_budget.reserve(tail)
+        admitted = self._work_budget.admit(age, self.capture_max_age_s, time.monotonic(), tail=tail)
+        if self._work_budget.reserve(tail) < reserve_before:
+            self.perf.count("obstacle_tail_reserve_recovery" if tail else "obstacle_full_reserve_recovery")
+        if admitted:
             return True
         reason = "obstacle_track_budget_skip" if tail else "obstacle_input_budget_skip"
         self.perf.count(reason)

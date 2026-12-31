@@ -332,6 +332,7 @@ class ObstacleWorkBudget:
     def __init__(self):
         self.full_s = .025
         self.tail_s = .012
+        self._rejected_at = [None, None]  # full and tail gates recover independently
 
     @staticmethod
     def _update(previous, measured, floor, ceiling):
@@ -343,6 +344,7 @@ class ObstacleWorkBudget:
     def observe(self, full_s, tail_s):
         self.full_s = self._update(self.full_s, full_s, .020, .060)
         self.tail_s = self._update(self.tail_s, tail_s, .010, .035)
+        self._rejected_at = [None, None]
 
     def reserve(self, tail=False):
         return (self.tail_s if tail else self.full_s) + .010
@@ -351,6 +353,37 @@ class ObstacleWorkBudget:
         import math
         return (age is not None and math.isfinite(age) and math.isfinite(limit)
                 and 0 <= age <= limit - self.reserve(tail))
+
+    def admit(self, age, limit, now, tail=False):
+        """Recover from an estimate that prevents collecting new observations.
+
+        Repeated *fresh* budget rejections permit one bounded decay every
+        67 ms. Never reduce below the original reserve floors, including the
+        DDS margin. A stale/invalid capture never buys an admission.
+        """
+        import math
+        i = int(tail)
+        if self.accepts(age, limit, tail):
+            self._rejected_at[i] = None
+            return True
+        floor = .010 if tail else .020
+        if (age is None or not math.isfinite(age) or not math.isfinite(limit)
+                or not math.isfinite(now) or not 0 <= age <= limit - (floor + .010)):
+            # Do not let alternating stale frames prevent recovery for
+            # the viable ones. Invalid frames themselves never decay it.
+            return False
+        last = self._rejected_at[i]
+        if last is None or now < last:
+            self._rejected_at[i] = now
+            return False
+        if now - last >= .067:
+            key = "tail_s" if tail else "full_s"
+            setattr(self, key, max(floor, getattr(self, key) * .85))
+            self._rejected_at[i] = now
+        if self.accepts(age, limit, tail):
+            self._rejected_at[i] = None
+            return True
+        return False
 
 
 class RGBFallback:

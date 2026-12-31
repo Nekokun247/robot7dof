@@ -272,7 +272,7 @@ class YoloDetector(Node):
     def _check_model_params(self, params):
         # Fixed-size engines must not accept a different shape at runtime.
         for prm in params:
-            if prm.name in ("vision_v0417", "vision_v0416", "vision_v0415", "vision_v0414", "vision_v0413", "vision_evidence_dir") or (self.v0413 and prm.name in (
+            if prm.name.startswith("vision_v") or prm.name == "vision_evidence_dir" or (self.v0413 and prm.name in (
                     "color_box_mm", "smooth_enabled", "confirm_stable", "smooth_hold")):
                 return SetParametersResult(successful=False, reason=f"{prm.name}: restart node")
             if prm.name in ("model", "model_backend", "device", "half", "pipeline_overlap"):

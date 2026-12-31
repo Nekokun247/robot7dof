@@ -18,6 +18,7 @@ from sensor_msgs.msg import Image
 from .depth_budget import DepthBudget
 from .depth_filter import DepthFilterNode, LATEST_ONLY
 from .perf_probe import PerfProbe
+from .ros_utils import protect_startup_profile
 
 
 from .depth_ingress_config import lane_overrides
@@ -77,6 +78,7 @@ class DepthIngress(Node):
         self.perf.metadata.update(raw_subscriptions=1, depth_lanes=2,
                                   mode="isolated" if self.isolated else "shared_ingress")
         self.lanes = []
+        protect_startup_profile(self, ("band_schedstat_every", "isolated", "dynamic_obstacles", "capture_guard"))
 
     def create_lanes(self):
         g = lambda name: self.get_parameter(name).value

@@ -29,7 +29,7 @@ from .preprocess import (
     denoise_color,
     enhance_color,
 )
-from .ros_utils import array_to_msg, color_view
+from .ros_utils import array_to_msg, color_view, protect_startup_profile
 
 
 from .perf_probe import PerfProbe
@@ -121,6 +121,7 @@ class ColorEnhance(Node):
             from std_msgs.msg import UInt8
             self.create_subscription(UInt8, "/vision/depth_pressure",
                                      lambda m: self.color_budget.update(m.data, time.monotonic()), latest)
+        protect_startup_profile(self, ("adaptive_color", "input_max_age_s", "output_max_age_s", "max_hz"))
         self.pub = self.create_publisher(
             Image, self.get_parameter("output").value, latest
         )

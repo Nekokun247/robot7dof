@@ -158,6 +158,33 @@ class Stream:
                 "counts": dict(self.counts), "states": dict(self.states)}
 
 
+def finalize_obstacle_trace(trace, stream, duration, out):
+    """Keep diagnostic evidence even for total silence or invalid capture clocks.
+    The integration gate remains unchanged; incomplete evidence cannot PASS.
+    """
+    from .vision_diagnostics import write_peak_episodes
+    count = stream.n if stream is not None else 0
+    valid = len(stream.samples.get("receive_age_ms", [])) if stream is not None else 0
+    stamp_errors = sum(stream.counts[k] for k in (
+        "missing_stamp", "duplicate_stamp", "backward_stamp", "invalid_clock_age"
+    )) if stream is not None else 0
+    coverage = trace.prev is not None and count > 0 and valid == count and stamp_errors == 0
+    if trace.prev is None:
+        # No valid observation at all. The interval is an observed silence,
+        # not the measured capture age of any actual obstacle message.
+        trace.update(duration)
+    observed_trace = trace.finish(duration)
+    details = dict(file="obstacle_peak_episodes.jsonl", count=0, complete=False,
+                   valid_capture_coverage=coverage, received_results=count,
+                   valid_age_samples=valid, stamp_errors=stamp_errors)
+    try:
+        n = write_peak_episodes(out/"events.jsonl", out/details["file"], trace.violations)
+        details.update(count=n, complete=coverage and n == trace.exceeded)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        details["error"] = str(exc)
+    return observed_trace if coverage else None, details
+
+
 def motion_metrics(items):
     speeds = []
     invalid = False
@@ -485,7 +512,7 @@ def main(args=None):
     deadline = begin+a.seconds
     log = (out/"events.jsonl").open("w", encoding="utf-8")
     errors = Counter()
-    from .vision_diagnostics import Tracks, depth_rates, SceneEvidence, PeakTrace, write_peak_episodes
+    from .vision_diagnostics import Tracks, depth_rates, SceneEvidence, PeakTrace
     evidence, trace = SceneEvidence(), PeakTrace()
     windows = MinuteWindows(a.expected_targets)
     short_windows = MinuteWindows(a.expected_targets, span=10)
@@ -495,8 +522,8 @@ def main(args=None):
                 "/obstacle_detector":30, "/targets/json":15, "/obstacles/json":30}
     def active(t):
         return begin <= t < deadline
-    def emit(source, d, t):
-        log.write(json.dumps({"elapsed_s": t-begin, "source":source, "data":d}, ensure_ascii=False,
+    def emit(source, d, t, **extra):
+        log.write(json.dumps({"elapsed_s": t-begin, "source":source, "data":d, **extra}, ensure_ascii=False,
                              separators=(",",":"), allow_nan=False)+"\n")
     def on_perf(msg):
         t = time.monotonic()
@@ -537,6 +564,7 @@ def main(args=None):
         if not active(t):
             return
         try:
+            received_ns = node.get_clock().now().nanoseconds
             d=json.loads(msg.data)
             if topic == "/vision_scene_sync/status":
                 m={"ok":bool(d.get("ok")), "scene_ok":bool(d.get("scene_ok")), "reported_age_s":d.get("age_s"),
@@ -567,17 +595,16 @@ def main(args=None):
                 if "capture_stamp" in d:
                     oldest_ns = int(float(d["capture_stamp"])*1e9)
                     if oldest_ns > 0:
-                        age = (node.get_clock().now().nanoseconds-oldest_ns)/1e6
+                        age = (received_ns-oldest_ns)/1e6
                         if 0 <= age <= 60000:
                             m["oldest_capture_age_ms"] = age
             if topic == "/targets/json":
                 windows.target(t-begin, len(items))
                 short_windows.target(t-begin, len(items))
-            emit(topic,d,t)
+            emit(topic,d,t,received_ns=received_ns)
             if stamp is None:
                 streams[topic].event(t, m)
             else:
-                received_ns = node.get_clock().now().nanoseconds
                 streams[topic].frame(t,stamp,received_ns,m)
                 if topic == "/targets/json":
                     for key, value in evidence.target_frame(items, t-begin).items():
@@ -652,7 +679,7 @@ def main(args=None):
         checks=integration_checks(streams,duration,end,expect_yolo=a.expect_yolo,expect_obstacles=a.expect_obstacles,
                                   camera_only=a.camera_only,interrupted=interrupted,errors=errors, dynamic=a.dynamic_obstacles, expected_targets=a.expected_targets,
                                   minute_windows=windows.finish(duration) if a.minute_gates else None) if a.dynamic_obstacles or (a.expect_yolo and a.expect_obstacles and not a.camera_only) else None
-        report={"schema":1,"vision_package_version":package_version,"camera_only":a.camera_only,"label":a.label,"duration_s":duration,"interrupted":interrupted,
+        report={"schema":1,"result_age_clock":"callback_entry","vision_package_version":package_version,"camera_only":a.camera_only,"label":a.label,"duration_s":duration,"interrupted":interrupted,
                 "active_image_probe":a.images,"errors":dict(errors),
                 "missing_expected":[s for s in expected if streams[s].n==0],
                 "streams":{k:v.summary(duration,end,nominals.get(k)) for k,v in streams.items()},
@@ -677,20 +704,10 @@ def main(args=None):
         report["expected_targets"] = a.expected_targets
         report["scene_evidence"] = evidence.summary()
         obs = streams.get("/obstacles/json")
-        report["obstacle_peak_trace"] = (trace.finish(duration) if obs and
-            len(obs.samples.get("receive_age_ms", [])) == obs.n else None)
-        if trace.prev is not None:
-            # Preserve known valid-capture intervals even on an invalid-stamp run,
-            # but never claim full coverage or change integration gates.
-            trace.finish(duration)
-            coverage = report["obstacle_peak_trace"] is not None
-            try:
-                n = write_peak_episodes(out/"events.jsonl", out/"obstacle_peak_episodes.jsonl", trace.violations)
-                report["obstacle_peak_episodes"] = dict(file="obstacle_peak_episodes.jsonl", count=n,
-                                                       complete=coverage and n == trace.exceeded,
-                                                       valid_capture_coverage=coverage)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                report["obstacle_peak_episodes"] = dict(complete=False, error=str(exc))
+        report["obstacle_peak_trace"] = None
+        if a.expect_obstacles or obs is not None:
+            report["obstacle_peak_trace"], report["obstacle_peak_episodes"] = finalize_obstacle_trace(
+                trace, obs, duration, out)
         report["depth_rates"] = depth_rates(ingress_streams, report["streams"])
         (out/"summary.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False)+"\n",encoding="utf-8")
         print(json.dumps(report,ensure_ascii=False,indent=2),flush=True)

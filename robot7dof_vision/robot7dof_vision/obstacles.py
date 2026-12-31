@@ -1115,6 +1115,9 @@ class Tracker:
             tr["free"] = 0
             tr["free_t"] = 0.0
             tr["obs"].occluded = False
+            if self._coherent:
+                tr.pop("coherent_delta", None)
+                tr.pop("raw_stamp", None)
 
     def _freeze_occluded(self, tr, t_now):
         """Giữ nguyên track bị che: không tăng miss, không đổi hình, đứng yên."""
@@ -1285,6 +1288,7 @@ class Tracker:
             self._retired.clear()
             for tr in self.tracks:
                 tr["interrupted"] = True
+        previous_update = self._last_t
         self._last_t = t_now
 
         if not self.tracks and not obs:
@@ -1384,6 +1388,9 @@ class Tracker:
         # 3. Cập nhật track khớp và track tạm mất
         for ti, tr in enumerate(self.tracks):
             dt, p_pred, p00_p, p01_p, p11_p = preds[ti]
+            # Consume prior evidence before any miss/hold/contaminated path can
+            # continue. Only a clean measured update may establish a new one.
+            previous_delta = tr.pop("coherent_delta", None) if self._coherent else None
             if ti in occ and empty_fn is None and ti not in matched_tr and cover.get(ti, 0.0) < self.occ_hold_frac:
                 occ.discard(ti)                      # phần lớn khối thấy được mà trống: vật đã bị lấy đi
                 tr["obs"].occluded = False
@@ -1467,6 +1474,8 @@ class Tracker:
             if (self._coherent and raw.touches_edge and prev.touches_edge
                     and tr["seen"] >= self.confirm and not tr["miss"]
                     and not prev.occluded and dt_obs <= .1
+                    and previous_update is not None and tr.get("raw_stamp") == previous_update
+                    and 0 < t_now - previous_update <= .1
                     and (near_frac is None or near_frac[oi] < self.contam_frac)):
                 edge_evidence = _edge_extent_evidence(raw, tr.get("raw_R"), tr.get("raw_size"),
                                                       base_o-tr["p_raw"])
@@ -1476,7 +1485,6 @@ class Tracker:
                     # acceleration/reversal as silhouette growth alone.
                     raw_delta = base_o - tr["p_raw"]
                     coherent_now = disp_raw >= .012 and extent_raw <= .25 * disp_raw
-                    previous_delta = tr.get("coherent_delta")
                     coherent_motion = (coherent_now and previous_delta is not None
                                        and float(raw_delta @ previous_delta) >= .7 * disp_raw * float(np.linalg.norm(previous_delta)))
                     self.edge_coherent_updates += int(coherent_motion)
@@ -1661,7 +1669,10 @@ class Tracker:
             tr.update({
                 "obs": o_new, "p": p_new, "p_raw": base_o.copy(), "v": v_new, "sv": sv_new,
                 "raw_xy": tuple(sorted(raw.size_mm[:2])),
-                **({"raw_R": raw.R_cam.copy(), "raw_size": tuple(raw.size_mm)} if self._coherent else {}),
+                **({"raw_R": raw.R_cam.copy(), "raw_size": tuple(raw.size_mm),
+                    "raw_stamp": t_now} if self._coherent and
+                    (near_frac is None or near_frac[oi] < self.contam_frac) else
+                   ({"raw_stamp": None} if self._coherent else {})),
                 "l_med": l_med, "w_med": w_med, "h_med": h_med,
                 "p00": p00_new, "p01": p01_new, "p11": p11_new,
                 "t": t_now, "t_obs": t_now, "seen": seen, "miss": 0,
@@ -1705,7 +1716,9 @@ class Tracker:
                     "id": self.next_id, "obs": oc,
                     "p": base0.copy(), "p_anchor": base0.copy(), "p_raw": base0.copy(),
                     "raw_xy": tuple(sorted(raw.size_mm[:2])),
-                    **({"raw_R": raw.R_cam.copy(), "raw_size": tuple(raw.size_mm)} if self._coherent else {}),
+                    **({"raw_R": raw.R_cam.copy(), "raw_size": tuple(raw.size_mm),
+                        "raw_stamp": t_now} if self._coherent and
+                        (near_frac is None or near_frac[oi] < self.contam_frac) else {}),
                     "v": np.zeros(3), "sv": np.zeros(3),
                     "l_hist": deque([l0], maxlen=self.h_median_win),
                     "w_hist": deque([w0], maxlen=self.h_median_win),

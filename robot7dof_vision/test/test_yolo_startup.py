@@ -67,6 +67,11 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(node.evidence is not None, bool(directory))
             change = SimpleNamespace(name="vision_evidence_dir", value="/changed")
             self.assertFalse(node.callbacks[0]([change]).successful)
+            for name in ("vision_v049", "vision_v0413", "vision_v0416", "vision_v0417"):
+                change = SimpleNamespace(name=name, value=True)
+                result = node.callbacks[0]([change])
+                self.assertFalse(result.successful)
+                self.assertIn("restart", result.reason)
 
     def test_default(self):
         self.startup(False, None)

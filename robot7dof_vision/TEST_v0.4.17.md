@@ -11,14 +11,17 @@ dùng `--images`, không mở thêm trình xem ảnh trong khi đo.
 Dừng launch camera và endpoint cũ. Mở terminal WSL mới ngoài venv.
 
 ~~~bash
-cd ~/ros2_ws/src/robot7dof
-git switch gpt/main && git pull --ff-only origin gpt/main
-cd ~/ros2_ws
-source /opt/ros/jazzy/setup.bash
-colcon build --packages-select robot7dof_bridge robot7dof_vision --symlink-install
-source install/setup.bash
-ros2 run robot7dof_vision vision_engine --version
-python3 - <<'PY'
+cd ~/ros2_ws/src/robot7dof &&
+git switch gpt/main &&
+git pull --ff-only origin gpt/main &&
+git log -1 --oneline &&
+cd ~/ros2_ws &&
+source /opt/ros/jazzy/setup.bash &&
+colcon build --packages-select robot7dof_bridge robot7dof_vision --symlink-install &&
+source install/setup.bash &&
+ros2 run robot7dof_vision vision_engine --version &&
+python3 -c 'from importlib.metadata import version; print(version("robot7dof-vision"))' &&
+python3 - <<'PY' &&
 from robot7dof_vision import _fit, _projection, _spatial
 print(_fit.project_edges, _fit.edge_scores, _projection.project)
 print(_spatial.min2, _spatial.temporal, _spatial.fill_candidates)
@@ -26,7 +29,7 @@ PY
 test -r "$HOME/vision_rx.xml" && echo "XML OK"
 ~~~
 
-Chỉ đo khi phiên bản là 0.4.17, đủ sáu hàm và đọc được XML của T23.
+Chỉ đo khi cả CLI và metadata đều là 0.4.17, đủ sáu hàm và đọc được XML của T23.
 Nếu thiếu hàm, kiểm tra g++, python3-dev, log build và workspace đã source.
 Không cần xuất lại engine. Nếu XML đã kiểm chứng nằm ở chỗ khác, sửa
 đường dẫn trong cả bước kiểm tra và lệnh camera bên dưới.
@@ -127,7 +130,7 @@ của benchmark, nhãn, phiên bản, cấu hình thực tế, thời lượng v
 Nếu có lỗi, giữ lại log, dừng ở B và phân tích trước khi đo dài.
 
 ~~~bash
-kiem_tra_t23() {
+kiem_tra_t24() {
 python3 - "$SESSION" "$@" <<'PY'
 import json, math, sys
 from pathlib import Path
@@ -167,7 +170,7 @@ if failed:
     sys.exit("Kiểm tra lại " + ", ".join(failed))
 PY
 }
-kiem_tra_t23 A B
+kiem_tra_t24 A B
 ~~~
 
 Chỉ chạy C sau khi A và B đạt. Giữ nguyên dịch vụ, di chuyển vật cản
@@ -183,7 +186,7 @@ Sau khi C kết thúc, chạy lại hàm trong cùng terminal. Có thể kéo d�
 1800 giây bằng cách đổi --seconds, khi đó tự kiểm tra duration_s ≥1800.
 
 ~~~bash
-kiem_tra_t23 A B C
+kiem_tra_t24 A B C
 ~~~
 Lưu `summary.json`, `events.jsonl` và `obstacle_peak_episodes.jsonl` của từng lượt A, B, C cùng log endpoint. Ghi lại vị trí chuẩn của vật mẫu trong hệ world,
 vị trí đo cùng điểm tham chiếu và mốc che khuất nếu có.
@@ -294,3 +297,56 @@ T24 kiểm chứng tích hợp Vision trên laptop cụ thể. Độ chính xác
 - Không đổi SDK, TensorRT, cấu hình CycloneDDS, camera calibration,
   hình học robot, firmware, MoveIt2 hoặc mã Unity. Chưa xác minh
   ROS2 Jazzy thật, camera, GPU, Unity hay vòng điều khiển robot.
+
+## 7. Rà soát độc lập sau bản sửa version CLI
+
+Giữ tên phiên bản 0.4.17; dùng commit Git để phân biệt bản đã rà soát với
+commit phát triển đầu tiên và bản sửa CLI. Không cần xuất lại engine.
+
+- P0 — Obstacle: một outlier nâng reserve tới trần có thể làm tất cả
+  khung sau bị từ chối, không có mẫu xử lý mới để giảm reserve. Mỗi cổng
+  full/tail nay có phục hồi riêng: giảm 15% sau tối thiểu 67 ms có các
+  lần từ chối còn khả thi tại reserve sàn. Không giảm dưới sàn cũ,
+  không chấp nhận stamp lỗi/hết hạn, không đổi cổng output 200 ms;
+  công việc đã xử lý xong tiếp tục cập nhật reserve theo thời gian đo.
+  Xem obstacle_full_reserve_recovery và obstacle_tail_reserve_recovery.
+  Đây là cơ chế tránh tự khóa, không phải bảo đảm deadline; khi quá tải
+  thật có thể tốn thêm một số lần thử xử lý.
+- P1 — Tracker: bằng chứng chuyển động liên tiếp ở mép ảnh chỉ tồn tại
+  qua các quan sát sạch, liên tục; mất/giữ track, nhiễm mặt nạ và
+  reset_free do mất TF không được mang bằng chứng cũ vào lần đo kế.
+  Không đổi ngưỡng tốc độ, bộ lọc KF, kích thước hoặc transform.
+- P1 — Bảo vệ các flag vision_v* ở Depth Pipeline, Color, Obstacle
+  và YOLO, cùng một số tham số khởi tạo liên quan đến lane/guard.
+  Muốn đổi profile phải dừng rồi launch lại, không dùng ros2 param
+  set để làm đối chứng. Không thay cơ chế cập nhật tham số động
+  vốn có của bộ lọc.
+- P2 — Benchmark: ghi sidecar khi mất toàn bộ kết quả Obstacle nếu
+  --expect-obstacles; đánh dấu coverage không đầy đủ khi stamp
+  thiếu/trùng/lùi hoặc tuổi không hợp lệ. Khi mất hết kết quả, khoảng
+  silence là thời gian quan sát, không phải tuổi của một capture.
+  Tuổi nhận kết quả JSON nay đo lúc vào callback thay vì sau
+  parse/ghi log (result_age_clock=callback_entry, received_ns trong
+  events.jsonl); không thay ngưỡng nhưng T23 và T24 có khác biệt nhỏ
+  về điểm đo này. Các sidecar thiếu telemetry không đủ để kết luận
+  nguyên nhân scheduler. Không dùng thay đổi điểm đo để tuyên bố PASS.
+- Đóng gói sạch, cài vào thư mục riêng ngoài cây mã nguồn: CLI entry
+  point và metadata cùng trả 0.4.17, import đủ ba module native và sáu
+  ký hiệu khi dùng gcc/g++. Với môi trường host thiếu clang++,
+  lần đóng gói ban đầu vẫn thành công nhưng không có module native
+  do các extension là optional. Do đó phải kiểm trực tiếp sáu hàm
+  sau build, không chỉ dựa vào mã thoát của colcon. Tài liệu đổi tên
+  hàm kiểm tra T24.
+- Các kết luận ở mục 6 là lịch sử của lượt phát triển ban đầu.
+  Bộ test tập trung sau rà soát: 277 đạt, 2 bỏ qua (thiếu torch/rclpy).
+  10 ca hồi quy bổ sung, kiểm tra callback YOLO với các profile cũ/mới.
+  Không xác minh ROS2 Jazzy thật, thiết bị/GPU, Unity và chuyển động robot.
+
+- Bộ test host rộng sau rà soát: 459 đạt, 5 bỏ qua, 4 không đạt,
+  1 deselect do thiếu rclpy; 3 tệp phụ thuộc ROS không được thu thập.
+  Bốn test không đạt đều là ngưỡng thời gian (depth filter 25/60 ms,
+  robot mask 5 ms với hình học tổng hợp và STL). Chạy lại riêng cùng
+  host trên v0.4.16 và v0.4.17: cả hai đều không đạt cả bốn ngưỡng;
+  mã preprocess/robot_mask, extension liên quan và test có blob SHA
+  không đổi. Không kết luận tốc độ đạt yêu cầu, không quy bốn lỗi
+  này thành hồi quy đã chứng minh, không sửa ngưỡng.
