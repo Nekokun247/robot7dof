@@ -1,0 +1,8 @@
+<?xml version="1.0"?>
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain Id="any">
+    <Internal>
+      <SocketReceiveBufferSize max="16MiB"/>
+    </Internal>
+  </Domain>
+</CycloneDDS>

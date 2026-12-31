@@ -24,12 +24,16 @@ TIẾT KIỆM CPU: skip_idle = không ai nhận ảnh ra thì chỉ xử lý 1 k
 Thông số trong config/depth_filter.yaml (đổi được lúc chạy bằng ros2 param set). Cứ 10 s node in thời gian
 xử lý trung bình của từng bước.
 """
+import copy
 import json
+import math
 import threading
 import time
 
 import cv2
 import numpy as np
+
+from . import scheduler_probe
 import rclpy
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
@@ -46,9 +50,20 @@ from .preprocess import decimate_mean, decimate_min
 from .ros_utils import array_to_msg, camera_info_KD, depth16_view, fixed_camera_info, scale_camera_info
 
 
+from .perf_probe import PerfProbe
+from .frame_schedule import CaptureRateGate, LatestSlot
+from .capture_guard import CaptureGuard
+
+
 class DepthFilterNode(Node):
-    def __init__(self):
-        super().__init__("depth_filter")
+    def __init__(self, node_name="depth_filter", *, shared_input=False, cli_args=None,
+                 parameter_overrides=None, namespace=None):
+        super().__init__(node_name, cli_args=cli_args, namespace=namespace,
+                         parameter_overrides=parameter_overrides,
+                         use_global_arguments=not shared_input)
+        self.shared_input = shared_input
+        self.budget = None
+        self.project_native = None
         # Số luồng OpenCV của node này (song song đã do `threads` dải đảm nhận, mỗi dải chỉ cần 1 luồng OpenCV). Mặc định OpenCV dùng mọi nhân ở MỖI node, các node cùng giành
         # 12 nhân làm từng bước chậm đi 3–4 lần khi chạy chung (log 16/12). 0 = để OpenCV tự chọn.
         self.declare_parameter("cv_threads", 1)
@@ -76,26 +91,37 @@ class DepthFilterNode(Node):
         self.declare_parameter("board_z_mm", 0.0)
         self.declare_parameter("board_exclude_mm", [70.0, 250.0, 120.0])    # các hình tròn x y r bỏ qua (đế robot)
         self.declare_parameter("skip_idle", True)
+        self.declare_parameter("input_max_age_s", 0.0)  # startup, live launch overrides
+        self.declare_parameter("output_max_age_s", 0.0)
+        self.declare_parameter("filter_reserve_s", 0.0)  # startup, minimum compute budget left
         self.declare_parameter("max_hz", 0.0)                    # 0 = theo camera
         g = lambda k: self.get_parameter(k).value  # noqa: E731
+        self.guard = CaptureGuard(g("input_max_age_s"), g("output_max_age_s"))
+        self.filter_reserve_s = float(g("filter_reserve_s"))
+        if not math.isfinite(self.filter_reserve_s) or self.filter_reserve_s < 0:
+            raise ValueError("filter_reserve_s must be finite and nonnegative")
         self.auto_offset = bool(g("auto_offset"))
         self.skip_idle, self.max_hz = bool(g("skip_idle")), float(g("max_hz"))
         self.base_offset = float(g("inv_offset"))
         self.drift = None                # OffsetEstimator khi đã có TF world và ảnh
         self._t_drift = self._t_drift_try = 0.0
         self._drift_warned = False
-        self._t_in = self._t_idle = 0.0
+        self._t_idle = 0.0
+        self._rate_gate = CaptureRateGate()
+        self._filt_lock = threading.RLock()
         self._t_last_out = 0.0
+        self._last_filtered_stamp = None
         self.filt = BandedDepthFilter(self._params(), int(self.get_parameter("threads").value))
         self.add_on_set_parameters_callback(self._on_set)
         self.register = bool(self.get_parameter("register").value)
-        self.pub = self.create_publisher(Image, self.get_parameter("output").value, qos_profile_sensor_data)
+        self.pub = self.create_publisher(Image, self.get_parameter("output").value, LATEST_ONLY)
         self.pub_info = self.create_publisher(CameraInfo, self.get_parameter("output_info").value,
                                               qos_profile_sensor_data)
         self.depth_info = self.color_info = None
         self.reg = None
         self.warned = False
-        self.create_subscription(Image, self.get_parameter("input").value, self.on_depth, LATEST_ONLY)
+        if not self.shared_input:
+            self.create_subscription(Image, self.get_parameter("input").value, self.on_depth, LATEST_ONLY)
         self.create_subscription(CameraInfo, self.get_parameter("input_info").value, self.on_depth_info,
                                  qos_profile_sensor_data)
         self.create_subscription(CameraInfo, self.get_parameter("color_info").value, self.on_color_info,
@@ -108,15 +134,26 @@ class DepthFilterNode(Node):
             self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         if self.register:
             self.pub_aligned = self.create_publisher(Image, self.get_parameter("aligned_output").value,
-                                                     qos_profile_sensor_data)
+                                                     LATEST_ONLY)
         self.times = {"căn ảnh": [], "lọc": [], "tổng": []}
         self.n_in = 0
+        self.perf = PerfProbe(self)
+        self.perf.enable_ingress(self.get_parameter("input").value, self.guard)
+        self.perf.metadata.update(input_max_age_s=self.guard.input_limit_s,
+                                  output_max_age_s=self.guard.output_limit_s,
+                                  bands=self.filt.bands, decimate=self.k, register=self.register,
+                                  filter_reserve_s=self.filter_reserve_s, image_history_depth=1, shared_raw_ingress=self.shared_input)
         # hai bước chạy song song: luồng nhận khung căn ảnh, luồng phụ lọc + phát (numpy/OpenCV nhả GIL)
         self.slot = None
         self.cv = threading.Condition()
         self.running = True
         self.worker = threading.Thread(target=self.filter_loop, daemon=True)
         self.worker.start()
+        if self.shared_input:
+            self._raw_slot = LatestSlot()
+            # Uses this node's default mutually exclusive callback group:
+            # registration, CameraInfo, parameter updates stay serialized.
+            self._raw_guard = self.create_guard_condition(self._drain_shared_input)
         self.create_timer(10.0, self.report)
         self.get_logger().info(f"lọc độ sâu ({'căn bằng phần mềm' if self.register else 'ảnh đã căn sẵn'}"
                                + (f", giảm mẫu {self.k} lần" if self.k > 1 else "") + "): "
@@ -131,6 +168,10 @@ class DepthFilterNode(Node):
         return p
 
     def _on_set(self, params):
+        with self._filt_lock:
+            return self._set_filter_params(params)
+
+    def _set_filter_params(self, params):
         names = set(DepthFilterParams().__dict__)
         for prm in params:
             if prm.name == "median_ksize" and prm.value not in (3, 5):
@@ -164,8 +205,10 @@ class DepthFilterNode(Node):
         if self.register:
             if self.reg is not None and abs(o - self.reg.offset) > 2e-4:       # < 0.1 mm: khỏi dựng lại bảng
                 self.reg.set_offset(o)
-        elif abs(o - self.filt.p.inv_offset) > 2e-4:
-            self.filt.p.inv_offset = o
+        else:
+            with self._filt_lock:
+                if abs(o - self.filt.p.inv_offset) > 2e-4:
+                    self.filt.p.inv_offset = o
 
     def _drift_ready(self, shape):
         """Dựng chuẩn mặt ván khi có TF world <- ảnh màu và camera_info. Thử lại mỗi 1 s."""
@@ -274,6 +317,7 @@ class DepthFilterNode(Node):
         try:
             reg = DepthRegistrarFast(Kd, Dd, size_d, Kc, Dc, size_c, T[:3, :3], T[:3, 3] * 1000.0,
                                      bands=int(self.get_parameter("threads").value))
+            reg.project_native = self.project_native
             if self.get_parameter("depth_bias").value:
                 b = load_depth_bias(size_d_full, Kd_full, self.get_parameter("depth_bias_file").value)
                 if b is not None:
@@ -289,23 +333,110 @@ class DepthFilterNode(Node):
             return None
 
     # ------------------------------------------------------------------ xử lý
+    def submit_shared_input(self, msg):
+        """Ingress callback holds only a reference, never copies image bytes."""
+        if self._raw_slot.put(msg):
+            self.perf.count("raw_slot_overwrite")
+            if self.k > 1 and self.budget is not None and self.budget.rapid:
+                self.budget.stalled()
+        self._raw_guard.trigger()
+
+    def _drain_shared_input(self):
+        msg = self._raw_slot.get(timeout=0)
+        if msg is not None:
+            self.on_depth(msg)
+        # A new raw frame may have arrived while registration ran; re-arm
+        # rather than relying on two guard triggers being queued separately.
+        if self._raw_slot.pending():
+            self._raw_guard.trigger()
+
+    def stop(self):
+        if self.shared_input:
+            self._raw_slot.close()
+        with self.cv:
+            self.running = False
+            self.cv.notify_all()
+        self.worker.join()
+
+    def _decision(self, header, reason):
+        self.perf.count(reason)
+        if self.budget is not None and self.budget.unified:
+            self.perf.decision(header, reason, pressure_level=self.budget.pressure(time.monotonic()))
+
+    def _accept_capture(self, header, *, output=False, reserve_s=0.0):
+        stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
+        return self.guard.accepts(stamp, self.get_clock().now().nanoseconds * 1e-9, output=output, reserve_s=reserve_s)
+
     def on_depth(self, msg):
+        self.perf.count("input")
+        try:
+            self._on_depth(msg)
+        except Exception as e:
+            self.perf.count("error")
+            self.get_logger().error(f"bỏ khung độ sâu lỗi: {e!r}", throttle_duration_sec=5.0)
+
+    def _on_depth(self, msg):
+        accepted = self.perf.admit(self.guard, msg.header)
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if self.budget is not None and self.k > 1:
+            before, after = self.budget.observe(time.monotonic(), stamp, accepted,
+                                                self.get_clock().now().nanoseconds * 1e-9 - stamp)
+            if self.budget.windowed:
+                self.perf.metadata.update(self.budget.window, hd_budget_level=after)
+            if before != after:
+                self.perf.count("budget_reduce" if after > before else "budget_restore")
+                self.perf.metadata["hd_budget_level"] = after
+        if not accepted:
+            self._decision(msg.header, "stale_input_skip")
+            return
         t0 = time.perf_counter()
         now = time.monotonic()
-        if self.max_hz > 0.0 and now - self._t_in < 0.85 / self.max_hz:
+        rate = self.max_hz
+        if self.budget is not None and self.k == 1:
+            rate = self.budget.rate(rate, now)
+            self.perf.metadata["effective_hd_hz"] = rate
+        unified_hd = self.k == 1 and self.budget is not None and self.budget.unified
+        # Only the cadence gate can defer an eligible HD frame in v0.4.17.
+        # Bound admission, not output: a stalled worker/expired capture still cannot publish.
+        reason = self._rate_gate.check(stamp, now, rate, max_wait_s=.25) if unified_hd else self._rate_gate.check(stamp, now, rate)
+        if unified_hd and self._rate_gate.forced:
+            self.perf.count("hd_cadence_recovery")
+        if reason:
+            self.perf.count(reason)
+            if unified_hd and (reason != "rate_skip" or (rate <= 8. and
+                    now - getattr(self, "_last_hd_skip_trace", -float("inf")) >= .1)):
+                self._last_hd_skip_trace = now
+                self.perf.decision(msg.header, reason, hd_admitted_hz=rate,
+                                   pressure_level=self.budget.pressure(now))
+            return
+        if self.k == 1 and self.budget is not None and self.budget.defer_hd_registration(now):
+            self.perf.count("hd_pre_register_yield")
             return
         busy = self.pub.get_subscription_count() > 0 or (
             self.pub_aligned is not None and self.pub_aligned.get_subscription_count() > 0)
         idle = self.skip_idle and not busy
-        if idle:                                       # không ai nhận ảnh: 1 khung/giây để theo dõi trôi
+        if idle:
+            self.perf.count("idle")
             if not self.auto_offset or now - self._t_idle < 1.0:
                 return
             self._t_idle = now
-        self._t_in = now
+        if str(msg.encoding).lower() not in ("16uc1", "mono16"):
+            raise ValueError(f"unsupported depth encoding: {msg.encoding}")
+        if msg.width <= 0 or msg.height <= 0 or msg.step < 2 * msg.width or msg.step % 2:
+            raise ValueError("invalid depth image shape/stride")
+        probe = scheduler_probe.start(self.budget is not None and self.budget.early and self.perf.enabled())
+        trace_age = self.budget is not None and self.budget.unified and bool(probe)
+        input_age_ms = (self.get_clock().now().nanoseconds * 1e-9 - stamp)*1000 if trace_age else None
         d = depth16_view(msg)
-        if self.k > 1:
+        if (self.k == 2 and getattr(self, "min2", None) is not None
+                and d.flags.c_contiguous and d.flags.aligned and d.dtype == np.uint16):
+            h, w = d.shape
+            d = np.frombuffer(self.min2(d, h, w), np.uint16).reshape(h//2, w//2)
+        elif self.k > 1:
             d = decimate_min(d, self.k)
-        header = msg.header
+        # The shared ingress passes the same immutable ROS image to both lanes.
+        # Only copy header since registration sets its frame_id.
+        header = copy.deepcopy(msg.header)
         if self.register:
             if getattr(self, "register_failed", False):
                 return
@@ -320,6 +451,11 @@ class DepthFilterNode(Node):
                 return
             applied = self.reg.offset
             d = self.reg.apply(d)
+            if not self._accept_capture(header, output=True):
+                if self.budget is not None and self.budget.dynamic and self.k > 1:
+                    self.budget.overrun()
+                self._decision(header, "stale_register_skip")
+                return
             self._track_drift(d, applied)
             header.frame_id = self.color_info.header.frame_id
             self.times["căn ảnh"].append((time.perf_counter() - t0) * 1000)
@@ -330,7 +466,9 @@ class DepthFilterNode(Node):
                     f"ảnh độ sâu sau khi căn: {fill:.1f} % điểm có độ sâu"
                     + ("" if fill > 30 else " (quá ít: thông số nội hoặc TF giữa hai camera sai?)"))
             if self.pub_aligned.get_subscription_count():
-                self.pub_aligned.publish(array_to_msg(d, "16UC1", header))
+                aligned_msg = array_to_msg(d, "16UC1", header)
+                if self._accept_capture(header, output=True):
+                    self.pub_aligned.publish(aligned_msg)
         else:
             if self.color_info is not None and d.shape == (self.color_info_fixed.height, self.color_info_fixed.width):
                 self._track_drift(d, 0.0)              # driver đã căn sẵn: d là độ sâu gốc, phần bù nằm trong bảng tra của bộ lọc
@@ -343,28 +481,162 @@ class DepthFilterNode(Node):
                 f"ảnh độ sâu {msg.width}x{msg.height} khác ảnh màu {self.color_info.width}x"
                 f"{self.color_info.height}: driver chưa căn ảnh. Chạy camera.launch.py align:=sw để căn bằng phần mềm")
             self.warned = True
+        if not self._accept_capture(header, output=True):
+            if self.budget is not None and self.budget.dynamic and self.k > 1:
+                self.budget.overrun()
+            self._decision(header, "stale_register_skip")
+            return
+        if (self.k > 1 and self.budget is not None and self.budget.unified
+                and not self._accept_capture(header, output=True, reserve_s=self.filter_reserve_s)):
+            self.budget.stalled()
+            self._decision(header, "fast_register_budget_skip")
+            return
+        stage = scheduler_probe.finish(probe, "registration")
+        if trace_age and stage:
+            stage["registration_input_age_ms"] = input_age_ms
+            stage["registration_output_age_ms"] = (self.get_clock().now().nanoseconds * 1e-9-stamp)*1000
+        if unified_hd and stage:
+            stage["hd_admitted_hz"] = rate
+            stage["hd_admission_pressure"] = self.budget.pressure(now)
+            stage["hd_cadence_recovery"] = int(self._rate_gate.forced)
         with self.cv:                                   # giao cho luồng lọc; khung cũ chưa xử lý thì bỏ
-            self.slot = (d, header, t0)
+            if self.slot is not None:
+                self.perf.count("slot_overwrite")
+                if self.k > 1 and self.budget is not None and self.budget.windowed:
+                    self.budget.overwritten()
+            self.slot = (d, header, t0, time.perf_counter(), stage)
             self.cv.notify()
 
+    def configure_hd_priority(self, role):
+        if self.k == 1 and self.budget is not None and self.budget.dynamic:
+            from .depth_budget import lower_hd_priority
+            value = lower_hd_priority()
+            self.perf.metadata["hd_nice_" + role] = value
+            if value is None:
+                self.get_logger().warning("Cannot lower HD thread priority")
+
     def filter_loop(self):
+        first = True
         while self.running:
             with self.cv:
                 while self.slot is None and self.running:
                     self.cv.wait(0.5)
                 if not self.running:
                     return
-                d, header, t0 = self.slot
+                d, header, t0, queued, stage = self.slot
                 self.slot = None
-            t1 = time.perf_counter()
-            if t1 - self._t_last_out > 0.5:            # vừa nghỉ: trạng thái lọc thời gian đã cũ
+            try:
+                # Lane configuration is complete before the first enqueue.
+                if first:
+                    self.configure_hd_priority("filter")
+                    first = False
+                self._filter_frame(d, header, t0, queued, stage)
+            except Exception as e:
+                self.perf.count("error")
+                with self._filt_lock:
+                    self.filt.reset()
+                if self.budget is not None and self.budget.unified and self.k > 1:
+                    self.budget.fast_mode.reset()
+                self.get_logger().error(f"lỗi lọc độ sâu: {e!r}", throttle_duration_sec=5.0)
+
+    def _filter_frame(self, d, header, t0, queued, stage):
+        t1 = time.perf_counter()
+        if self.k > 1 and self.budget is not None and self.budget.queued(t1 - queued):
+            self.perf.count("fast_queue_relief")
+        if not self._accept_capture(header, output=True):
+            if self.k > 1 and self.budget is not None and self.budget.rapid:
+                self.budget.stalled()
+            if self.budget is not None and self.budget.unified and self.k > 1:
+                self.budget.fast_mode.reset()
+            self._decision(header, "stale_filter_queue_skip")
+            return
+        if not self._accept_capture(header, output=True, reserve_s=self.filter_reserve_s):
+            if self.k > 1 and self.budget is not None and self.budget.rapid:
+                self.budget.stalled()
+            if self.budget is not None and self.budget.unified and self.k > 1:
+                self.budget.fast_mode.reset()
+            self._decision(header, "filter_budget_skip")
+            return
+        with self._filt_lock:
+            # Recheck after possible parameter/offset lock contention.
+            if not self._accept_capture(header, output=True, reserve_s=self.filter_reserve_s):
+                if self.k > 1 and self.budget is not None and self.budget.rapid:
+                    self.budget.stalled()
+                if self.budget is not None and self.budget.unified and self.k > 1:
+                    self.budget.fast_mode.reset()
+                self._decision(header, "filter_budget_skip")
+                return
+            stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
+            if (self.k == 1 and self.budget is not None and self.budget.early
+                    and self.budget.yield_hd(time.monotonic(), time.perf_counter() - queued)):
+                self.perf.count("hd_yield_fast")
+                return
+            if stage and self.budget is not None and self.budget.unified:
+                stage["filter_start_age_ms"] = (self.get_clock().now().nanoseconds * 1e-9-stamp)*1000
+            prev = self._last_filtered_stamp
+            if (t1 - self._t_last_out > 0.5 or
+                    (prev is not None and (stamp <= prev or stamp - prev > 0.5))):
                 self.filt.reset()
+                if self.budget is not None and self.budget.unified and self.k > 1:
+                    self.budget.fast_mode.reset()
             self._t_last_out = t1
-            out = self.filt.apply_mm(d)
-            t2 = time.perf_counter()
-            self.pub.publish(array_to_msg(out, "16UC1", header))
-            self.times["lọc"].append((t2 - t1) * 1000)
-            self.times["tổng"].append((time.perf_counter() - t0) * 1000)
+            self._last_filtered_stamp = stamp
+            probe = scheduler_probe.start(bool(stage))
+            if self.budget is not None and self.budget.protect:
+                # Process HD recovery probes on the existing low-priority
+                # thread. Preserve band boundaries and temporal history.
+                pressure = self.budget.pressure(time.monotonic())
+                if stage:
+                    stage["admission_pressure"] = pressure
+                serial = self.budget.serial_filter(self.k > 1, pressure, self.filt.last_work_ms, (time.perf_counter()-queued)*1000)
+                if serial:
+                    self.perf.count("hd_serial_probe" if self.k == 1 else "fast_serial_recovery")
+                runqueue = True
+                if self.budget.latency:
+                    self.band_frame += 1
+                    every = self.band_schedstat_every
+                    runqueue = bool(every and (self.band_frame - 1) % every == 0)
+                trial = self.budget.unified and self.k > 1
+                work_started = time.perf_counter() if trial else None
+                out = self.filt.apply_mm(d, metrics=stage if stage else None, serial=serial, runqueue=runqueue)
+                if trial:
+                    self.budget.fast_mode.observe(serial, self.filt.last_work_ms,
+                                                 (time.perf_counter()-work_started)*1000)
+            else:
+                out = self.filt.apply_mm(d)
+        t2 = time.perf_counter()
+        if not self._accept_capture(header, output=True):
+            if self.budget is not None and self.k > 1:
+                self.budget.overrun()
+            self._decision(header, "stale_filter_output_skip")
+            if self.budget is not None and self.budget.unified and self.k > 1:
+                self.budget.fast_mode.reset()
+            with self._filt_lock:
+                self.filt.reset()
+            return
+        outgoing = array_to_msg(out, "16UC1", header, direct=getattr(self.budget, "balanced", False))
+        if not self._accept_capture(header, output=True):
+            if self.budget is not None and self.k > 1:
+                self.budget.overrun()
+            self._decision(header, "stale_filter_output_skip")
+            if self.budget is not None and self.budget.unified and self.k > 1:
+                self.budget.fast_mode.reset()
+            with self._filt_lock:
+                self.filt.reset()
+            return
+        if self.budget is not None and self.k > 1 and self.get_clock().now().nanoseconds * 1e-9 - stamp > .085:
+            self.budget.overrun()
+        self.pub.publish(outgoing)
+        if self.k > 1 and self.budget is not None and self.budget.windowed:
+            self.budget.published(self.get_clock().now().nanoseconds * 1e-9 - stamp, time.monotonic())
+        self.times["lọc"].append((t2 - t1) * 1000)
+        self.times["tổng"].append((time.perf_counter() - t0) * 1000)
+        if stage:
+            stage.update(scheduler_probe.finish(probe, "filter_worker"))
+            stage["pressure_level"] = self.budget.pressure(time.monotonic())
+        self.perf.frame(header, **stage, preprocess_ms=(queued-t0)*1000, queue_ms=(t1-queued)*1000,
+                        filter_ms=(t2-t1)*1000, publish_ms=(time.perf_counter()-t2)*1000,
+                        total_ms=(time.perf_counter()-t0)*1000)
 
     def report(self):
         tot = list(self.times["tổng"])
@@ -386,7 +658,7 @@ def main(args=None):
         rclpy.spin(n)
     except KeyboardInterrupt:
         pass
-    n.running = False
+    n.stop()
     n.destroy_node()
     rclpy.try_shutdown()
 

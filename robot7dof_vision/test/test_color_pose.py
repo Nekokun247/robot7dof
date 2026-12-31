@@ -127,3 +127,62 @@ def test_smoother_keeps_color_pose_through_depth_only_frames():
     s.update([copy.deepcopy(color)])
     far.top_center_cam = far.top_center_cam + [0.02, 0, 0]
     assert s.update([far])[0].pose_src == "depth"
+
+
+@pytest.mark.parametrize("yaw", [-40, -12, 7, 33])
+def test_batch_polish_matches_single_peak_opencv(yaw):
+    """Real OpenCV remap/gradient equivalence, not just synthetic score."""
+    from robot7dof_vision.fit_search import polish_peaks
+
+    class SinglePeakFitter(TopFaceFitter):
+        def _polish_many(self, seeds, k):
+            return [polish_peaks([seed], lambda q: self._score(q, k))[0] for seed in seeds]
+
+    img, dep, poly = scene(-90, 63, yaw)
+    t = measurer().measure(0, "hop", 0.9, poly, dep)
+    a, b = copy.deepcopy(t), copy.deepcopy(t)
+    assert refine_by_color(a, SinglePeakFitter(K, D), img, BOX)
+    assert refine_by_color(b, TopFaceFitter(K, D), img, BOX)
+    np.testing.assert_allclose(a.top_center_cam, b.top_center_cam, atol=1e-9, rtol=0)
+    np.testing.assert_allclose(a.R_cam, b.R_cam, atol=1e-9, rtol=0)
+
+
+def test_confirmed_square_tracks_across_90_degree_branch_and_misses():
+    from robot7dof_vision.targets import Target
+
+    def sample(yaw, square=True):
+        a = math.radians(yaw)
+        r = np.array([[math.cos(a), -math.sin(a), 0.],
+                      [math.sin(a), math.cos(a), 0.], [0., 0., 1.]])
+        return Target(0, "box", .95, True, top_center_cam=np.array([.1,.2,.6]),
+                      center_cam=np.array([.1,.2,.55]), size_mm=(28.,28.,92.) if square else (92.,28.,28.),
+                      yaw_rad=a, R_cam=r, graspable=True, pose_src="color", square_sym=square)
+
+    s = TargetSmoother(confirm_stable=2, hold=2, basis=np.eye(3))
+    for yaw in [28., -62., 28., -62., 28.]:
+        t = s.update([sample(yaw)])[0]
+        assert abs(math.degrees(t.yaw_rad) - 28.) < .01
+        assert np.allclose(t.R_cam[:, 0], [math.cos(t.yaw_rad), math.sin(t.yaw_rad), 0])
+    assert t.stable
+    t = s.update([])[0]
+    assert not t.observed and not t.stable and not t.graspable
+    assert not s.update([sample(28.)])[0].stable
+    assert s.update([sample(28.)])[0].stable
+
+    s.reset()
+    t0 = s.update([sample(44.)])[0]
+    t1 = s.update([sample(-44.)])[0]
+    assert abs(math.degrees(t1.yaw_rad - t0.yaw_rad)) < 3.
+    s.reset()
+    t0 = s.update([sample(28., False)])[0]
+    t1 = s.update([sample(-62., False)])[0]
+    assert abs(math.degrees(t1.yaw_rad - t0.yaw_rad)) > 10.
+
+
+def test_interleaved_opencv_remap_matches_original_maps():
+    rng = np.random.default_rng(42)
+    g = rng.normal(size=(64, 64, 6)).astype(np.float32)
+    uv = rng.uniform(-2, 65, size=(20, 60, 2)).astype(np.float32)
+    old = cv2.remap(g, uv[..., 0], uv[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+    new = cv2.remap(g, uv, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+    np.testing.assert_array_equal(old, new)

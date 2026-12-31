@@ -7,15 +7,18 @@ ros2 param set /color_enhance denoise_mode ycrcb
 ros2 param set /color_enhance denoise_luma_sigma 15.0
 """
 
+import time
+
 import cv2
 import numpy as np
+
+from . import scheduler_probe
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import (
     HistoryPolicy,
     QoSProfile,
     ReliabilityPolicy,
-    qos_profile_sensor_data,
 )
 from sensor_msgs.msg import Image
 
@@ -26,7 +29,13 @@ from .preprocess import (
     denoise_color,
     enhance_color,
 )
-from .ros_utils import array_to_msg, color_view
+from .ros_utils import array_to_msg, color_view, protect_startup_profile
+
+
+from .perf_probe import PerfProbe
+from .depth_budget import ColorBudget
+from .capture_guard import CaptureGuard
+from .frame_schedule import CaptureRateGate
 
 
 class ColorEnhance(Node):
@@ -39,6 +48,27 @@ class ColorEnhance(Node):
             cv2.setNumThreads(int(self.get_parameter("cv_threads").value))
         self.declare_parameter("input", "/camera/color/image_raw")
         self.declare_parameter("output", "/camera/color_enhanced/image_raw")
+        self.declare_parameter("input_max_age_s", 0.0)
+        self.declare_parameter("output_max_age_s", 0.0)
+        self.declare_parameter("max_hz", 0.0)  # startup A/B, no cap by default
+        self.guard = CaptureGuard(self.get_parameter("input_max_age_s").value,
+                                  self.get_parameter("output_max_age_s").value)
+        self.max_hz = float(self.get_parameter("max_hz").value)
+        if not np.isfinite(self.max_hz) or self.max_hz < 0:
+            raise ValueError("max_hz must be finite and nonnegative")
+        self.v049 = self.declare_parameter("vision_v049", False).value
+        self.v0410 = self.declare_parameter("vision_v0410", False).value
+        self.v0414 = self.declare_parameter("vision_v0414", False).value
+        self.v0415 = self.declare_parameter("vision_v0415", False).value
+        self.v0416 = self.declare_parameter("vision_v0416", False).value
+        self.v0417 = self.declare_parameter("vision_v0417", False).value
+        if self.v0417 and not self.v0416:
+            raise ValueError("vision_v0417 requires vision_v0416")
+        if self.v0416 and not self.v0415:
+            raise ValueError("vision_v0416 requires vision_v0415")
+        if self.v0415 and not self.v0414:
+            raise ValueError("vision_v0415 requires vision_v0414")
+        self.rate_gate = CaptureRateGate(adaptive=self.v049)
         self.declare_parameter("mode", "reference")
         self.declare_parameter(
             "gamma", 1.0
@@ -84,17 +114,36 @@ class ColorEnhance(Node):
         self.n = 0
         self.size_ok = None
         self.add_post_set_parameters_callback(self._after_set)
+        latest = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
+                            reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.color_budget = ColorBudget(balanced=self.v049, redistribute=self.v0410)
+        if self.declare_parameter("adaptive_color", False).value:
+            from std_msgs.msg import UInt8
+            self.create_subscription(UInt8, "/vision/depth_pressure",
+                                     lambda m: self.color_budget.update(m.data, time.monotonic()), latest)
+        protect_startup_profile(self, ("adaptive_color", "input_max_age_s", "output_max_age_s", "max_hz"))
         self.pub = self.create_publisher(
-            Image, self.get_parameter("output").value, qos_profile_sensor_data
+            Image, self.get_parameter("output").value, latest
         )
-        latest = QoSProfile(
-            depth=1,
-            history=HistoryPolicy.KEEP_LAST,
-            reliability=ReliabilityPolicy.BEST_EFFORT,
-        )
+        self.perf = PerfProbe(self)
+        self.perf.compact_frames = self.v0416
+        self.perf.enable_ingress(self.get_parameter("input").value, self.guard)
+        self.perf.metadata.update(vision_v0417=self.v0417, vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v049=self.v049, input_max_age_s=self.guard.input_limit_s,
+                                  output_max_age_s=self.guard.output_limit_s,
+                                  max_hz=self.max_hz, image_history_depth=1)
         self.create_subscription(
             Image, self.get_parameter("input").value, self.on_img, latest
         )
+
+        self.preview = None
+        if self.v0410:
+            from sensor_msgs.msg import CompressedImage
+            from .unity_preview import RawPreview, TOPIC, HZ
+            self.perf.metadata.update(vision_v0410=True, raw_preview_hz=HZ, raw_preview_topic=TOPIC)
+            self.preview = RawPreview(
+                self.create_publisher(CompressedImage, TOPIC, 1), CompressedImage,
+                lambda stamp: self.guard.accepts(stamp, self.get_clock().now().nanoseconds * 1e-9, output=True),
+                self.perf.count, self.get_logger().warning)
 
     def _sync_cache(self):
         g = lambda k: self.get_parameter(k).value  # noqa: E731
@@ -192,20 +241,40 @@ class ColorEnhance(Node):
 
     def on_img(self, msg):
         """Một khung hỏng (USB rớt gói, ảnh thiếu byte) chỉ mất khung đó. Trước 28/12 lỗi ở đây làm node thoát, YOLO phía sau ngừng theo mà không báo."""
+        self.perf.count("input")
         try:
             self._on_img(msg)
         except Exception as e:  # noqa: BLE001
+            self.perf.count("error")
             self.get_logger().error(
                 f"bỏ khung ảnh lỗi ({msg.width}x{msg.height} {msg.encoding}, {len(msg.data)} byte): {type(e).__name__}: {e}",
                 throttle_duration_sec=5.0,
             )
 
     def _on_img(self, msg):
+        t0 = time.perf_counter()
+        probe = scheduler_probe.start(self.v0414 and self.perf.enabled())
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if not self.perf.admit(self.guard, msg.header):
+            self.perf.count("stale_input_skip")
+            return
+        now = time.monotonic()
+        if self.preview is not None:
+            self.preview.offer(msg, stamp, now)
+        rate = self.color_budget.rate(self.max_hz, now)
+        self.perf.metadata["effective_color_hz"] = rate
+        reason = self.rate_gate.check(stamp, now, rate)
+        if reason:
+            self.perf.count(reason)
+            return
         has_sub = self.pub.get_subscription_count() > 0
+        if not has_sub:
+            self.perf.count("idle")
         if not has_sub and self.mode != "reference":
             return
 
         img, enc = color_view(msg)
+        converted = time.perf_counter()
         if self.mode == "reference":
             if self.size_ok is None:
                 self.size_ok = self.check_size(msg.width, msg.height)
@@ -254,6 +323,7 @@ class ColorEnhance(Node):
         else:
             out = enhance_color(img, self.mode, self.gamma)
 
+        normalized = time.perf_counter()
         if self.denoise_mode != "none":
             out = denoise_color(
                 out,
@@ -263,7 +333,19 @@ class ColorEnhance(Node):
                 self.denoise_d,
                 enc=enc,
             )
-        self.pub.publish(array_to_msg(out, enc, msg.header))
+        denoised = time.perf_counter()
+        if not self.guard.accepts(stamp, self.get_clock().now().nanoseconds * 1e-9, output=True):
+            self.perf.count("stale_output_skip")
+            return
+        outgoing = array_to_msg(out, enc, msg.header, direct=self.v049)
+        if not self.guard.accepts(stamp, self.get_clock().now().nanoseconds * 1e-9, output=True):
+            self.perf.count("stale_output_skip")
+            return
+        self.pub.publish(outgoing)
+        end = time.perf_counter()
+        self.perf.frame(msg.header, **scheduler_probe.finish(probe, "color"), total_ms=(end-t0)*1000, convert_ms=(converted-t0)*1000,
+                        normalize_ms=(normalized-converted)*1000, denoise_ms=(denoised-normalized)*1000,
+                        publish_ms=(end-denoised)*1000)
 
 
 def main(args=None):
@@ -273,8 +355,11 @@ def main(args=None):
         rclpy.spin(n)
     except KeyboardInterrupt:
         pass
-    n.destroy_node()
-    rclpy.try_shutdown()
+    finally:
+        if n.preview is not None:
+            n.preview.close()
+        n.destroy_node()
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

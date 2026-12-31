@@ -275,3 +275,77 @@ def test_card_in_blue_skylight_is_still_balanced():
     assert st == "ok" and np.all(np.abs(out.astype(int) - 170) <= 2)
     for bgr in ((45, 40, 170), (40, 110, 220), (190, 110, 40)):
         assert run(bgr)[0] == "colored_occluded"
+
+
+@pytest.mark.parametrize("bands", [1, 2, 4])
+def test_banded_uint16_matches_float_frame_rounding(bands):
+    from robot7dof_vision.preprocess import BandedDepthFilter
+
+    rng = np.random.default_rng(41)
+    ref = BandedDepthFilter(DepthFilterParams(), bands)
+    optimized = BandedDepthFilter(DepthFilterParams(), bands)
+    for _ in range(5):
+        d16 = np.rint(scene(rng) * 1000).astype(np.uint16)
+        a = np.rint(ref.apply_f32(d16)).astype(np.uint16)
+        b = optimized.apply_mm(d16)
+        np.testing.assert_array_equal(a, b)
+        assert ref.last_stats == optimized.last_stats
+
+
+def test_temporal_private_output_matches_original_and_no_alias_public():
+    from robot7dof_vision.preprocess import TemporalFilterMM
+    rng = np.random.default_rng(7)
+    a, b = TemporalFilterMM(.3, 15, 3), TemporalFilterMM(.3, 15, 3)
+    for _ in range(8):
+        d = np.rint(scene(rng) * 1000).astype(np.uint16)
+        x = a.apply(d)
+        y = b.apply(d, copy_output=False)
+        assert not np.shares_memory(x, a.state)
+        np.testing.assert_array_equal(x, y)
+        np.testing.assert_array_equal(a.age, b.age)
+
+
+def test_shared_band_lut_updates_without_changing_result():
+    from robot7dof_vision.preprocess import BandedDepthFilter
+    rng = np.random.default_rng(42)
+    a = BandedDepthFilter(DepthFilterParams(), 4)
+    b = BandedDepthFilter(DepthFilterParams(), 4)
+    for offset in (0., .01, .03):
+        a.p.inv_offset = b.p.inv_offset = offset
+        d = np.rint(scene(rng) * 1000).astype(np.uint16)
+        result = a.apply_mm(d)
+        # Independent per-band LUT reference, same padding and temporal state.
+        if b.shape != d.shape:
+            b._setup(d.shape)
+        ref = np.empty_like(d)
+        for i,(r0,r1) in enumerate(b.cuts):
+            lo,hi=max(0,r0-b.PAD),min(d.shape[0],r1+b.PAD)
+            ref[r0:r1] = np.rint(b.subs[i]._run(d[lo:hi])[r0-lo:r1-lo])
+        np.testing.assert_array_equal(result, ref)
+
+
+@pytest.mark.parametrize("k,min_valid,max_range", [(3, .5, 10), (5, .5, 10), (5, .8, 25)])
+def test_v043_hole_fill_exact_legacy(k, min_valid, max_range):
+    """Independent v0.4.2 operation order, including border and rounding."""
+    import cv2
+    from robot7dof_vision.preprocess import fill_small_holes_mm
+    rng = np.random.default_rng(43)
+    for probability in (0.0, .03, .5, .99, 1.0):
+        d = rng.integers(690, 702, size=(70, 90), dtype=np.uint16)
+        d[30:, 30:] += 100
+        d[rng.random(d.shape) < probability] = 0
+        valid = cv2.compare(d, 0, cv2.CMP_GT)
+        hole0 = cv2.bitwise_not(valid)
+        sums = cv2.boxFilter(d, cv2.CV_32F, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT)
+        n = cv2.boxFilter(valid, cv2.CV_32F, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT) / 255.
+        kern = np.ones((k, k), np.uint8)
+        lo = cv2.erode(d - np.uint16(1), kern, borderType=cv2.BORDER_CONSTANT, borderValue=65535) + np.uint16(1)
+        hi = cv2.dilate(d, kern, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        rng_ok = cv2.compare(cv2.subtract(hi, lo), int(max_range), cv2.CMP_LT)
+        many = cv2.compare(n, float(min_valid * k * k), cv2.CMP_GE)
+        hole = cv2.bitwise_and(hole0, cv2.bitwise_and(rng_ok, many)).view(bool)
+        ref = d.copy()
+        ref[hole] = np.rint(sums[hole] / np.maximum(n[hole], 1e-6)).astype(np.uint16)
+        got, count = fill_small_holes_mm(d, k, min_valid, max_range)
+        np.testing.assert_array_equal(got, ref)
+        assert count == int(np.count_nonzero(hole))

@@ -65,6 +65,7 @@ class VisionGate:
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
         self.mode, self.wait_s = mode, float(wait_s)
+        self.node = node
         if mode == "off":
             return
 
@@ -93,16 +94,32 @@ class VisionGate:
         """(ok, lý do)."""
         if not self.enabled:
             return True, ""
-        if self.last is None:
+        # Luồng nhận tin thay self.last bất cứ lúc nào: chụp lại MỘT bản rồi mới xét, kẻo nửa đầu xét tin này, nửa sau xét tin khác.
+        # Đọc t_last trước (cb ghi last trước): lệch nhau thì chỉ có thể nghĩ tin cũ hơn thật, không bao giờ mới hơn thật.
+        t_last = self.t_last
+        last = self.last
+        if not isinstance(last, dict):
             return False, "chưa nhận được trạng thái từ vision_scene_sync"
-        age = time.monotonic() - self.t_last
+        age = time.monotonic() - t_last
         if age > self.max_age_s:
             return False, f"vision_scene_sync im lặng {age:.1f} s"
-        if not self.last.get("ok", False):
-            a = self.last.get("age_s", -1)
-            why = "Planning Scene chưa áp dụng được" if not self.last.get("scene_ok", False) else (
+        if not last.get("ok", False):
+            a = last.get("age_s", -1)
+            why = "Planning Scene chưa áp dụng được" if not last.get("scene_ok", False) else (
                 f"luồng /obstacles/json cũ {a:.1f} s" if a >= 0 else "chưa có /obstacles/json")
             return False, why
+        if "status_stamp" in last:
+            from robot7dof_bridge.vision_freshness import capture_age_s
+            status_age = capture_age_s(last["status_stamp"], self.node.get_clock().now().nanoseconds * 1e-9)
+            try:
+                ages = (float(last["age_s"]), float(last["applied_capture_age_s"]))
+                reported = max(ages)
+                limit = float(last["fresh_s"])
+                if (status_age is None or not all(math.isfinite(a) and a >= 0 for a in ages) or not math.isfinite(limit)
+                        or reported < 0.0 or limit <= 0.0 or reported + max(status_age, age) > limit):
+                    return False, "trạng thái Planning Scene/ảnh đã quá hạn"
+            except (KeyError, TypeError, ValueError):
+                return False, "trạng thái freshness không hợp lệ"
         return True, ""
 
     def require(self, what=""):

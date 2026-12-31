@@ -34,6 +34,9 @@ import time
 
 import cv2
 import numpy as np
+
+from . import scheduler_probe
+from .depth_budget import obstacle_pressure, ObstacleWorkBudget
 import rclpy
 from geometry_msgs.msg import Point
 from rclpy.duration import Duration
@@ -41,14 +44,15 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import Image
-from std_msgs.msg import String
+from std_msgs.msg import String, UInt8
 from visualization_msgs.msg import Marker, MarkerArray
 
 from .board_ref import offset_to_mm
 from .geometry import R_to_quat, R_to_rpy_deg, tf_msg_to_T
+from .obstacles import distinct_boxes
 from .obstacles import Background, DetectParams, ObstacleDetector, Tracker, background_decimated, scale_px
 from .robot_mask import DEFAULT_SKIP_LINKS, RobotMasker
-from .ros_utils import DATA_DIR, array_to_msg, depth16_view, depth_bias_signature
+from .ros_utils import DATA_DIR, array_to_msg, depth16_view, depth_bias_signature, protect_startup_profile
 from .targets import exclusion_mask
 
 LATEST_ONLY = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -137,11 +141,39 @@ def pick_excluded(targets, known, held, near_robot, match_mm=25.0, lift_mm=20.0)
     return out
 
 
+class KnownMasks:
+    """Viền gần nhất của các vật gắp ĐÃ có trong Planning Scene, dùng khi kết quả YOLO đứt quãng hoặc hụt một khung.
+
+    Hạn tuổi của /targets/json tính từ lúc chụp nên một lần giật ~0.5 s (đo thật 31/12/2026: 520 ms) là đủ để vật gắp bị đăng thành vật cản
+    cam_obs_* ngay chỗ tay sắp kẹp. Vật đã có trong Planning Scene thì bản thân nó đã là vật cản, nên bỏ qua đúng viền của nó thêm keep_s giây
+    không tạo ra chỗ trống nào. Vật khác nằm ngoài viền (tay người thò vào) vẫn được phát hiện. Vật đang cầm thì KHÔNG dùng: viền cũ không
+    đi theo tay robot."""
+
+    def __init__(self, keep_s=1.0, match_mm=25.0):
+        self.keep_s, self.match_mm, self.items = float(keep_s), float(match_mm), []        # [(lúc chụp, x, y, viền)]
+
+    def update(self, targets, stamp):
+        for t in targets:
+            c, poly = t.get("center_world_mm"), t.get("poly_px") or []
+            if t.get("ok") and c and len(poly) >= 3:
+                self.items = [i for i in self.items if math.hypot(i[1] - c[0], i[2] - c[1]) > self.match_mm] + [(stamp, c[0], c[1], poly)]
+
+    def polys(self, known, now_ros):
+        self.items = [i for i in self.items if 0.0 <= now_ros - i[0] + 0.05 <= self.keep_s + 0.05]       # 0.05: đồng hồ lệch nhẹ
+        return [i[3] for i in self.items if any(math.hypot(i[1] - k[0], i[2] - k[1]) <= self.match_mm for k in known)]
+
+
 def _del_marker(header, ns, mid):
     m = Marker()
     m.header, m.ns, m.id = header, ns, int(mid)
     m.action = Marker.DELETE
     return m
+
+
+from .perf_probe import PerfProbe
+from .frame_schedule import CaptureRateGate
+from robot7dof_bridge.vision_freshness import (fresh_age, result_capture_stamp, newer_capture,
+                                              OBSTACLE_MAX_AGE_S)
 
 
 class ObstacleDetectorNode(Node):
@@ -151,6 +183,26 @@ class ObstacleDetectorNode(Node):
         self.declare_parameter("depth_topic", "/camera/depth_filtered/image_raw")
         self.declare_parameter("background_file", "")
         self.declare_parameter("world_frame", "world")
+        self.v0411 = self.declare_parameter("vision_v0411", False).value
+        self.v0412 = self.declare_parameter("vision_v0412", False).value
+        self.v0413 = self.declare_parameter("vision_v0413", False).value
+        self.v0414 = self.declare_parameter("vision_v0414", False).value
+        self.v0415 = self.declare_parameter("vision_v0415", False).value
+        self.v0416 = self.declare_parameter("vision_v0416", False).value
+        self.v0417 = self.declare_parameter("vision_v0417", False).value
+        if self.v0417 and not self.v0416:
+            raise ValueError("vision_v0417 requires vision_v0416")
+        if self.v0416 and not self.v0415:
+            raise ValueError("vision_v0416 requires vision_v0415")
+        if self.v0415 and not self.v0414:
+            raise ValueError("vision_v0415 requires vision_v0414")
+        if self.v0414 and not self.v0413:
+            raise ValueError("vision_v0414 requires vision_v0413")
+        if self.v0413 and not self.v0412:
+            raise ValueError("vision_v0413 requires vision_v0412")
+        if self.v0412 and not self.v0411:
+            raise ValueError("vision_v0412 requires vision_v0411")
+        v0410 = self.declare_parameter("vision_v0410", False).value
         self.declare_parameter("rate_hz", 25.0)
         self.declare_parameter("workspace_roi", [0, 0, 0, 0])
         # Tham số theo dõi, vật cản động (IAE CV-KF) & ổn định hình học
@@ -188,9 +240,11 @@ class ObstacleDetectorNode(Node):
         # Loại trừ vật gắp từ YOLO
         self.declare_parameter("exclude_targets", True)
         self.declare_parameter("targets_max_age_s", 0.5)
+        self.declare_parameter("capture_max_age_s", OBSTACLE_MAX_AGE_S)
         self.declare_parameter("exclude_dilate_px", 6)
         self.declare_parameter("exclude_all_targets", False)   # true = cách cũ: bỏ qua MỌI vật YOLO thấy
         self.declare_parameter("known_max_age_s", 1.5)
+        self.declare_parameter("known_mask_keep_s", 1.0)       # vật gắp đã có trong Planning Scene: dùng viền YOLO gần nhất thêm ngần này giây
         # Loại trừ thân cánh tay robot 7-DOF (bù trễ TF + tiên đoán cạnh dẫn + đệm gọn)
         self.declare_parameter("exclude_robot", True)
         self.declare_parameter("robot_description_topic", "/robot_description")
@@ -216,6 +270,7 @@ class ObstacleDetectorNode(Node):
         self.rate_hz = float(p("rate_hz"))
         self.predict_s = float(p("predict_s"))
         self.targets_max_age_s = float(p("targets_max_age_s"))
+        self.capture_max_age_s = float(p("capture_max_age_s"))
         self.exclude_dilate_px = int(p("exclude_dilate_px"))
         self.exclude_robot = bool(p("exclude_robot"))
         self.robot_package = str(p("robot_package"))
@@ -235,8 +290,19 @@ class ObstacleDetectorNode(Node):
         self.heal_checks = int(p("heal_checks"))
         self.exclude_all = bool(p("exclude_all_targets"))
         self.known_max_age_s = float(p("known_max_age_s"))
+        self.known_masks = KnownMasks(p("known_mask_keep_s"))
+        protect_startup_profile(self)
         self.add_post_set_parameters_callback(self._after_set)
 
+        self.perf = PerfProbe(self)
+        self.perf.compact_frames = self.v0416
+        self._work_budget = ObstacleWorkBudget()
+        self._pressure_sent_at = -float("inf")
+        self._pressure_sent_level = 0
+        if self.v0416:
+            qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
+                             lifespan=Duration(seconds=.12))
+            self.pub_pressure = self.create_publisher(UInt8, "/vision/obstacle_pressure", qos)
         self.pub_json = self.create_publisher(String, "/obstacles/json", 10)
         self.pub_mk = self.create_publisher(MarkerArray, "/obstacles/markers", 10)
         self.pub_mask = self.create_publisher(Image, "/obstacles/mask", qos_profile_sensor_data)
@@ -252,7 +318,9 @@ class ObstacleDetectorNode(Node):
         self._t_incomplete = None      # mốc ảnh bắt đầu thiếu khâu; -inf = chưa từng đủ
         self._ever_complete = False
 
+        self.perf.metadata.update(vision_v0417=self.v0417, vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
         self.tracker = Tracker(
+            local_dilation=v0410, reassociate=self.v0414, robust=self.v0415, efficient=self.v0416, coherent=self.v0417,
             match_m=float(p("match_m")),
             confirm=int(p("confirm")),
             confirm_moving=int(p("confirm_moving")),
@@ -281,7 +349,7 @@ class ObstacleDetectorNode(Node):
             free_s=float(p("free_s")),
             empty_frac=float(p("empty_frac")),
         )
-        self.t_last = 0.0
+        self._rate_gate = CaptureRateGate()
         self._use_msg_stamp = None
         self.times = []
         self.n_pub = 0
@@ -304,6 +372,8 @@ class ObstacleDetectorNode(Node):
             self.get_logger().warn("không nạp được tf2_ros: chỉ phát tọa độ trong hệ camera và tắt lọc robot")
 
         self.targets, self.t_targets = [], 0.0
+        self._target_capture_stamp = None
+        self._target_last_stamp = None
         self.known, self.held, self.t_known = [], None, 0.0
 
         self.create_subscription(Image, str(p("depth_topic")), self.on_depth, LATEST_ONLY)
@@ -323,6 +393,10 @@ class ObstacleDetectorNode(Node):
                 self.tracker.default_dt = 1.0 / max(self.rate_hz, 1.0)
             elif nm == "predict_s":
                 self.predict_s = float(val)
+            elif nm == "capture_max_age_s":
+                self.capture_max_age_s = float(val)
+            elif nm == "known_mask_keep_s":
+                self.known_masks.keep_s = float(val)
             elif nm == "targets_max_age_s":
                 self.targets_max_age_s = float(val)
             elif nm == "exclude_dilate_px":
@@ -566,7 +640,7 @@ class ObstacleDetectorNode(Node):
         sig = bg.meta.get("depth_bias")
         if sig is not None and sig != depth_bias_signature():
             self.get_logger().warning("bản đồ hiệu chỉnh độ sâu (depth_flatfield) đã đổi sau khi chụp ảnh nền: hãy chụp lại nền")
-        self.det = ObstacleDetector(bg, self.params(), ws)
+        self.det = ObstacleDetector(bg, self.params(), ws, compact=self.v0416)
         self.tracker.set_camera(bg.K, bg.D, (self.det.e1, self.det.e2, self.det.n))
         refit = " (khớp lại theo cách mới)" if bg.meta.get("plane_refit") else ""
         refit += f"; vùng làm việc {roi}" if ws is not None else "; chưa khoanh vùng làm việc (pick_workspace)"
@@ -580,10 +654,22 @@ class ObstacleDetectorNode(Node):
     def on_targets(self, msg):
         try:
             d = json.loads(msg.data)
-        except ValueError:
+            stamp = result_capture_stamp(d)
+            newest = float(d.get("stamp", 0.0))
+            now_ros = self.get_clock().now().nanoseconds * 1e-9
+            if (fresh_age(stamp, now_ros, self.targets_max_age_s) is None
+                    or fresh_age(newest, now_ros, self.targets_max_age_s) is None
+                    or not newer_capture(newest, self._target_last_stamp, now_ros)):
+                self.perf.count("target_mask_stale_skip")
+                return
+            self.targets = [t for t in d.get("targets", []) if isinstance(t, dict)
+                            and t.get("observed", True) and t.get("ok")]
+            self.known_masks.update(self.targets, stamp)
+            self._target_capture_stamp = stamp
+            self._target_last_stamp = newest
+            self.t_targets = time.monotonic()
+        except (ValueError, TypeError, AttributeError, OverflowError):
             return
-        self.targets = [t for t in d.get("targets", []) if isinstance(t, dict)]
-        self.t_targets = time.monotonic()
 
     def on_task(self, msg):
         """/task/state của pick_place: vật đã có trong Planning Scene và vật đang cầm."""
@@ -599,12 +685,14 @@ class ObstacleDetectorNode(Node):
 
     def exclude_targets_mask(self, shape, robot_mask):
         """Mặt nạ các vật gắp cần bỏ qua (xem đầu file), hoặc None."""
-        now = time.monotonic()
-        if not self.targets or now - self.t_targets > self.targets_max_age_s:
-            return None
+        now, now_ros = time.monotonic(), self.get_clock().now().nanoseconds * 1e-9
+        targets = self.targets
+        if (now - self.t_targets > self.targets_max_age_s
+                or fresh_age(self._target_capture_stamp, now_ros, self.targets_max_age_s) is None):
+            targets = []
         k = self.k
         if self.exclude_all:
-            polys = [t["poly_px"] for t in self.targets if len(t.get("poly_px") or []) >= 3]
+            polys = [t["poly_px"] for t in targets if len(t.get("poly_px") or []) >= 3]
         else:
             if now - self.t_known > self.known_max_age_s or not (self.known or self.held):
                 return None
@@ -621,7 +709,8 @@ class ObstacleDetectorNode(Node):
                 q[:, 1] = np.clip(q[:, 1], 0, shape[0] - 1)
                 return float(np.mean(near[0][q[:, 1], q[:, 0]] > 0)) >= 0.2
 
-            polys = pick_excluded(self.targets, self.known, self.held, near_robot)
+            polys = pick_excluded(targets, self.known, self.held, near_robot)
+            polys += [q for q in self.known_masks.polys(self.known, now_ros) if q not in polys]
         if not polys:
             return None
         if k > 1:
@@ -671,11 +760,58 @@ class ObstacleDetectorNode(Node):
                                        throttle_duration_sec=5.0)
         self._robot_complete = complete
 
-    def on_depth(self, msg):
+    def notify_pressure(self, header, compute):
+        if not getattr(self, "v0416", False):
+            return
+        stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
+        age = self.get_clock().now().nanoseconds * 1e-9 - stamp
+        level = obstacle_pressure(age if stamp > 0 and age >= 0 else 0., compute)
         now = time.monotonic()
-        if self.failed or (self.rate_hz > 0.0 and self.t_last > 0.0 and (now - self.t_last) < (0.85 / self.rate_hz)):
+        if level and (level > self._pressure_sent_level or now - self._pressure_sent_at >= .075):
+            try:
+                self.pub_pressure.publish(UInt8(data=level))
+            except Exception:
+                self.perf.count("pressure_publish_error")
+                return
+            self._pressure_sent_at, self._pressure_sent_level = now, level
+            self.perf.count(f"pressure_sent_{level}")
+
+    def _deadline_admit(self, header, *, tail=False):
+        if not getattr(self, "v0417", False):
+            return True
+        stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
+        age = fresh_age(stamp, self.get_clock().now().nanoseconds * 1e-9,
+                        self.capture_max_age_s)
+        reserve_before = self._work_budget.reserve(tail)
+        admitted = self._work_budget.admit(age, self.capture_max_age_s, time.monotonic(), tail=tail)
+        if self._work_budget.reserve(tail) < reserve_before:
+            self.perf.count("obstacle_tail_reserve_recovery" if tail else "obstacle_full_reserve_recovery")
+        if admitted:
+            return True
+        reason = "obstacle_track_budget_skip" if tail else "obstacle_input_budget_skip"
+        self.perf.count(reason)
+        self.perf.decision(header, reason, age_ms=age*1000 if age is not None else None,
+                           reserve_ms=self._work_budget.reserve(tail)*1000)
+        self.notify_pressure(header, 0.)
+        return False
+
+    def on_depth(self, msg):
+        self.perf.count("input")
+        now = time.monotonic()
+        if self.failed:
+            self.perf.count("failed_skip")
             return
         msg_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if fresh_age(msg_stamp, self.get_clock().now().nanoseconds * 1e-9, self.capture_max_age_s) is None:
+            self.perf.count("stale_input_skip")
+            if getattr(self, "v0417", False):
+                self.perf.decision(msg.header, "stale_input_skip")
+            self.notify_pressure(msg.header, 0.)
+            return
+        reason = self._rate_gate.check(msg_stamp, now, self.rate_hz)
+        if reason:
+            self.perf.count(reason)
+            return
         if self._use_msg_stamp is None:
             self._use_msg_stamp = msg_stamp > 0.0
         elif not self._use_msg_stamp and msg_stamp > 0.0 and not self.tracker.tracks:
@@ -689,16 +825,20 @@ class ObstacleDetectorNode(Node):
         else:
             t_track = now
 
-        self.t_last = now
         if self.det is None:
             self.setup(msg.width, msg.height)
             if self.det is None:
                 return
 
+        self.notify_pressure(msg.header, 0.)
+        if not self._deadline_admit(msg.header):
+            return
         t0 = time.perf_counter()
+        probe = scheduler_probe.start(self.v0414 and self.perf.enabled())
         d16 = depth16_view(msg)
         ex_rob = self.exclude_robot_mask(msg.header, d16, t_track)
         ex_tgt = self.exclude_targets_mask((msg.height, msg.width), ex_rob)
+        mask_done = time.perf_counter()
         if self.pub_robot_mask.get_subscription_count():
             rm_u8 = (
                 ex_rob.view(np.uint8) * np.uint8(255)
@@ -713,14 +853,58 @@ class ObstacleDetectorNode(Node):
 
         if self.track_bg and self.det.track_background(d16, t_track, ex, heal_n=self.heal_checks):
             self.tracker.set_camera(self.det.bg.K, self.det.bg.D, (self.det.e1, self.det.e2, self.det.n))
+        detect_start = time.perf_counter()
         obs = self.det.detect(d16, ex, project=False)
+        detect_done = time.perf_counter()
+        # Never update tracker/hold state with a frame that cannot plausibly
+        # complete before the capture deadline. No empty result is synthesized.
+        if not self._deadline_admit(msg.header, tail=True):
+            return
         # mặt nạ thiếu khâu vẫn dùng để loại điểm, nhưng KHÔNG dùng để xác nhận/giữ vật bị che
         tracked = self.tracker.update(obs, stamp=t_track, occlusion=ex_rob if self._robot_complete else None,
                                       empty_fn=lambda sl: self.det.empty_patch(d16, sl))
+        if self.v0413:
+            tracked = distinct_boxes(tracked, self.tracker.tracks, self.perf.count,
+                                     self.tracker.K, self.tracker.D, compact=self.v0414)
         self.times.append((time.perf_counter() - t0) * 1000.0)
-        self.publish(msg.header, tracked)
+        track_done = time.perf_counter()
+        # A dropped measurement is not an empty scene. Do not publish an
+        # empty valid JSON message or refresh the consumer's freshness clock.
+        published = self.publish(msg.header, tracked)
+        if getattr(self, "v0417", False):
+            done = self._result_publish_time if published else time.perf_counter()
+            self._work_budget.observe(done-t0, done-detect_done)
+        if not published:
+            self.perf.count("stale_output_skip")
+            if getattr(self, "v0417", False):
+                self.perf.decision(msg.header, "stale_output_skip")
+            self.notify_pressure(msg.header, time.perf_counter() - t0)
+            return
+        self.notify_pressure(msg.header, time.perf_counter() - t0)
         if self.pub_mask.get_subscription_count() and self.det.last_mask is not None:
             self.pub_mask.publish(array_to_msg(self.det.last_mask, "mono8", msg.header))
+        end = time.perf_counter()
+        evidence = scheduler_probe.finish(probe, "obstacle")
+        if self.v0412 and self.perf.enabled():
+            # Join by capture_ns in the benchmark. Never alter scene geometry.
+            ids = {i for i, _ in tracked}
+            evidence["held_ids"] = [t["id"] for t in self.tracker.tracks
+                                    if t["miss"] and t["id"] in ids][:32]
+        if self.v0414:
+            evidence["association_repairs"] = self.tracker.repairs
+            evidence["static_id_restores"] = self.tracker.restored
+        if self.v0415:
+            evidence.update(edge_velocity_updates=self.tracker.edge_updates,
+                            shape_conflicts=self.tracker.shape_conflicts)
+        if self.v0416:
+            evidence["edge_shape_updates"] = self.tracker.edge_shape_updates
+        if getattr(self, "v0417", False):
+            evidence.update(edge_coherent_updates=self.tracker.edge_coherent_updates,
+                            obstacle_reserve_ms=self._work_budget.reserve()*1000)
+        self.perf.frame(msg.header, **evidence, mask_ms=(mask_done-t0)*1000, background_ms=(detect_start-mask_done)*1000,
+                        detect_ms=(detect_done-detect_start)*1000, track_ms=(track_done-detect_done)*1000,
+                        publish_ms=(end-track_done)*1000, total_ms=(end-t0)*1000,
+                        robot_tf_complete=bool(self._robot_complete), raw_obstacles=len(obs), tracked=len(tracked))
 
     def _publish_markers(self, header, tracked):
         ma = MarkerArray()
@@ -799,7 +983,18 @@ class ObstacleDetectorNode(Node):
             "robot_polys_px": self._robot_polys,
             "px_scale": self.k,
         }
-        self.pub_json.publish(String(data=json.dumps(out, ensure_ascii=False, separators=(",", ":"))))
+        payload = String(data=json.dumps(out, ensure_ascii=False, separators=(",", ":")))
+        if fresh_age(out["stamp"], self.get_clock().now().nanoseconds * 1e-9,
+                     self.capture_max_age_s) is None:
+            return False
+        self.pub_json.publish(payload)
+        if getattr(self, "v0417", False):
+            self._result_publish_time = time.perf_counter()
+        if self.v0411:
+            published = {i for i, _ in tracked}
+            for tr in self.tracker.tracks:
+                if tr["id"] in published and tr["miss"] > 0:
+                    self.perf.count("held_track_samples")
 
         if self.pub_mk.get_subscription_count():
             self._publish_markers(header, tracked)
@@ -810,6 +1005,7 @@ class ObstacleDetectorNode(Node):
         self.n_pub = len(tracked)
         self.n_mov = n_mov
         self.n_occ = n_occ
+        return True
 
     def report(self):
         if self.times:

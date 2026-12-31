@@ -1,5 +1,7 @@
 """YOLO GIẢ cho kiểm thử: "nhận dạng" bằng cách tách màu đỏ trên ảnh của fake_camera, trả về đúng kiểu kết quả của ultralytics mà
-yolo_detector dùng. Bật bằng PYTHONPATH=<thư mục này>/.. (test/sim)."""
+yolo_detector dùng. Bật bằng PYTHONPATH=<thư mục này>/.. (test/sim). FAKE_YOLO_CLASS: tên lớp (mặc định "khoi"; vision_v0413 chỉ nhận "hop")."""
+import os
+
 import cv2
 import numpy as np
 
@@ -20,7 +22,7 @@ class _Obj:
 
 
 class YOLO:
-    names = {0: "khoi"}
+    names = {0: os.environ.get("FAKE_YOLO_CLASS", "khoi")}
 
     def __init__(self, path, task=None):
         pass

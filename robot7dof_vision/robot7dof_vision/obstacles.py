@@ -12,7 +12,7 @@ Tối ưu & thuật toán:
      ngắt đà nhanh (cả v và size_vel) khi vật dừng hẳn.
 """
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 
 import cv2
@@ -282,17 +282,34 @@ def largest_blob(grid_mask, sel):
     return (lab[grid_mask] == big) & sel
 
 
-def _keep_main_parts(mask_u8, n_sel, h_grid=None, min_frac=0.15, keep_tall_px=40):
+def _keep_main_parts(mask_u8, n_sel, h_grid=None, min_frac=0.15, keep_tall_px=40, *, compact=False):
     """Loại bỏ đảo nhiễu tách rời nhỏ (< min_frac diện tích cụm chính) sau khi lọc bề mặt và gọt viền.
 
     Bảo toàn an toàn va chạm: luôn giữ các mảng tách rời có diện tích >= keep_tall_px và cao hơn bề mặt
     chính > 10 mm (vật nhiều tầng như nắp chai, hộp chồng, phần nhô cao) để không đo thiếu chiều cao H.
     """
-    n_cc, lab, stats, _ = cv2.connectedComponentsWithStats(mask_u8, connectivity=8)
+    sl = None
+    original_h = h_grid
+    component_mask = mask_u8
+    if compact:
+        x, y, w, h = cv2.boundingRect(mask_u8)
+        if not w or not h:
+            return mask_u8, n_sel
+        # A nearly full ROI gains little from a crop and would require
+        # an additional full-size output allocation. Use legacy path.
+        if w*h >= .7*mask_u8.size:
+            return _keep_main_parts(mask_u8, n_sel, h_grid, min_frac, keep_tall_px)
+        sl = np.s_[y:y+h, x:x+w]
+        component_mask = mask_u8[sl]
+        if h_grid is not None:
+            h_grid = h_grid[sl]
+    n_cc, lab, stats, _ = cv2.connectedComponentsWithStats(component_mask, connectivity=8)
     if n_cc <= 2:
         return mask_u8, n_sel
     areas = stats[1:, cv2.CC_STAT_AREA]
     main_idx = int(np.argmax(areas))
+    if compact and np.count_nonzero(areas == areas[main_idx]) > 1:
+        return _keep_main_parts(mask_u8, n_sel, original_h, min_frac, keep_tall_px)
     min_a = max(20, int(min_frac * int(areas[main_idx])))
 
     keep_ids = []
@@ -309,9 +326,20 @@ def _keep_main_parts(mask_u8, n_sel, h_grid=None, min_frac=0.15, keep_tall_px=40
 
     if len(keep_ids) == (n_cc - 1) or not keep_ids:
         return mask_u8, n_sel
-    out = (lab == keep_ids[0]).astype(np.uint8) if len(keep_ids) == 1 else np.isin(lab, keep_ids).astype(np.uint8)
+    if compact:
+        lut = np.zeros(n_cc, np.uint8)
+        lut[keep_ids] = 1
+        out = lut[lab]
+    else:
+        out = (lab == keep_ids[0]).astype(np.uint8) if len(keep_ids) == 1 else np.isin(lab, keep_ids).astype(np.uint8)
     n_out = int(cv2.countNonZero(out))
-    return (out, n_out) if n_out >= 20 else (mask_u8, n_sel)
+    if n_out < 20:
+        return mask_u8, n_sel
+    if sl is not None:
+        full = np.zeros_like(mask_u8)
+        full[sl] = out
+        out = full
+    return out, n_out
 
 
 def _drop_guard_residue(sel_u8, n_sel, h_grid, guard, tol_mm, min_out_frac=0.3):
@@ -423,7 +451,8 @@ class Obstacle:
 
 
 class ObstacleDetector:
-    def __init__(self, bg: Background, params: DetectParams = None, workspace_mask=None):
+    def __init__(self, bg: Background, params: DetectParams = None, workspace_mask=None, *, compact=False):
+        self.compact = compact
         self.bg = bg
         self.p = params or DetectParams()
         self.rx, self.ry = pixel_rays(bg.depth.shape, bg.K, bg.D)
@@ -709,7 +738,7 @@ class ObstacleDetector:
                 sel_u8, n_sel = keep_u8, n_keep
 
             # Xóa đảo nhiễu tách rời nhỏ bên cạnh bề mặt chính (vẫn giữ tầng/phần nhô cao hơn > 10 mm)
-            sel_u8, n_sel = _keep_main_parts(sel_u8, n_sel, h_grid=h_grid, keep_tall_px=int(self.p.top_min_px))
+            sel_u8, n_sel = _keep_main_parts(sel_u8, n_sel, h_grid=h_grid, keep_tall_px=int(self.p.top_min_px), compact=self.compact)
             sel_mask = sel_u8.view(bool)
             if guard is not None:
                 sel_u8, n_sel = _drop_guard_residue(sel_u8, n_sel, h_grid, guard[sl], float(self.p.guard_mm))
@@ -789,6 +818,80 @@ def _rot_around_n(R_cam, d_rad):
     return np.column_stack([dl, ds, R_cam[:, 2]])
 
 
+def _resolve_conflicts(pairs, matched, used, max_cost):
+    """Repair contested one-to-one assignments within existing distance gates.
+
+    Consider a single displacement or swap. A contested observation can go
+    to an unmatched track only if its current owner has a compatible free
+    alternative. Never displace a track to a poor fit to increase counts.
+    """
+    if len(pairs) > 128:
+        return 0
+    edges = {}
+    owners = {oi: ti for ti, oi in matched.items()}
+    for cost, ti, oi in pairs:
+        if cost <= max_cost:
+            edges.setdefault(ti, {})[oi] = cost
+    repairs = 0
+    for ti, candidates in edges.items():
+        prev = matched.get(ti)
+        best = None
+        for oi, cost in candidates.items():
+            other = owners.get(oi)
+            if other is None or other == ti or other not in edges:
+                continue
+            current = edges[other].get(oi)
+            if current is None:
+                continue
+            for alt, second in edges[other].items():
+                if (prev is None and alt in used) or (prev is not None and alt != prev):
+                    continue
+                delta = cost + second - current - candidates.get(prev, max_cost)
+                if delta < -1e-9:
+                    proposal = (delta, oi, other, alt)
+                    if best is None or proposal < best:
+                        best = proposal
+        if best is not None:
+            _, oi, other, alt = best
+            matched[ti], matched[other] = oi, alt
+            owners[oi], owners[alt] = ti, other
+            used.add(alt)
+            repairs += 1
+    return repairs
+
+
+def _clean_repair_pairs(pairs, matched, tracks, occ, near_frac, contam_frac):
+    """Restrict repairs to components not involved with robot occlusion."""
+    def clean(oi):
+        return near_frac is None or near_frac[oi] < contam_frac
+    eligible = {ti for ti, tr in enumerate(tracks) if ti not in occ
+                and not tr["obs"].occluded and (ti not in matched or clean(matched[ti]))}
+    protected = {oi for ti, oi in matched.items() if ti not in eligible}
+    return [(c, ti, oi) for c, ti, oi in pairs if ti in eligible and oi not in protected and clean(oi)]
+
+
+def _edge_extent_evidence(raw, previous_R, previous_size, raw_delta):
+    """Projected footprint half-width change along observed translation.
+    In metres. Rotation can also change support; it is not evidence of clipping.
+    Return None for uninformative/rotating measurements.
+    """
+    disp = float(np.linalg.norm(raw_delta))
+    if disp < .005 or previous_R is None or previous_size is None:
+        return None
+    direction = raw_delta / disp
+    if abs(float(direction @ raw.R_cam[:, 2])) > .2:
+        return None
+    # OBB axes have sign and 90-degree symmetry. Require aligned long/short axes
+    # up to that symmetry; a changing yaw is not identifiable as clipping.
+    alignment = np.abs(previous_R[:, :2].T @ raw.R_cam[:, :2])
+    if float(np.min(np.max(alignment, axis=0))) < .98:
+        return None
+    old = float(np.abs(direction @ previous_R[:, :2]) @ np.asarray(previous_size[:2])) * .0005
+    new = float(np.abs(direction @ raw.R_cam[:, :2]) @ np.asarray(raw.size_mm[:2])) * .0005
+    change = abs(new - old)
+    return disp, change
+
+
 class Tracker:
     """Theo dõi đa vật cản bằng CV-KF 3D thích nghi trên tâm đáy (base) + ổn định đồng bộ L, W, H, yaw.
 
@@ -808,7 +911,20 @@ class Tracker:
                  occ_frac=0.03, occ_hold_s=60.0, occ_grow_mm=15.0, occ_absorb_mm=20.0,
                  free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5, contam_frac=0.02,
                  hold_s=0.3, free_s=0.2, empty_frac=0.15, e0_win_s=1.0, ring_px=6,
-                 occ_hold_moving_s=5.0, whole_frac=0.85):
+                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False, reassociate=False, robust=False, efficient=False, coherent=False):
+        self._retired = deque(maxlen=32)
+        self.restored = 0
+        self.reassociate = reassociate
+        self.robust = robust and reassociate
+        self.efficient = efficient
+        self._edge_shape = efficient and self.robust
+        self._coherent = coherent and self._edge_shape
+        self.edge_coherent_updates = 0
+        self._projection_cache = None
+        self.edge_shape_updates = 0
+        self.edge_updates = self.shape_conflicts = 0
+        self.repairs = 0
+        self.local_dilation = local_dilation
         self.match = float(match_m)
         # Che khuất bởi thân robot (cần mặt nạ robot):
         #  - Track chỉ được GIỮ khi bị che nếu đã "xác nhận tự do": từng được thấy với mặt nạ robot có mặt mà khối
@@ -883,14 +999,25 @@ class Tracker:
         if basis is not None:
             self.basis = tuple(np.asarray(v, float) for v in basis)
 
-    def occluded_fraction(self, o, occ_mask, top_only=False):
+    def _projected(self, o):
+        if o.poly_px is not None and o.foot_px is not None:
+            return o.poly_px, o.foot_px
+        if self.K is None or self.D is None:
+            return o.poly_px, o.foot_px
+        cache = self._projection_cache
+        if cache is not None and id(o) in cache:
+            return cache[id(o)][1]
+        result = _project_box_px(o.center_cam, o.R_cam, o.size_mm, self.K, self.D)
+        if cache is not None:
+            cache[id(o)] = (o, result)
+        return result
+
+    def occluded_fraction(self, o, occ_mask, top_only=False, *, dilate=None):
         """Tỷ lệ diện tích khối bao (bao lồi mặt đáy + mặt trên chiếu lên ảnh; top_only: chỉ mặt trên) nằm trong
         occ_mask."""
         if occ_mask is None:
             return 0.0
-        poly, foot = o.poly_px, o.foot_px
-        if (poly is None or foot is None) and self.K is not None and self.D is not None:
-            poly, foot = _project_box_px(o.center_cam, o.R_cam, o.size_mm, self.K, self.D)
+        poly, foot = self._projected(o)
         pts = list(poly or []) if top_only else [q for q in (poly or []) + (foot or [])]
         if len(pts) < 3:
             return 0.0
@@ -902,20 +1029,30 @@ class Tracker:
         x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, w), min(y1, h)
         if x1 <= x0 or y1 <= y0:
             return 0.0
+        if self.efficient and dilate is None and not occ_mask[y0:y1, x0:x1].any():
+            return 0.0
         patch = np.zeros((y1 - y0, x1 - x0), np.uint8)
         cv2.fillConvexPoly(patch, np.rint(hull - [x0, y0]).astype(np.int32), 1)
         area = int(cv2.countNonZero(patch))
         if area == 0:
             return 0.0
-        return int(np.count_nonzero(occ_mask[y0:y1, x0:x1] & (patch > 0))) / area
+        region = occ_mask[y0:y1, x0:x1]
+        if dilate is not None:
+            # Every contributing pixel lies within this halo, including when
+            # the projected hull crosses a frame edge. Never crop the kernel.
+            r = dilate.shape[0] // 2
+            a, b = max(0, y0-r), max(0, x0-r)
+            source = occ_mask[a:min(h, y1+r), b:min(w, x1+r)].view(np.uint8)
+            if cv2.countNonZero(source) == 0:
+                return 0.0
+            region = cv2.dilate(source, dilate)[y0-a:y1-a, x0-b:x1-b] > 0
+        return int(np.count_nonzero(region & (patch > 0))) / area
 
     def _hull_px(self, o):
         """Bao lồi (px) của khối o chiếu lên ảnh, None nếu chưa có thông số camera."""
-        poly, foot = o.poly_px, o.foot_px
+        poly, foot = self._projected(o)
         if poly is None or foot is None:
-            if self.K is None or self.D is None:
-                return None
-            poly, foot = _project_box_px(o.center_cam, o.R_cam, o.size_mm, self.K, self.D)
+            return None
         return cv2.convexHull(np.asarray(list(poly) + list(foot), np.float32)).reshape(-1, 2)
 
     def _seen_whole(self, held, raw, occ_mask, empty_fn, e0=0, min_empty=0.3):
@@ -978,6 +1115,9 @@ class Tracker:
             tr["free"] = 0
             tr["free_t"] = 0.0
             tr["obs"].occluded = False
+            if self._coherent:
+                tr.pop("coherent_delta", None)
+                tr.pop("raw_stamp", None)
 
     def _freeze_occluded(self, tr, t_now):
         """Giữ nguyên track bị che: không tăng miss, không đổi hình, đứng yên."""
@@ -1067,6 +1207,47 @@ class Tracker:
             a = self.h_alpha
         return float(a * med_v + (1.0 - a) * prev_v)
 
+    def _restore_static_ids(self, expired, now):
+        """Retain identity only, never publish or filter from expired poses."""
+        # Expiry order can differ from capture order after occlusion.
+        if self._retired:
+            self._retired = deque((x for x in self._retired if 0 < now - x[0] <= 1.), maxlen=32)
+        for tr in expired:
+            o = tr["obs"]
+            if (tr["seen"] >= self.confirm and not tr.get("was_moving")
+                    and not tr.get("interrupted") and not o.occluded and now - tr["t_obs"] <= 1.):
+                self._retired.append((tr["t_obs"], tr["id"], o))
+        if not self._retired:
+            return
+        # Restore only on first confirmation of a fresh static track, with
+        # reciprocal uniqueness. Keep the new geometry and covariance.
+        choices = {}
+        hits = {}
+        for tr in self.tracks:
+            o = tr["obs"]
+            # Count competing live tracks even before they confirm.
+            eligible = (not tr["miss"] and tr["seen"] == self.confirm and not tr.get("was_moving")
+                        and not tr.get("interrupted") and not tr["move_streak"]
+                        and not o.occluded and tr["t_obs"] == now)
+            for stamp, oid, old in self._retired:
+                if old.kind != o.kind or old.touches_edge != o.touches_edge:
+                    continue
+                if (np.linalg.norm(o.center_cam - old.center_cam) <= .008
+                        and max(abs(a-b) for a, b in zip(o.size_mm, old.size_mm)) <= 8.
+                        and abs(_wrap_half_pi(o.yaw_rad - old.yaw_rad)) <= math.radians(5)):
+                    if eligible and tr["t0"] > stamp:
+                        choices.setdefault(tr["id"], []).append(oid)
+                    hits[oid] = hits.get(oid, 0) + 1
+        used = set()
+        for tr in self.tracks:
+            ids = choices.get(tr["id"], [])
+            if len(ids) == 1 and hits[ids[0]] == 1:
+                tr["id"] = ids[0]
+                used.add(ids[0])
+        if used:
+            self.restored = len(used)
+            self._retired = deque((item for item in self._retired if item[1] not in used), maxlen=32)
+
     def _published(self):
         out = []
         for t in self.tracks:
@@ -1078,9 +1259,20 @@ class Tracker:
         return out
 
     def update(self, obs, stamp=None, occlusion=None, empty_fn=None):
+        if not self.efficient or occlusion is None:
+            return self._update(obs, stamp, occlusion, empty_fn)
+        self._projection_cache = {}
+        try:
+            return self._update(obs, stamp, occlusion, empty_fn)
+        finally:
+            self._projection_cache = None
+
+    def _update(self, obs, stamp=None, occlusion=None, empty_fn=None):
         """occlusion: mặt nạ bool (cỡ ảnh) thân robot, hoặc None (không có mặt nạ: không giữ/không xác nhận).
         empty_fn(sl) -> bool: điểm thấy nền trống trong khung cắt sl (ObstacleDetector.empty_patch); None = chỉ dùng quy tắc
         tỷ lệ che occ_hold_frac."""
+        self.edge_updates = self.shape_conflicts = 0
+        self.repairs = self.restored = self.edge_shape_updates = self.edge_coherent_updates = 0
         if stamp is None:
             self._clock += self.default_dt
             t_now = self._clock
@@ -1089,8 +1281,14 @@ class Tracker:
             if self._last_t is not None:
                 if t_now < self._last_t - 1.0:
                     self.tracks.clear()
+                    self._retired.clear()
                 elif t_now <= self._last_t + 1e-4:
                     return self._published()
+        if self.reassociate and self._last_t is not None and t_now - self._last_t > .5:
+            self._retired.clear()
+            for tr in self.tracks:
+                tr["interrupted"] = True
+        previous_update = self._last_t
         self._last_t = t_now
 
         if not self.tracks and not obs:
@@ -1103,10 +1301,14 @@ class Tracker:
         if occlusion is not None:
             if obs:
                 ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * self.resid_px + 1,) * 2)
-                near = cv2.dilate(occlusion.view(np.uint8), ker) > 0
+                # For crowded scenes bound work by one full-frame dilation.
+                local = self.local_dilation and len(obs) <= 4
+                near = occlusion if local else cv2.dilate(occlusion.view(np.uint8), ker) > 0
+                kernel = ker if local else None
                 if self.resid_frac < 1.0:
-                    obs = [o for o in obs if self.occluded_fraction(o, near, top_only=True) < self.resid_frac]
-                near_frac = [self.occluded_fraction(o, near) for o in obs]
+                    obs = [o for o in obs if self.occluded_fraction(o, near, top_only=True,
+                                                                      dilate=kernel) < self.resid_frac]
+                near_frac = [self.occluded_fraction(o, near, dilate=kernel) for o in obs]
             for ti, tr in enumerate(self.tracks):
                 cover[ti] = self.occluded_fraction(tr["obs"], occlusion)
                 if (self._verified(tr) and not tr["moving"] and cover[ti] >= self.occ_frac
@@ -1138,13 +1340,33 @@ class Tracker:
             sz_tr = np.asarray(tr["obs"].size_mm, float)
             for oi, o in enumerate(obs):
                 dd = float(np.linalg.norm(obs_bases[oi] - p_pred))
+                if self.reassociate and o.kind != tr["obs"].kind:
+                    continue
                 if dd < gate:
                     sz_o = np.asarray(o.size_mm, float)
                     dsz = min(
                         float(np.linalg.norm(sz_o - sz_tr)),
                         float(np.linalg.norm(sz_o[[1, 0, 2]] - sz_tr)),
                     ) * 0.001
-                    pairs.append((dd + 0.25 * dsz, ti, oi))
+                    # A confirmed static fragment can disappear behind a
+                    # taller cluster. Do not transfer its ID to that cluster
+                    # even without a gap. Keep the old box through normal hold.
+                    if (self.robust and tr["seen"] >= self.confirm
+                            and not tr.get("was_moving") and not tr["obs"].occluded
+                            and ti not in occ and not tr["obs"].touches_edge and not o.touches_edge
+                            and sz_o[2] > 2 * sz_tr[2] and max(sz_o[:2]) > 2 * max(sz_tr[:2])
+                            and (near_frac is None or near_frac[oi] < self.contam_frac)):
+                        self.shape_conflicts += 1
+                        continue
+                    cost = dd + 0.25 * dsz
+                    if (self.reassociate and (not occ or (self.efficient and ti not in occ)) and not tr["obs"].occluded
+                            and (near_frac is None or near_frac[oi] < self.contam_frac)):
+                        # Retain a shape-consistent ID when a joined blob splits.
+                        # Bound the shape term for real changes in visible extent.
+                        cost += min(self.match / 2, .25 * dsz)
+                        if tr["miss"]:
+                            cost += min(3, tr["miss"]) * self.r_pos
+                    pairs.append((cost, ti, oi))
         pairs.sort(key=lambda x: x[0])
 
         matched_tr = {}
@@ -1155,9 +1377,20 @@ class Tracker:
             matched_tr[ti] = oi
             used_obs.add(oi)
 
+        if self.reassociate and len(pairs) > len(matched_tr):
+            if self.efficient:
+                clean_pairs = _clean_repair_pairs(pairs, matched_tr, self.tracks, occ, near_frac, self.contam_frac)
+                self.repairs = _resolve_conflicts(clean_pairs, matched_tr, used_obs, 1.5 * self.match)
+            elif (not occ and not any(t["obs"].occluded for t in self.tracks)
+                  and (near_frac is None or all(f < self.contam_frac for f in near_frac))):
+                self.repairs = _resolve_conflicts(pairs, matched_tr, used_obs, 1.5 * self.match)
+
         # 3. Cập nhật track khớp và track tạm mất
         for ti, tr in enumerate(self.tracks):
             dt, p_pred, p00_p, p01_p, p11_p = preds[ti]
+            # Consume prior evidence before any miss/hold/contaminated path can
+            # continue. Only a clean measured update may establish a new one.
+            previous_delta = tr.pop("coherent_delta", None) if self._coherent else None
             if ti in occ and empty_fn is None and ti not in matched_tr and cover.get(ti, 0.0) < self.occ_hold_frac:
                 occ.discard(ti)                      # phần lớn khối thấy được mà trống: vật đã bị lấy đi
                 tr["obs"].occluded = False
@@ -1183,6 +1416,8 @@ class Tracker:
                 self._coast_hidden(tr, None if hit is None else obs_bases[hit], (p_pred, p00_p, p01_p, p11_p), occlusion, t_now)
                 continue
             if ti not in matched_tr:
+                if self.reassociate and tr["seen"] < self.confirm:
+                    tr["interrupted"] = True
                 tr["miss"] += 1
                 tr["t"] = t_now
                 tr["move_streak"] = 0
@@ -1219,7 +1454,8 @@ class Tracker:
             y = base_o - p_pred
             y2 = float(np.dot(y, y))
             S = p00_p + r2
-            if y2 / S > 16.0:
+            nis = y2 / S
+            if nis > 16.0:
                 dv = min(math.sqrt(y2) / dt, self.max_speed)
                 dv2 = dv * dv
                 p00_p += dv2 * (dt * dt)
@@ -1229,8 +1465,62 @@ class Tracker:
 
             K0 = p00_p / S
             K1 = p01_p / S
+            # A clipped silhouette shifts its centroid. Retain the position
+            # correction, but bound the influence of a single >4 sigma
+            # edge innovation on velocity. Repeated motion still updates.
+            velocity_gain = K1
+            coherent_motion = False
+            edge_evidence = None
+            if (self._coherent and raw.touches_edge and prev.touches_edge
+                    and tr["seen"] >= self.confirm and not tr["miss"]
+                    and not prev.occluded and dt_obs <= .1
+                    and previous_update is not None and tr.get("raw_stamp") == previous_update
+                    and 0 < t_now - previous_update <= .1
+                    and (near_frac is None or near_frac[oi] < self.contam_frac)):
+                edge_evidence = _edge_extent_evidence(raw, tr.get("raw_R"), tr.get("raw_size"),
+                                                      base_o-tr["p_raw"])
+                if edge_evidence is not None:
+                    disp_raw, extent_raw = edge_evidence
+                    # Both footprint boundaries translate: do not treat a real
+                    # acceleration/reversal as silhouette growth alone.
+                    raw_delta = base_o - tr["p_raw"]
+                    coherent_now = disp_raw >= .012 and extent_raw <= .25 * disp_raw
+                    coherent_motion = (coherent_now and previous_delta is not None
+                                       and float(raw_delta @ previous_delta) >= .7 * disp_raw * float(np.linalg.norm(previous_delta)))
+                    self.edge_coherent_updates += int(coherent_motion)
+                    tr["coherent_delta"] = raw_delta.copy() if coherent_now else None
+                else:
+                    tr["coherent_delta"] = None
+            elif self._coherent:
+                tr["coherent_delta"] = None
+            if (self.robust and not coherent_motion and raw.touches_edge and prev.touches_edge
+                    and tr["seen"] >= self.confirm and not tr["miss"]
+                    and not prev.occluded and nis > 16. and dt_obs <= .1):
+                velocity_gain *= 4. / math.sqrt(nis)
+                self.edge_updates += 1
+            if (self._edge_shape and not self._coherent and raw.touches_edge and prev.touches_edge
+                    and tr["seen"] >= self.confirm and not tr["miss"] and not prev.occluded
+                    and nis > 4. and dt_obs <= .1 and tr.get("raw_xy") is not None
+                    and (near_frac is None or near_frac[oi] < self.contam_frac)):
+                # A changed visible extent can shift the measured centroid without
+                # equivalent translation. Keep position/box correction; the
+                # Joseph update below accounts for the modified velocity gain.
+                extent = math.dist(sorted(raw.size_mm[:2]), tr["raw_xy"]) * .0005
+                if extent >= .008:
+                    factor = max(.25, 1. - extent / math.sqrt(y2))
+                    velocity_gain = min(velocity_gain, K1 * factor)
+                    self.edge_shape_updates += 1
+            if edge_evidence is not None and not coherent_motion and nis > 4.:
+                disp_raw, extent_raw = edge_evidence
+                # One stationary boundary is consistent with clipping. Do not
+                # damp unrelated orthogonal motion merely due to sorted size change.
+                if (extent_raw >= .008 and abs(disp_raw - extent_raw) <= max(.005, .4*disp_raw)
+                        and abs(float((base_o-tr["p_raw"]) @ y)) >= .8 * disp_raw * math.sqrt(y2)):
+                    factor = max(.25, 1. - extent_raw / math.sqrt(y2))
+                    velocity_gain = min(velocity_gain, K1 * factor)
+                    self.edge_shape_updates += 1
             p_new = p_pred + K0 * y
-            v_new = tr["v"] + K1 * y
+            v_new = tr["v"] + velocity_gain * y
             spd = float(np.linalg.norm(v_new))
             if spd > self.max_speed:
                 v_new = v_new * (self.max_speed / spd)
@@ -1241,6 +1531,9 @@ class Tracker:
             det_p = max(p00_p * p11_p - p01_p * p01_p, 0.0)
             p11_new = max((det_p + r2 * p11_p) / S, 1e-8)
 
+            # Joseph update for non-optimal velocity gain. With optimal
+            # position gain the cross term is unchanged.
+            p11_new += S * (velocity_gain - K1) ** 2
             sv_prev = tr["sv"]
             # Ngắt đà nhanh (dập cả v, p01 và sv) nếu vật đứng yên 2 khung liên tiếp
             raw_disp = float(np.linalg.norm(base_o - tr["p_raw"]))
@@ -1353,6 +1646,7 @@ class Tracker:
                 if not moving and spd < 0.5 * self.v_deadband and move_streak == 0:
                     tr["p_anchor"] = 0.1 * p_new + 0.9 * tr["p_anchor"]
             if moving:
+                tr["was_moving"] = True
                 tr["p_anchor"] = p_new.copy()
 
             n_vec = R_new[:, 2]
@@ -1374,6 +1668,11 @@ class Tracker:
             )
             tr.update({
                 "obs": o_new, "p": p_new, "p_raw": base_o.copy(), "v": v_new, "sv": sv_new,
+                "raw_xy": tuple(sorted(raw.size_mm[:2])),
+                **({"raw_R": raw.R_cam.copy(), "raw_size": tuple(raw.size_mm),
+                    "raw_stamp": t_now} if self._coherent and
+                    (near_frac is None or near_frac[oi] < self.contam_frac) else
+                   ({"raw_stamp": None} if self._coherent else {})),
                 "l_med": l_med, "w_med": w_med, "h_med": h_med,
                 "p00": p00_new, "p01": p01_new, "p11": p11_new,
                 "t": t_now, "t_obs": t_now, "seen": seen, "miss": 0,
@@ -1416,6 +1715,10 @@ class Tracker:
                 self.tracks.append({
                     "id": self.next_id, "obs": oc,
                     "p": base0.copy(), "p_anchor": base0.copy(), "p_raw": base0.copy(),
+                    "raw_xy": tuple(sorted(raw.size_mm[:2])),
+                    **({"raw_R": raw.R_cam.copy(), "raw_size": tuple(raw.size_mm),
+                        "raw_stamp": t_now} if self._coherent and
+                        (near_frac is None or near_frac[oi] < self.contam_frac) else {}),
                     "v": np.zeros(3), "sv": np.zeros(3),
                     "l_hist": deque([l0], maxlen=self.h_median_win),
                     "w_hist": deque([w0], maxlen=self.h_median_win),
@@ -1427,8 +1730,15 @@ class Tracker:
                 })
                 self.next_id += 1
 
-        self.tracks = [t for t in self.tracks
-                       if t["miss"] <= self.hold or t_now - t["t_obs"] < self.hold_s - 1e-6]
+        live, expired = [], []
+        for tr in self.tracks:
+            if tr["miss"] <= self.hold or t_now - tr["t_obs"] < self.hold_s - 1e-6:
+                live.append(tr)
+            else:
+                expired.append(tr)
+        self.tracks = live
+        if self.reassociate:
+            self._restore_static_ids(expired, t_now)
         return self._published()
 
 
@@ -1472,3 +1782,80 @@ def background_decimated(bg, k):
         meta["workspace_roi"] = [int(v) // k for v in meta["workspace_roi"]]
     meta["decimated_from"] = list(bg.depth.shape[::-1])
     return Background(depth, sig, scale_K(bg.K, k), np.asarray(bg.D, float), bg.plane, meta)
+
+
+def distinct_boxes(tracked, tracks, count, K=None, D=None, *, compact=False):
+    """Coalesce redundant static volumes without changing the Kalman tracks.
+
+    A fresh pair must have exact containment. For a held fragment we may
+    expand the fresh box by <=5 mm per face in the legacy profile. T21
+    uses an asymmetric union with bounded volume and per-face growth.
+    Never shrink coverage, extrapolate motion or recursively grow a union.
+    """
+    states = {t["id"]: t for t in tracks}
+    eligible = []
+    for oid, box in tracked:
+        t = states[oid]
+        if ((t["miss"] or t.get("t") == t.get("t_obs")) and not t["moving"]
+                and not t.get("move_streak") and not box.occluded
+                and not box.is_moving and (compact or not box.touches_edge)
+                and all(x > 0 and math.isfinite(x) for x in box.size_mm)):
+            eligible.append((bool(t["miss"]), oid, box))
+    parents, hidden, expanded = [], set(), {}
+    for held, oid, box in sorted(eligible):
+        half = np.asarray(box.size_mm) * .5
+        for pid, parent, limit in parents:
+            # Scene sync can ignore edge boxes. Never hide an interior box
+            # inside an edge box. Two fresh edge fragments remain independent.
+            if (parent.kind != box.kind or pid in expanded
+                    or parent.touches_edge != box.touches_edge
+                    or (box.touches_edge and not held)):
+                continue
+            axes = parent.R_cam.T
+            offset = np.abs(axes @ (box.center_cam - parent.center_cam)) * 1000
+            if not np.all(offset <= limit):
+                continue
+            required = offset + np.abs(axes @ box.R_cam) @ half
+            if np.all(required <= limit + 1e-6):
+                count("contained_static_samples")
+            elif compact and held and K is not None and D is not None:
+                # In parent axes the union contains all eight corners of
+                # BOTH boxes. Move only protruding faces, never clip a corner.
+                delta = axes @ (box.center_cam - parent.center_cam) * 1000
+                radius = np.abs(axes @ box.R_cam) @ half
+                lo = np.minimum(-limit, delta - radius)
+                hi = np.maximum(limit, delta + radius)
+                # JSON rounds centers to 0.1 mm and quaternion components
+                # to 1e-5. Allow for projected center error (sqrt(3)*0.05)
+                # and rotation rounding, then round the extent OUTWARD.
+                # Charge this allowance against both expansion limits.
+                raw_span = hi - lo
+                margin = .09 + .00003 * np.linalg.norm(raw_span)
+                span = np.ceil((raw_span + 2 * margin) * 10.) / 10.
+                growth = np.maximum(-limit - lo, hi - limit) + (span - raw_span) / 2.
+                if (not np.all(growth <= 15.)
+                        or not np.prod(span) <= 1.2 * np.prod(2 * limit)):
+                    continue
+                center = parent.center_cam + parent.R_cam @ (hi + lo) / 2000.
+                top = center + parent.R_cam[:, 2] * span[2] / 2000.
+                poly, foot = _project_box_px(center, parent.R_cam, span, K, D)
+                expanded[pid] = replace(parent, center_cam=center, top_center_cam=top,
+                                        size_mm=tuple(span), poly_px=poly, foot_px=foot,
+                                        vel_std_mps=max(parent.vel_std_mps, box.vel_std_mps))
+                count("covered_held_samples")
+            elif held and K is not None and D is not None and np.all(required <= limit + 5.):
+                size = tuple(2 * np.maximum(required, limit))
+                top = parent.center_cam + parent.R_cam[:, 2] * size[2] / 2000
+                poly, foot = _project_box_px(parent.center_cam, parent.R_cam, size, K, D)
+                expanded[pid] = replace(parent, size_mm=size, top_center_cam=top,
+                                        poly_px=poly, foot_px=foot,
+                                        vel_std_mps=max(parent.vel_std_mps, box.vel_std_mps))
+                count("covered_held_samples")
+            else:
+                continue
+            hidden.add(oid)
+            break
+        else:
+            if not held:
+                parents.append((oid, box, half))
+    return [(oid, expanded.get(oid, box)) for oid, box in tracked if oid not in hidden]

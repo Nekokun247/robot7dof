@@ -68,7 +68,7 @@ wait $PID
 echo "vật cản $CASE (${V} m/s) kích hoạt $DELAY s sau khi tay bắt đầu chạy ở bước $STEP"
 kill $TPID 2>/dev/null
 sleep 1; touch $RSTOP; wait $RPID
-kill $SPID 2>/dev/null; [ -n "$VPID" ] && kill -INT $VPID 2>/dev/null; sleep 1
+kill $SPID 2>/dev/null; [ -n "$VPID" ] && { pkill -TERM -P $VPID; kill $VPID; } 2>/dev/null; sleep 1   # INT bị tiến trình nền bỏ qua: trước 01/01/2027 mỗi ca offline để sót một vision_scene_sync
 python3 "$HERE/eval_dynamic.py" "$OUT/${TAG}_q.csv" "$OUT/${TAG}_obs.csv" --json "$OUT/$TAG.json"
 grep -E "^\[|!!|lập lại|trực tuyến|^XONG|^DỪNG|cả quá trình" "$LOG" | cut -c1-220
 echo "log: $LOG"

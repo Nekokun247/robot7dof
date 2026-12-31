@@ -84,7 +84,10 @@ class FakeCamera(Node):
         return m
 
     def on_scene(self, m):
-        self.scene.update(json.loads(m.data))
+        d = json.loads(m.data)                            # {"add": [[...]]} / {"del": [[x, y]]}: thêm, bớt vật mà không đụng tới vật đang cầm
+        add, rm = d.pop("add", []), d.pop("del", [])
+        self.scene.update(d)
+        self.scene["boxes"] = [b for b in self.scene["boxes"] if not any(np.hypot(b[0] - x, b[1] - y) < 5 for x, y in rm)] + add
 
     def on_task(self, m):
         d = json.loads(m.data)
@@ -165,7 +168,6 @@ class FakeCamera(Node):
         if t - self.last < 1.0 / float(self.scene["fps"]):
             return
         self.last = t
-        stamp = self.get_clock().now().to_msg()
         bx = self.boxes()
         key = json.dumps([bx, self.scene["board_z"], self.scene.get("markers")])
         if key != self.key:
@@ -174,6 +176,8 @@ class FakeCamera(Node):
         raw = 1000.0 / (1000.0 / z + float(self.scene["drift"])) + float(self.scene["noise"]) * self.noise[self.n % 5]
         raw = np.rint(raw).astype(np.uint16)
         raw[self.holes[self.n % 5]] = 0
+        # Lúc "chụp" = lúc lấy góc khớp để vẽ robot: vẽ nền xong mới lấy, để tuổi ảnh không gồm thời gian vẽ mà mặt nạ robot vẫn khớp với ảnh.
+        stamp = self.get_clock().now().to_msg()
         if self.masks and self.scene["robot"]:
             for mk, frame, a in ((self.masks[0], "camera_depth_optical_frame", raw), (self.masks[1], "camera_color_optical_frame", img)):
                 tfs = {ln: self.look(frame, ln) for ln in mk.link_names}

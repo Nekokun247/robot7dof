@@ -13,6 +13,8 @@ import math
 import cv2
 import numpy as np
 
+from .fit_search import polish_peaks, rotate_points
+
 
 @dataclass
 class ColorFit:
@@ -46,7 +48,12 @@ class TopFaceFitter:
     W_MASK = 0.10                # trừ mỗi điểm ảnh lệch viền mặt nạ
     CAP_PX = 4.0                 # một phần mặt nạ bị che / thừa không kéo cả nghiệm
 
-    def __init__(self, K, D, search_mm=7.0, min_score=0.40, min_edge=0.12, max_mask_px=2.5, min_margin=0.02):
+    def __init__(self, K, D, search_mm=7.0, min_score=0.40, min_edge=0.12, max_mask_px=2.5, min_margin=0.02,
+                 *, native=False):
+        self._native = None
+        if native:
+            from . import _fit
+            self._native = _fit
         self.K, self.D = np.asarray(K, float), np.asarray(D, float)
         self.search, self.min_score, self.min_edge = float(search_mm), float(min_score), float(min_edge)
         self.max_mask, self.min_margin = float(max_mask_px), float(min_margin)
@@ -69,27 +76,39 @@ class TopFaceFitter:
         c, s = np.cos(Q[:, 2]), np.sin(Q[:, 2])
         return np.stack([np.stack([c, -s], 1), np.stack([s, c], 1)], 1)                                # M x 2 x 2
 
-    def _edges(self, Q, k):
+    def _edges(self, Q, k, rotations=None):
         """Q: M x 4 (x, y mm; góc rad; phình mm) -> M x 4 điểm mỗi cạnh, 0..1."""
-        R, M = self._rot(Q), len(Q)
-        dim = k["lw"][None] + Q[:, 3:4]
-        w = np.einsum("mij,menj->meni", R, self._e[None] * dim[:, None, None]) + Q[:, None, None, :2]
-        uv = (w @ k["J"].T + k["p0"]).astype(np.float32)
-        n = np.einsum("mij,ej->mei", R, self._n) @ k["Jn"].T                                           # pháp tuyến trên ảnh
+        R, M = self._rot(Q) if rotations is None else rotations, len(Q)
+        if self._native:
+            buf = self._native.project_edges(np.ascontiguousarray(Q, dtype=np.float64),
+                                             np.ascontiguousarray(R, dtype=np.float64),
+                                             self._e, k["lw"], k["J"], k["p0"], M, self.N)
+            uv = np.frombuffer(buf, np.float32)
+        else:
+            dim = k["lw"][None] + Q[:, 3:4]
+            local = (self._e[None] * dim[:, None, None]).reshape(M, -1, 2)
+            w = rotate_points(R, local).reshape(M, 4, self.N, 2) + Q[:, None, None, :2]
+            uv = (w @ k["J"].T + k["p0"]).astype(np.float32)
+        n = rotate_points(R, self._n) @ k["Jn"].T                                           # pháp tuyến trên ảnh
         n /= np.linalg.norm(n, axis=2, keepdims=True)
-        g = cv2.remap(k["g"], uv[..., 0].reshape(M, -1), uv[..., 1].reshape(M, -1), cv2.INTER_LINEAR,
+        g = cv2.remap(k["g"], uv.reshape(M, -1, 2), None, cv2.INTER_LINEAR,
                       borderMode=cv2.BORDER_CONSTANT).reshape(M, 4, self.N, 6)
+        if self._native:
+            buf = self._native.edge_scores(g, np.ascontiguousarray(n), M, self.N, k["clip"])
+            return np.frombuffer(buf, np.float64).reshape(M, 4)
         d = g[..., :3] * n[:, :, None, None, 0] + g[..., 3:] * n[:, :, None, None, 1]
         return np.minimum(np.sqrt((d * d).sum(-1)) / k["clip"], 1.0).mean(-1)
 
-    def _mask_px(self, Q, k):
+    def _mask_px(self, Q, k, rotations=None):
         """Lệch (px) giữa bóng hộp và viền mặt nạ, đo bằng hàm tựa theo 24 hướng."""
-        c = np.einsum("mij,cj->mci", self._rot(Q), self._c * k["lw"]) + Q[:, None, :2]                 # M x 4 x 2 (mm)
+        R = self._rot(Q) if rotations is None else rotations
+        c = rotate_points(R, self._c * k["lw"]) + Q[:, None, :2]                 # M x 4 x 2 (mm)
         h = np.maximum((c @ k["J"].T + k["p0"]) @ self._dir.T, (c @ k["Jb"].T + k["pb"]) @ self._dir.T).max(1)
         return np.minimum(np.abs(h - k["hm"]), self.CAP_PX).mean(1)
 
     def _score(self, Q, k):
-        E, m = self._edges(Q, k), self._mask_px(Q, k)
+        rotations = self._rot(Q)
+        E, m = self._edges(Q, k, rotations), self._mask_px(Q, k, rotations)
         return (E.sum(1) + 1.5 * E.min(1)) / 5.5 - self.W_MASK * m - 0.004 * np.abs(Q[:, 3]), E, m
 
     def fit(self, bgr, top_m, R_cam, lw_mm, h_mm, poly_px):
@@ -114,29 +133,32 @@ class TopFaceFitter:
                  hm=((poly - o) @ self._dir.T).max(0))
 
         square = lw[0] <= 1.15 * lw[1]
-        yaws = np.radians(np.arange(-45.0, 45.0, 3.0) if square else np.arange(-21.0, 21.1, 3.0))      # hộp dài: độ sâu đã cho góc gần đúng
-        sh = np.arange(-self.search, self.search + 0.1, 1.4)
-        # Viền mặt nạ loại trước phần lớn ứng viên (rẻ): hàm tựa = dời tâm . hướng + phần chỉ phụ thuộc góc
-        c = np.einsum("mij,cj->mci", self._rot(np.column_stack([yaws * 0, yaws * 0, yaws])), self._c * lw)
-        U = np.array(np.meshgrid(sh, sh, indexing="ij")).reshape(2, -1).T
+        # The original candidate grid depends only on the search radius and
+        # whether the face is square; cache it (not image-dependent scores).
+        U, yaws, rotations = self._grid(square)
+        c = rotate_points(rotations, self._c * lw)
         J2 = 0.5 * (J + Jb)
         h0 = np.maximum((c @ J.T + k["p0"]) @ self._dir.T, (c @ Jb.T + k["pb"]) @ self._dir.T).max(1)      # góc x 24
-        r = np.abs(((U @ J2.T) @ self._dir.T)[:, None] + (h0 - k["hm"])[None])                             # dời x góc x 24
-        m = np.minimum(r, self.CAP_PX).mean(2).ravel()
-        i = np.argpartition(m, 240)[:240]
+        r = ((U @ J2.T) @ self._dir.T)[:, None] + (h0 - k["hm"])[None]  # dời x góc x 24
+        np.abs(r, out=r)
+        np.minimum(r, self.CAP_PX, out=r)
+        m = r.mean(2).ravel()
+        count = min(240, len(m))
+        i = np.argpartition(m, min(count, len(m) - 1))[:count]
         iu, ia = np.divmod(i, len(yaws))
         G = np.column_stack([U[iu], yaws[ia], yaws[ia] * 0.0])
         S = self._score(G, k)[0]
         # tinh chỉnh 3 đỉnh ở 3 góc khác nhau, để không chọn nhầm vì lưới thô
-        left, peaks = np.ones(len(G), bool), []
+        left, seeds = np.ones(len(G), bool), []
         per = math.pi / 2 if square else math.pi
         diff = lambda u, v: np.abs((u - v + per / 2) % per - per / 2)  # noqa: E731
         for _ in range(3):
             if not left.any():
                 break
             i = int(np.argmax(np.where(left, S, -9.0)))
-            peaks.append(self._polish(G[i].copy(), k))
+            seeds.append(G[i].copy())
             left &= diff(G[:, 2], G[i, 2]) > math.radians(8.0)
+        peaks = self._polish_many(seeds, k)
         peaks.sort(key=lambda r: -r[0])
         s, Q, E, m = peaks[0]
         other = [r[0] for r in peaks[1:] if diff(r[1][2], Q[2]) > math.radians(8.0)]
@@ -147,18 +169,17 @@ class TopFaceFitter:
         yaw = (Q[2] + per / 2) % per - per / 2
         return ColorFit(float(Q[0]), float(Q[1]), float(yaw), float(s), float(E.min()), float(m), float(margin))
 
-    def _polish(self, Q, k):
-        st = np.array([0.7, 0.7, math.radians(1.5), 0.7])
-        off = np.vstack([np.zeros(4), np.eye(4), -np.eye(4), [[a, b, c, 0] for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)]])
-        s, E, m = -9.0, None, 0.0
-        for _ in range(30):
-            C = Q + off * st
-            C[:, 3] = np.clip(C[:, 3], -1.5, 1.5)                      # sai cỡ ±1.5 mm: giấy hộp phồng, độ cao đo lệch
-            t, e, mm = self._score(C, k)
-            i = int(np.argmax(t))
-            s, Q, E, m = float(t[i]), C[i], e[i], float(mm[i])
-            if i == 0:
-                st = st / 2
-                if st[0] < 0.08:
-                    break
-        return s, Q, E, m
+    def _grid(self, square):
+        key = (self.search, square)
+        if not hasattr(self, "_grid_cache"):
+            self._grid_cache = {}
+        if key not in self._grid_cache:
+            yaws = np.radians(np.arange(-45.0, 45.0, 3.0) if square else np.arange(-21.0, 21.1, 3.0))
+            sh = np.arange(-self.search, self.search + 0.1, 1.4)
+            U = np.array(np.meshgrid(sh, sh, indexing="ij")).reshape(2, -1).T
+            rotations = self._rot(np.column_stack([yaws * 0, yaws * 0, yaws]))
+            self._grid_cache[key] = U, yaws, rotations
+        return self._grid_cache[key]
+
+    def _polish_many(self, seeds, k):
+        return polish_peaks(seeds, lambda candidates: self._score(candidates, k))

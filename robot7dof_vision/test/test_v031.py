@@ -1,5 +1,6 @@
 """v0.3.1: tự bù trôi độ sâu, ảnh nền tự theo camera, vá / gộp vùng mù, bỏ khối bao kẹt, thời gian giữ theo giây, đo vật gắp khi
 viền YOLO hụt, chỉ bỏ qua vật gắp đã có trong Planning Scene. Mỗi bài dựng lại đúng tình huống lỗi tìm thấy ngày 24/12."""
+import json
 import os
 import sys
 from types import SimpleNamespace
@@ -420,3 +421,44 @@ def test_offset_estimator_not_stuck_on_mm_steps():
         z = np.rint(708.0 + frac + rng.normal(0, 1.0, (360, 640))).astype(np.uint16)
         o = OffsetEstimator(ref).measure(z)
         assert abs(1000.0 / (1000.0 / 706.6 + o) - (708.0 + frac)) < 0.35, frac
+
+
+def test_known_target_mask_survives_yolo_gap():
+    """Vật gắp đã có trong Planning Scene: /targets/json hụt một nhịp không được làm nó thành vật cản lạ ngay chỗ sắp kẹp."""
+    mod = _node_mod()
+    t = lambda x, y, u=0: dict(ok=True, poly_px=[[u, 0], [u + 10, 0], [u + 10, 10]], center_world_mm=[x, y, 25])      # noqa: E731
+    k = mod.KnownMasks(1.0)
+    k.update([t(400, 200)], 10.0)
+    known = [[402, 199, 30, 30, 50]]
+    assert len(k.polys(known, 10.3)) == 1 and len(k.polys(known, 10.95)) == 1
+    assert k.polys([], 10.3) == [] and k.polys([[100, 100, 30, 30, 50]], 10.3) == []     # chưa có trong Planning Scene: vẫn là vật cản
+    assert k.polys(known, 11.1) == []                                                     # quá hạn
+    k.update([t(400, 200, 0)], 20.0)
+    k.update([t(401, 201, 50)], 20.2)                                                     # chỉ giữ viền mới nhất của mỗi vật
+    assert [p[0][0] for p in k.polys(known, 20.3)] == [50]
+    k.update([dict(ok=False, poly_px=[[0, 0]] * 3, center_world_mm=[300, 300, 25]), dict(ok=True, poly_px=[], center_world_mm=[300, 300, 25])], 20.3)
+    assert k.polys([[300, 300, 30, 30, 50]], 20.3) == []
+
+
+def test_exclude_mask_uses_known_mask_when_targets_are_stale(monkeypatch):
+    np = pytest.importorskip("numpy")
+    mod = _node_mod()
+    clock, mono = [100.0], [50.0]
+    monkeypatch.setattr(mod.time, "monotonic", lambda: mono[0])
+    cls = mod.ObstacleDetectorNode
+    n = SimpleNamespace(targets=[], t_targets=0.0, targets_max_age_s=0.5, known_max_age_s=1.5, t_known=0.0, known=[], held=None, k=1,
+                        exclude_all=False, exclude_dilate_px=2, known_masks=mod.KnownMasks(1.0), _target_capture_stamp=None,
+                        _target_last_stamp=None, perf=SimpleNamespace(count=lambda *a: None),
+                        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=int(clock[0] * 1e9))))
+    msg = lambda **d: SimpleNamespace(data=json.dumps(d))                 # noqa: E731
+    sq = [[20, 20], [40, 20], [40, 40], [20, 40]]
+    cls.on_targets(n, msg(stamp=99.9, targets=[dict(ok=True, observed=True, poly_px=sq, center_world_mm=[400, 200, 25])]))
+    assert cls.exclude_targets_mask(n, (60, 60), None) is None            # pick_place chưa nói gì
+    cls.on_task(n, msg(known=[[400, 200, 30, 30, 50]], held=None))
+    m = cls.exclude_targets_mask(n, (60, 60), None)
+    assert m is not None and np.asarray(m)[30, 30]
+    clock[0], mono[0] = 100.75, 50.75                                     # YOLO ngắt 0.75 s: quá targets_max_age_s
+    m = cls.exclude_targets_mask(n, (60, 60), None)
+    assert m is not None and np.asarray(m)[30, 30] and not np.asarray(m)[5, 5]
+    clock[0], mono[0] = 101.2, 51.2
+    assert cls.exclude_targets_mask(n, (60, 60), None) is None            # hết hạn giữ viền

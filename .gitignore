@@ -3,6 +3,8 @@ install/
 log/
 __pycache__/
 *.pyc
+*.so
+*.egg-info/
 *.pt
 *.onnx
 runs/

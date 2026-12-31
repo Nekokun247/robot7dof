@@ -856,7 +856,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--target-class", default=None, help="lọc tên lớp vật gắp (trống = mọi lớp)")
     ap.add_argument("--target-min-conf", type=float, default=0.5, help="ngưỡng tin cậy YOLO")
     ap.add_argument("--target-timeout", type=float, default=5.0, help="thời gian chờ khóa vật ổn định (s)")
-    ap.add_argument("--target-max-age", type=float, default=0.6, help="tuổi tối đa của bản tin /targets/json (s)")
+    ap.add_argument("--target-max-age", type=float, default=0.35, help="tuổi tối đa từ lúc thu ảnh của /targets/json (s)")
     ap.add_argument("--target-lock-frames", type=int, default=4, help="số khung liên tiếp lấy trung vị khóa vật")
     ap.add_argument("--target-settle", type=float, default=0.3, help="thời gian lắng sau khi về home (s)")
     ap.add_argument("--target-select", choices=["nearest", "conf"], default="nearest", help="ưu tiên gần đế robot | tin cậy cao")

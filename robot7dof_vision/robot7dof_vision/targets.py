@@ -19,6 +19,7 @@ import numpy as np
 
 from .board_ref import OffsetEstimator, background_reference, shift_depth, shift_plane
 from .color_pose import nominal_faces
+from .pose_symmetry import square_yaw, square_delta
 from .obstacles import largest_blob, local_height, plane_basis, trim_edge
 
 
@@ -85,6 +86,8 @@ class Target:
     poly_px: list = field(default_factory=list)   # viền mặt nạ YOLO trên ảnh màu
     area_px: int = 0
     stable: bool = False                          # True khi đã qua lọc ổn định đủ khung cho pick_place
+    square_sym: bool = False                      # confirmed equal nominal face edges only
+    observed: bool = True                         # false for held, unobserved track
     pose_src: str = "depth"                       # tâm ngang + góc lấy từ: "color" (cạnh trên ảnh màu, color_pose.py) | "depth"
 
     def to_dict(self):
@@ -98,6 +101,8 @@ class Target:
             "area_px": int(self.area_px),
             "poly_px": [[int(round(u)), int(round(v))] for u, v in self.poly_px],
             "stable": bool(self.stable),
+            "observed": bool(self.observed),
+            "square_sym": bool(self.square_sym),
         }
         if self.ok:
             d.update({
@@ -126,8 +131,13 @@ def refine_by_color(t: Target, fitter, bgr, nominal_mm, min_grip_mm=12.0, max_gr
     R = t.R_cam
     t.top_center_cam = t.top_center_cam + (f.dx_mm * R[:, 0] + f.dy_mm * R[:, 1]) / 1000.0
     t.center_cam = t.top_center_cam - R[:, 2] * (t.size_mm[2] / 2000.0)
-    t.R_cam = _rot_around_n(R, f.dyaw_rad)
-    t.yaw_rad = _wrap_half_pi(t.yaw_rad + f.dyaw_rad)
+    # Exact equal nominal sides really are 90-degree symmetric. Preserve
+    # rectangular orientations; rotate R together with the chosen yaw.
+    t.square_sym = math.isclose(lw[0], lw[1], rel_tol=0.0, abs_tol=1e-6)
+    raw_yaw = t.yaw_rad + f.dyaw_rad
+    canonical = square_yaw(raw_yaw) if t.square_sym else _wrap_half_pi(raw_yaw)
+    t.R_cam = _rot_around_n(R, f.dyaw_rad + canonical - raw_yaw)
+    t.yaw_rad = canonical
     t.size_mm = (float(lw[0]), float(lw[1]), t.size_mm[2])
     t.round = False
     t.graspable = min_grip_mm <= lw[1] <= max_grip_mm
@@ -462,7 +472,7 @@ class TargetSmoother:
         for ti, tr in enumerate(self.tracks):
             if ti not in matched_tr:
                 tr["miss"] += 1
-                tr["t"].stable = (tr["seen"] >= self.confirm_stable) and (tr["miss"] <= 1)
+                tr["seen"] = 0  # reconfirm after a missed observation
                 continue
 
             raw = ok_list[matched_tr[ti]]
@@ -475,7 +485,7 @@ class TargetSmoother:
             if was_color and not color and dp < 0.010 and tr["blind"] <= self.color_hold:
                 # khung này chỉ có độ sâu và vật chưa dời: giữ tâm, góc, cạnh từ ảnh màu, không kéo về số đo độ sâu lệch vài mm
                 raw = dataclasses.replace(raw, top_center_cam=tr["top"].copy(), yaw_rad=prev.yaw_rad, size_mm=tuple(prev.size_mm[:2]) + (raw.size_mm[2],),
-                                          round=False, pose_src="color")
+                                          round=False, pose_src="color", square_sym=prev.square_sym)
                 dp = 0.0
             snap = raw.pose_src != prev.pose_src                 # đổi nguồn: nhận ngay, không trộn dần hai số đo lệch nhau
             ap = 0.12 if dp <= self.pos_deadband_m else (0.75 if dp > 0.010 else self.alpha_pos)
@@ -492,7 +502,11 @@ class TargetSmoother:
                 dyaw = _wrap_half_pi(raw.yaw_rad - prev.yaw_rad)
                 ratio_raw = max(sz_raw[0], sz_raw[1]) / max(min(sz_raw[0], sz_raw[1]), 1.0)
                 ratio_prev = max(sz_prev[0], sz_prev[1]) / max(min(sz_prev[0], sz_prev[1]), 1.0)
-                if abs(dyaw) > math.pi / 4.0 and min(ratio_raw, ratio_prev) < 1.30:
+                if raw.square_sym and prev.square_sym:
+                    # The raw canonical representative may cross +/-45 deg.
+                    # Track the closest of the four equivalent directions.
+                    dyaw = square_delta(raw.yaw_rad, prev.yaw_rad)
+                elif not raw.square_sym and abs(dyaw) > math.pi / 4.0 and min(ratio_raw, ratio_prev) < 1.30:
                     sz_raw[0], sz_raw[1] = sz_raw[1], sz_raw[0]
                     dyaw = _wrap_half_pi(_wrap_half_pi(raw.yaw_rad + math.pi / 2.0) - prev.yaw_rad)
                 ay = 0.12 if abs(dyaw) <= self.yaw_deadband_rad else 0.40
@@ -527,7 +541,7 @@ class TargetSmoother:
                 ds = np.cross(n, dl)
                 R_new = np.column_stack([dl, ds, n])
             else:
-                R_new = _rot_around_n(prev.R_cam, step_yaw)
+                R_new = _rot_around_n(prev.R_cam, yaw_new - prev.yaw_rad)
             n_vec = R_new[:, 2]
             center_new = top_new - n_vec * (h_new / 2000.0)
             graspable, reason = self._eval_graspable(min(l_new, w_new))
@@ -549,7 +563,7 @@ class TargetSmoother:
                 poly_px=raw.poly_px,
                 area_px=raw.area_px,
                 stable=(seen >= self.confirm_stable),
-                pose_src=raw.pose_src,
+                pose_src=raw.pose_src, square_sym=raw.square_sym,
             )
             tr.update({"t": t_out, "top": top_new, "seen": seen, "miss": 0})
 
@@ -562,7 +576,7 @@ class TargetSmoother:
                     size_mm=(l0, w0, h0), yaw_rad=float(raw.yaw_rad), R_cam=raw.R_cam.copy(),
                     round=bool(raw.round), graspable=bool(raw.graspable), valid_pct=raw.valid_pct,
                     poly_px=list(raw.poly_px), area_px=int(raw.area_px),
-                    stable=(self.confirm_stable <= 1), pose_src=raw.pose_src,
+                    stable=(self.confirm_stable <= 1), pose_src=raw.pose_src, square_sym=raw.square_sym,
                 )
                 self.tracks.append({
                     "t": t0, "top": t0.top_center_cam.copy(), "seen": 1, "miss": 0,
@@ -589,7 +603,10 @@ class TargetSmoother:
                 continue
             filtered_bad.append(b)
 
-        out = [tr["t"] for tr in self.tracks] + filtered_bad
+        # Held tracks remain visible for diagnostics, never advertise old
+        # geometry as a freshly observed/graspable target.
+        out = [dataclasses.replace(tr["t"], stable=False, graspable=False, observed=False)
+               if tr["miss"] else tr["t"] for tr in self.tracks] + filtered_bad
         out.sort(key=lambda t: (not t.graspable, not t.stable, -t.conf))
         return out
 
@@ -672,3 +689,37 @@ def simplify_poly(poly, eps_px=1.0):
     if len(p) <= 8:
         return p.reshape(-1, 2)
     return cv2.approxPolyDP(p, eps_px, True).reshape(-1, 2)
+
+def rejection(t, nominal):
+    """T20 known-box profile. Check the depth measurement before any fitting."""
+    if not t.observed:
+        return "held"
+    if not t.ok:
+        return "unmeasured"
+    if t.name != "hop":
+        return "class"
+    for value, shape in ((t.size_mm, (3,)), (t.center_cam, (3,)),
+                         (t.top_center_cam, (3,)), (t.R_cam, (3, 3))):
+        if np.shape(value) != shape or not np.isfinite(value).all():
+            return "invalid"
+    if (not math.isfinite(t.yaw_rad) or not 0 <= t.conf <= 1
+            or min(t.size_mm) <= 0 or min(t.center_cam[2], t.top_center_cam[2]) <= 0
+            or not np.allclose(t.R_cam.T @ t.R_cam, np.eye(3), atol=1e-4)
+            or np.linalg.det(t.R_cam) <= 0):
+        return "invalid"
+    if nominal_faces(t.size_mm, nominal) is None:
+        return "size"
+    return None
+
+
+def validated(targets, nominal, count, *, final=False):
+    out = []
+    for t in targets:
+        reason = rejection(t, nominal)
+        if reason:
+            count(("target_output_" if final else "target_raw_") + reason)
+        elif final and not t.stable:
+            out.append(dataclasses.replace(t, graspable=False))
+        else:
+            out.append(t)
+    return out

@@ -12,9 +12,13 @@ Thứ tự lọc trong DepthFilter.apply:
 
 from dataclasses import dataclass
 import math
+import time
 
 import cv2
 import numpy as np
+
+from . import scheduler_probe
+from .depth_merge import merge_registered_bands
 
 
 @dataclass
@@ -175,8 +179,12 @@ def flying_mask_mm(d, abs_mm, rel):
     return out.view(bool)
 
 
-def median_valid_mm(d, k):
+def median_valid_mm(d, k, compact=False):
     med = cv2.medianBlur(d, k)
+    if compact:
+        # Both exceptions (hole at center or zero median) keep the input.
+        cv2.copyTo(d, cv2.compare(cv2.min(d, med), 0, cv2.CMP_EQ), med)
+        return med
     valid = cv2.compare(d, 0, cv2.CMP_GT)
     med = cv2.bitwise_and(med, med, mask=valid)
     lost = cv2.bitwise_and(valid, cv2.compare(med, 0, cv2.CMP_EQ))
@@ -185,30 +193,42 @@ def median_valid_mm(d, k):
     return med
 
 
-def fill_small_holes_mm(d, k, min_valid, max_range_mm):
+def fill_small_holes_mm(d, k, min_valid, max_range_mm, candidate_filter=None):
     valid = cv2.compare(d, 0, cv2.CMP_GT)
     hole0 = cv2.bitwise_not(valid)
     if not cv2.countNonZero(hole0):
         return d, 0
-    s = cv2.boxFilter(
-        d, cv2.CV_32F, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT
-    )
+    # Check eligible holes before expensive range/sum passes. Same masks,
+    # borders, count threshold and rounding as v0.4.2.
     n = (
         cv2.boxFilter(
             valid, cv2.CV_32F, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT
         )
         / 255.0
     )
+    many = cv2.compare(n, float(min_valid * k * k), cv2.CMP_GE)
+    candidates = cv2.bitwise_and(hole0, many)
+    count = cv2.countNonZero(candidates)
+    if not count:
+        return d, 0
+    # Large blank regions make the image sparse, yet only a thin boundary
+    # can pass the support test. Avoid three further full-image passes there.
+    if (candidate_filter and k in (3, 5) and 0 < min_valid <= 1 and 0 <= max_range_mm <= 65535
+            and count <= .04*d.size and d.flags.c_contiguous and d.flags.aligned):
+        buf, filled = candidate_filter(d, *d.shape, k, float(min_valid), int(max_range_mm), candidates)
+        return np.frombuffer(buf, np.uint16).reshape(d.shape), filled
     kern = np.ones((k, k), np.uint8)
     lo = cv2.erode(
         d - np.uint16(1), kern, borderType=cv2.BORDER_CONSTANT, borderValue=65535
     ) + np.uint16(1)
     hi = cv2.dilate(d, kern, borderType=cv2.BORDER_CONSTANT, borderValue=0)
     rng_ok = cv2.compare(cv2.subtract(hi, lo), int(max_range_mm), cv2.CMP_LT)
-    many = cv2.compare(n, float(min_valid * k * k), cv2.CMP_GE)
-    hole = cv2.bitwise_and(hole0, cv2.bitwise_and(rng_ok, many)).view(bool)
+    hole = cv2.bitwise_and(candidates, rng_ok).view(bool)
     cnt = int(np.count_nonzero(hole))
     if cnt:
+        s = cv2.boxFilter(
+            d, cv2.CV_32F, (k, k), normalize=False, borderType=cv2.BORDER_CONSTANT
+        )
         out = d.copy()
         out[hole] = np.rint(s[hole] / np.maximum(n[hole], 1e-6)).astype(np.uint16)
         return out, cnt
@@ -226,22 +246,31 @@ class TemporalFilterMM:
         )
         self.state = None
         self.age = None
+        self.native_select = None
 
     def reset(self):
         self.state = None
 
-    def apply(self, d16):
+    def apply(self, d16, copy_output=True):
         x = d16.astype(np.float32)
         if self.state is None or self.state.shape != x.shape:
             self.state = x
             self.age = np.zeros(x.shape, np.uint8)
-            return x.copy()
+            return x.copy() if copy_output else x
         s = self.state
+        if (self.native_select is not None and x.ndim == 2 and x.flags.c_contiguous
+                and s.flags.c_contiguous and 0 <= self.persist <= 255):
+            blend = cv2.addWeighted(x, self.alpha, s, 1.0 - self.alpha, 0.0)
+            buf = self.native_select(x, s, blend, self.age, *x.shape, self.delta, self.persist)
+            self.state = np.frombuffer(buf, np.float32, count=x.size).reshape(x.shape)
+            self.age = np.frombuffer(buf, np.uint8, offset=x.nbytes).reshape(x.shape)
+            return self.state.copy() if copy_output else self.state
         cur = cv2.compare(x, 0, cv2.CMP_GT)
         prev = cv2.compare(s, 0, cv2.CMP_GT)
         close = cv2.compare(cv2.absdiff(x, s), self.delta, cv2.CMP_LE)
         smooth = cv2.bitwise_and(cv2.bitwise_and(cur, prev), close)
-        out = x.copy()
+        # x is a newly allocated float image; reuse it after masks have been computed.
+        out = x
         cv2.copyTo(
             cv2.addWeighted(x, self.alpha, s, 1.0 - self.alpha, 0.0), smooth, out
         )
@@ -250,7 +279,7 @@ class TemporalFilterMM:
         cv2.copyTo(s, keep, out)
         self.age = cv2.bitwise_and(cv2.add(self.age, 1), cv2.bitwise_not(cur))
         self.state = out
-        return out.copy()
+        return out.copy() if copy_output else out
 
 
 class DepthFilter:
@@ -267,6 +296,9 @@ class DepthFilter:
         self.last_stats = {}
         self._lut = None
         self._lut_key = None
+        self.spatial = None
+        self.candidate_filter = None
+        self._threshold_key = None
 
     def reset(self):
         self.temporal.reset()
@@ -286,22 +318,42 @@ class DepthFilter:
             self._lut, self._lut_key = depth_lut(*key), key
         return self._lut
 
-    def _run(self, d16):
+    def _run(self, d16, shared_lut=None):
         p = self.p
         st = {}
-        x = self.lut()[d16]
-        if p.flying:
+        lut = self.lut() if shared_lut is None else shared_lut
+        if self.spatial and p.flying:
+            key = (p.flying_abs_m, p.flying_rel)
+            if self._threshold_key != key:
+                levels = np.arange(65536, dtype=np.uint16).reshape(256, 256)
+                limits = cv2.addWeighted(levels, float(p.flying_rel), levels, 0., 0.)
+                np.maximum(limits, np.uint16(p.flying_abs_m * 1000.), out=limits)
+                self._threshold, self._threshold_key = limits, key
+            buf, st["flying"] = self.spatial.clean(d16, lut, self._threshold, *d16.shape)
+            x = np.frombuffer(buf, np.uint16).reshape(d16.shape)
+        else:
+            x = lut[d16]
+        if p.flying and not self.spatial:
             m = flying_mask_mm(x, p.flying_abs_m * 1000.0, p.flying_rel)
             st["flying"] = int(np.count_nonzero(m))
             if st["flying"]:
                 x[m] = 0
         if p.median:
-            x = median_valid_mm(x, int(p.median_ksize))
-        if p.fill_holes:
+            x = median_valid_mm(x, int(p.median_ksize), compact=self.temporal.native_select is not None)
+        # Dense holes favour OpenCV's full-frame morphology.
+        if (p.fill_holes and self.spatial and p.fill_ksize in (3, 5)
+                and 0 < p.fill_min_valid <= 1 and p.fill_max_range_m >= 0
+                and cv2.countNonZero(x) > (.80 if self.temporal.native_select else .90) * x.size):
+            buf, st["filled"] = self.spatial.fill(
+                x, *x.shape, int(p.fill_ksize), float(p.fill_min_valid),
+                int(p.fill_max_range_m * 1000.))
+            x = np.frombuffer(buf, np.uint16).reshape(x.shape)
+        elif p.fill_holes:
             x, st["filled"] = fill_small_holes_mm(
-                x, int(p.fill_ksize), p.fill_min_valid, p.fill_max_range_m * 1000.0
+                x, int(p.fill_ksize), p.fill_min_valid, p.fill_max_range_m * 1000.0,
+                candidate_filter=self.candidate_filter
             )
-        xf = self.temporal.apply(x) if p.temporal else x.astype(np.float32)
+        xf = self.temporal.apply(x, copy_output=False) if p.temporal else x.astype(np.float32)
         self.last_stats = st
         return xf
 
@@ -325,20 +377,33 @@ class BandedDepthFilter:
         self.p = p or DepthFilterParams()
         self.bands = max(1, int(bands))
         self.subs = []
+        self.native_select = None
+        self.spatial = None
         self.shape = None
         self.pool = None
         self.last_stats = {}
+        self.candidate_filter = None
+        self.direct_mm = False
+        self.measure_work = False
+        self.last_work_ms = None
+        self._shared_lut = None
+        self._shared_lut_key = None
 
     def _setup(self, shape):
         from concurrent.futures import ThreadPoolExecutor
 
+        self.last_work_ms = None
         h = shape[0]
         edges = np.linspace(0, h, self.bands + 1).astype(int)
         self.cuts = [(int(edges[i]), int(edges[i + 1])) for i in range(self.bands)]
         self.subs = [DepthFilter(self.p) for _ in self.cuts]
+        for sub in self.subs:
+            sub.spatial = self.spatial
+            sub.candidate_filter = self.candidate_filter
+            sub.temporal.native_select = self.native_select
         self.shape = shape
         if self.pool is None and self.bands > 1:
-            self.pool = ThreadPoolExecutor(max_workers=self.bands)
+            self.pool = ThreadPoolExecutor(max_workers=self.bands - int(self.direct_mm))
 
     def sync_params(self):
         for f in self.subs:
@@ -346,36 +411,129 @@ class BandedDepthFilter:
 
     def reset(self):
         """Quên trạng thái lọc thời gian (gọi khi luồng vừa nghỉ một lúc: khung cũ không còn liên quan)."""
+        self.last_work_ms = None
         for f in self.subs:
             f.reset()
 
-    def _one(self, i, d16):
+    def _one(self, i, d16, lut):
         r0, r1 = self.cuts[i]
         a, b = max(0, r0 - self.PAD), min(d16.shape[0], r1 + self.PAD)
-        out = self.subs[i]._run(d16[a:b])
+        out = self.subs[i]._run(d16[a:b], shared_lut=lut)
         return i, out[r0 - a : r0 - a + (r1 - r0)], self.subs[i].last_stats
 
-    def apply_f32(self, d16):
+    def _write_band(self, i, d16, lut, out):
+        _, band, stats = self._one(i, d16, lut)
+        a, b = self.cuts[i]
+        # Non-overlapping rows only. Keep fractional temporal state intact.
+        np.rint(band, out=out[a:b], casting="unsafe")
+        return stats
+
+    def _timed_band(self, i, d16, lut, out, submitted, runqueue=True):
+        begin = time.perf_counter()
+        probe = scheduler_probe.start(True, runqueue=runqueue)
+        if self.measure_work:
+            work_start = time.perf_counter()
+            cpu_start = time.thread_time_ns()
+        stats = self._write_band(i, d16, lut, out)
+        if self.measure_work:
+            work_cpu = (time.thread_time_ns() - cpu_start) / 1e6
+            work_ms = (time.perf_counter() - work_start) * 1000
+        prefix = f"band{i}"
+        metrics = scheduler_probe.finish(probe, prefix)
+        metrics[prefix + "_ms"] = (time.perf_counter() - begin) * 1000
+        if self.measure_work:
+            metrics[prefix + "_work_ms"] = work_ms
+            metrics[prefix + "_work_cpu_ms"] = work_cpu
+            metrics[prefix + "_probe_ms"] = max(0., metrics[prefix + "_ms"] - work_ms)
+        metrics[prefix + "_dispatch_ms"] = (begin - submitted) * 1000
+        return stats, metrics
+
+    def _direct_bands(self, d16, lut, out, metrics=None, serial=False, runqueue=True):
+        from concurrent.futures import wait
+
+        pending = []
+        try:
+            def run(i, submitted):
+                if metrics is None and not self.measure_work:
+                    return self._write_band(i, d16, lut, out), {}
+                if metrics is None:
+                    cpu = time.thread_time_ns()
+                    stats = self._write_band(i, d16, lut, out)
+                    return stats, {f"band{i}_work_cpu_ms": (time.thread_time_ns()-cpu)/1e6}
+                return self._timed_band(i, d16, lut, out, submitted, runqueue)
+
+            work_cpu = 0.
+
+            def merge(result):
+                nonlocal work_cpu
+                band_stats, timing = result
+                if self.measure_work:
+                    work_cpu += sum(v for k,v in timing.items() if k.endswith("_work_cpu_ms"))
+                if metrics is not None:
+                    metrics.update(timing)
+                for key, value in band_stats.items():
+                    stats[key] = stats.get(key, 0) + value
+
+            stats = {}
+            if not serial:
+                for i in range(1, len(self.cuts)):
+                    pending.append(self.pool.submit(run, i, time.perf_counter()))
+            for i in range(len(self.cuts) if serial else 1):
+                merge(run(i, time.perf_counter()))
+            joined = time.perf_counter()
+            for job in pending:
+                merge(job.result())
+            if metrics is not None:
+                metrics["band_join_ms"] = (time.perf_counter() - joined) * 1000 if pending else 0.
+                metrics["band_serial"] = int(serial)
+                if self.measure_work:
+                    metrics.update(band_work_cpu_ms=work_cpu, band_schedstat_sample=int(runqueue))
+        except BaseException:
+            # A reset after an error must not race a temporal update.
+            if pending:
+                wait(pending)
+            raise
+        self.last_stats = stats
+        if self.measure_work:
+            self.last_work_ms = work_cpu
+        return out
+
+    def _apply_bands(self, d16, output_mm, metrics=None, serial=False, runqueue=True):
         d16 = np.ascontiguousarray(d16, dtype=np.uint16)
         if self.shape != d16.shape:
             self._setup(d16.shape)
-        out = np.empty(d16.shape, np.float32)
+        # All bands share identical threshold/calibration parameters. Build
+        # the read-only LUT once per lane/parameter revision, not per band.
+        key = (self.p.inv_offset, self.p.min_m, self.p.max_m)
+        if key != self._shared_lut_key:
+            self._shared_lut = depth_lut(*key)
+            self._shared_lut.flags.writeable = False
+            self._shared_lut_key = key
+        lut = self._shared_lut
+        out = np.empty(d16.shape, np.uint16 if output_mm else np.float32)
+        if output_mm and self.direct_mm:
+            return self._direct_bands(d16, lut, out, metrics, serial, runqueue)
         st = {}
         res = (
-            self.pool.map(lambda i: self._one(i, d16), range(len(self.cuts)))
+            self.pool.map(lambda i: self._one(i, d16, lut), range(len(self.cuts)))
             if self.pool
-            else [self._one(i, d16) for i in range(len(self.cuts))]
+            else [self._one(i, d16, lut) for i in range(len(self.cuts))]
         )
         for i, band, s in res:
             r0, r1 = self.cuts[i]
-            out[r0:r1] = band
+            # Same np.rint rounding as the float-frame path, without building
+            # and rounding another full-resolution float32 image.
+            out[r0:r1] = np.rint(band) if output_mm else band
             for k, v in s.items():
                 st[k] = st.get(k, 0) + v
         self.last_stats = st
         return out
 
-    def apply_mm(self, d16):
-        return np.rint(self.apply_f32(d16)).astype(np.uint16)
+    def apply_f32(self, d16):
+        return self._apply_bands(d16, output_mm=False)
+
+    def apply_mm(self, d16, *, metrics=None, serial=False, runqueue=True):
+        return self._apply_bands(d16, output_mm=True, metrics=metrics, serial=serial, runqueue=runqueue)
 
     def apply(self, d_m):
         d16 = np.clip(np.rint(np.asarray(d_m, np.float32) * 1000.0), 0, 65535).astype(
@@ -582,6 +740,10 @@ class DepthRegistrarFast:
             np.zeros(self.wc * self.hc + 1, np.uint16) for _ in range(self.bands)
         ]
         self.pool = None
+        edges = np.linspace(0, wd * hd, self.bands + 1).astype(int)
+        self.slices = [slice(int(edges[i]), int(edges[i + 1])) for i in range(self.bands)]
+        self._merge_scratch = np.empty(self.wc * self.hc, np.uint16) if self.bands > 1 else None
+        self.project_native = None
         self.cmap = None
 
     def set_bias(self, cmap_per_mm):
@@ -620,11 +782,14 @@ class DepthRegistrarFast:
         lin *= self.wc
         lin += u.astype(np.int32)
         dump = self.wc * self.hc
-        lin[~ok] = dump
         zc = zz * self.cz[sl]
         zc += self.tz + 0.5
-        zc = zc.astype(np.uint16)
+        # Match native registration. Invalid candidates must not compete
+        # with a valid point at the same pixel, even after depth correction.
+        ok &= (z[sl] != 65535) & (zc >= 1.) & (zc < 65535.)
+        lin[~ok] = dump
         zc[~ok] = 65535
+        zc = zc.astype(np.uint16)
         out.fill(0)
         out[lin] = zc
         nearer = zc < out[lin]
@@ -635,28 +800,28 @@ class DepthRegistrarFast:
     def apply(self, d16):
         z = np.ascontiguousarray(d16, dtype=np.uint16).reshape(-1)
         n, nb = z.size, self.bands
+        if n != self.size_d[0] * self.size_d[1]:
+            raise ValueError("registration input size mismatch")
         dump = self.wc * self.hc
+        if self.project_native is not None:
+            buf = self.project_native(z, self.wlut, self.ku, self.kv, self.u0, self.v0,
+                                      self.cz, self.cmap, tuple(s.stop for s in self.slices),
+                                      self.wc, self.hc, float(self.tz + 0.5), self.offset != 0.)
+            return np.frombuffer(buf, np.uint16).reshape(self.hc, self.wc)
         if nb <= 1:
-            res = self._band(z, slice(0, n), self.outs[0])[:dump]
+            parts = [self._band(z, self.slices[0], self.outs[0])]
         else:
             if self.pool is None:
                 from concurrent.futures import ThreadPoolExecutor
 
                 self.pool = ThreadPoolExecutor(max_workers=nb)
-            e = np.linspace(0, n, nb + 1).astype(int)
             parts = list(
                 self.pool.map(
-                    lambda i: self._band(z, slice(e[i], e[i + 1]), self.outs[i]),
+                    lambda i: self._band(z, self.slices[i], self.outs[i]),
                     range(nb),
                 )
             )
-            res = parts[0][:dump] - np.uint16(1)
-            for p in parts[1:]:
-                res = cv2.min(res, p[:dump] - np.uint16(1))
-            res += np.uint16(1)
-        res = res.reshape(self.hc, self.wc).copy()
-        res[res == 65535] = 0
-        return res
+        return merge_registered_bands(parts, dump, self._merge_scratch).reshape(self.hc, self.wc)
 
 
 # ----------------------------------------------------------------------------- ảnh màu
