@@ -65,7 +65,7 @@ class PerfProbe:
                 self.seq += 1
                 data.update(node=self.node.get_fully_qualified_name(), session=self.session,
                             seq=self.seq, counts=dict(self.counts))
-                if not self.compact_frames or data["kind"] != "frame":
+                if not self.compact_frames or data["kind"] == "heartbeat":
                     data["metadata"] = dict(self.metadata)
             self.pub.publish(self.msg(data=json.dumps(data, separators=(",", ":"), allow_nan=False)))
         except Exception:
@@ -89,6 +89,15 @@ class PerfProbe:
             data["ingress"]["ros_now_ns"] = self.node.get_clock().now().nanoseconds
             data["ingress"]["monotonic_s"] = time.monotonic()
         self._emit(data)
+
+    def decision(self, header, reason, **metrics):
+        """Exceptional capture decision; never counted as output."""
+        try:
+            self._emit({"kind": "decision", "capture_ns": stamp_ns(header),
+                        "publish_ns": self.node.get_clock().now().nanoseconds,
+                        "reason": reason, "metrics": metrics})
+        except Exception:
+            pass
 
     def frame(self, header, **metrics):
         self.count("output")

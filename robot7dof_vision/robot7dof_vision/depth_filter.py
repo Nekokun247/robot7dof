@@ -358,6 +358,11 @@ class DepthFilterNode(Node):
             self.cv.notify_all()
         self.worker.join()
 
+    def _decision(self, header, reason):
+        self.perf.count(reason)
+        if self.budget is not None and self.budget.unified:
+            self.perf.decision(header, reason, pressure_level=self.budget.pressure(time.monotonic()))
+
     def _accept_capture(self, header, *, output=False, reserve_s=0.0):
         stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
         return self.guard.accepts(stamp, self.get_clock().now().nanoseconds * 1e-9, output=output, reserve_s=reserve_s)
@@ -382,7 +387,7 @@ class DepthFilterNode(Node):
                 self.perf.count("budget_reduce" if after > before else "budget_restore")
                 self.perf.metadata["hd_budget_level"] = after
         if not accepted:
-            self.perf.count("stale_input_skip")
+            self._decision(msg.header, "stale_input_skip")
             return
         t0 = time.perf_counter()
         now = time.monotonic()
@@ -390,9 +395,19 @@ class DepthFilterNode(Node):
         if self.budget is not None and self.k == 1:
             rate = self.budget.rate(rate, now)
             self.perf.metadata["effective_hd_hz"] = rate
-        reason = self._rate_gate.check(stamp, now, rate)
+        unified_hd = self.k == 1 and self.budget is not None and self.budget.unified
+        # Only the cadence gate can defer an eligible HD frame in v0.4.17.
+        # Bound admission, not output: a stalled worker/expired capture still cannot publish.
+        reason = self._rate_gate.check(stamp, now, rate, max_wait_s=.25) if unified_hd else self._rate_gate.check(stamp, now, rate)
+        if unified_hd and self._rate_gate.forced:
+            self.perf.count("hd_cadence_recovery")
         if reason:
             self.perf.count(reason)
+            if unified_hd and (reason != "rate_skip" or (rate <= 8. and
+                    now - getattr(self, "_last_hd_skip_trace", -float("inf")) >= .1)):
+                self._last_hd_skip_trace = now
+                self.perf.decision(msg.header, reason, hd_admitted_hz=rate,
+                                   pressure_level=self.budget.pressure(now))
             return
         if self.k == 1 and self.budget is not None and self.budget.defer_hd_registration(now):
             self.perf.count("hd_pre_register_yield")
@@ -410,6 +425,8 @@ class DepthFilterNode(Node):
         if msg.width <= 0 or msg.height <= 0 or msg.step < 2 * msg.width or msg.step % 2:
             raise ValueError("invalid depth image shape/stride")
         probe = scheduler_probe.start(self.budget is not None and self.budget.early and self.perf.enabled())
+        trace_age = self.budget is not None and self.budget.unified and bool(probe)
+        input_age_ms = (self.get_clock().now().nanoseconds * 1e-9 - stamp)*1000 if trace_age else None
         d = depth16_view(msg)
         if (self.k == 2 and getattr(self, "min2", None) is not None
                 and d.flags.c_contiguous and d.flags.aligned and d.dtype == np.uint16):
@@ -437,7 +454,7 @@ class DepthFilterNode(Node):
             if not self._accept_capture(header, output=True):
                 if self.budget is not None and self.budget.dynamic and self.k > 1:
                     self.budget.overrun()
-                self.perf.count("stale_register_skip")
+                self._decision(header, "stale_register_skip")
                 return
             self._track_drift(d, applied)
             header.frame_id = self.color_info.header.frame_id
@@ -467,9 +484,21 @@ class DepthFilterNode(Node):
         if not self._accept_capture(header, output=True):
             if self.budget is not None and self.budget.dynamic and self.k > 1:
                 self.budget.overrun()
-            self.perf.count("stale_register_skip")
+            self._decision(header, "stale_register_skip")
+            return
+        if (self.k > 1 and self.budget is not None and self.budget.unified
+                and not self._accept_capture(header, output=True, reserve_s=self.filter_reserve_s)):
+            self.budget.stalled()
+            self._decision(header, "fast_register_budget_skip")
             return
         stage = scheduler_probe.finish(probe, "registration")
+        if trace_age and stage:
+            stage["registration_input_age_ms"] = input_age_ms
+            stage["registration_output_age_ms"] = (self.get_clock().now().nanoseconds * 1e-9-stamp)*1000
+        if unified_hd and stage:
+            stage["hd_admitted_hz"] = rate
+            stage["hd_admission_pressure"] = self.budget.pressure(now)
+            stage["hd_cadence_recovery"] = int(self._rate_gate.forced)
         with self.cv:                                   # giao cho luồng lọc; khung cũ chưa xử lý thì bỏ
             if self.slot is not None:
                 self.perf.count("slot_overwrite")
@@ -506,6 +535,8 @@ class DepthFilterNode(Node):
                 self.perf.count("error")
                 with self._filt_lock:
                     self.filt.reset()
+                if self.budget is not None and self.budget.unified and self.k > 1:
+                    self.budget.fast_mode.reset()
                 self.get_logger().error(f"lỗi lọc độ sâu: {e!r}", throttle_duration_sec=5.0)
 
     def _filter_frame(self, d, header, t0, queued, stage):
@@ -515,29 +546,39 @@ class DepthFilterNode(Node):
         if not self._accept_capture(header, output=True):
             if self.k > 1 and self.budget is not None and self.budget.rapid:
                 self.budget.stalled()
-            self.perf.count("stale_filter_queue_skip")
+            if self.budget is not None and self.budget.unified and self.k > 1:
+                self.budget.fast_mode.reset()
+            self._decision(header, "stale_filter_queue_skip")
             return
         if not self._accept_capture(header, output=True, reserve_s=self.filter_reserve_s):
             if self.k > 1 and self.budget is not None and self.budget.rapid:
                 self.budget.stalled()
-            self.perf.count("filter_budget_skip")
+            if self.budget is not None and self.budget.unified and self.k > 1:
+                self.budget.fast_mode.reset()
+            self._decision(header, "filter_budget_skip")
             return
         with self._filt_lock:
             # Recheck after possible parameter/offset lock contention.
             if not self._accept_capture(header, output=True, reserve_s=self.filter_reserve_s):
                 if self.k > 1 and self.budget is not None and self.budget.rapid:
                     self.budget.stalled()
-                self.perf.count("filter_budget_skip")
+                if self.budget is not None and self.budget.unified and self.k > 1:
+                    self.budget.fast_mode.reset()
+                self._decision(header, "filter_budget_skip")
                 return
             stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
             if (self.k == 1 and self.budget is not None and self.budget.early
                     and self.budget.yield_hd(time.monotonic(), time.perf_counter() - queued)):
                 self.perf.count("hd_yield_fast")
                 return
+            if stage and self.budget is not None and self.budget.unified:
+                stage["filter_start_age_ms"] = (self.get_clock().now().nanoseconds * 1e-9-stamp)*1000
             prev = self._last_filtered_stamp
             if (t1 - self._t_last_out > 0.5 or
                     (prev is not None and (stamp <= prev or stamp - prev > 0.5))):
                 self.filt.reset()
+                if self.budget is not None and self.budget.unified and self.k > 1:
+                    self.budget.fast_mode.reset()
             self._t_last_out = t1
             self._last_filtered_stamp = stamp
             probe = scheduler_probe.start(bool(stage))
@@ -547,7 +588,7 @@ class DepthFilterNode(Node):
                 pressure = self.budget.pressure(time.monotonic())
                 if stage:
                     stage["admission_pressure"] = pressure
-                serial = self.budget.serial_filter(self.k > 1, pressure, self.filt.last_work_ms)
+                serial = self.budget.serial_filter(self.k > 1, pressure, self.filt.last_work_ms, (time.perf_counter()-queued)*1000)
                 if serial:
                     self.perf.count("hd_serial_probe" if self.k == 1 else "fast_serial_recovery")
                 runqueue = True
@@ -555,14 +596,21 @@ class DepthFilterNode(Node):
                     self.band_frame += 1
                     every = self.band_schedstat_every
                     runqueue = bool(every and (self.band_frame - 1) % every == 0)
+                trial = self.budget.unified and self.k > 1
+                work_started = time.perf_counter() if trial else None
                 out = self.filt.apply_mm(d, metrics=stage if stage else None, serial=serial, runqueue=runqueue)
+                if trial:
+                    self.budget.fast_mode.observe(serial, self.filt.last_work_ms,
+                                                 (time.perf_counter()-work_started)*1000)
             else:
                 out = self.filt.apply_mm(d)
         t2 = time.perf_counter()
         if not self._accept_capture(header, output=True):
             if self.budget is not None and self.k > 1:
                 self.budget.overrun()
-            self.perf.count("stale_filter_output_skip")
+            self._decision(header, "stale_filter_output_skip")
+            if self.budget is not None and self.budget.unified and self.k > 1:
+                self.budget.fast_mode.reset()
             with self._filt_lock:
                 self.filt.reset()
             return
@@ -570,7 +618,9 @@ class DepthFilterNode(Node):
         if not self._accept_capture(header, output=True):
             if self.budget is not None and self.k > 1:
                 self.budget.overrun()
-            self.perf.count("stale_filter_output_skip")
+            self._decision(header, "stale_filter_output_skip")
+            if self.budget is not None and self.budget.unified and self.k > 1:
+                self.budget.fast_mode.reset()
             with self._filt_lock:
                 self.filt.reset()
             return

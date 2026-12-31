@@ -61,6 +61,9 @@ class ColorEnhance(Node):
         self.v0414 = self.declare_parameter("vision_v0414", False).value
         self.v0415 = self.declare_parameter("vision_v0415", False).value
         self.v0416 = self.declare_parameter("vision_v0416", False).value
+        self.v0417 = self.declare_parameter("vision_v0417", False).value
+        if self.v0417 and not self.v0416:
+            raise ValueError("vision_v0417 requires vision_v0416")
         if self.v0416 and not self.v0415:
             raise ValueError("vision_v0416 requires vision_v0415")
         if self.v0415 and not self.v0414:
@@ -124,7 +127,7 @@ class ColorEnhance(Node):
         self.perf = PerfProbe(self)
         self.perf.compact_frames = self.v0416
         self.perf.enable_ingress(self.get_parameter("input").value, self.guard)
-        self.perf.metadata.update(vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v049=self.v049, input_max_age_s=self.guard.input_limit_s,
+        self.perf.metadata.update(vision_v0417=self.v0417, vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v049=self.v049, input_max_age_s=self.guard.input_limit_s,
                                   output_max_age_s=self.guard.output_limit_s,
                                   max_hz=self.max_hz, image_history_depth=1)
         self.create_subscription(

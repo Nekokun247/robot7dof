@@ -21,8 +21,11 @@ class CaptureRateGate:
         self.due = None
         self.mode = None
         self.rate = None
+        self.last_admitted = None
+        self.forced = False
 
-    def check(self, stamp, now, rate_hz):
+    def check(self, stamp, now, rate_hz, *, max_wait_s=None):
+        self.forced = False
         stamped = stamp > 0.0
         if stamped and self.last_stamp is not None:
             if stamp == self.last_stamp:
@@ -31,11 +34,13 @@ class CaptureRateGate:
                 if self.last_stamp - stamp <= 1.0:
                     return "backward_skip"
                 self.due = None  # camera/clock epoch changed
+                self.last_admitted = None
         if stamped:
             self.last_stamp = stamp
         t = stamp if stamped else now
         if self.mode != stamped:
             self.due = None
+            self.last_admitted = None
         elif self.rate != rate_hz and self.due is not None:
             if self.adaptive and rate_hz > 0:
                 # Retain the unspent fraction of the previous period. Resetting
@@ -49,14 +54,25 @@ class CaptureRateGate:
         self.mode, self.rate = stamped, rate_hz
         if rate_hz <= 0.0:
             self.due = t
+            self.last_admitted = now
             return None
         period = 1.0 / rate_hz
         if self.due is None or t >= self.due + period:
             self.due = t + period
+            self.last_admitted = now
             return None
         if t + 0.15 * period < self.due:
+            # A changing pressure ceiling must not postpone every due frame.
+            # Respect the current rate and the operator ceiling, then reset phase.
+            if (max_wait_s is not None and self.last_admitted is not None
+                    and now - self.last_admitted >= max(max_wait_s, period)):
+                self.due = t + period
+                self.last_admitted = now
+                self.forced = True
+                return None
             return "rate_skip"
         self.due += period
+        self.last_admitted = now
         return None
 
 

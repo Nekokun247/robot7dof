@@ -485,7 +485,7 @@ def main(args=None):
     deadline = begin+a.seconds
     log = (out/"events.jsonl").open("w", encoding="utf-8")
     errors = Counter()
-    from .vision_diagnostics import Tracks, depth_rates, SceneEvidence, PeakTrace
+    from .vision_diagnostics import Tracks, depth_rates, SceneEvidence, PeakTrace, write_peak_episodes
     evidence, trace = SceneEvidence(), PeakTrace()
     windows = MinuteWindows(a.expected_targets)
     short_windows = MinuteWindows(a.expected_targets, span=10)
@@ -585,7 +585,7 @@ def main(args=None):
                 if topic == "/obstacles/json" and stamp > 0 and 0 <= received_ns - stamp <= 60000000000:
                     windows.obstacle(t-begin, (received_ns-stamp)/1e6)
                     short_windows.obstacle(t-begin, (received_ns-stamp)/1e6)
-                    trace.update(t-begin, (received_ns-stamp)/1e6)
+                    trace.update(t-begin, (received_ns-stamp)/1e6, stamp)
                     evidence.obstacles(items, float(d.get("stamp", 0)), t-begin)
         except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
             errors["invalid_result:"+topic] += 1
@@ -679,6 +679,18 @@ def main(args=None):
         obs = streams.get("/obstacles/json")
         report["obstacle_peak_trace"] = (trace.finish(duration) if obs and
             len(obs.samples.get("receive_age_ms", [])) == obs.n else None)
+        if trace.prev is not None:
+            # Preserve known valid-capture intervals even on an invalid-stamp run,
+            # but never claim full coverage or change integration gates.
+            trace.finish(duration)
+            coverage = report["obstacle_peak_trace"] is not None
+            try:
+                n = write_peak_episodes(out/"events.jsonl", out/"obstacle_peak_episodes.jsonl", trace.violations)
+                report["obstacle_peak_episodes"] = dict(file="obstacle_peak_episodes.jsonl", count=n,
+                                                       complete=coverage and n == trace.exceeded,
+                                                       valid_capture_coverage=coverage)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                report["obstacle_peak_episodes"] = dict(complete=False, error=str(exc))
         report["depth_rates"] = depth_rates(ingress_streams, report["streams"])
         (out/"summary.json").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False)+"\n",encoding="utf-8")
         print(json.dumps(report,ensure_ascii=False,indent=2),flush=True)

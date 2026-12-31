@@ -151,6 +151,8 @@ class PeakTrace:
         self.prev = None
         self.worst = None
         self.exceeded = 0
+        self.violations = []
+        self.previous_capture = None
 
     def stage(self, elapsed, name, metrics):
         if name in ("/depth_filter_fast", "/depth_filter", "/obstacle_detector",
@@ -166,11 +168,17 @@ class PeakTrace:
             self.last_stage[name] = elapsed
             self.recent.append((elapsed, name, values))
 
-    def update(self, elapsed, age_ms=None):
+    def update(self, elapsed, age_ms=None, capture_ns=None):
         previous, age = self.prev if self.prev is not None else (0., 0.)
         gap = max(0., elapsed - previous) * 1000
         peak = age + gap
         self.exceeded += peak > 200.
+        if peak > 200.:
+            self.violations.append(dict(start_s=previous, end_s=elapsed, peak_ms=peak,
+                                        previous_age_ms=age, gap_ms=gap,
+                                        previous_capture_ns=self.previous_capture,
+                                        next_capture_ns=capture_ns))
+        self.previous_capture = capture_ns
         if self.worst is None or peak > self.worst["peak_ms"]:
             maxima = {}
             for t, name, metrics in self.recent:
@@ -191,3 +199,80 @@ class PeakTrace:
         return dict(worst=self.worst, intervals_over_200ms=self.exceeded,
                     last_stage_silence_ms={name: (self.worst["end_s"] - t)*1000
                                            for name, t in self.at_peak.items()})
+
+def write_peak_episodes(events_path, output_path, violations):
+    """Read completed JSONL once, after measurement. Join capture-specific stages
+    even when telemetry arrives after the result. A lack of evidence is explicit;
+    callback ordering is not proof of execution ordering.
+    """
+    import json
+    from collections import deque
+
+    names = {"/depth_pipeline", "/depth_filter", "/depth_filter_fast",
+             "/obstacle_detector", "/color_enhance", "/yolo_detector"}
+
+    def entries(log):
+        for line in log:
+            row = json.loads(line)
+            if row["source"] in names and row["data"].get("kind") in ("frame", "decision", "heartbeat"):
+                yield row
+
+    written = 0
+    with open(events_path, encoding="utf-8") as log, open(output_path, "w", encoding="utf-8") as out:
+        source = iter(entries(log))
+        next_row = next(source, None)
+        recent = deque(maxlen=512)
+        truncated_until = -1.
+        for episode in violations:
+            start, end = episode["start_s"]-.5, episode["end_s"]+.5
+            while recent and recent[0]["elapsed_s"] < start:
+                recent.popleft()
+            # Keep both boundaries even if a long outage contains many color/HD
+            # events. Middle context can be truncated, but not silently.
+            early = deque((row for row in recent if row["elapsed_s"] <= start+1.),
+                          maxlen=256)
+            early_truncated = False
+            while next_row is not None and next_row["elapsed_s"] <= end:
+                if next_row["elapsed_s"] >= start:
+                    if next_row["elapsed_s"] <= start+1.:
+                        early_truncated |= len(early) == early.maxlen
+                        early.append(next_row)
+                    if len(recent) == recent.maxlen:
+                        truncated_until = recent[0]["elapsed_s"]
+                    recent.append(next_row)
+                next_row = next(source, None)
+            chains = {}
+            context = []
+            # The two deques may share objects. Preserve original callback order.
+            combined = {id(row): row for row in (*early, *recent)}
+            for row in sorted(combined.values(), key=lambda r: r["elapsed_s"]):
+                t, name, data = row["elapsed_s"], row["source"], row["data"]
+                if not start <= t <= end:
+                    continue
+                evidence = dict(elapsed_s=t, node=name, kind=data["kind"],
+                                capture_ns=data.get("capture_ns"), publish_ns=data.get("publish_ns"),
+                                metrics=data.get("metrics", {}), counts=data.get("counts", {}),
+                                session=data.get("session"), seq=data.get("seq"))
+                if data["kind"] == "decision":
+                    evidence["reason"] = data.get("reason")
+                if data["kind"] == "heartbeat":
+                    evidence["metadata"] = data.get("metadata", {})
+                    if "ingress" in data:
+                        evidence["ingress"] = {k:v for k,v in data["ingress"].items() if k!="samples"}
+                # Obstacle JSON has floating-point seconds; allow <=1us rounding,
+                # NOT nearest-frame matching to an unrelated capture.
+                for side in ("previous", "next"):
+                    stamp = episode[side+"_capture_ns"]
+                    c = evidence["capture_ns"]
+                    if stamp is not None and c is not None and abs(stamp-c) <= 1000:
+                        chains.setdefault(side, []).append(evidence)
+                context.append(evidence)
+            result = dict(episode, capture_chains=chains, context=context,
+                          context_truncated=early_truncated or truncated_until >= start,
+                          missing_capture_stages={
+                              side: sorted({"/depth_filter_fast", "/obstacle_detector"} -
+                                           {e["node"] for e in chains.get(side, []) if e["kind"]=="frame"})
+                              for side in ("previous", "next") if episode[side+"_capture_ns"] is not None})
+            out.write(json.dumps(result, separators=(",", ":"), allow_nan=False)+"\n")
+            written += 1
+    return written

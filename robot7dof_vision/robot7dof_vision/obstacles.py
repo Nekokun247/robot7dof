@@ -870,6 +870,28 @@ def _clean_repair_pairs(pairs, matched, tracks, occ, near_frac, contam_frac):
     return [(c, ti, oi) for c, ti, oi in pairs if ti in eligible and oi not in protected and clean(oi)]
 
 
+def _edge_extent_evidence(raw, previous_R, previous_size, raw_delta):
+    """Projected footprint half-width change along observed translation.
+    In metres. Rotation can also change support; it is not evidence of clipping.
+    Return None for uninformative/rotating measurements.
+    """
+    disp = float(np.linalg.norm(raw_delta))
+    if disp < .005 or previous_R is None or previous_size is None:
+        return None
+    direction = raw_delta / disp
+    if abs(float(direction @ raw.R_cam[:, 2])) > .2:
+        return None
+    # OBB axes have sign and 90-degree symmetry. Require aligned long/short axes
+    # up to that symmetry; a changing yaw is not identifiable as clipping.
+    alignment = np.abs(previous_R[:, :2].T @ raw.R_cam[:, :2])
+    if float(np.min(np.max(alignment, axis=0))) < .98:
+        return None
+    old = float(np.abs(direction @ previous_R[:, :2]) @ np.asarray(previous_size[:2])) * .0005
+    new = float(np.abs(direction @ raw.R_cam[:, :2]) @ np.asarray(raw.size_mm[:2])) * .0005
+    change = abs(new - old)
+    return disp, change
+
+
 class Tracker:
     """Theo dõi đa vật cản bằng CV-KF 3D thích nghi trên tâm đáy (base) + ổn định đồng bộ L, W, H, yaw.
 
@@ -889,13 +911,15 @@ class Tracker:
                  occ_frac=0.03, occ_hold_s=60.0, occ_grow_mm=15.0, occ_absorb_mm=20.0,
                  free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5, contam_frac=0.02,
                  hold_s=0.3, free_s=0.2, empty_frac=0.15, e0_win_s=1.0, ring_px=6,
-                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False, reassociate=False, robust=False, efficient=False):
+                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False, reassociate=False, robust=False, efficient=False, coherent=False):
         self._retired = deque(maxlen=32)
         self.restored = 0
         self.reassociate = reassociate
         self.robust = robust and reassociate
         self.efficient = efficient
         self._edge_shape = efficient and self.robust
+        self._coherent = coherent and self._edge_shape
+        self.edge_coherent_updates = 0
         self._projection_cache = None
         self.edge_shape_updates = 0
         self.edge_updates = self.shape_conflicts = 0
@@ -1245,7 +1269,7 @@ class Tracker:
         empty_fn(sl) -> bool: điểm thấy nền trống trong khung cắt sl (ObstacleDetector.empty_patch); None = chỉ dùng quy tắc
         tỷ lệ che occ_hold_frac."""
         self.edge_updates = self.shape_conflicts = 0
-        self.repairs = self.restored = self.edge_shape_updates = 0
+        self.repairs = self.restored = self.edge_shape_updates = self.edge_coherent_updates = 0
         if stamp is None:
             self._clock += self.default_dt
             t_now = self._clock
@@ -1438,12 +1462,35 @@ class Tracker:
             # correction, but bound the influence of a single >4 sigma
             # edge innovation on velocity. Repeated motion still updates.
             velocity_gain = K1
-            if (self.robust and raw.touches_edge and prev.touches_edge
+            coherent_motion = False
+            edge_evidence = None
+            if (self._coherent and raw.touches_edge and prev.touches_edge
+                    and tr["seen"] >= self.confirm and not tr["miss"]
+                    and not prev.occluded and dt_obs <= .1
+                    and (near_frac is None or near_frac[oi] < self.contam_frac)):
+                edge_evidence = _edge_extent_evidence(raw, tr.get("raw_R"), tr.get("raw_size"),
+                                                      base_o-tr["p_raw"])
+                if edge_evidence is not None:
+                    disp_raw, extent_raw = edge_evidence
+                    # Both footprint boundaries translate: do not treat a real
+                    # acceleration/reversal as silhouette growth alone.
+                    raw_delta = base_o - tr["p_raw"]
+                    coherent_now = disp_raw >= .012 and extent_raw <= .25 * disp_raw
+                    previous_delta = tr.get("coherent_delta")
+                    coherent_motion = (coherent_now and previous_delta is not None
+                                       and float(raw_delta @ previous_delta) >= .7 * disp_raw * float(np.linalg.norm(previous_delta)))
+                    self.edge_coherent_updates += int(coherent_motion)
+                    tr["coherent_delta"] = raw_delta.copy() if coherent_now else None
+                else:
+                    tr["coherent_delta"] = None
+            elif self._coherent:
+                tr["coherent_delta"] = None
+            if (self.robust and not coherent_motion and raw.touches_edge and prev.touches_edge
                     and tr["seen"] >= self.confirm and not tr["miss"]
                     and not prev.occluded and nis > 16. and dt_obs <= .1):
                 velocity_gain *= 4. / math.sqrt(nis)
                 self.edge_updates += 1
-            if (self._edge_shape and raw.touches_edge and prev.touches_edge
+            if (self._edge_shape and not self._coherent and raw.touches_edge and prev.touches_edge
                     and tr["seen"] >= self.confirm and not tr["miss"] and not prev.occluded
                     and nis > 4. and dt_obs <= .1 and tr.get("raw_xy") is not None
                     and (near_frac is None or near_frac[oi] < self.contam_frac)):
@@ -1453,6 +1500,15 @@ class Tracker:
                 extent = math.dist(sorted(raw.size_mm[:2]), tr["raw_xy"]) * .0005
                 if extent >= .008:
                     factor = max(.25, 1. - extent / math.sqrt(y2))
+                    velocity_gain = min(velocity_gain, K1 * factor)
+                    self.edge_shape_updates += 1
+            if edge_evidence is not None and not coherent_motion and nis > 4.:
+                disp_raw, extent_raw = edge_evidence
+                # One stationary boundary is consistent with clipping. Do not
+                # damp unrelated orthogonal motion merely due to sorted size change.
+                if (extent_raw >= .008 and abs(disp_raw - extent_raw) <= max(.005, .4*disp_raw)
+                        and abs(float((base_o-tr["p_raw"]) @ y)) >= .8 * disp_raw * math.sqrt(y2)):
+                    factor = max(.25, 1. - extent_raw / math.sqrt(y2))
                     velocity_gain = min(velocity_gain, K1 * factor)
                     self.edge_shape_updates += 1
             p_new = p_pred + K0 * y
@@ -1605,6 +1661,7 @@ class Tracker:
             tr.update({
                 "obs": o_new, "p": p_new, "p_raw": base_o.copy(), "v": v_new, "sv": sv_new,
                 "raw_xy": tuple(sorted(raw.size_mm[:2])),
+                **({"raw_R": raw.R_cam.copy(), "raw_size": tuple(raw.size_mm)} if self._coherent else {}),
                 "l_med": l_med, "w_med": w_med, "h_med": h_med,
                 "p00": p00_new, "p01": p01_new, "p11": p11_new,
                 "t": t_now, "t_obs": t_now, "seen": seen, "miss": 0,
@@ -1648,6 +1705,7 @@ class Tracker:
                     "id": self.next_id, "obs": oc,
                     "p": base0.copy(), "p_anchor": base0.copy(), "p_raw": base0.copy(),
                     "raw_xy": tuple(sorted(raw.size_mm[:2])),
+                    **({"raw_R": raw.R_cam.copy(), "raw_size": tuple(raw.size_mm)} if self._coherent else {}),
                     "v": np.zeros(3), "sv": np.zeros(3),
                     "l_hist": deque([l0], maxlen=self.h_median_win),
                     "w_hist": deque([w0], maxlen=self.h_median_win),

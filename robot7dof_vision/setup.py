@@ -6,7 +6,7 @@ package_name = "robot7dof_vision"
 
 setup(
     name=package_name,
-    version="0.4.16",
+    version="0.4.17",
     ext_modules=[Extension("robot7dof_vision._spatial", ["robot7dof_vision/_spatial.cpp"],
                            extra_compile_args=["-O3", "-std=c++17"], optional=True),
                  Extension("robot7dof_vision._fit", ["robot7dof_vision/_fit.cpp"],

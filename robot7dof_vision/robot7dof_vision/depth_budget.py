@@ -2,6 +2,46 @@
 from threading import Lock
 
 
+class FastSerialPolicy:
+    """Conservative trial; decide using completed CPU AND elapsed work.
+    Used exclusively by the Fast filter worker, never by registration.
+    """
+    def __init__(self):
+        self.ready = 0
+        self.cooldown = 0
+        self.serial_ok = False
+
+    def choose(self, pressure, queue_ms):
+        if pressure < 2 or queue_ms > 10.:
+            self.serial_ok = False
+            self.ready = 0
+            return False
+        return not self.cooldown and (self.serial_ok or self.ready >= 3)
+
+    def observe(self, serial, cpu_ms, wall_ms):
+        import math
+        valid = (cpu_ms is not None and math.isfinite(cpu_ms)
+                 and math.isfinite(wall_ms) and cpu_ms >= 0 and wall_ms >= 0)
+        if self.cooldown:
+            self.cooldown -= 1
+        if serial:
+            self.ready = 0
+            self.serial_ok = valid and cpu_ms <= 12. and wall_ms <= 18.
+            if not self.serial_ok:
+                self.cooldown = 30
+        else:
+            self.serial_ok = False
+            # Serial trial only with low work, bounded wall time and evidence
+            # of parallel dispatch/wait overhead. A long deschedule is NOT headroom.
+            eligible = valid and cpu_ms <= 12. and cpu_ms + 4. <= wall_ms <= 22.
+            self.ready = min(3, self.ready + 1) if eligible and not self.cooldown else 0
+
+    def reset(self):
+        self.ready = 0
+        self.serial_ok = False
+        self.cooldown = 30
+
+
 class DepthBudget:
     """Fast lane reports deadline pressure, HD lane reads a rate ceiling.
 
@@ -11,7 +51,7 @@ class DepthBudget:
     """
     CAPS = (0.0, 12.0, 8.0)
 
-    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False, protect=False, latency=False):
+    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False, protect=False, latency=False, unified=False):
         self.windowed = dynamic and windowed
         self.balanced = self.windowed and balanced
         self.redistribute = self.balanced and redistribute
@@ -20,6 +60,8 @@ class DepthBudget:
         self.early = self.rapid and early
         self.protect = self.early and protect
         self.latency = self.protect and latency
+        self.unified = self.latency and unified
+        self.fast_mode = FastSerialPolicy()
         self.last_hd_registration = None
         self.obstacle_until = 0.
         self.obstacle_level = 0
@@ -66,7 +108,7 @@ class DepthBudget:
 
     def defer_hd_registration(self, now):
         """Avoid spending registration time on a likely deferred HD frame."""
-        if not self.latency:
+        if not self.latency or self.unified:
             return False
         with self.lock:
             active = self.last is not None and 0 <= now - self.last < .1
@@ -81,7 +123,9 @@ class DepthBudget:
             self.last_hd_registration = now
             return False
 
-    def serial_filter(self, fast, pressure, work_ms):
+    def serial_filter(self, fast, pressure, work_ms, queue_ms=0.):
+        if self.unified and fast:
+            return self.fast_mode.choose(pressure, queue_ms)
         if not self.latency:
             return not fast and pressure >= 3
         # Parallel remains faster in a dense/noisy scene; only trade parallelism
@@ -97,7 +141,7 @@ class DepthBudget:
         Shed only while Fast is active. Permit a probe after 180 ms even if
         pressure persists. The normal rate and freshness gates still apply.
         """
-        if not self.early:
+        if not self.early or self.unified:
             return False
         with self.lock:
             active = self.last is not None and 0 <= now - self.last < .1
@@ -278,6 +322,35 @@ def obstacle_pressure(age, compute):
     if age >= .090 or compute >= .033:
         return 2
     return 0
+
+
+class ObstacleWorkBudget:
+    """Compute admission only, not a replacement for the capture freshness gate.
+    Use observed elapsed time including descheduling; allow a small DDS margin.
+    No unbounded growth of the estimate after a scheduling outlier.
+    """
+    def __init__(self):
+        self.full_s = .025
+        self.tail_s = .012
+
+    @staticmethod
+    def _update(previous, measured, floor, ceiling):
+        import math
+        if not math.isfinite(measured) or measured < 0:
+            return previous
+        return min(ceiling, max(floor, .85 * previous, measured))
+
+    def observe(self, full_s, tail_s):
+        self.full_s = self._update(self.full_s, full_s, .020, .060)
+        self.tail_s = self._update(self.tail_s, tail_s, .010, .035)
+
+    def reserve(self, tail=False):
+        return (self.tail_s if tail else self.full_s) + .010
+
+    def accepts(self, age, limit, tail=False):
+        import math
+        return (age is not None and math.isfinite(age) and math.isfinite(limit)
+                and 0 <= age <= limit - self.reserve(tail))
 
 
 class RGBFallback:
