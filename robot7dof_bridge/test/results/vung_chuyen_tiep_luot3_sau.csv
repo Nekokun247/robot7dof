@@ -1,0 +1,799 @@
+bo,seed,level,case,kind,v,hz,hit,into,d,pair,react,a_max,ok,t_on,phase
+dang_chay,6,0.3-0.45,0,vật động,0.3,9.4,True,False,-41.5,left_link–dyn_a,239,358,False,,
+dang_chay,6,0.3-0.45,1,vật động,0.3,30.0,False,False,28.6,link3–dyn_a,229,320,True,,
+dang_chay,6,0.3-0.45,2,vật động,0.2,30.0,False,False,32.1,link3–dyn_a,239,320,True,,
+dang_chay,6,0.3-0.45,3,vật động,0.2,9.4,False,False,17.6,link3–dyn_a,239,316,True,,
+dang_chay,6,0.3-0.45,4,vật động,0.3,9.4,True,False,-53.4,link3–dyn_a,229,309,False,,
+dang_chay,6,0.3-0.45,5,vật động,0.3,9.4,True,False,-26.0,left_link–dyn_a,54,405,False,,
+dang_chay,6,0.3-0.45,6,vật động,0.3,9.4,True,False,-23.6,link6–dyn_a,229,391,False,,
+dang_chay,6,0.3-0.45,7,vật động,0.2,30.0,False,False,61.9,tool_link–dyn_a,239,328,True,,
+dang_chay,6,0.3-0.45,8,vật động,0.2,9.4,False,False,50.4,link5–dyn_a,229,321,True,,
+dang_chay,6,0.3-0.45,9,vật động,0.3,30.0,True,False,-9.6,link3–dyn_a,229,368,False,,
+dang_chay,6,0.3-0.45,10,vật động,0.3,30.0,True,False,-19.2,right_link–dyn_a,229,333,False,,
+dang_chay,6,0.3-0.45,11,vật động,0.2,30.0,True,False,-23.2,link6–dyn_a,229,307,False,,
+dang_chay,6,0.3-0.45,12,vật động,0.3,30.0,True,False,-8.5,link6–dyn_a,229,408,False,,
+dang_chay,6,0.3-0.45,13,vật động,0.3,9.4,False,False,57.1,tool_link–dyn_a,229,329,True,,
+dang_chay,6,0.3-0.45,14,vật động,0.3,30.0,False,False,10.4,link6–dyn_a,229,324,True,,
+dang_chay,6,0.3-0.45,15,vật động,0.2,30.0,False,False,13.3,tool_link–dyn_a,229,317,True,,
+dang_chay,6,0.3-0.45,16,vật động,0.3,9.4,False,False,63.2,link3–dyn_a,229,298,True,,
+dang_chay,6,0.3-0.45,17,vật động,0.3,9.4,False,False,1.4,left_link–dyn_a,229,409,True,,
+dang_chay,6,0.3-0.45,18,vật động,0.3,9.4,True,False,-56.3,link6–dyn_a,229,401,False,,
+dang_chay,6,0.3-0.45,19,vật động,0.3,9.4,True,True,-76.1,link4–dyn_a,54,495,False,,
+dang_chay,6,0.3-0.45,20,vật động,0.3,9.4,True,False,-49.3,link6–dyn_a,239,406,False,,
+dang_chay,6,0.3-0.45,21,vật động,0.3,9.4,True,False,-7.5,link3–dyn_a,229,333,False,,
+dang_chay,6,0.3-0.45,22,vật động,0.3,30.0,True,False,-0.2,link3–dyn_a,229,353,False,,
+dang_chay,6,0.3-0.45,23,vật động,0.3,30.0,False,False,46.7,link1–dyn_a,229,386,True,,
+dang_chay,6,0.45-0.6,0,vật động,0.2,30.0,False,False,14.4,right_link–dyn_a,229,326,True,,
+dang_chay,6,0.45-0.6,1,vật động,0.3,9.4,False,False,20.5,tool_link–dyn_a,229,321,True,,
+dang_chay,6,0.45-0.6,2,vật động,0.3,30.0,False,False,18.8,tool_link–dyn_a,229,468,True,,
+dang_chay,6,0.45-0.6,3,vật động,0.3,9.4,True,False,-19.3,right_link–dyn_a,229,345,False,,
+dang_chay,6,0.45-0.6,4,vật động,0.3,9.4,False,False,22.1,link3–dyn_a,229,314,True,,
+dang_chay,6,0.45-0.6,5,vật động,0.2,9.4,True,False,-0.4,link5–dyn_a,229,408,False,,
+dang_chay,6,0.45-0.6,6,vật động,0.3,9.4,False,False,0.7,left_link–dyn_a,229,318,True,,
+dang_chay,6,0.45-0.6,7,vật động,0.2,9.4,False,False,38.9,link3–dyn_a,229,487,True,,
+dang_chay,6,0.45-0.6,8,vật động,0.2,9.4,False,False,7.8,link3–dyn_a,229,408,True,,
+dang_chay,6,0.45-0.6,9,vật động,0.3,30.0,True,False,-60.2,link3–dyn_a,229,372,False,,
+dang_chay,6,0.45-0.6,10,vật động,0.3,9.4,True,False,-33.9,link5–dyn_a,239,321,False,,
+dang_chay,6,0.45-0.6,11,vật động,0.2,30.0,False,False,84.9,link3–dyn_a,229,333,True,,
+dang_chay,6,0.45-0.6,12,vật động,0.3,30.0,True,False,-80.0,link3–dyn_a,229,317,False,,
+dang_chay,6,0.45-0.6,13,vật động,0.2,30.0,True,False,-35.6,link6–dyn_a,229,395,False,,
+dang_chay,6,0.45-0.6,14,vật động,0.2,9.4,False,False,6.4,right_link–dyn_a,229,321,True,,
+dang_chay,6,0.45-0.6,15,vật động,0.2,9.4,False,False,19.9,link3–dyn_a,229,317,True,,
+dang_chay,6,0.45-0.6,16,vật động,0.3,9.4,False,False,71.6,right_link–dyn_a,229,303,True,,
+dang_chay,6,0.45-0.6,17,vật động,0.3,30.0,True,False,-12.0,link5–dyn_a,229,317,False,,
+dang_chay,6,0.45-0.6,18,vật động,0.2,9.4,False,False,8.2,tool_link–dyn_a,229,303,True,,
+dang_chay,6,0.45-0.6,19,vật động,0.3,30.0,True,True,-15.7,link3–dyn_a,229,296,False,,
+dang_chay,6,0.45-0.6,20,vật động,0.2,9.4,False,False,64.4,link3–dyn_a,239,303,True,,
+dang_chay,6,0.45-0.6,21,vật động,0.3,9.4,True,True,-17.5,left_link–dyn_a,229,321,False,,
+dang_chay,6,0.45-0.6,22,vật động,0.3,9.4,True,False,-51.9,link6–dyn_a,239,400,False,,
+dang_chay,6,0.45-0.6,23,vật động,0.3,30.0,False,False,15.4,link6–dyn_a,229,331,True,,
+dang_chay,6,0.6-0.75,0,vật động,0.2,30.0,False,False,30.5,link1–dyn_a,239,319,True,,
+dang_chay,6,0.6-0.75,1,vật động,0.3,9.4,True,False,-41.3,tool_link–dyn_a,229,445,False,,
+dang_chay,6,0.6-0.75,2,vật động,0.3,9.4,False,False,40.0,link6–dyn_a,239,466,True,,
+dang_chay,6,0.6-0.75,3,vật động,0.3,30.0,False,False,63.5,link3–dyn_a,229,407,True,,
+dang_chay,6,0.6-0.75,4,vật động,0.2,30.0,False,False,54.9,link3–dyn_a,229,496,True,,
+dang_chay,6,0.6-0.75,5,vật động,0.3,9.4,False,False,52.8,link3–dyn_a,229,316,True,,
+dang_chay,6,0.6-0.75,6,vật động,0.3,9.4,False,False,24.1,tool_link–dyn_a,229,300,True,,
+dang_chay,6,0.6-0.75,7,vật động,0.2,30.0,False,False,20.5,right_link–dyn_a,229,305,True,,
+dang_chay,6,0.6-0.75,8,vật động,0.3,30.0,False,False,25.0,link3–dyn_a,229,321,True,,
+dang_chay,6,0.6-0.75,9,vật động,0.3,30.0,False,False,92.3,link3–dyn_a,239,302,True,,
+dang_chay,6,0.6-0.75,10,vật động,0.2,9.4,False,False,17.5,link3–dyn_a,229,397,True,,
+dang_chay,6,0.6-0.75,11,vật động,0.3,30.0,False,False,54.0,link1–dyn_a,229,344,True,,
+dang_chay,6,0.6-0.75,12,vật động,0.3,30.0,False,False,73.5,link3–dyn_a,239,405,True,,
+dang_chay,6,0.6-0.75,13,vật động,0.3,9.4,False,False,37.9,link3–dyn_a,229,311,True,,
+dang_chay,6,0.6-0.75,14,vật động,0.2,30.0,False,False,51.2,link1–dyn_a,239,316,True,,
+dang_chay,6,0.6-0.75,15,vật động,0.3,9.4,True,False,-6.8,link5–dyn_a,229,488,False,,
+dang_chay,6,0.6-0.75,16,vật động,0.2,30.0,False,False,65.1,tool_link–dyn_a,229,305,True,,
+dang_chay,6,0.6-0.75,17,vật động,0.2,30.0,True,False,-34.2,link4–dyn_a,239,401,False,,
+dang_chay,6,0.6-0.75,18,vật động,0.2,9.4,False,False,45.3,tool_link–dyn_a,229,450,True,,
+dang_chay,6,0.6-0.75,19,vật động,0.2,9.4,False,False,22.8,link3–dyn_a,229,307,True,,
+dang_chay,6,0.6-0.75,20,vật động,0.3,9.4,False,False,31.6,tool_link–dyn_a,239,331,True,,
+dang_chay,6,0.6-0.75,21,vật động,0.2,30.0,False,False,71.1,link3–dyn_a,229,230,True,,
+dang_chay,6,0.6-0.75,22,vật động,0.3,30.0,False,False,52.9,tool_link–dyn_a,229,317,True,,
+dang_chay,6,0.6-0.75,23,vật động,0.2,9.4,False,False,15.4,tool_link–dyn_a,229,317,True,,
+dang_chay,6,0.75-0.9,0,vật động,0.2,9.4,False,False,38.4,link5–dyn_a,229,408,True,,
+dang_chay,6,0.75-0.9,1,vật động,0.3,9.4,False,False,49.0,tool_link–dyn_a,229,409,True,,
+dang_chay,6,0.75-0.9,2,vật động,0.3,30.0,False,False,72.3,tool_link–dyn_a,229,296,True,,
+dang_chay,6,0.75-0.9,3,vật động,0.3,30.0,False,False,70.2,link6–dyn_a,229,400,True,,
+dang_chay,6,0.75-0.9,4,vật động,0.2,9.4,False,False,58.8,link5–dyn_a,229,407,True,,
+dang_chay,6,0.75-0.9,5,vật động,0.3,9.4,False,False,52.6,link3–dyn_a,229,431,True,,
+dang_chay,6,0.75-0.9,6,vật động,0.2,30.0,False,False,66.1,link1–dyn_a,229,443,True,,
+dang_chay,6,0.75-0.9,7,vật động,0.3,30.0,False,False,145.0,tool_link–dyn_a,239,316,True,,
+dang_chay,6,0.75-0.9,8,vật động,0.2,9.4,False,False,23.1,tool_link–dyn_a,229,253,True,,
+dang_chay,6,0.75-0.9,9,vật động,0.3,30.0,False,False,91.6,tool_link–dyn_a,239,333,True,,
+dang_chay,6,0.75-0.9,10,vật động,0.3,30.0,False,False,92.4,link5–dyn_a,239,302,True,,
+dang_chay,6,0.75-0.9,11,vật động,0.3,30.0,False,False,92.9,tool_link–dyn_a,229,415,True,,
+dang_chay,6,0.75-0.9,12,vật động,0.1,9.4,False,False,6.5,tool_link–dyn_a,229,226,True,,
+dang_chay,6,0.75-0.9,13,vật động,0.2,9.4,False,False,45.9,link1–dyn_a,229,320,True,,
+dang_chay,6,0.75-0.9,14,vật động,0.3,9.4,False,False,56.4,link6–dyn_a,229,329,True,,
+dang_chay,6,0.75-0.9,15,vật động,0.3,30.0,False,False,102.3,tool_link–dyn_a,229,373,True,,
+dang_chay,6,0.75-0.9,16,vật động,0.3,30.0,True,False,-25.1,link3–dyn_a,239,405,False,,
+dang_chay,6,0.75-0.9,17,vật động,0.3,9.4,False,False,58.5,link5–dyn_a,239,323,True,,
+dang_chay,6,0.75-0.9,18,vật động,0.1,9.4,False,False,39.2,link3–dyn_a,229,341,True,,
+dang_chay,6,0.75-0.9,19,vật động,0.1,30.0,False,False,13.7,tool_link–dyn_a,229,285,True,,
+dang_chay,6,0.75-0.9,20,vật động,0.3,9.4,True,False,-50.9,link3–dyn_a,239,331,False,,
+dang_chay,6,0.75-0.9,21,vật động,0.2,30.0,False,False,7.2,link3–dyn_a,229,314,True,,
+dang_chay,6,0.75-0.9,22,vật động,0.3,9.4,True,False,-11.2,tool_link–dyn_a,239,405,False,,
+dang_chay,6,0.75-0.9,23,vật động,0.2,9.4,False,False,44.8,link6–dyn_a,229,409,True,,
+dang_chay,6,0.9-1.1,0,vật động,0.2,30.0,False,False,40.2,link1–dyn_a,239,294,True,,
+dang_chay,6,0.9-1.1,1,vật động,0.3,30.0,False,False,94.3,link1–dyn_a,229,298,True,,
+dang_chay,6,0.9-1.1,2,vật động,0.1,9.4,False,False,92.3,link1–dyn_a,229,490,True,,
+dang_chay,6,0.9-1.1,3,vật động,0.1,30.0,False,False,55.2,tool_link–dyn_a,229,281,True,,
+dang_chay,6,0.9-1.1,4,vật động,0.3,9.4,False,False,79.1,link5–dyn_a,229,407,True,,
+dang_chay,6,0.9-1.1,5,vật động,0.1,9.4,False,False,36.0,link4–dyn_a,229,279,True,,
+dang_chay,6,0.9-1.1,6,vật động,0.2,30.0,False,False,100.5,tool_link–dyn_a,239,372,True,,
+dang_chay,6,0.9-1.1,7,vật động,0.1,9.4,False,False,50.3,link3–dyn_a,229,370,True,,
+dang_chay,6,0.9-1.1,8,vật động,0.3,30.0,False,False,135.5,link5–dyn_a,229,320,True,,
+dang_chay,6,0.9-1.1,9,vật động,0.2,9.4,False,False,88.5,link5–dyn_a,229,426,True,,
+dang_chay,6,0.9-1.1,10,vật động,0.2,30.0,True,False,-17.2,link3–dyn_a,429,306,False,,
+dang_chay,6,0.9-1.1,11,vật động,0.2,9.4,False,False,52.2,tool_link–dyn_a,54,451,True,,
+dang_chay,6,0.9-1.1,12,vật động,0.3,30.0,False,False,108.5,link1–dyn_a,239,360,True,,
+dang_chay,6,0.9-1.1,13,vật động,0.2,9.4,False,False,75.9,link3–dyn_a,229,407,True,,
+dang_chay,6,0.9-1.1,14,vật động,0.2,9.4,False,False,65.6,link3–dyn_a,239,331,True,,
+dang_chay,6,0.9-1.1,15,vật động,0.2,30.0,False,False,116.5,link3–dyn_a,239,341,True,,
+dang_chay,6,0.9-1.1,16,vật động,0.3,9.4,False,False,82.1,tool_link–dyn_a,229,317,True,,
+dang_chay,6,0.9-1.1,17,vật động,0.1,9.4,False,False,68.1,link3–dyn_a,229,285,True,,
+dang_chay,6,0.9-1.1,18,vật động,0.2,30.0,False,False,69.7,link1–dyn_a,239,316,True,,
+dang_chay,6,0.9-1.1,19,vật động,0.3,9.4,False,False,150.7,tool_link–dyn_a,229,305,True,,
+dang_chay,6,0.9-1.1,20,vật động,0.3,9.4,True,False,-2.7,link3–dyn_a,229,288,False,,
+dang_chay,6,0.9-1.1,21,vật động,0.3,30.0,False,False,65.5,link1–dyn_a,229,336,True,,
+dang_chay,6,0.9-1.1,22,vật động,0.2,30.0,False,False,50.6,tool_link–dyn_a,229,307,True,,
+dang_chay,6,0.9-1.1,23,vật động,0.1,30.0,False,False,26.4,link3–dyn_a,229,412,True,,
+dang_chay,6,1.1-1.4,0,vật động,0.3,30.0,False,False,150.3,link5–dyn_a,229,409,True,,
+dang_chay,6,1.1-1.4,1,vật động,0.2,9.4,False,False,87.2,link1–dyn_a,229,333,True,,
+dang_chay,6,1.1-1.4,2,vật động,0.3,30.0,False,False,126.3,link1–dyn_a,229,276,True,,
+dang_chay,6,1.1-1.4,3,vật động,0.2,30.0,False,False,73.9,link3–dyn_a,239,281,True,,
+dang_chay,6,1.1-1.4,4,vật động,0.3,30.0,False,False,121.9,link1–dyn_a,229,391,True,,
+dang_chay,6,1.1-1.4,5,vật động,0.2,30.0,False,False,99.3,link3–dyn_a,229,259,True,,
+dang_chay,6,1.1-1.4,6,vật động,0.2,9.4,False,False,81.0,link3–dyn_a,229,368,True,,
+dang_chay,6,1.1-1.4,7,vật động,0.3,30.0,False,False,163.7,link1–dyn_a,239,295,True,,
+dang_chay,6,1.1-1.4,8,vật động,0.2,9.4,False,False,123.0,tool_link–dyn_a,229,358,True,,
+dang_chay,6,1.1-1.4,9,vật động,0.2,30.0,False,False,138.6,tool_link–dyn_a,229,321,True,,
+dang_chay,6,1.1-1.4,10,vật động,0.1,30.0,False,False,61.9,link3–dyn_a,239,405,True,,
+dang_chay,6,1.1-1.4,11,vật động,0.2,9.4,False,False,97.7,tool_link–dyn_a,239,331,True,,
+dang_chay,6,1.1-1.4,12,vật động,0.3,30.0,False,False,120.9,link1–dyn_a,239,409,True,,
+dang_chay,6,1.1-1.4,13,vật động,0.2,30.0,False,False,142.2,link5–dyn_a,239,408,True,,
+dang_chay,6,1.1-1.4,14,vật động,0.1,30.0,False,False,60.9,tool_link–dyn_a,229,284,True,,
+dang_chay,6,1.1-1.4,15,vật động,0.2,9.4,False,False,67.6,link3–dyn_a,229,302,True,,
+dang_chay,6,1.1-1.4,16,vật động,0.1,30.0,False,False,97.2,tool_link–dyn_a,229,452,True,,
+dang_chay,6,1.1-1.4,17,vật động,0.2,9.4,False,False,82.4,link3–dyn_a,229,343,True,,
+dang_chay,6,1.1-1.4,18,vật động,0.2,9.4,False,False,111.4,tool_link–dyn_a,239,439,True,,
+dang_chay,6,1.1-1.4,19,vật động,0.1,30.0,False,False,61.5,link3–dyn_a,239,281,True,,
+dang_chay,6,1.1-1.4,20,vật động,0.1,30.0,False,False,91.7,tool_link–dyn_a,229,478,True,,
+dang_chay,6,1.1-1.4,21,vật động,0.2,9.4,False,False,101.3,link1–dyn_a,229,321,True,,
+dang_chay,6,1.1-1.4,22,vật động,0.3,30.0,False,False,166.5,link3–dyn_a,229,281,True,,
+dang_chay,6,1.1-1.4,23,vật động,0.1,30.0,False,False,98.8,link3–dyn_a,414,112,True,,
+dung_yen,6,0.6-0.8,0,vật động,0.3,30.0,False,False,59.1,link1–dyn_a,54,321,True,,
+dung_yen,6,0.6-0.8,1,vật động,0.1,9.4,False,False,46.1,tool_link–dyn_a,54,284,True,,
+dung_yen,6,0.6-0.8,2,vật động,0.2,9.4,False,False,66.3,link3–dyn_a,54,257,True,,
+dung_yen,6,0.6-0.8,3,vật động,0.2,30.0,False,False,80.6,tool_link–dyn_a,54,321,True,,
+dung_yen,6,0.6-0.8,4,vật động,0.3,30.0,False,False,45.9,link1–dyn_a,54,321,True,,
+dung_yen,6,0.6-0.8,5,vật động,0.3,9.4,True,False,-14.6,link4–dyn_a,54,289,False,,
+dung_yen,6,0.6-0.8,6,vật động,0.1,9.4,False,False,12.3,tool_link–dyn_a,54,251,True,,
+dung_yen,6,0.6-0.8,7,vật động,0.2,30.0,False,False,88.3,link1–dyn_a,54,230,True,,
+dung_yen,6,0.6-0.8,8,vật động,0.3,30.0,False,False,106.8,link6–dyn_a,54,303,True,,
+dung_yen,6,0.6-0.8,9,vật động,0.1,9.4,False,False,36.3,link3–dyn_a,54,230,True,,
+dung_yen,6,0.6-0.8,10,vật động,0.3,30.0,False,False,43.7,link3–dyn_a,54,303,True,,
+dung_yen,6,0.6-0.8,11,vật động,0.3,30.0,True,True,-5.9,link3–dyn_a,54,303,False,,
+dung_yen,6,0.6-0.8,12,vật động,0.3,30.0,False,False,63.3,link1–dyn_a,54,321,True,,
+dung_yen,6,0.6-0.8,13,vật động,0.2,30.0,True,False,-42.9,link4–dyn_a,54,261,False,,
+dung_yen,6,0.6-0.8,14,vật động,0.2,30.0,False,False,10.0,link3–dyn_a,54,307,True,,
+dung_yen,6,0.6-0.8,15,vật động,0.2,30.0,False,False,49.6,link3–dyn_a,54,303,True,,
+dung_yen,6,0.6-0.8,16,vật động,0.1,30.0,False,False,70.6,link3–dyn_a,54,147,True,,
+dung_yen,6,0.6-0.8,17,vật động,0.3,30.0,False,False,13.0,link3–dyn_a,54,321,True,,
+dung_yen,6,0.6-0.8,18,vật động,0.1,9.4,False,False,42.5,link5–dyn_a,54,284,True,,
+dung_yen,6,0.6-0.8,19,vật động,0.2,30.0,False,False,82.8,tool_link–dyn_a,54,321,True,,
+dung_yen,6,0.6-0.8,20,vật động,0.2,9.4,False,False,40.7,link5–dyn_a,54,289,True,,
+dung_yen,6,0.6-0.8,21,vật động,0.3,30.0,False,False,56.4,link2–dyn_a,54,321,True,,
+dung_yen,6,0.6-0.8,22,vật động,0.3,30.0,False,False,141.8,link5–dyn_a,54,321,True,,
+dung_yen,6,0.6-0.8,23,vật động,0.1,30.0,False,False,37.9,link3–dyn_a,54,251,True,,
+dung_yen,6,0.6-0.8,24,vật động,0.3,9.4,False,False,69.3,link2–dyn_a,54,289,True,,
+dung_yen,6,0.6-0.8,25,vật động,0.3,30.0,False,False,70.0,link3–dyn_a,54,303,True,,
+dung_yen,6,0.6-0.8,26,vật động,0.1,9.4,False,False,8.5,link6–dyn_a,54,265,True,,
+dung_yen,6,0.6-0.8,27,vật động,0.1,9.4,False,False,13.2,link5–dyn_a,54,284,True,,
+dung_yen,6,0.6-0.8,28,vật động,0.2,9.4,True,False,-15.3,link3–dyn_a,54,289,False,,
+dung_yen,6,0.6-0.8,29,vật động,0.3,30.0,True,False,-50.5,link3–dyn_a,54,321,False,,
+dung_yen,6,0.8-1.0,0,vật động,0.1,9.4,False,False,69.9,link3–dyn_a,54,279,True,,
+dung_yen,6,0.8-1.0,1,vật động,0.3,30.0,False,False,78.0,link3–dyn_a,54,294,True,,
+dung_yen,6,0.8-1.0,2,vật động,0.2,9.4,False,False,125.2,tool_link–dyn_a,54,215,True,,
+dung_yen,6,0.8-1.0,3,vật động,0.3,30.0,False,False,102.1,link3–dyn_a,54,316,True,,
+dung_yen,6,0.8-1.0,4,vật động,0.3,9.4,False,False,94.3,link3–dyn_a,54,307,True,,
+dung_yen,6,0.8-1.0,5,vật động,0.3,9.4,False,False,147.1,link5–dyn_a,54,289,True,,
+dung_yen,6,0.8-1.0,6,vật động,0.3,9.4,False,False,82.3,link1–dyn_a,54,303,True,,
+dung_yen,6,0.8-1.0,7,vật động,0.2,30.0,False,False,59.1,link3–dyn_a,54,289,True,,
+dung_yen,6,0.8-1.0,8,vật động,0.2,9.4,False,False,69.1,tool_link–dyn_a,54,321,True,,
+dung_yen,6,0.8-1.0,9,vật động,0.3,9.4,False,False,75.7,link1–dyn_a,54,303,True,,
+dung_yen,6,0.8-1.0,10,vật động,0.2,9.4,False,False,67.1,link1–dyn_a,54,279,True,,
+dung_yen,6,0.8-1.0,11,vật động,0.3,30.0,False,False,120.7,link3–dyn_a,54,303,True,,
+dung_yen,6,0.8-1.0,12,vật động,0.1,9.4,False,False,64.1,link1–dyn_a,54,254,True,,
+dung_yen,6,0.8-1.0,13,vật động,0.3,9.4,False,False,139.4,link1–dyn_a,54,303,True,,
+dung_yen,6,0.8-1.0,14,vật động,0.3,9.4,False,False,187.6,link1–dyn_a,54,224,True,,
+dung_yen,6,0.8-1.0,15,vật động,0.3,9.4,False,False,134.3,link3–dyn_a,54,289,True,,
+dung_yen,6,0.8-1.0,16,vật động,0.3,9.4,False,False,130.5,link3–dyn_a,54,293,True,,
+dung_yen,6,0.8-1.0,17,vật động,0.3,30.0,False,False,96.7,link1–dyn_a,54,310,True,,
+dung_yen,6,0.8-1.0,18,vật động,0.2,30.0,False,False,131.2,tool_link–dyn_a,54,303,True,,
+dung_yen,6,0.8-1.0,19,vật động,0.3,9.4,False,False,68.5,link3–dyn_a,54,307,True,,
+dung_yen,6,0.8-1.0,20,vật động,0.1,9.4,False,False,42.8,link1–dyn_a,54,251,True,,
+dung_yen,6,0.8-1.0,21,vật động,0.1,30.0,False,False,56.9,tool_link–dyn_a,54,269,True,,
+dung_yen,6,0.8-1.0,22,vật động,0.3,30.0,False,False,147.1,tool_link–dyn_a,54,321,True,,
+dung_yen,6,0.8-1.0,23,vật động,0.3,9.4,False,False,88.9,link1–dyn_a,54,289,True,,
+dung_yen,6,0.8-1.0,24,vật động,0.1,9.4,False,False,46.4,right_link–dyn_a,54,183,True,,
+dung_yen,6,0.8-1.0,25,vật động,0.1,30.0,False,False,57.6,tool_link–dyn_a,54,266,True,,
+dung_yen,6,0.8-1.0,26,vật động,0.3,9.4,False,False,57.8,link3–dyn_a,54,321,True,,
+dung_yen,6,0.8-1.0,27,vật động,0.3,9.4,False,False,80.0,link3–dyn_a,54,307,True,,
+dung_yen,6,0.8-1.0,28,vật động,0.3,9.4,False,False,80.3,link1–dyn_a,54,289,True,,
+dung_yen,6,0.8-1.0,29,vật động,0.3,9.4,False,False,157.3,link3–dyn_a,54,289,True,,
+dung_yen,6,1.0-1.3,0,vật động,0.3,30.0,False,False,39.0,link1–dyn_a,54,241,True,,
+dung_yen,6,1.0-1.3,1,vật động,0.3,9.4,False,False,64.3,link1–dyn_a,54,262,True,,
+dung_yen,6,1.0-1.3,2,vật động,0.1,9.4,False,False,80.8,tool_link–dyn_a,54,279,True,,
+dung_yen,6,1.0-1.3,3,vật động,0.2,30.0,False,False,39.1,link3–dyn_a,54,368,True,,
+dung_yen,6,1.0-1.3,4,vật động,0.1,30.0,False,False,58.7,link2–dyn_a,54,246,True,,
+dung_yen,6,1.0-1.3,5,vật động,0.3,9.4,False,False,54.2,link2–dyn_a,54,272,True,,
+dung_yen,6,1.0-1.3,6,vật động,0.3,30.0,False,False,215.0,tool_link–dyn_a,54,209,True,,
+dung_yen,6,1.0-1.3,7,vật động,0.1,9.4,False,False,75.5,link5–dyn_a,54,279,True,,
+dung_yen,6,1.0-1.3,8,vật động,0.3,9.4,False,False,135.1,link1–dyn_a,54,321,True,,
+dung_yen,6,1.0-1.3,9,vật động,0.2,30.0,False,False,133.9,link3–dyn_a,54,214,True,,
+dung_yen,6,1.0-1.3,10,vật động,0.2,9.4,False,False,118.4,link3–dyn_a,54,302,True,,
+dung_yen,6,1.0-1.3,11,vật động,0.3,30.0,False,False,74.3,link1–dyn_a,54,269,True,,
+dung_yen,6,1.0-1.3,12,vật động,0.2,9.4,False,False,175.4,tool_link–dyn_a,54,265,True,,
+dung_yen,6,1.0-1.3,13,vật động,0.3,30.0,False,False,191.4,link1–dyn_a,54,261,True,,
+dung_yen,6,1.0-1.3,14,vật động,0.2,9.4,False,False,164.5,link5–dyn_a,54,289,True,,
+dung_yen,6,1.0-1.3,15,vật động,0.1,9.4,False,False,65.9,tool_link–dyn_a,54,284,True,,
+dung_yen,6,1.0-1.3,16,vật động,0.3,9.4,False,False,91.8,link3–dyn_a,54,217,True,,
+dung_yen,6,1.0-1.3,17,vật động,0.2,9.4,False,False,148.2,link5–dyn_a,54,216,True,,
+dung_yen,6,1.0-1.3,18,vật động,0.2,30.0,False,False,140.3,link5–dyn_a,54,289,True,,
+dung_yen,6,1.0-1.3,19,vật động,0.3,30.0,False,False,38.4,link3–dyn_a,54,258,True,,
+dung_yen,6,1.0-1.3,20,vật động,0.3,9.4,False,False,21.5,link3–dyn_a,54,274,True,,
+dung_yen,6,1.0-1.3,21,vật động,0.3,30.0,False,False,109.2,link3–dyn_a,54,273,True,,
+dung_yen,6,1.0-1.3,22,vật động,0.3,9.4,False,False,26.0,link3–dyn_a,54,256,True,,
+dung_yen,6,1.0-1.3,23,vật động,0.3,30.0,False,False,97.3,link3–dyn_a,54,250,True,,
+dung_yen,6,1.0-1.3,24,vật động,0.3,9.4,False,False,52.7,link1–dyn_a,54,290,True,,
+dung_yen,6,1.0-1.3,25,vật động,0.2,30.0,False,False,119.8,link3–dyn_a,54,230,True,,
+dung_yen,6,1.0-1.3,26,vật động,0.2,9.4,False,False,88.6,link3–dyn_a,54,321,True,,
+dung_yen,6,1.0-1.3,27,vật động,0.3,9.4,False,False,49.1,link1–dyn_a,54,290,True,,
+dung_yen,6,1.0-1.3,28,vật động,0.3,9.4,False,False,205.4,link4–dyn_a,54,263,True,,
+dung_yen,6,1.0-1.3,29,vật động,0.2,30.0,False,False,150.2,tool_link–dyn_a,54,294,True,,
+dung_yen,6,1.3-1.7,0,vật động,0.3,9.4,False,False,57.0,link1–dyn_a,54,219,True,,
+dung_yen,6,1.3-1.7,1,vật động,0.3,30.0,False,False,140.6,link1–dyn_a,54,214,True,,
+dung_yen,6,1.3-1.7,2,vật động,0.2,30.0,False,False,80.1,link1–dyn_a,54,252,True,,
+dung_yen,6,1.3-1.7,3,vật động,0.3,30.0,False,False,80.2,link3–dyn_a,54,315,True,,
+dung_yen,6,1.3-1.7,4,vật động,0.2,30.0,False,False,198.4,right_link–dyn_a,54,191,True,,
+dung_yen,6,1.3-1.7,5,vật động,0.1,30.0,False,False,108.9,tool_link–dyn_a,54,89,True,,
+dung_yen,6,1.3-1.7,6,vật động,0.3,9.4,False,False,9.7,link3–dyn_a,54,294,True,,
+dung_yen,6,1.3-1.7,7,vật động,0.3,30.0,False,False,85.9,link1–dyn_a,54,230,True,,
+dung_yen,6,1.3-1.7,8,vật động,0.3,9.4,False,False,199.5,link3–dyn_a,54,248,True,,
+dung_yen,6,1.3-1.7,9,vật động,0.3,9.4,False,False,49.4,link3–dyn_a,54,368,True,,
+dung_yen,6,1.3-1.7,10,vật động,0.3,9.4,False,False,192.6,link1–dyn_a,54,233,True,,
+dung_yen,6,1.3-1.7,11,vật động,0.1,9.4,False,False,44.9,link1–dyn_a,54,279,True,,
+dung_yen,6,1.3-1.7,12,vật động,0.3,30.0,True,True,-17.0,link3–dyn_a,54,330,False,,
+dung_yen,6,1.3-1.7,13,vật động,0.3,9.4,False,False,239.5,link5–dyn_a,54,199,True,,
+dung_yen,6,1.3-1.7,14,vật động,0.1,9.4,False,False,100.3,tool_link–dyn_a,54,186,True,,
+dung_yen,6,1.3-1.7,15,vật động,0.1,9.4,False,False,124.2,link3–dyn_a,54,113,True,,
+dung_yen,6,1.3-1.7,16,vật động,0.1,9.4,False,False,99.8,link1–dyn_a,54,162,True,,
+dung_yen,6,1.3-1.7,17,vật động,0.3,30.0,False,False,126.4,link2–dyn_a,54,251,True,,
+dung_yen,6,1.3-1.7,18,vật động,0.3,30.0,False,False,179.6,link3–dyn_a,54,213,True,,
+dung_yen,6,1.3-1.7,19,vật động,0.3,30.0,False,False,240.4,link5–dyn_a,54,225,True,,
+dung_yen,6,1.3-1.7,20,vật động,0.3,30.0,False,False,122.0,link2–dyn_a,54,262,True,,
+dung_yen,6,1.3-1.7,21,vật động,0.3,30.0,False,False,151.8,link3–dyn_a,54,203,True,,
+dung_yen,6,1.3-1.7,22,vật động,0.3,9.4,False,False,136.4,link3–dyn_a,54,247,True,,
+dung_yen,6,1.3-1.7,23,vật động,0.3,9.4,False,False,74.7,link3–dyn_a,54,248,True,,
+dung_yen,6,1.3-1.7,24,vật động,0.3,30.0,False,False,141.8,link3–dyn_a,54,230,True,,
+dung_yen,6,1.3-1.7,25,vật động,0.3,9.4,False,False,122.7,link3–dyn_a,54,250,True,,
+dung_yen,6,1.3-1.7,26,vật động,0.1,30.0,False,False,81.5,link1–dyn_a,54,177,True,,
+dung_yen,6,1.3-1.7,27,vật động,0.3,9.4,False,False,233.0,tool_link–dyn_a,54,211,True,,
+dung_yen,6,1.3-1.7,28,vật động,0.2,9.4,False,False,78.5,link3–dyn_a,54,321,True,,
+dung_yen,6,1.3-1.7,29,vật động,0.1,9.4,False,False,33.1,link3–dyn_a,54,315,True,,
+dung_yen,6,1.7-2.3,0,vật động,0.2,30.0,False,False,144.1,link3–dyn_a,54,200,True,,
+dung_yen,6,1.7-2.3,1,vật động,0.2,9.4,False,False,15.0,link3–dyn_a,54,242,True,,
+dung_yen,6,1.7-2.3,2,vật động,0.2,30.0,False,False,132.9,right_link–dyn_a,54,208,True,,
+dung_yen,6,1.7-2.3,3,vật động,0.1,30.0,False,False,54.5,link2–dyn_a,54,173,True,,
+dung_yen,6,1.7-2.3,4,vật động,0.2,9.4,False,False,198.3,link1–dyn_a,54,252,True,,
+dung_yen,6,1.7-2.3,5,vật động,0.2,30.0,False,False,172.4,link5–dyn_a,54,216,True,,
+dung_yen,6,1.7-2.3,6,vật động,0.2,30.0,False,False,59.0,link3–dyn_a,54,252,True,,
+dung_yen,6,1.7-2.3,7,vật động,0.2,30.0,False,False,153.4,link4–dyn_a,54,192,True,,
+dung_yen,6,1.7-2.3,8,vật động,0.2,9.4,False,False,157.7,tool_link–dyn_a,54,227,True,,
+dung_yen,6,1.7-2.3,9,vật động,0.2,9.4,False,False,148.8,link3–dyn_a,54,213,True,,
+dung_yen,6,1.7-2.3,10,vật động,0.2,30.0,False,False,130.4,link3–dyn_a,54,229,True,,
+dung_yen,6,1.7-2.3,11,vật động,0.1,30.0,False,False,152.3,link4–dyn_a,54,95,True,,
+dung_yen,6,1.7-2.3,12,vật động,0.2,30.0,False,False,80.7,link1–dyn_a,54,254,True,,
+dung_yen,6,1.7-2.3,13,vật động,0.2,30.0,False,False,93.6,link2–dyn_a,54,197,True,,
+dung_yen,6,1.7-2.3,14,vật động,0.1,30.0,False,False,86.4,link3–dyn_a,54,151,True,,
+dung_yen,6,1.7-2.3,15,vật động,0.2,9.4,False,False,71.6,link3–dyn_a,54,239,True,,
+dung_yen,6,1.7-2.3,16,vật động,0.2,9.4,False,False,252.3,link1–dyn_a,54,192,True,,
+dung_yen,6,1.7-2.3,17,vật động,0.1,30.0,False,False,64.8,link2–dyn_a,54,197,True,,
+dung_yen,6,1.7-2.3,18,vật động,0.2,30.0,False,False,70.8,link1–dyn_a,54,258,True,,
+dung_yen,6,1.7-2.3,19,vật động,0.2,30.0,False,False,131.0,link3–dyn_a,54,201,True,,
+dung_yen,6,1.7-2.3,20,vật động,0.2,9.4,False,False,189.4,link3–dyn_a,54,213,True,,
+dung_yen,6,1.7-2.3,21,vật động,0.2,30.0,False,False,66.9,link1–dyn_a,54,209,True,,
+dung_yen,6,1.7-2.3,22,vật động,0.2,9.4,False,False,175.4,link3–dyn_a,54,238,True,,
+dung_yen,6,1.7-2.3,23,vật động,0.2,30.0,False,False,56.3,link1–dyn_a,54,223,True,,
+dung_yen,6,1.7-2.3,24,vật động,0.1,9.4,False,False,166.5,link3–dyn_a,54,122,True,,
+dung_yen,6,1.7-2.3,25,vật động,0.2,30.0,False,False,102.2,link1–dyn_a,54,201,True,,
+dung_yen,6,1.7-2.3,26,vật động,0.1,30.0,False,False,146.9,link1–dyn_a,54,97,True,,
+dung_yen,6,1.7-2.3,27,vật động,0.2,9.4,False,False,170.3,link1–dyn_a,54,211,True,,
+dung_yen,6,1.7-2.3,28,vật động,0.1,30.0,False,False,85.7,link3–dyn_a,54,129,True,,
+dung_yen,6,1.7-2.3,29,vật động,0.2,30.0,False,False,210.2,tool_link–dyn_a,54,195,True,,
+sai_so,8,0.0,0,hộp đặt thêm,0.0,30.0,False,False,29.9,left_link–dyn_hop,,146,True,,
+sai_so,8,0.0,1,hộp đặt thêm,0.0,30.0,False,False,21.1,left_link–dyn_hop,,152,True,,
+sai_so,8,0.0,2,hộp đặt thêm,0.0,30.0,False,False,31.9,right_link–dyn_hop,,149,True,,
+sai_so,8,0.0,3,hộp đặt thêm,0.0,9.4,False,False,16.7,right_link–dyn_hop,,144,True,,
+sai_so,8,0.0,4,hộp đặt thêm,0.0,9.4,False,False,25.9,tool_link–dyn_hop,,137,True,,
+sai_so,8,0.0,5,hộp đặt thêm,0.0,9.4,False,False,33.5,left_link–dyn_hop,,149,True,,
+sai_so,8,0.0,6,hộp đặt thêm,0.0,30.0,False,False,30.0,tool_link–dyn_hop,,145,True,,
+sai_so,8,0.0,7,hộp đặt thêm,0.0,30.0,False,False,30.7,right_link–dyn_hop,,130,True,,
+sai_so,8,0.0,8,hộp đặt thêm,0.0,30.0,False,False,32.1,right_link–dyn_hop,,131,True,,
+sai_so,8,0.0,9,hộp đặt thêm,0.0,9.4,False,False,34.8,left_link–dyn_hop,,139,True,,
+sai_so,8,0.0,10,vật động,0.3,30.0,False,False,153.1,link3–dyn_a,209,227,True,,
+sai_so,8,0.0,11,vật động,0.3,30.0,False,False,97.6,link3–dyn_a,209,422,True,,
+sai_so,8,0.0,12,vật động,0.3,30.0,False,False,86.3,link3–dyn_a,54,235,True,,
+sai_so,8,0.0,13,vật động,0.2,30.0,True,False,-9.1,link3–dyn_a,54,289,False,,
+sai_so,8,0.0,14,vật động,0.2,30.0,False,False,93.1,link1–dyn_a,209,220,True,,
+sai_so,8,0.0,15,vật động,0.1,9.4,False,False,111.6,tool_link–dyn_a,229,407,True,,
+sai_so,8,0.0,16,vật động,0.3,9.4,False,False,66.1,link2–dyn_a,54,246,True,,
+sai_so,8,0.0,17,vật động,0.1,30.0,False,False,105.4,link2–dyn_a,189,115,True,,
+sai_so,8,0.0,18,vật động,0.2,30.0,False,False,76.2,link6–dyn_a,54,252,True,,
+sai_so,8,0.0,19,vật động,0.3,9.4,False,False,27.9,link3–dyn_a,54,284,True,,
+sai_so,8,5.0,0,hộp đặt thêm,0.0,30.0,False,False,28.5,right_link–dyn_hop,,146,True,,
+sai_so,8,5.0,1,hộp đặt thêm,0.0,30.0,False,False,22.2,left_link–dyn_hop,,152,True,,
+sai_so,8,5.0,2,hộp đặt thêm,0.0,30.0,False,False,31.2,left_link–dyn_hop,,142,True,,
+sai_so,8,5.0,3,hộp đặt thêm,0.0,9.4,False,False,16.6,right_link–dyn_hop,,137,True,,
+sai_so,8,5.0,4,hộp đặt thêm,0.0,9.4,False,False,30.2,right_link–dyn_hop,,130,True,,
+sai_so,8,5.0,5,hộp đặt thêm,0.0,9.4,False,False,33.1,left_link–dyn_hop,,149,True,,
+sai_so,8,5.0,6,hộp đặt thêm,0.0,30.0,False,False,22.8,left_link–dyn_hop,,145,True,,
+sai_so,8,5.0,7,hộp đặt thêm,0.0,30.0,False,False,25.9,right_link–dyn_hop,,130,True,,
+sai_so,8,5.0,8,hộp đặt thêm,0.0,30.0,False,False,33.0,right_link–dyn_hop,,131,True,,
+sai_so,8,5.0,9,hộp đặt thêm,0.0,9.4,False,False,29.9,left_link–dyn_hop,,139,True,,
+sai_so,8,5.0,10,vật động,0.3,30.0,False,False,146.1,link2–dyn_a,219,231,True,,
+sai_so,8,5.0,11,vật động,0.3,30.0,False,False,98.8,link3–dyn_a,209,422,True,,
+sai_so,8,5.0,12,vật động,0.3,30.0,False,False,86.4,link3–dyn_a,54,239,True,,
+sai_so,8,5.0,13,vật động,0.2,30.0,True,False,-9.6,link3–dyn_a,54,289,False,,
+sai_so,8,5.0,14,vật động,0.2,30.0,False,False,92.7,link1–dyn_a,209,219,True,,
+sai_so,8,5.0,15,vật động,0.1,9.4,False,False,128.5,link3–dyn_a,404,140,True,,
+sai_so,8,5.0,16,vật động,0.3,9.4,False,False,66.8,link2–dyn_a,54,239,True,,
+sai_so,8,5.0,17,vật động,0.1,30.0,False,False,104.8,link2–dyn_a,229,127,True,,
+sai_so,8,5.0,18,vật động,0.2,30.0,False,False,76.6,link6–dyn_a,54,252,True,,
+sai_so,8,5.0,19,vật động,0.3,9.4,False,False,26.1,link3–dyn_a,54,259,True,,
+sai_so,8,10.0,0,hộp đặt thêm,0.0,30.0,False,False,28.4,right_link–dyn_hop,,146,True,,
+sai_so,8,10.0,1,hộp đặt thêm,0.0,30.0,False,False,17.6,left_link–dyn_hop,,152,True,,
+sai_so,8,10.0,2,hộp đặt thêm,0.0,30.0,False,False,30.9,left_link–dyn_hop,,142,True,,
+sai_so,8,10.0,3,hộp đặt thêm,0.0,9.4,False,False,29.6,left_link–dyn_hop,,144,True,,
+sai_so,8,10.0,4,hộp đặt thêm,0.0,9.4,False,False,29.1,right_link–dyn_hop,,130,True,,
+sai_so,8,10.0,5,hộp đặt thêm,0.0,9.4,False,False,32.8,left_link–dyn_hop,,149,True,,
+sai_so,8,10.0,6,hộp đặt thêm,0.0,30.0,False,False,22.9,left_link–dyn_hop,,145,True,,
+sai_so,8,10.0,7,hộp đặt thêm,0.0,30.0,False,False,26.9,right_link–dyn_hop,,130,True,,
+sai_so,8,10.0,8,hộp đặt thêm,0.0,30.0,False,False,21.7,right_link–dyn_hop,,131,True,,
+sai_so,8,10.0,9,hộp đặt thêm,0.0,9.4,False,False,26.4,left_link–dyn_hop,,139,True,,
+sai_so,8,10.0,10,vật động,0.3,30.0,False,False,147.6,link2–dyn_a,209,212,True,,
+sai_so,8,10.0,11,vật động,0.3,30.0,False,False,128.4,left_link–dyn_a,219,392,True,,
+sai_so,8,10.0,12,vật động,0.3,30.0,False,False,87.3,link3–dyn_a,54,237,True,,
+sai_so,8,10.0,13,vật động,0.2,30.0,True,False,-10.3,link3–dyn_a,54,289,False,,
+sai_so,8,10.0,14,vật động,0.2,30.0,False,False,95.1,link1–dyn_a,199,226,True,,
+sai_so,8,10.0,15,vật động,0.1,9.4,False,False,124.4,link3–dyn_a,429,138,True,,
+sai_so,8,10.0,16,vật động,0.3,9.4,False,False,71.9,link2–dyn_a,54,263,True,,
+sai_so,8,10.0,17,vật động,0.1,30.0,False,False,106.7,link2–dyn_a,194,124,True,,
+sai_so,8,10.0,18,vật động,0.2,30.0,False,False,72.7,link6–dyn_a,54,252,True,,
+sai_so,8,10.0,19,vật động,0.3,9.4,False,False,23.6,link3–dyn_a,54,268,True,,
+sai_so,8,15.0,0,hộp đặt thêm,0.0,30.0,False,False,27.9,right_link–dyn_hop,,146,True,,
+sai_so,8,15.0,1,hộp đặt thêm,0.0,30.0,False,False,15.9,left_link–dyn_hop,,152,True,,
+sai_so,8,15.0,2,hộp đặt thêm,0.0,30.0,False,False,30.6,left_link–dyn_hop,,142,True,,
+sai_so,8,15.0,3,hộp đặt thêm,0.0,9.4,False,False,29.9,left_link–dyn_hop,,144,True,,
+sai_so,8,15.0,4,hộp đặt thêm,0.0,9.4,False,False,31.0,left_link–dyn_hop,,130,True,,
+sai_so,8,15.0,5,hộp đặt thêm,0.0,9.4,False,False,32.4,left_link–dyn_hop,,149,True,,
+sai_so,8,15.0,6,hộp đặt thêm,0.0,30.0,False,False,13.7,right_link–dyn_hop,,145,True,,
+sai_so,8,15.0,7,hộp đặt thêm,0.0,30.0,False,False,25.7,right_link–dyn_hop,,130,True,,
+sai_so,8,15.0,8,hộp đặt thêm,0.0,30.0,False,False,20.4,right_link–dyn_hop,,131,True,,
+sai_so,8,15.0,9,hộp đặt thêm,0.0,9.4,False,False,24.7,left_link–dyn_hop,,139,True,,
+sai_so,8,15.0,10,vật động,0.3,30.0,False,False,148.5,link2–dyn_a,209,223,True,,
+sai_so,8,15.0,11,vật động,0.3,30.0,False,False,97.2,link3–dyn_a,204,422,True,,
+sai_so,8,15.0,12,vật động,0.3,30.0,False,False,86.8,link3–dyn_a,54,271,True,,
+sai_so,8,15.0,13,vật động,0.2,30.0,True,False,-10.7,link3–dyn_a,54,289,False,,
+sai_so,8,15.0,14,vật động,0.2,30.0,False,False,96.9,link1–dyn_a,199,236,True,,
+sai_so,8,15.0,15,vật động,0.1,9.4,False,False,114.4,link3–dyn_a,389,144,True,,
+sai_so,8,15.0,16,vật động,0.3,9.4,False,False,68.8,link2–dyn_a,54,269,True,,
+sai_so,8,15.0,17,vật động,0.1,30.0,False,False,106.0,link2–dyn_a,194,118,True,,
+sai_so,8,15.0,18,vật động,0.2,30.0,False,False,69.8,link6–dyn_a,54,252,True,,
+sai_so,8,15.0,19,vật động,0.3,9.4,False,False,26.0,link3–dyn_a,54,260,True,,
+sai_so,8,20.0,0,hộp đặt thêm,0.0,30.0,False,False,26.9,right_link–dyn_hop,,146,True,,
+sai_so,8,20.0,1,hộp đặt thêm,0.0,30.0,False,False,14.0,left_link–dyn_hop,,152,True,,
+sai_so,8,20.0,2,hộp đặt thêm,0.0,30.0,False,False,30.3,left_link–dyn_hop,,142,True,,
+sai_so,8,20.0,3,hộp đặt thêm,0.0,9.4,False,False,4.9,left_link–dyn_hop,,154,True,,
+sai_so,8,20.0,4,hộp đặt thêm,0.0,9.4,False,False,28.1,left_link–dyn_hop,,130,True,,
+sai_so,8,20.0,5,hộp đặt thêm,0.0,9.4,False,False,30.5,left_link–dyn_hop,,149,True,,
+sai_so,8,20.0,6,hộp đặt thêm,0.0,30.0,False,False,34.8,right_link–dyn_hop,,145,True,,
+sai_so,8,20.0,7,hộp đặt thêm,0.0,30.0,False,False,21.2,right_link–dyn_hop,,130,True,,
+sai_so,8,20.0,8,hộp đặt thêm,0.0,30.0,False,False,6.7,left_link–dyn_hop,,131,True,,
+sai_so,8,20.0,9,hộp đặt thêm,0.0,9.4,False,False,25.2,left_link–dyn_hop,,139,True,,
+sai_so,8,20.0,10,vật động,0.3,30.0,False,False,143.4,link3–dyn_a,209,215,True,,
+sai_so,8,20.0,11,vật động,0.3,30.0,False,False,96.0,link3–dyn_a,204,422,True,,
+sai_so,8,20.0,12,vật động,0.3,30.0,False,False,92.6,link3–dyn_a,54,275,True,,
+sai_so,8,20.0,13,vật động,0.2,30.0,True,False,-10.7,link3–dyn_a,54,289,False,,
+sai_so,8,20.0,14,vật động,0.2,30.0,False,False,92.4,link1–dyn_a,199,219,True,,
+sai_so,8,20.0,15,vật động,0.1,9.4,False,False,114.6,link3–dyn_a,429,133,True,,
+sai_so,8,20.0,16,vật động,0.3,9.4,False,False,65.2,link2–dyn_a,54,227,True,,
+sai_so,8,20.0,17,vật động,0.1,30.0,False,False,111.6,link2–dyn_a,194,120,True,,
+sai_so,8,20.0,18,vật động,0.2,30.0,False,False,70.9,link6–dyn_a,54,297,True,,
+sai_so,8,20.0,19,vật động,0.3,9.4,False,False,25.7,link3–dyn_a,54,260,True,,
+sai_so,8,30.0,0,hộp đặt thêm,0.0,30.0,False,False,21.1,right_link–dyn_hop,,146,True,,
+sai_so,8,30.0,1,hộp đặt thêm,0.0,30.0,False,False,9.4,left_link–dyn_hop,,152,True,,
+sai_so,8,30.0,2,hộp đặt thêm,0.0,30.0,False,False,24.6,right_link–dyn_hop,,142,True,,
+sai_so,8,30.0,3,hộp đặt thêm,0.0,9.4,False,False,5.6,right_link–dyn_hop,,144,True,,
+sai_so,8,30.0,4,hộp đặt thêm,0.0,9.4,False,False,24.2,left_link–dyn_hop,,130,True,,
+sai_so,8,30.0,5,hộp đặt thêm,0.0,9.4,False,False,28.7,left_link–dyn_hop,,149,True,,
+sai_so,8,30.0,6,hộp đặt thêm,0.0,30.0,False,False,34.8,right_link–dyn_hop,,145,True,,
+sai_so,8,30.0,7,hộp đặt thêm,0.0,30.0,False,False,9.5,right_link–dyn_hop,,130,True,,
+sai_so,8,30.0,8,hộp đặt thêm,0.0,30.0,False,False,6.6,left_link–dyn_hop,,131,True,,
+sai_so,8,30.0,9,hộp đặt thêm,0.0,9.4,False,False,22.8,left_link–dyn_hop,,139,True,,
+sai_so,8,30.0,10,vật động,0.3,30.0,False,False,130.5,link3–dyn_a,209,236,True,,
+sai_so,8,30.0,11,vật động,0.3,30.0,False,False,94.9,link3–dyn_a,219,422,True,,
+sai_so,8,30.0,12,vật động,0.3,30.0,False,False,90.6,link3–dyn_a,54,265,True,,
+sai_so,8,30.0,13,vật động,0.2,30.0,True,False,-7.7,link3–dyn_a,54,289,False,,
+sai_so,8,30.0,14,vật động,0.2,30.0,False,False,89.1,link1–dyn_a,199,212,True,,
+sai_so,8,30.0,15,vật động,0.1,9.4,False,False,115.4,link3–dyn_a,429,143,True,,
+sai_so,8,30.0,16,vật động,0.3,9.4,False,False,62.3,link2–dyn_a,54,235,True,,
+sai_so,8,30.0,17,vật động,0.1,30.0,False,False,113.1,link2–dyn_a,194,161,True,,
+sai_so,8,30.0,18,vật động,0.2,30.0,False,False,71.9,link6–dyn_a,54,317,True,,
+sai_so,8,30.0,19,vật động,0.3,9.4,False,False,25.6,link3–dyn_a,54,255,True,,
+luc_dat,,12 ms,1,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.2,0.0
+luc_dat,,12 ms,2,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.2,0.035
+luc_dat,,12 ms,3,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.2,0.07
+luc_dat,,12 ms,4,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.195,0.0
+luc_dat,,12 ms,5,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.195,0.035
+luc_dat,,12 ms,6,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.195,0.07
+luc_dat,,12 ms,7,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.19,0.0
+luc_dat,,12 ms,8,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.19,0.035
+luc_dat,,12 ms,9,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.19,0.07
+luc_dat,,12 ms,10,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.185,0.0
+luc_dat,,12 ms,11,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.185,0.035
+luc_dat,,12 ms,12,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.185,0.07
+luc_dat,,12 ms,13,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.18,0.0
+luc_dat,,12 ms,14,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.18,0.035
+luc_dat,,12 ms,15,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.18,0.07
+luc_dat,,12 ms,16,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.175,0.0
+luc_dat,,12 ms,17,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.175,0.035
+luc_dat,,12 ms,18,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.175,0.07
+luc_dat,,12 ms,19,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.17,0.0
+luc_dat,,12 ms,20,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.17,0.035
+luc_dat,,12 ms,21,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.17,0.07
+luc_dat,,12 ms,22,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.165,0.0
+luc_dat,,12 ms,23,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.165,0.035
+luc_dat,,12 ms,24,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.165,0.07
+luc_dat,,12 ms,25,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.16,0.0
+luc_dat,,12 ms,26,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.16,0.035
+luc_dat,,12 ms,27,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.16,0.07
+luc_dat,,12 ms,28,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.155,0.0
+luc_dat,,12 ms,29,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.155,0.035
+luc_dat,,12 ms,30,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.155,0.07
+luc_dat,,12 ms,31,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.15,0.0
+luc_dat,,12 ms,32,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.15,0.035
+luc_dat,,12 ms,33,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.15,0.07
+luc_dat,,12 ms,34,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.145,0.0
+luc_dat,,12 ms,35,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.145,0.035
+luc_dat,,12 ms,36,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.145,0.07
+luc_dat,,12 ms,37,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.14,0.0
+luc_dat,,12 ms,38,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.14,0.035
+luc_dat,,12 ms,39,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.14,0.07
+luc_dat,,12 ms,40,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.135,0.0
+luc_dat,,12 ms,41,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.135,0.035
+luc_dat,,12 ms,42,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.135,0.07
+luc_dat,,12 ms,43,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.13,0.0
+luc_dat,,12 ms,44,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.13,0.035
+luc_dat,,12 ms,45,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.13,0.07
+luc_dat,,12 ms,46,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.125,0.0
+luc_dat,,12 ms,47,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.125,0.035
+luc_dat,,12 ms,48,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.125,0.07
+luc_dat,,12 ms,49,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.12,0.0
+luc_dat,,12 ms,50,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.12,0.035
+luc_dat,,12 ms,51,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.12,0.07
+luc_dat,,12 ms,52,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.115,0.0
+luc_dat,,12 ms,53,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.115,0.035
+luc_dat,,12 ms,54,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.115,0.07
+luc_dat,,12 ms,55,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.11,0.0
+luc_dat,,12 ms,56,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.11,0.035
+luc_dat,,12 ms,57,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.11,0.07
+luc_dat,,12 ms,58,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.105,0.0
+luc_dat,,12 ms,59,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.105,0.035
+luc_dat,,12 ms,60,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.105,0.07
+luc_dat,,12 ms,61,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.1,0.0
+luc_dat,,12 ms,62,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.1,0.035
+luc_dat,,12 ms,63,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.1,0.07
+luc_dat,,12 ms,64,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.095,0.0
+luc_dat,,12 ms,65,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.095,0.035
+luc_dat,,12 ms,66,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.095,0.07
+luc_dat,,12 ms,67,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.09,0.0
+luc_dat,,12 ms,68,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.09,0.035
+luc_dat,,12 ms,69,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.09,0.07
+luc_dat,,12 ms,70,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.085,0.0
+luc_dat,,12 ms,71,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.085,0.035
+luc_dat,,12 ms,72,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.085,0.07
+luc_dat,,12 ms,73,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.08,0.0
+luc_dat,,12 ms,74,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.08,0.035
+luc_dat,,12 ms,75,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.08,0.07
+luc_dat,,12 ms,76,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.075,0.0
+luc_dat,,12 ms,77,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.075,0.035
+luc_dat,,12 ms,78,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.075,0.07
+luc_dat,,12 ms,79,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.07,0.0
+luc_dat,,12 ms,80,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.07,0.035
+luc_dat,,12 ms,81,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.07,0.07
+luc_dat,,12 ms,82,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.065,0.0
+luc_dat,,12 ms,83,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.065,0.035
+luc_dat,,12 ms,84,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.065,0.07
+luc_dat,,12 ms,85,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.06,0.0
+luc_dat,,12 ms,86,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.06,0.035
+luc_dat,,12 ms,87,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.06,0.07
+luc_dat,,12 ms,88,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.055,0.0
+luc_dat,,12 ms,89,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.055,0.035
+luc_dat,,12 ms,90,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.055,0.07
+luc_dat,,12 ms,91,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.05,0.0
+luc_dat,,12 ms,92,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.05,0.035
+luc_dat,,12 ms,93,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.05,0.07
+luc_dat,,12 ms,94,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.045,0.0
+luc_dat,,12 ms,95,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.045,0.035
+luc_dat,,12 ms,96,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.045,0.07
+luc_dat,,12 ms,97,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.04,0.0
+luc_dat,,12 ms,98,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.04,0.035
+luc_dat,,12 ms,99,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.04,0.07
+luc_dat,,12 ms,100,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.035,0.0
+luc_dat,,12 ms,101,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.035,0.035
+luc_dat,,12 ms,102,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.035,0.07
+luc_dat,,12 ms,103,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.03,0.0
+luc_dat,,12 ms,104,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.03,0.035
+luc_dat,,12 ms,105,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.03,0.07
+luc_dat,,12 ms,106,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.025,0.0
+luc_dat,,12 ms,107,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.025,0.035
+luc_dat,,12 ms,108,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.025,0.07
+luc_dat,,12 ms,109,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.02,0.0
+luc_dat,,12 ms,110,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.02,0.035
+luc_dat,,12 ms,111,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.02,0.07
+luc_dat,,12 ms,112,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.015,0.0
+luc_dat,,12 ms,113,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.015,0.035
+luc_dat,,12 ms,114,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.015,0.07
+luc_dat,,12 ms,115,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.01,0.0
+luc_dat,,12 ms,116,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.01,0.035
+luc_dat,,12 ms,117,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,-0.01,0.07
+luc_dat,,12 ms,118,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,-0.005,0.0
+luc_dat,,12 ms,119,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,-0.005,0.035
+luc_dat,,12 ms,120,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,-0.005,0.07
+luc_dat,,12 ms,121,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.0,0.0
+luc_dat,,12 ms,122,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.0,0.035
+luc_dat,,12 ms,123,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.0,0.07
+luc_dat,,12 ms,124,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.005,0.0
+luc_dat,,12 ms,125,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,0.005,0.035
+luc_dat,,12 ms,126,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.005,0.07
+luc_dat,,12 ms,127,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.01,0.0
+luc_dat,,12 ms,128,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.01,0.035
+luc_dat,,12 ms,129,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.01,0.07
+luc_dat,,12 ms,130,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.015,0.0
+luc_dat,,12 ms,131,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.015,0.035
+luc_dat,,12 ms,132,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.015,0.07
+luc_dat,,12 ms,133,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.02,0.0
+luc_dat,,12 ms,134,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.02,0.035
+luc_dat,,12 ms,135,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.02,0.07
+luc_dat,,12 ms,136,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.025,0.0
+luc_dat,,12 ms,137,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.025,0.035
+luc_dat,,12 ms,138,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.025,0.07
+luc_dat,,12 ms,139,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.03,0.0
+luc_dat,,12 ms,140,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.03,0.035
+luc_dat,,12 ms,141,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.03,0.07
+luc_dat,,12 ms,142,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.035,0.0
+luc_dat,,12 ms,143,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.035,0.035
+luc_dat,,12 ms,144,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.035,0.07
+luc_dat,,12 ms,145,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.04,0.0
+luc_dat,,12 ms,146,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.04,0.035
+luc_dat,,12 ms,147,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.04,0.07
+luc_dat,,12 ms,148,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.045,0.0
+luc_dat,,12 ms,149,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.045,0.035
+luc_dat,,12 ms,150,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.045,0.07
+luc_dat,,12 ms,151,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.05,0.0
+luc_dat,,12 ms,152,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.05,0.035
+luc_dat,,12 ms,153,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.05,0.07
+luc_dat,,12 ms,154,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.055,0.0
+luc_dat,,12 ms,155,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.055,0.035
+luc_dat,,12 ms,156,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.055,0.07
+luc_dat,,12 ms,157,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.06,0.0
+luc_dat,,12 ms,158,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.06,0.035
+luc_dat,,12 ms,159,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.06,0.07
+luc_dat,,12 ms,160,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.065,0.0
+luc_dat,,12 ms,161,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.065,0.035
+luc_dat,,12 ms,162,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,6,True,0.065,0.07
+luc_dat,,12 ms,163,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,6,True,0.07,0.0
+luc_dat,,12 ms,164,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,7,True,0.07,0.035
+luc_dat,,12 ms,165,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,7,True,0.07,0.07
+luc_dat,,12 ms,166,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,7,True,0.075,0.0
+luc_dat,,12 ms,167,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,7,True,0.075,0.035
+luc_dat,,12 ms,168,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,8,True,0.075,0.07
+luc_dat,,12 ms,169,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,8,True,0.08,0.0
+luc_dat,,12 ms,170,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,8,True,0.08,0.035
+luc_dat,,12 ms,171,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,8,True,0.08,0.07
+luc_dat,,12 ms,172,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,8,True,0.085,0.0
+luc_dat,,12 ms,173,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,6,True,0.085,0.035
+luc_dat,,12 ms,174,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,8,True,0.085,0.07
+luc_dat,,12 ms,175,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,9,True,0.09,0.0
+luc_dat,,12 ms,176,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,8,True,0.09,0.035
+luc_dat,,12 ms,177,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,10,True,0.09,0.07
+luc_dat,,12 ms,178,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,10,True,0.095,0.0
+luc_dat,,12 ms,179,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,9,True,0.095,0.035
+luc_dat,,12 ms,180,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,10,True,0.095,0.07
+luc_dat,,12 ms,181,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,10,True,0.1,0.0
+luc_dat,,12 ms,182,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,10,True,0.1,0.035
+luc_dat,,12 ms,183,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,10,True,0.1,0.07
+luc_dat,,12 ms,184,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,10,True,0.105,0.0
+luc_dat,,12 ms,185,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,10,True,0.105,0.035
+luc_dat,,12 ms,186,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,9,True,0.105,0.07
+luc_dat,,12 ms,187,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,13,True,0.11,0.0
+luc_dat,,12 ms,188,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,11,True,0.11,0.035
+luc_dat,,12 ms,189,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,11,True,0.11,0.07
+luc_dat,,12 ms,190,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,13,True,0.115,0.0
+luc_dat,,12 ms,191,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,12,True,0.115,0.035
+luc_dat,,12 ms,192,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,13,True,0.115,0.07
+luc_dat,,50 ms,1,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.2,0.0
+luc_dat,,50 ms,2,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.2,0.035
+luc_dat,,50 ms,3,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.2,0.07
+luc_dat,,50 ms,4,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.195,0.0
+luc_dat,,50 ms,5,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.195,0.035
+luc_dat,,50 ms,6,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.195,0.07
+luc_dat,,50 ms,7,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.19,0.0
+luc_dat,,50 ms,8,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.19,0.035
+luc_dat,,50 ms,9,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.19,0.07
+luc_dat,,50 ms,10,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.185,0.0
+luc_dat,,50 ms,11,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.185,0.035
+luc_dat,,50 ms,12,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.185,0.07
+luc_dat,,50 ms,13,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.18,0.0
+luc_dat,,50 ms,14,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.18,0.035
+luc_dat,,50 ms,15,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.18,0.07
+luc_dat,,50 ms,16,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.175,0.0
+luc_dat,,50 ms,17,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.175,0.035
+luc_dat,,50 ms,18,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.175,0.07
+luc_dat,,50 ms,19,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.17,0.0
+luc_dat,,50 ms,20,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.17,0.035
+luc_dat,,50 ms,21,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.17,0.07
+luc_dat,,50 ms,22,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.165,0.0
+luc_dat,,50 ms,23,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.165,0.035
+luc_dat,,50 ms,24,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.165,0.07
+luc_dat,,50 ms,25,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.16,0.0
+luc_dat,,50 ms,26,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.16,0.035
+luc_dat,,50 ms,27,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.16,0.07
+luc_dat,,50 ms,28,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.155,0.0
+luc_dat,,50 ms,29,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.155,0.035
+luc_dat,,50 ms,30,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.155,0.07
+luc_dat,,50 ms,31,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.15,0.0
+luc_dat,,50 ms,32,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.15,0.035
+luc_dat,,50 ms,33,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.15,0.07
+luc_dat,,50 ms,34,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.145,0.0
+luc_dat,,50 ms,35,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.145,0.035
+luc_dat,,50 ms,36,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.145,0.07
+luc_dat,,50 ms,37,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.14,0.0
+luc_dat,,50 ms,38,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.14,0.035
+luc_dat,,50 ms,39,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.14,0.07
+luc_dat,,50 ms,40,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.135,0.0
+luc_dat,,50 ms,41,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.135,0.035
+luc_dat,,50 ms,42,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.135,0.07
+luc_dat,,50 ms,43,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.13,0.0
+luc_dat,,50 ms,44,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.13,0.035
+luc_dat,,50 ms,45,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.13,0.07
+luc_dat,,50 ms,46,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.125,0.0
+luc_dat,,50 ms,47,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.125,0.035
+luc_dat,,50 ms,48,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.125,0.07
+luc_dat,,50 ms,49,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.12,0.0
+luc_dat,,50 ms,50,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.12,0.035
+luc_dat,,50 ms,51,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.12,0.07
+luc_dat,,50 ms,52,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.115,0.0
+luc_dat,,50 ms,53,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.115,0.035
+luc_dat,,50 ms,54,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.115,0.07
+luc_dat,,50 ms,55,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.11,0.0
+luc_dat,,50 ms,56,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.11,0.035
+luc_dat,,50 ms,57,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.11,0.07
+luc_dat,,50 ms,58,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.105,0.0
+luc_dat,,50 ms,59,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.105,0.035
+luc_dat,,50 ms,60,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.105,0.07
+luc_dat,,50 ms,61,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.1,0.0
+luc_dat,,50 ms,62,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.1,0.035
+luc_dat,,50 ms,63,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.1,0.07
+luc_dat,,50 ms,64,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.095,0.0
+luc_dat,,50 ms,65,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.095,0.035
+luc_dat,,50 ms,66,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.095,0.07
+luc_dat,,50 ms,67,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.09,0.0
+luc_dat,,50 ms,68,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.09,0.035
+luc_dat,,50 ms,69,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.09,0.07
+luc_dat,,50 ms,70,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.085,0.0
+luc_dat,,50 ms,71,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.085,0.035
+luc_dat,,50 ms,72,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.085,0.07
+luc_dat,,50 ms,73,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.08,0.0
+luc_dat,,50 ms,74,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.08,0.035
+luc_dat,,50 ms,75,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.08,0.07
+luc_dat,,50 ms,76,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.075,0.0
+luc_dat,,50 ms,77,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.075,0.035
+luc_dat,,50 ms,78,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.075,0.07
+luc_dat,,50 ms,79,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.07,0.0
+luc_dat,,50 ms,80,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.07,0.035
+luc_dat,,50 ms,81,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.07,0.07
+luc_dat,,50 ms,82,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.065,0.0
+luc_dat,,50 ms,83,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.065,0.035
+luc_dat,,50 ms,84,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.065,0.07
+luc_dat,,50 ms,85,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.06,0.0
+luc_dat,,50 ms,86,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.06,0.035
+luc_dat,,50 ms,87,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.06,0.07
+luc_dat,,50 ms,88,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.055,0.0
+luc_dat,,50 ms,89,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.055,0.035
+luc_dat,,50 ms,90,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.055,0.07
+luc_dat,,50 ms,91,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.05,0.0
+luc_dat,,50 ms,92,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.05,0.035
+luc_dat,,50 ms,93,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.05,0.07
+luc_dat,,50 ms,94,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.045,0.0
+luc_dat,,50 ms,95,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.045,0.035
+luc_dat,,50 ms,96,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.045,0.07
+luc_dat,,50 ms,97,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.04,0.0
+luc_dat,,50 ms,98,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.04,0.035
+luc_dat,,50 ms,99,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.04,0.07
+luc_dat,,50 ms,100,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.035,0.0
+luc_dat,,50 ms,101,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.035,0.035
+luc_dat,,50 ms,102,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.035,0.07
+luc_dat,,50 ms,103,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.03,0.0
+luc_dat,,50 ms,104,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.03,0.035
+luc_dat,,50 ms,105,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.03,0.07
+luc_dat,,50 ms,106,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.025,0.0
+luc_dat,,50 ms,107,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.025,0.035
+luc_dat,,50 ms,108,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.025,0.07
+luc_dat,,50 ms,109,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.02,0.0
+luc_dat,,50 ms,110,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.02,0.035
+luc_dat,,50 ms,111,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.02,0.07
+luc_dat,,50 ms,112,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.015,0.0
+luc_dat,,50 ms,113,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.015,0.035
+luc_dat,,50 ms,114,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.015,0.07
+luc_dat,,50 ms,115,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.01,0.0
+luc_dat,,50 ms,116,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.01,0.035
+luc_dat,,50 ms,117,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.01,0.07
+luc_dat,,50 ms,118,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.005,0.0
+luc_dat,,50 ms,119,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.005,0.035
+luc_dat,,50 ms,120,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,0,True,-0.005,0.07
+luc_dat,,50 ms,121,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.0,0.0
+luc_dat,,50 ms,122,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.0,0.035
+luc_dat,,50 ms,123,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,0.0,0.07
+luc_dat,,50 ms,124,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.005,0.0
+luc_dat,,50 ms,125,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.005,0.035
+luc_dat,,50 ms,126,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,0.005,0.07
+luc_dat,,50 ms,127,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.01,0.0
+luc_dat,,50 ms,128,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.01,0.035
+luc_dat,,50 ms,129,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,0.01,0.07
+luc_dat,,50 ms,130,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.015,0.0
+luc_dat,,50 ms,131,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.015,0.035
+luc_dat,,50 ms,132,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,0.015,0.07
+luc_dat,,50 ms,133,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,0.02,0.0
+luc_dat,,50 ms,134,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,0.02,0.035
+luc_dat,,50 ms,135,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,0.02,0.07
+luc_dat,,50 ms,136,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.025,0.0
+luc_dat,,50 ms,137,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,0.025,0.035
+luc_dat,,50 ms,138,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,0.025,0.07
+luc_dat,,50 ms,139,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.03,0.0
+luc_dat,,50 ms,140,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,0.03,0.035
+luc_dat,,50 ms,141,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.03,0.07
+luc_dat,,50 ms,142,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.035,0.0
+luc_dat,,50 ms,143,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.035,0.035
+luc_dat,,50 ms,144,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.035,0.07
+luc_dat,,50 ms,145,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.04,0.0
+luc_dat,,50 ms,146,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.04,0.035
+luc_dat,,50 ms,147,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,1,True,0.04,0.07
+luc_dat,,50 ms,148,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.045,0.0
+luc_dat,,50 ms,149,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.045,0.035
+luc_dat,,50 ms,150,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.045,0.07
+luc_dat,,50 ms,151,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.05,0.0
+luc_dat,,50 ms,152,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.05,0.035
+luc_dat,,50 ms,153,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.05,0.07
+luc_dat,,50 ms,154,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.055,0.0
+luc_dat,,50 ms,155,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.055,0.035
+luc_dat,,50 ms,156,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.055,0.07
+luc_dat,,50 ms,157,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.06,0.0
+luc_dat,,50 ms,158,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.06,0.035
+luc_dat,,50 ms,159,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,2,True,0.06,0.07
+luc_dat,,50 ms,160,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.065,0.0
+luc_dat,,50 ms,161,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.065,0.035
+luc_dat,,50 ms,162,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.065,0.07
+luc_dat,,50 ms,163,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.07,0.0
+luc_dat,,50 ms,164,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.07,0.035
+luc_dat,,50 ms,165,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,3,True,0.07,0.07
+luc_dat,,50 ms,166,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.075,0.0
+luc_dat,,50 ms,167,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.075,0.035
+luc_dat,,50 ms,168,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.075,0.07
+luc_dat,,50 ms,169,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.08,0.0
+luc_dat,,50 ms,170,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.08,0.035
+luc_dat,,50 ms,171,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.08,0.07
+luc_dat,,50 ms,172,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.085,0.0
+luc_dat,,50 ms,173,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.085,0.035
+luc_dat,,50 ms,174,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.085,0.07
+luc_dat,,50 ms,175,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.09,0.0
+luc_dat,,50 ms,176,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.09,0.035
+luc_dat,,50 ms,177,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.09,0.07
+luc_dat,,50 ms,178,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.095,0.0
+luc_dat,,50 ms,179,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.095,0.035
+luc_dat,,50 ms,180,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,5,True,0.095,0.07
+luc_dat,,50 ms,181,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,6,True,0.1,0.0
+luc_dat,,50 ms,182,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,4,True,0.1,0.035
+luc_dat,,50 ms,183,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,6,True,0.1,0.07
+luc_dat,,50 ms,184,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,7,True,0.105,0.0
+luc_dat,,50 ms,185,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,6,True,0.105,0.035
+luc_dat,,50 ms,186,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,7,True,0.105,0.07
+luc_dat,,50 ms,187,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,8,True,0.11,0.0
+luc_dat,,50 ms,188,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,7,True,0.11,0.035
+luc_dat,,50 ms,189,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,8,True,0.11,0.07
+luc_dat,,50 ms,190,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,8,True,0.115,0.0
+luc_dat,,50 ms,191,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,7,True,0.115,0.035
+luc_dat,,50 ms,192,hộp đặt thêm,0.0,200.0,False,False,177.2,link3–dyn_hop,,8,True,0.115,0.07
