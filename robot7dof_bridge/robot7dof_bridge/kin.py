@@ -341,6 +341,15 @@ def solution_score(q, q_cur, prox=()):
                        "obst_mm": do * 1000, "obst_pair": so.name if so else ""}
 
 
+A_FOLD, FOLD_J3_DEG = 1.0, 70.0      # J3 từ 70° trở lên là gập sâu, hết phạt. 1.0: thắng được phạt đổi dáng (~0.5), thua khi sát giới hạn khớp hay vật cản
+
+
+def fold_penalty(q):
+    """Thành phần cộng thêm vào điểm phạt khi muốn dáng gập sâu (pick_access, ROBOT7DOF_ELBOW=fold). Dùng J3 chứ không dùng khoảng cách khuỷu - trục đế: ở độ cao
+    gắp, J3 = 0 cho 207 mm, J3 = 72° cho 251 mm, mà J3 = -17° cũng có nghiệm 242 mm."""
+    return A_FOLD * max(0.0, FOLD_J3_DEG - math.degrees(q[2])) / FOLD_J3_DEG
+
+
 def grasp_misalignment_deg(R_tool, axes):
     """Δψ (độ): góc giữa hướng đóng ngón (trục y của tool) và pháp tuyến mặt gần nhất của vật hình hộp,
     Δψ = arccos(maxᵢ |y·eᵢ|), eᵢ = ba trục đơn vị của vật (hệ world). Gripper hai ngón song song chỉ kẹp chắc khi

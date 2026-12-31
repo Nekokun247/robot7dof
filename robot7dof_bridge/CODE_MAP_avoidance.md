@@ -107,6 +107,7 @@ Biến môi trường ghi dữ liệu:
 | So cách xử lý vật cản động trên robot ảo | `bash test/run_dynamic.sh 3` (`METHODS="online noesc offline moveit"`) |
 | Hàng trăm vật cản động ngẫu nhiên, không cần ROS | `python3 test/dyn_bench.py -n 100 --csv kq.csv` |
 | Vòng kín, không cần ROS: vật động, hai vật, camera và MoveIt trục trặc, vật đặt thêm, nhiều sự cố trùng nhau (25 nhóm) | `python3 test/loop_suite.py -n 12 --csv kq.csv`, một ca: `--only treo:0` |
+| Dáng gập sâu ở chỗ gắp (`ROBOT7DOF_ELBOW=fold`, `pick_access.elbow_fold`): được khi vật lao vào khuỷu, mất khi vật cắt ngang sát đế từ bên phải | `python3 test/exp_elbow.py --seed 405 -n 9` |
 | Vùng chuyển tiếp: thời gian tới lúc chạm, sai số camera, thời điểm đặt vật | `python3 test/loop_edges.py dang_chay --seed 6 -n 24` (hoặc `dung_yen`, `sai_so`, `luc_dat`) |
 | Bộ lập đường tĩnh, 8 nhóm cảnh ngẫu nhiên | `python3 test/avoid_suite.py -n 25 --csv kq.csv` |
 | MoveIt treo lúc robot đang chạy (chỉ robot ảo) | `python3 test/exp_fault.py --hang 12 --online` |

@@ -346,23 +346,32 @@ class MovePose(FarMove, MotionExec, Node):
             return [qk for _, qk in sols]
         return sols[0][1] if sols else None
 
-    def rank_solutions(self, sols, exclude=(), steps=60, with_score=False, top=None):
+    def rank_solutions(self, sols, exclude=(), steps=60, with_score=False, top=None, extra=None):
         """Nắn từng nghiệm bằng chuyển động tự thân (giữ dáng gần tư thế hiện tại) rồi xếp hạng theo
         kin.solution_score: (bậc, điểm phạt = thiếu khoảng cách giới hạn + đổi dáng + thiếu khoảng cách tự va chạm).
         top: chấm điểm thô mọi nghiệm trước (một truy vấn khoảng cách mỗi nghiệm), chỉ nắn `top` nghiệm tốt nhất
-        (nắn tốn ~60 truy vấn mỗi nghiệm và chỉ làm điểm tốt lên, hiếm khi đảo thứ hạng giữa các nhánh khác nhau)."""
+        (nắn tốn ~60 truy vấn mỗi nghiệm và chỉ làm điểm tốt lên, hiếm khi đảo thứ hạng giữa các nhánh khác nhau).
+        extra(q): điểm phạt cộng thêm; khi có thì nắn quanh chính nghiệm đó, không kéo về dáng hiện tại."""
         q0 = self.arm_q()
         fn = self.dist_fn(exclude)
+
+        def score(q):
+            tier, pen, info = kin.solution_score(q, q0, fn(q))
+            return tier, pen + (0.0 if extra is None else extra(q)), info
         cand = []
         if top is not None and len(sols) > top:
-            raw = sorted(((*kin.solution_score(q, q0, fn(q))[:2], i) for i, q in enumerate(sols)))
+            raw = sorted(((*score(q)[:2], i) for i, q in enumerate(sols)))
             keep = {i for _, _, i in raw[:top]}
             for t_, p_, i in raw[top:]:
-                cand.append((t_, p_, np.asarray(sols[i], float), kin.solution_score(sols[i], q0, fn(sols[i]))[2]))
+                cand.append((t_, p_, np.asarray(sols[i], float), score(sols[i])[2]))
             sols = [sols[i] for i in sorted(keep)]
         for q in sols:
-            q1 = self.refine_q(q, exclude, steps=steps, dist_fn=fn, q_ref=q0)
-            tier, pen, info = kin.solution_score(q1, q0, fn(q1))
+            q1 = self.refine_q(q, exclude, steps=steps, dist_fn=fn, q_ref=q0 if extra is None else q)
+            tier, pen, info = score(q1)
+            if extra is not None:                             # nắn chỉ biết giới hạn khớp, vật cản, độ khéo léo: có thể làm mất dáng muốn có
+                raw = score(q)
+                if raw[:2] < (tier, pen):
+                    q1, (tier, pen, info) = np.asarray(q, float), raw
             cand.append((tier, pen, q1, info))
         cand.sort(key=lambda c: c[:2])
         if with_score:

@@ -2,12 +2,14 @@
 
     lấy rơ J1 (j1_*)                           vào đích luôn theo một chiều của J1, rồi khoá J1 suốt đoạn hạ
     access ── access_options ── _cand_sols     chấm điểm các hướng (grasp_candidates), sinh lần lượt các tư thế đi thẳng tới được
+    ROBOT7DOF_ELBOW=fold                           ưu tiên tư thế gập sâu, J3 lớn (mặc định: gần dáng hiện tại nhất), xem elbow_fold
     prefetch / Prefetch                        chạy trước access_options ở luồng nền trong lúc robot đang làm bước trước"""
 from __future__ import annotations
 
 import builtins
 import itertools
 import math
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -37,11 +39,24 @@ WEAK_OK_DEG = 5.0                   # sát vật làm robot đứng yên 55 s đ
 OUT_OF_REACH = "chạm giới hạn khớp"
 DRAFT_NOTE = "chưa tính đủ"
 TURN_NOTE = "J1 phải đổi chiều khi hạ"
+FOLD_DEG = (-12.0, 80.0, 94.0, -35.0, -84.0, 9.0, 0.0)       # hạt giống IK của dáng gập sâu; J1 tính từ hướng đế -> đích
 PREFETCH_TOL = np.radians([2.0] * 6 + [4.0])
 
 
 class PlanFail(Fail):
     """Có tư thế hợp lệ nhưng bộ lập đường đi xa không lập được đường tới."""
+
+
+def elbow_fold():
+    """Người dùng có chọn dáng gập sâu ở chỗ gắp không (biến môi trường ROBOT7DOF_ELBOW: fold; trống hoặc auto: không).
+
+    Đo 01/01/2027, tay đang mang vật. loop_sim (test/exp_elbow.py, seed 403, 404): khối lao vào khuỷu, sâu như nhau, chạm 45/70 -> 10/70; vật đi theo đường cố định
+    từ bên phải 6/26 -> 12/26. Robot ảo: charge_phai 4/8 -> 0/8, vật cắt ngang từ bên phải ở x = 300 mm 0/8 -> 8/8, vì thân tay chìa sang phải.
+    Được mặt này mất mặt kia nên không làm mặc định."""
+    v = os.environ.get("ROBOT7DOF_ELBOW", "").strip().lower()
+    if v not in ("", "auto", "fold"):
+        raise Fail(f"ROBOT7DOF_ELBOW = '{v}' không hợp lệ (chọn fold | auto)")
+    return v == "fold"
 
 
 def new_count():
@@ -185,9 +200,18 @@ class PickAccess:
     def _cand_sols(self, cands, excl, grasp=None):
         tries = 6 if len(cands) > 3 else 16
         ghosts = self.low_ghosts(excl)
+        fold = elbow_fold() and grasp is not None                # chỉ ở chỗ gắp: chỗ thả sát đế, dáng gập sâu vướng khâu 1
 
         def solve(c, n=None):
             dn = np.asarray(c[3], float) / 1000.0
+            if fold:                         # TRAC-IK trả nghiệm gần hạt giống: phải gieo thêm quanh dáng gập, không thì hiếm khi gặp
+                bx, by = self.base_xy_mm()
+                sd = np.radians(FOLD_DEG)
+                sd[0] += math.atan2(c[3][1] - by, c[3][0] - bx)
+                a = self.mp.solve_ik(FRAME, dn, c[1], tries=max((n or tries) // 2, 2), seed=np.clip(sd, kin.Q_MIN, kin.Q_MAX), perturb=0.5, all_solutions=True,
+                                     ghosts=ghosts) or []
+                b = self.mp.solve_ik(FRAME, dn, c[1], tries=max((n or tries) // 2, 2), perturb=1.0, all_solutions=True, ghosts=ghosts) or []
+                return [q for p in itertools.zip_longest(a, b) for q in p if q is not None]
             return self.mp.solve_ik(FRAME, dn, c[1], tries=n or tries, perturb=1.0, all_solutions=True, ghosts=ghosts) or []
 
         if self.line == "moveit":
@@ -202,9 +226,12 @@ class PickAccess:
             if not sols:
                 return None
             ranked = self.mp.rank_solutions(
-                sols[: max(n_rank, 6) if n == 16 else n_rank], exclude=excl, with_score=True, top=RANK_TOP
+                sols[: max(n_rank, 6) if n == 16 else n_rank], exclude=excl, with_score=True, top=RANK_TOP,
+                **(dict(extra=kin.fold_penalty) if fold else {})
             )
             _, tier, pen, info = ranked[0]
+            if fold:
+                info = dict(info, j3_deg=math.degrees(ranked[0][0][2]))
             if grasp is not None:
                 info = dict(info, lever_mm=grasp.lever_mm(c[1], c[3]))
                 if grasp.axes is not None:
@@ -254,6 +281,7 @@ class PickAccess:
                     if b["obst_mm"] < 59.5
                     else "thân tay cách vật cản ≥ 60 mm"
                 )
+                + (f", gập J3 {b['j3_deg']:.0f}°" if "j3_deg" in b else "")
                 + (f", kẹp lệch mặt vật {b['grasp_deg']:.0f}°" if "grasp_deg" in b else "")
                 + (f", đòn trọng tâm {b['lever_mm']:.0f} mm)" if "lever_mm" in b else ")")
             )

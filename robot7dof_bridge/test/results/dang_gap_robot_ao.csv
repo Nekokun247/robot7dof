@@ -1,0 +1,49 @@
+che_do,lan,ca,v,tham_so,d_min_mm,khau,chu_trinh,J3,thoi_gian_s
+auto,1,charge_phai,0.2,-,0.8,link3,XONG,,47.7
+fold,1,charge_phai,0.2,-,64.6,link4,XONG,68,50.6
+auto,1,cross_phai,0.2,--via 300 170,8.3,link3,XONG,,47.4
+fold,1,cross_phai,0.2,--via 300 170,-59.3,link3,XONG,69,50.7
+auto,2,charge_phai,0.2,-,5.0,link3,XONG,,47.8
+fold,2,charge_phai,0.2,-,11.7,link3,XONG,73,48.5
+auto,2,cross_phai,0.2,--via 300 170,14.8,link3,XONG,,47.5
+fold,2,cross_phai,0.2,--via 300 170,-65.3,link3,XONG,73,52.9
+auto,3,charge_phai,0.2,-,-4.5,link3,XONG,,47.7
+fold,3,charge_phai,0.2,-,89.0,link4,XONG,73,50.1
+auto,3,cross_phai,0.2,--via 300 170,14.8,link3,XONG,,47.3
+fold,3,cross_phai,0.2,--via 300 170,-54.9,link3,XONG,73,50.5
+auto,4,charge_phai,0.2,-,-12.6,link3,XONG,,48.0
+fold,4,charge_phai,0.2,-,93.2,link4,XONG,73,49.4
+auto,4,cross_phai,0.2,--via 300 170,14.4,link3,XONG,,47.0
+fold,4,cross_phai,0.2,--via 300 170,-25.3,link3,XONG,71,52.1
+auto,5,charge_phai,0.2,-,8.9,link3,XONG,,48.5
+fold,5,charge_phai,0.2,-,80.0,link4,XONG,73,50.2
+auto,5,cross_phai,0.2,--via 300 170,15.0,link3,XONG,,47.7
+fold,5,cross_phai,0.2,--via 300 170,-52.5,link3,XONG,73,50.2
+auto,6,charge_phai,0.2,-,18.2,link3,XONG,,48.3
+fold,6,charge_phai,0.2,-,71.2,link4,XONG,73,49.5
+auto,6,cross_phai,0.2,--via 300 170,41.4,link3,XONG,,42.2
+fold,6,cross_phai,0.2,--via 300 170,-52.9,link3,XONG,73,49.8
+auto,7,charge_phai,0.2,-,-5.9,link3,XONG,,47.9
+fold,7,charge_phai,0.2,-,70.3,link4,XONG,73,49.7
+auto,7,cross_phai,0.2,--via 300 170,33.3,link3,XONG,,42.0
+fold,7,cross_phai,0.2,--via 300 170,-52.1,link3,XONG,73,51.3
+auto,8,charge_phai,0.2,-,-17.2,link3,XONG,,48.2
+fold,8,charge_phai,0.2,-,74.3,link4,XONG,73,50.2
+auto,8,cross_phai,0.2,--via 300 170,13.3,link3,XONG,,46.8
+fold,8,cross_phai,0.2,--via 300 170,-51.8,link3,XONG,73,50.5
+auto,1,cross_phai,0.2,-,132.7,link3,XONG,,41.0
+fold,1,cross_phai,0.2,-,129.3,link3,XONG,73,42.2
+auto,1,stopmid_phai,0.2,-,112.4,link3,XONG,,42.8
+fold,1,stopmid_phai,0.2,-,53.2,link3,XONG,71,47.6
+auto,1,charge_trai,0.2,-,36.1,link4,XONG,,46.1
+fold,1,charge_trai,0.2,-,53.4,link4,XONG,73,45.9
+auto,1,cross_trai,0.2,-,119.2,tool_link,XONG,,42.5
+fold,1,cross_trai,0.2,-,122.5,tool_link,XONG,73,45.5
+auto,2,cross_phai,0.2,-,142.5,link3,XONG,,42.3
+fold,2,cross_phai,0.2,-,59.4,link3,XONG,72,47.7
+auto,2,stopmid_phai,0.2,-,146.5,link3,XONG,,41.7
+fold,2,stopmid_phai,0.2,-,41.0,link3,XONG,73,48.9
+auto,2,charge_trai,0.2,-,36.9,link4,XONG,,46.8
+fold,2,charge_trai,0.2,-,40.2,link4,XONG,74,48.1
+auto,2,cross_trai,0.2,-,129.4,tool_link,XONG,,42.7
+fold,2,cross_trai,0.2,-,120.0,tool_link,XONG,73,44.2
