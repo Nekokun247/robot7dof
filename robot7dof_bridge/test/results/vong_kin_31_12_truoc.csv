@@ -1,361 +1,361 @@
 seed,group,case,ok,why,hit,code,t,d_dyn,pair_dyn,d_stat,pair_stat,handoff,react,override,resync,starts,a_max,hz,kinds
-2,dong,0,True,,,1,16.7,95.0,tool_link–dyn_a,9000.0,,0,,0,0,4,253,9.4,stop0.1
-2,dong,1,True,,,1,20.7,152.1,link1–dyn_a,9000.0,,1,239,0,0,3,221,9.4,stop0.1
-2,dong,2,True,,,1,9.8,155.6,tool_link–dyn_a,28.5,link5–tool_link,1,234,17,17,3,318,9.4,cross0.3
-2,dong,3,True,,,1,17.0,127.8,link3–dyn_a,9000.0,,1,254,0,0,2,256,9.4,stop0.2
-2,dong,4,True,,,1,11.7,170.9,link3–dyn_a,9000.0,,2,254,0,0,5,335,30.0,stop0.3
-2,dong,5,True,,,1,10.7,186.4,link1–dyn_a,27.0,link5–tool_link,1,254,0,0,2,307,9.4,charge0.2
-2,dong,6,True,,,1,9.2,38.1,link3–dyn_a,27.0,link5–tool_link,0,,0,0,3,321,9.4,cross0.3
-2,dong,7,True,,,1,14.0,62.2,link1–dyn_a,26.4,link5–tool_link,1,244,0,0,4,343,9.4,cross0.3
-2,dong,8,True,,,1,10.6,172.9,link5–dyn_a,27.0,link5–tool_link,1,254,0,0,3,230,9.4,stop0.2
-2,dong,9,True,,,1,13.9,119.6,link3–dyn_a,9000.0,,2,254,0,0,5,226,30.0,stop0.3
-2,dong,10,True,,,1,15.7,44.7,link3–dyn_a,26.2,link5–tool_link,2,254,0,0,4,255,30.0,charge0.3
-2,dong,11,True,,,1,14.7,82.2,link1–dyn_a,9000.0,,1,254,0,0,2,231,30.0,charge0.2
-2,hai_ben,0,True,,,1,16.2,34.5,right_link–dyn_b,9000.0,,1,224,0,0,3,243,30.0,cross0.2+stop0.2
-2,hai_ben,1,False,bị đâm link6–dyn_b lúc 4.0 s (-60 mm),bi_dam,1,13.6,-59.9,tool_link–dyn_b,9000.0,,0,,0,0,1,23,9.4,stop0.2+cross0.2
-2,hai_ben,2,True,,,1,13.2,78.0,link3–dyn_b,9000.0,,2,254,0,0,5,256,30.0,cross0.3+charge0.3
-2,hai_ben,3,True,,,1,23.5,70.1,link3–dyn_b,26.9,link5–tool_link,2,254,9,9,6,270,9.4,charge0.3+cross0.1
-2,hai_ben,4,True,,,1,18.4,29.8,link3–dyn_b,9000.0,,1,254,0,0,4,276,9.4,stop0.3+stop0.1
-2,hai_ben,5,True,,,1,18.7,100.0,left_link–dyn_a,28.4,link5–tool_link,1,254,2,2,3,232,9.4,charge0.2+stop0.2
-2,hai_ben,6,True,,,1,19.3,66.3,link1–dyn_a,26.9,link5–tool_link,1,254,0,0,3,220,30.0,cross0.3+charge0.1
-2,hai_ben,7,True,,,1,19.9,27.8,left_link–dyn_b,27.0,link5–tool_link,1,254,0,0,3,199,30.0,stop0.3+cross0.1
-2,hai_ben,8,True,,,1,14.8,28.8,tool_link–dyn_a,21.8,link1–left_link,0,,0,0,3,271,30.0,stop0.1+charge0.2
-2,hai_ben,9,False,bị đâm link6–dyn_a lúc 3.2 s (-69 mm),bi_dam,1,15.2,-68.8,link5–dyn_a,9000.0,,0,,0,0,1,73,30.0,stop0.3+charge0.1
-2,hai_ben,10,True,,,1,19.0,125.4,link1–dyn_a,24.9,link5–tool_link,1,234,0,0,4,210,30.0,charge0.3+cross0.3
-2,hai_ben,11,True,,,1,9.3,83.9,link3–dyn_b,9000.0,,1,254,0,0,2,321,30.0,charge0.3+charge0.2
-2,dong_tinh,0,True,,,1,13.4,157.6,tool_link–dyn_a,9000.0,,1,254,0,0,3,188,9.4,charge0.1
-2,dong_tinh,1,True,,,1,13.1,73.7,link1–dyn_a,13.8,link3–v0,1,239,15,15,2,260,9.4,cross0.3
-2,dong_tinh,2,True,,,1,10.2,139.1,right_link–dyn_a,9000.0,,1,254,0,0,3,286,9.4,cross0.2
-2,dong_tinh,3,True,,,1,10.9,28.7,link3–dyn_a,25.8,link2–v1,1,254,0,0,2,307,9.4,cross0.3
-2,dong_tinh,4,True,,,1,17.9,76.9,link3–dyn_a,28.0,link2–v0,1,234,0,0,3,323,30.0,charge0.3
-2,dong_tinh,5,True,,,1,21.0,72.5,link3–dyn_a,29.4,right_link–v1,1,239,0,0,5,351,9.4,charge0.3
-2,dong_tinh,6,True,,,1,13.1,156.4,link3–dyn_a,26.9,link5–tool_link,1,224,0,0,6,281,9.4,stop0.2
-2,dong_tinh,7,True,,,1,12.9,167.4,link1–dyn_a,26.6,link5–tool_link,1,254,0,0,2,307,9.4,charge0.2
-2,dong_tinh,8,True,,,1,14.1,42.7,link3–dyn_a,9000.0,,0,,0,0,3,303,9.4,charge0.3
-2,dong_tinh,9,True,,,1,13.0,167.5,right_link–dyn_a,26.9,link5–tool_link,2,254,2,2,5,380,9.4,charge0.3
-2,dong_tinh,10,True,,,1,15.3,141.4,link1–dyn_a,29.8,link2–v1,2,254,0,0,3,226,9.4,stop0.3
-2,dong_tinh,11,True,,,1,12.5,162.9,tool_link–dyn_a,9000.0,,1,254,0,0,5,186,30.0,cross0.1
-2,doi_y,0,True,,,1,18.2,91.6,link1–dyn_a,26.9,link5–tool_link,1,254,0,0,6,227,9.4,
-2,doi_y,1,True,,,1,17.4,97.8,link1–dyn_a,9000.0,,1,274,0,0,5,236,30.0,
-2,doi_y,2,True,,,1,15.3,132.3,link1–dyn_a,25.0,link5–tool_link,2,219,0,0,4,216,30.0,
-2,doi_y,3,True,,,1,18.0,133.6,link6–dyn_a,9000.0,,2,254,0,0,5,256,9.4,
-2,doi_y,4,False,bị đâm link5–dyn_a lúc 3.3 s (-82 mm),bi_dam,1,13.3,-82.4,link6–dyn_a,27.7,link5–tool_link,0,,0,0,1,23,9.4,
-2,doi_y,5,False,bị đâm link6–dyn_a lúc 3.5 s (-55 mm),bi_dam,1,13.8,-54.7,link6–dyn_a,26.8,link5–tool_link,1,254,0,0,2,191,9.4,
-2,doi_y,6,True,,,1,16.4,119.5,link3–dyn_a,26.5,link5–tool_link,1,234,0,0,3,187,30.0,
-2,doi_y,7,False,bị đâm link5–dyn_a lúc 1.8 s (-58 mm),bi_dam,1,10.0,-58.0,link5–dyn_a,9000.0,,0,,0,0,2,184,9.4,
-2,doi_y,8,True,,,1,16.2,134.7,link1–dyn_a,26.9,link5–tool_link,1,254,0,0,6,216,9.4,
-2,doi_y,9,True,,,1,17.8,90.4,link1–dyn_a,27.6,link5–tool_link,2,254,1,1,3,271,9.4,
-2,doi_y,10,True,,,1,12.7,97.2,tool_link–dyn_a,9000.0,,0,,0,0,2,302,9.4,
-2,doi_y,11,True,,,1,12.5,30.2,link5–dyn_a,26.9,link5–tool_link,0,,0,0,2,273,9.4,
-2,mat_khung,0,True,,,1,15.8,86.3,link1–dyn_a,9000.0,,1,244,0,0,4,268,30.0,stop0.3
-2,mat_khung,1,True,,,1,9.8,134.0,link2–dyn_a,9000.0,,1,254,0,0,2,256,9.4,cross0.2
-2,mat_khung,2,True,,,1,11.7,153.4,link3–dyn_a,9000.0,,2,254,0,0,4,253,30.0,charge0.3
-2,mat_khung,3,True,,,1,16.6,129.7,link1–dyn_a,9000.0,,1,204,0,0,4,285,9.4,charge0.2
-2,mat_khung,4,True,,,1,19.2,87.6,link2–dyn_a,26.9,link5–tool_link,1,254,0,0,2,193,30.0,charge0.1
-2,mat_khung,5,True,,,1,15.6,178.6,link1–dyn_a,9000.0,,1,254,0,0,2,244,9.4,stop0.3
-2,mat_khung,6,True,,,1,17.9,34.7,link3–dyn_a,9000.0,,1,234,0,0,4,274,30.0,stop0.2
-2,mat_khung,7,True,,,1,13.2,106.9,link1–dyn_a,9000.0,,1,234,0,0,4,212,30.0,cross0.3
-2,mat_khung,8,True,,,1,14.5,39.0,link1–dyn_a,27.5,link5–tool_link,1,234,0,0,6,281,9.4,cross0.2
-2,mat_khung,9,False,bị đâm link6–dyn_a lúc 2.2 s (-52 mm),bi_dam,1,13.3,-51.8,tool_link–dyn_a,9000.0,,0,,0,0,1,135,30.0,cross0.1
-2,mat_khung,10,True,,,1,9.7,48.3,link1–dyn_a,26.9,link5–tool_link,2,254,0,0,3,420,30.0,stop0.3
-2,mat_khung,11,True,,,1,12.7,97.1,link1–dyn_a,27.1,link5–tool_link,1,254,29,29,3,307,9.4,cross0.3
-2,mang_vat,0,True,,,1,12.0,0.4,link3–dyn_a,9000.0,,0,,0,0,3,314,9.4,cross0.3
-2,mang_vat,1,True,,,1,9.8,73.8,link1–dyn_a,23.8,link5–tool_link,1,254,0,0,2,303,9.4,stop0.3
-2,mang_vat,2,True,,,1,7.6,115.7,tool_link–dyn_a,9000.0,,1,254,0,0,3,259,30.0,charge0.2
-2,mang_vat,3,True,,,1,13.0,132.6,link3–dyn_a,9000.0,,1,224,0,0,4,148,30.0,cross0.2
-2,mang_vat,4,True,,,1,14.3,153.0,link1–dyn_a,26.9,link5–tool_link,1,254,0,0,2,272,30.0,stop0.3
-2,mang_vat,5,True,,,1,13.5,70.5,link1–dyn_a,9000.0,,1,254,0,0,4,252,9.4,charge0.2
-2,mang_vat,6,True,,,1,17.5,14.4,link3–dyn_a,18.3,link5–tool_link,1,239,0,0,3,467,9.4,cross0.3
-2,mang_vat,7,True,,,1,18.6,124.7,link1–dyn_a,25.7,link5–tool_link,1,244,0,0,2,211,30.0,stop0.3
-2,mang_vat,8,True,,,1,12.0,70.8,link1–dyn_a,27.5,link5–tool_link,2,279,0,0,3,242,9.4,charge0.2
-2,mang_vat,9,True,,,1,11.0,88.9,link1–dyn_a,9000.0,,2,254,0,0,4,270,30.0,stop0.3
-2,mang_vat,10,True,,,1,16.2,46.7,link2–dyn_a,25.9,link5–tool_link,1,254,0,0,2,254,30.0,charge0.2
-2,mang_vat,11,True,,,1,15.2,76.8,link3–dyn_a,27.2,link5–tool_link,0,,0,0,1,22,9.4,charge0.2
-2,lap_luc_qua,0,True,,,1,11.6,4.9,link3–dyn_a,26.6,link5–tool_link,0,,0,0,1,33,30.0,cross0.1
-2,lap_luc_qua,1,True,,,1,13.6,21.4,tool_link–dyn_a,26.9,link5–tool_link,0,,0,0,1,23,30.0,cross0.1
-2,lap_luc_qua,2,True,,,1,13.8,132.6,link1–dyn_a,26.9,link5–tool_link,0,,0,0,1,23,30.0,cross0.1
-2,lap_luc_qua,3,False,bị đâm link5–dyn_a lúc 1.6 s (-65 mm),bi_dam,1,13.7,-65.2,tool_link–dyn_a,26.9,link5–tool_link,0,,0,0,1,28,9.4,cross0.1
-2,lap_luc_qua,4,True,,,1,14.2,26.7,tool_link–dyn_a,9000.0,,0,,0,0,1,23,9.4,cross0.1
-2,lap_luc_qua,5,False,bị đâm left_link–dyn_a lúc 1.6 s (-17 mm),bi_dam,1,11.3,-16.9,left_link–dyn_a,27.1,link5–tool_link,0,,0,0,1,46,30.0,cross0.1
-2,lap_luc_qua,6,False,bị đâm right_link–dyn_a lúc 1.8 s (-37 mm),bi_dam,1,12.3,-36.8,right_link–dyn_a,29.2,link5–tool_link,0,,0,0,1,28,9.4,cross0.1
-2,lap_luc_qua,7,True,,,1,13.7,80.6,right_link–dyn_a,9000.0,,0,,0,0,1,29,30.0,cross0.1
-2,lap_luc_qua,8,False,bị đâm link5–dyn_a lúc 1.9 s (-77 mm),bi_dam,1,12.2,-76.8,link6–dyn_a,9000.0,,0,,0,0,1,28,30.0,cross0.1
-2,lap_luc_qua,9,True,,,1,12.3,101.4,tool_link–dyn_a,9000.0,,0,,0,0,1,47,30.0,cross0.1
-2,lap_luc_qua,10,False,bị đâm link5–dyn_a lúc 1.9 s (-6 mm),bi_dam,1,10.7,-6.4,link5–dyn_a,9000.0,,0,,0,0,1,35,9.4,cross0.1
-2,lap_luc_qua,11,False,bị đâm tool_link–dyn_a lúc 1.4 s (-51 mm),bi_dam,1,15.4,-51.1,link6–dyn_a,9000.0,,0,,0,0,1,29,9.4,cross0.1
-2,lao_vao,0,True,,,1,11.8,41.8,link1–dyn_a,23.0,link5–tool_link,1,254,0,0,4,254,9.4,charge0.2
-2,lao_vao,1,True,,,1,18.3,60.3,link3–dyn_a,27.1,link5–tool_link,1,244,0,0,3,288,30.0,charge0.3
-2,lao_vao,2,False,bị đâm link3–dyn_a lúc 1.5 s (-74 mm),bi_dam,1,15.2,-74.5,link3–dyn_a,25.8,link5–tool_link,1,254,20,20,3,362,9.4,charge0.3
-2,lao_vao,3,True,,,1,14.7,55.8,link1–dyn_a,9000.0,,1,239,0,0,3,287,9.4,charge0.3
-2,lao_vao,4,True,,,1,19.0,45.8,link2–dyn_a,27.7,link5–tool_link,1,224,0,0,3,215,30.0,charge0.2
-2,lao_vao,5,True,,,1,14.8,25.4,link2–dyn_a,9000.0,,1,254,0,0,2,303,30.0,charge0.2
-2,lao_vao,6,True,,,1,10.5,45.8,link5–dyn_a,9000.0,,0,,0,0,2,324,9.4,charge0.2
-2,lao_vao,7,False,bị đâm link2–dyn_a lúc 1.4 s (-5 mm),bi_dam,1,13.0,-5.5,link2–dyn_a,9000.0,,0,,0,0,2,321,30.0,charge0.2
-2,lao_vao,8,True,,,1,21.2,68.9,link3–dyn_a,26.7,link5–tool_link,1,234,0,0,4,422,30.0,charge0.2
-2,lao_vao,9,True,,,1,19.9,21.2,link2–dyn_a,9000.0,,1,244,0,0,3,470,9.4,charge0.3
-2,lao_vao,10,True,,,1,11.6,2.7,link3–dyn_a,9000.0,,1,254,0,0,3,303,9.4,charge0.3
-2,lao_vao,11,True,,,1,15.4,67.7,link3–dyn_a,27.0,link5–tool_link,2,254,2,2,4,368,30.0,charge0.3
-2,nguoi,0,True,,,1,17.5,8.4,right_link–dyn_a,27.0,link5–tool_link,1,254,506,306,3,280,9.4,
-2,nguoi,1,True,,,1,15.5,163.6,link1–dyn_a,9000.0,,2,254,484,97,3,126,9.4,
-2,nguoi,2,True,,,1,13.9,72.7,left_link–dyn_a,27.6,link5–tool_link,0,,520,95,1,29,30.0,
-2,nguoi,3,True,,,1,14.5,79.3,tool_link–dyn_a,9000.0,,0,,488,163,1,29,9.4,
-2,nguoi,4,True,,,1,13.5,213.0,link1–dyn_a,27.9,link5–tool_link,2,254,298,31,2,161,30.0,
-2,nguoi,5,True,,,1,14.2,89.1,link3–dyn_a,26.9,link5–tool_link,1,254,485,199,3,128,9.4,
-2,nguoi,6,True,,,1,17.3,29.7,left_link–dyn_a,27.0,link5–tool_link,1,254,591,282,3,196,9.4,
-2,nguoi,7,True,,,1,13.6,168.0,link1–dyn_a,27.0,link5–tool_link,1,229,301,80,7,281,30.0,
-2,nguoi,8,True,,,1,16.8,53.3,tool_link–dyn_a,26.9,link5–tool_link,1,254,297,165,2,80,9.4,
-2,nguoi,9,True,,,1,12.8,51.6,right_link–dyn_a,9000.0,,1,254,517,280,2,130,9.4,
-2,nguoi,10,True,,,1,19.1,77.1,tool_link–dyn_a,27.0,link5–tool_link,1,234,546,129,4,281,9.4,
-2,nguoi,11,True,,,1,13.8,163.8,right_link–dyn_a,9000.0,,1,224,352,34,3,202,30.0,
-2,may_cham,0,True,,,1,13.7,78.4,tool_link–dyn_a,9000.0,,0,,0,0,1,23,30.0,cross0.1
-2,may_cham,1,False,bị đâm tool_link–dyn_a lúc 2.0 s (-2 mm),bi_dam,1,12.5,-2.2,tool_link–dyn_a,26.9,link5–tool_link,0,,0,0,1,86,30.0,stop0.3
-2,may_cham,2,False,bị đâm tool_link–dyn_a lúc 2.1 s (-46 mm),bi_dam,1,10.6,-46.0,right_link–dyn_a,27.1,link5–tool_link,0,,0,0,1,21,9.4,cross0.2
-2,may_cham,3,True,,,1,16.3,61.7,link6–dyn_a,9000.0,,0,,0,0,3,250,9.4,cross0.1
-2,may_cham,4,False,bị đâm link6–dyn_a lúc 1.3 s (-60 mm),bi_dam,1,15.7,-60.4,tool_link–dyn_a,26.0,link5–tool_link,0,,0,0,1,73,30.0,charge0.2
-2,may_cham,5,False,bị đâm link6–dyn_a lúc 5.3 s (-10 mm),bi_dam,1,16.8,-10.1,link6–dyn_a,9000.0,,0,,0,0,1,28,30.0,cross0.2
-2,may_cham,6,False,bị đâm link6–dyn_a lúc 2.2 s (-3 mm),bi_dam,1,17.2,-3.3,link6–dyn_a,28.0,link5–tool_link,0,,0,0,1,23,30.0,stop0.2
-2,may_cham,7,False,bị đâm tool_link–dyn_a lúc 1.3 s (-36 mm),bi_dam,1,8.8,-36.5,right_link–dyn_a,9000.0,,0,,0,0,1,54,30.0,cross0.3
-2,may_cham,8,False,bị đâm link3–dyn_a lúc 3.5 s (-82 mm),bi_dam,1,17.4,-81.9,link6–dyn_a,9000.0,,0,,0,0,1,23,30.0,cross0.1
-2,may_cham,9,True,,,1,16.7,19.6,tool_link–dyn_a,27.0,link5–tool_link,1,258,0,0,3,316,30.0,stop0.1
-2,may_cham,10,True,,,1,16.2,72.4,link6–dyn_a,9000.0,,0,,0,0,1,28,30.0,cross0.3
-2,may_cham,11,True,,,1,15.9,126.3,tool_link–dyn_a,9000.0,,0,,0,0,1,23,9.4,charge0.1
-2,treo,0,True,,,1,15.3,36.6,link3–dyn_hop,25.3,link5–tool_link,0,,6,6,2,289,30.0,cross0.2+
-2,treo,1,True,,,1,15.0,30.2,link5–dyn_a,26.9,link5–tool_link,0,,0,0,2,289,9.4,cross0.2+
-2,treo,2,True,,,1,14.0,35.1,left_link–dyn_hop,27.1,link5–tool_link,0,,0,0,2,321,30.0,cross0.2+
-2,treo,3,True,,,1,15.4,29.1,right_link–dyn_hop,26.9,link5–tool_link,0,,0,0,2,594,9.4,
-2,treo,4,True,,,1,13.8,29.2,left_link–dyn_hop,29.0,link5–tool_link,0,,0,0,2,422,30.0,
-2,treo,5,False,"ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?); bị đâm link5–dyn_a lúc 1.1 s (-85 mm); không tới đích (mã ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?), lệch 40°, 6 s)",bi_dam,ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?),6.2,-85.2,link6–dyn_a,29.2,link5–tool_link,0,,0,0,0,0,30.0,cross0.2+
-2,treo,6,True,,,1,16.4,31.4,right_link–dyn_hop,9000.0,,0,,0,0,2,678,9.4,
-2,treo,7,True,,,1,12.8,30.2,right_link–dyn_hop,9000.0,,0,,0,0,2,844,9.4,
-2,treo,8,False,"ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?); bị đâm link5–dyn_a lúc 1.2 s (-77 mm); không tới đích (mã ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?), lệch 57°, 7 s)",bi_dam,ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?),7.3,-77.3,link6–dyn_a,27.9,link5–tool_link,0,,0,0,0,0,30.0,cross0.2+
-2,treo,9,False,"ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?); không tới đích (mã ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?), lệch 50°, 8 s)",,ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?),8.5,58.5,left_link–dyn_hop,9000.0,,0,,0,0,1,724,9.4,
-2,treo,10,True,,,1,14.3,28.2,left_link–dyn_hop,9000.0,,0,,0,0,2,743,9.4,
-2,treo,11,True,,,1,11.9,29.0,right_link–dyn_hop,26.8,link5–tool_link,0,,0,0,2,430,9.4,
-2,ban_tinh,0,True,,,1,9.7,30.9,right_link–dyn_hop,27.0,link5–tool_link,0,,0,0,2,104,30.0,
-2,ban_tinh,1,True,,,1,10.2,18.7,held–dyn_hop,29.3,link5–tool_link,0,,0,0,2,102,30.0,
-2,ban_tinh,2,True,,,1,10.7,19.7,held–dyn_hop,26.9,link5–tool_link,0,,0,0,2,131,30.0,
-2,ban_tinh,3,True,,,1,7.9,32.5,right_link–dyn_hop,9000.0,,0,,0,0,2,163,9.4,
-2,ban_tinh,4,True,,,1,10.0,29.8,held–dyn_hop,9000.0,,0,,0,0,2,131,9.4,
-2,ban_tinh,5,True,,,1,9.0,31.3,right_link–dyn_hop,9000.0,,0,,0,0,2,149,30.0,
-2,ban_tinh,6,True,,,1,10.3,28.5,left_link–dyn_hop,27.1,link5–tool_link,0,,0,0,2,131,9.4,
-2,ban_tinh,7,True,,,1,9.5,29.9,held–dyn_hop,29.4,link5–tool_link,0,,0,0,2,129,30.0,
-2,ban_tinh,8,True,,,1,9.3,16.2,held–dyn_hop,24.5,link5–tool_link,0,,0,0,2,111,9.4,
-2,ban_tinh,9,True,,,1,10.3,21.9,right_link–dyn_hop,26.9,link5–tool_link,0,,0,0,2,147,9.4,
-2,ban_tinh,10,True,,,1,12.0,21.8,held–dyn_hop,9000.0,,0,,0,0,2,131,30.0,
-2,ban_tinh,11,True,,,1,9.8,28.8,left_link–dyn_hop,29.2,link5–tool_link,0,,0,0,2,109,30.0,
-2,sat_canh,0,True,,,1,8.5,29.5,held–dyn_hop,9000.0,,0,,0,0,2,170,30.0,
-2,sat_canh,1,True,,,1,8.1,31.0,right_link–dyn_hop,27.0,link5–tool_link,0,,0,0,2,72,9.4,
-2,sat_canh,2,True,,,1,10.5,22.0,right_link–dyn_hop,9000.0,,0,,0,0,2,132,9.4,
-2,sat_canh,3,True,,,1,10.8,34.9,held–dyn_hop,27.3,link5–tool_link,0,,0,0,2,117,30.0,
-2,sat_canh,4,True,,,1,9.5,23.2,held–dyn_hop,9000.0,,0,,0,0,2,159,9.4,
-2,sat_canh,5,True,,,1,11.6,19.7,left_link–dyn_hop,9000.0,,0,,0,0,2,143,9.4,
-2,sat_canh,6,True,,,1,10.7,16.5,held–dyn_hop,9000.0,,0,,0,0,2,131,9.4,
-2,sat_canh,7,True,,,1,11.2,32.4,left_link–dyn_hop,29.1,link5–tool_link,0,,0,0,2,146,30.0,
-2,sat_canh,8,True,,,1,9.3,25.3,right_link–dyn_hop,9000.0,,0,,0,0,2,159,30.0,
-2,sat_canh,9,True,,,1,10.1,28.8,left_link–dyn_hop,27.9,link5–tool_link,0,,0,0,2,108,9.4,
-2,sat_canh,10,True,,,1,9.2,30.1,left_link–dyn_hop,9000.0,,0,,0,0,2,148,9.4,
-2,sat_canh,11,True,,,1,9.5,29.5,tool_link–dyn_hop,9000.0,,0,,0,0,2,151,30.0,
-2,dich_bi_chan,0,True,,,-12,48.6,101.6,tool_link–dyn_hop,9000.0,,0,,0,0,1,108,9.4,
-2,dich_bi_chan,1,True,,,-12,48.3,116.0,link1–dyn_hop,9000.0,,0,,0,0,1,147,9.4,
-2,dich_bi_chan,2,True,,,-12,49.1,113.1,link3–dyn_hop,9000.0,,0,,0,0,1,108,9.4,
-2,dich_bi_chan,3,True,,,-12,48.3,81.0,link3–dyn_hop,9000.0,,0,,0,0,1,105,9.4,
-2,dich_bi_chan,4,True,,,-12,48.3,47.0,tool_link–dyn_hop,9000.0,,0,,0,0,1,158,9.4,
-2,dich_bi_chan,5,True,,,-12,49.1,53.6,link1–dyn_hop,9000.0,,0,,0,0,1,131,30.0,
-2,dich_bi_chan,6,True,,,-12,49.3,136.3,tool_link–dyn_hop,9000.0,,0,,0,0,1,109,30.0,
-2,dich_bi_chan,7,True,,,-12,49.2,103.8,tool_link–dyn_hop,9000.0,,0,,0,0,1,130,9.4,
-2,dich_bi_chan,8,True,,,-12,48.5,141.1,tool_link–dyn_hop,9000.0,,0,,0,0,1,121,9.4,
-2,dich_bi_chan,9,True,,,-12,48.7,40.4,left_link–dyn_hop,9000.0,,0,,0,0,1,136,9.4,
-2,dich_bi_chan,10,True,,,-12,48.7,78.3,link3–dyn_hop,23.2,link5–tool_link,0,,0,0,1,136,9.4,
-2,dich_bi_chan,11,True,,,-12,49.1,172.4,tool_link–dyn_hop,27.4,link5–tool_link,0,,0,0,1,131,9.4,
-2,ha_thap,0,True,,,-3,3.1,130.3,right_link–dyn_a,9000.0,,1,254,0,0,3,248,30.0,
-2,ha_thap,1,True,,,-3,5.0,96.4,right_link–dyn_a,28.8,link5–tool_link,1,254,0,0,1,253,9.4,
-2,ha_thap,2,True,,,-3,3.4,49.1,tool_link–dyn_a,9000.0,,0,,0,0,1,263,30.0,
-2,ha_thap,3,True,,,-3,5.8,95.8,link3–dyn_a,27.3,link5–tool_link,1,254,0,0,2,495,9.4,
-2,ha_thap,4,True,,,-3,6.3,135.3,tool_link–dyn_a,9000.0,,0,,0,0,2,281,9.4,
-2,ha_thap,5,True,,,-3,5.6,63.7,link1–dyn_a,9000.0,,1,254,0,0,1,191,9.4,
-2,ha_thap,6,True,,,-3,4.5,90.9,tool_link–dyn_a,9000.0,,1,254,0,0,1,238,30.0,
-2,ha_thap,7,True,,,-3,4.7,100.9,tool_link–dyn_a,9000.0,,1,254,0,0,1,231,30.0,
-2,ha_thap,8,True,,,-3,4.3,103.5,link1–dyn_a,9000.0,,1,254,0,0,2,269,30.0,
-2,ha_thap,9,True,,,-3,5.4,117.8,link3–dyn_a,9000.0,,1,254,0,0,1,231,9.4,
-2,ha_thap,10,True,,,-3,6.2,109.4,link3–dyn_a,9000.0,,1,254,0,0,2,138,9.4,
-2,ha_thap,11,True,,,-3,5.2,135.0,tool_link–dyn_a,9000.0,,0,,0,0,2,307,9.4,
-3,dong,0,True,,,1,16.0,143.5,link3–dyn_a,9000.0,,1,254,0,0,2,230,30.0,stop0.2
-3,dong,1,True,,,1,13.1,130.3,tool_link–dyn_a,27.2,link5–tool_link,0,,0,0,2,138,30.0,cross0.1
-3,dong,2,True,,,1,16.7,25.4,tool_link–dyn_a,9000.0,,1,234,0,0,2,97,30.0,cross0.1
-3,dong,3,True,,,1,12.8,137.8,link1–dyn_a,9000.0,,1,254,0,0,2,272,9.4,charge0.2
-3,dong,4,True,,,1,14.6,103.3,link5–dyn_a,9000.0,,0,,0,0,1,148,30.0,charge0.1
-3,dong,5,True,,,1,12.4,168.6,left_link–dyn_a,9000.0,,1,239,0,0,4,222,9.4,stop0.3
-3,dong,6,True,,,1,15.7,144.3,tool_link–dyn_a,29.7,link5–tool_link,1,214,0,0,7,256,9.4,cross0.2
-3,dong,7,True,,,1,17.0,109.0,link3–dyn_a,9000.0,,1,234,0,0,3,259,9.4,charge0.2
-3,dong,8,True,,,1,13.3,144.4,link3–dyn_a,26.9,link5–tool_link,2,254,0,0,3,256,30.0,stop0.2
-3,dong,9,True,,,1,12.2,86.4,link1–dyn_a,27.0,link5–tool_link,2,254,0,0,4,256,30.0,stop0.3
-3,dong,10,True,,,1,15.1,137.8,link3–dyn_a,9000.0,,1,229,0,0,3,222,9.4,stop0.2
-3,dong,11,False,bị đâm link5–dyn_a lúc 4.1 s (-63 mm),bi_dam,1,19.6,-63.1,link4–dyn_a,9000.0,,1,229,0,0,3,259,30.0,stop0.2
-3,hai_ben,0,True,,,1,13.7,141.0,link1–dyn_a,26.9,link5–tool_link,1,254,0,0,3,228,9.4,stop0.3+cross0.1
-3,hai_ben,1,True,,,1,17.8,62.6,link1–dyn_a,28.7,link5–tool_link,1,219,0,0,7,243,9.4,cross0.1+charge0.3
-3,hai_ben,2,True,,,1,13.8,50.1,link5–dyn_b,9000.0,,1,254,9,9,3,302,9.4,stop0.2+charge0.2
-3,hai_ben,3,False,bị đâm link6–dyn_b lúc 1.8 s (-33 mm),bi_dam,1,15.6,-33.3,link6–dyn_b,9000.0,,0,,0,0,1,120,30.0,charge0.1+charge0.3
-3,hai_ben,4,True,,,1,15.9,70.6,link1–dyn_a,9000.0,,1,219,21,21,3,340,9.4,cross0.1+cross0.3
-3,hai_ben,5,True,,,1,19.0,119.6,tool_link–dyn_a,27.1,link5–tool_link,0,,0,0,2,303,9.4,charge0.2+charge0.3
-3,hai_ben,6,True,,,1,17.5,101.7,link3–dyn_b,9000.0,,1,219,0,0,4,194,30.0,cross0.3+stop0.2
-3,hai_ben,7,True,,,1,17.8,111.0,link1–dyn_b,9000.0,,0,,5,5,3,368,30.0,stop0.3+cross0.1
-3,hai_ben,8,True,,,1,15.6,104.3,link1–dyn_a,29.1,link5–tool_link,1,254,1,1,2,247,9.4,cross0.2+cross0.2
-3,hai_ben,9,True,,,1,19.9,30.3,link1–dyn_a,26.9,link5–tool_link,0,,0,0,1,25,9.4,charge0.2+stop0.1
-3,hai_ben,10,True,,,1,12.3,149.4,link3–dyn_a,27.9,link5–tool_link,1,254,0,0,2,256,9.4,cross0.3+charge0.2
-3,hai_ben,11,True,,,1,18.6,49.8,link3–dyn_b,29.3,link5–tool_link,1,234,0,0,3,303,30.0,charge0.3+charge0.3
-3,dong_tinh,0,True,,,1,14.0,91.3,link3–dyn_a,27.0,link5–tool_link,1,254,0,0,2,322,30.0,charge0.3
-3,dong_tinh,1,True,,,1,16.8,130.1,link1–dyn_a,26.9,link5–tool_link,1,244,0,0,3,281,9.4,stop0.3
-3,dong_tinh,2,True,,,1,20.9,32.7,link2–dyn_a,9.9,right_link–v1,1,254,0,0,2,243,30.0,charge0.2
-3,dong_tinh,3,True,,,1,14.9,55.4,link1–dyn_a,23.7,link3–v1,1,254,0,0,2,255,9.4,cross0.2
-3,dong_tinh,4,False,bị đâm link3–dyn_a lúc 2.3 s (-15 mm),bi_dam,1,10.7,-15.3,link3–dyn_a,9000.0,,1,254,0,0,2,295,9.4,cross0.3
-3,dong_tinh,5,True,,,1,17.2,97.2,link1–dyn_a,23.6,right_link–v0,1,254,0,0,3,134,9.4,stop0.1
-3,dong_tinh,6,False,bị đâm link3–dyn_a lúc 1.1 s (-57 mm),bi_dam,1,13.6,-57.1,link3–dyn_a,27.0,link5–tool_link,0,,0,0,1,15,9.4,charge0.2
-3,dong_tinh,7,True,,,1,15.1,0.2,tool_link–dyn_a,9000.0,,0,,0,0,1,59,30.0,cross0.1
-3,dong_tinh,8,True,,,1,19.8,84.1,link2–dyn_a,27.0,link5–tool_link,1,219,0,0,2,188,30.0,charge0.1
-3,dong_tinh,9,True,,,1,17.3,124.4,link3–dyn_a,26.9,link5–tool_link,1,219,0,0,3,95,30.0,charge0.1
-3,dong_tinh,10,True,,,1,20.7,75.2,link1–dyn_a,29.0,link5–tool_link,1,254,0,0,3,408,9.4,stop0.3
-3,dong_tinh,11,True,,,1,18.1,213.2,link5–dyn_a,29.7,link5–tool_link,1,234,0,0,4,281,9.4,charge0.3
-3,doi_y,0,False,bị đâm link5–dyn_a lúc 3.7 s (-7 mm),bi_dam,1,15.5,-7.1,link5–dyn_a,9000.0,,0,,0,0,1,69,30.0,
-3,doi_y,1,True,,,1,17.5,132.7,tool_link–dyn_a,9000.0,,0,,0,0,3,205,30.0,
-3,doi_y,2,True,,,1,14.8,95.6,right_link–dyn_a,9000.0,,1,254,0,0,5,290,30.0,
-3,doi_y,3,True,,,1,13.8,106.3,link3–dyn_a,26.9,link5–tool_link,2,254,0,0,6,289,30.0,
-3,doi_y,4,True,,,1,13.6,128.1,link1–dyn_a,9000.0,,2,254,0,0,4,230,9.4,
-3,doi_y,5,True,,,1,14.7,74.9,link5–dyn_a,9000.0,,1,254,0,0,5,321,30.0,
-3,doi_y,6,True,,,1,16.5,115.9,link3–dyn_a,9000.0,,1,254,0,0,3,191,9.4,
-3,doi_y,7,True,,,1,17.9,65.4,link3–dyn_a,29.7,base_link–link3,1,214,0,0,3,318,30.0,
-3,doi_y,8,True,,,1,16.3,136.0,link3–dyn_a,9000.0,,0,,0,0,2,189,30.0,
-3,doi_y,9,True,,,1,13.5,152.0,link3–dyn_a,28.1,link5–tool_link,1,219,0,0,3,224,9.4,
-3,doi_y,10,True,,,1,14.2,94.2,link3–dyn_a,28.7,link5–tool_link,1,259,0,0,4,226,30.0,
-3,doi_y,11,False,bị đâm link5–dyn_a lúc 4.8 s (-63 mm),bi_dam,1,12.7,-63.2,link5–dyn_a,26.9,link5–tool_link,1,219,0,0,3,97,30.0,
-3,mat_khung,0,True,,,1,19.8,66.3,link3–dyn_a,26.9,link5–tool_link,1,254,0,0,2,276,9.4,stop0.2
-3,mat_khung,1,True,,,1,13.0,81.9,link3–dyn_a,9000.0,,1,254,0,0,2,246,30.0,cross0.2
-3,mat_khung,2,True,,,1,17.6,107.4,link1–dyn_a,26.9,link5–tool_link,1,254,0,0,2,221,30.0,stop0.2
-3,mat_khung,3,True,,,1,14.1,113.9,link1–dyn_a,26.9,link5–tool_link,2,254,0,0,3,217,30.0,stop0.2
-3,mat_khung,4,True,,,1,11.6,167.2,tool_link–dyn_a,25.9,link5–tool_link,1,254,0,0,3,230,9.4,charge0.2
-3,mat_khung,5,True,,,1,13.4,167.0,link1–dyn_a,9000.0,,1,224,0,0,2,252,9.4,charge0.2
-3,mat_khung,6,True,,,1,18.1,151.6,link3–dyn_a,28.9,link5–tool_link,1,234,0,0,3,278,9.4,stop0.3
-3,mat_khung,7,True,,,1,10.8,85.9,link5–dyn_a,26.5,link5–tool_link,1,264,0,0,2,180,30.0,stop0.1
-3,mat_khung,8,True,,,1,8.3,74.2,tool_link–dyn_a,9000.0,,0,,0,0,2,321,9.4,charge0.2
-3,mat_khung,9,True,,,1,19.2,232.5,link1–dyn_a,9000.0,,1,229,0,0,4,338,9.4,charge0.2
-3,mat_khung,10,True,,,1,14.1,117.8,link3–dyn_a,26.8,link5–tool_link,1,254,0,0,2,252,30.0,charge0.2
-3,mat_khung,11,True,,,1,16.3,14.4,tool_link–dyn_a,9000.0,,1,454,0,0,3,125,9.4,stop0.1
-3,mang_vat,0,True,,,1,14.1,111.4,link3–dyn_a,25.7,link5–tool_link,1,239,0,0,3,212,9.4,cross0.3
-3,mang_vat,1,True,,,1,13.5,191.0,held–dyn_a,27.1,link5–tool_link,1,229,0,0,4,210,9.4,cross0.2
-3,mang_vat,2,True,,,1,12.0,143.6,held–dyn_a,29.9,link5–tool_link,1,234,0,0,3,253,30.0,cross0.3
-3,mang_vat,3,True,,,1,16.2,69.9,link3–dyn_a,29.1,link5–tool_link,1,254,0,0,3,256,30.0,stop0.2
-3,mang_vat,4,True,,,1,15.2,113.3,link3–dyn_a,9000.0,,1,254,0,0,2,255,9.4,stop0.2
-3,mang_vat,5,True,,,1,17.9,68.1,link1–dyn_a,9000.0,,0,,15,15,5,281,9.4,cross0.1
-3,mang_vat,6,True,,,1,11.8,53.0,link1–dyn_a,27.0,link5–tool_link,1,244,0,0,5,291,30.0,cross0.3
-3,mang_vat,7,True,,,1,17.9,45.6,link6–dyn_a,26.8,link5–tool_link,1,254,0,0,3,278,30.0,cross0.2
-3,mang_vat,8,True,,,1,16.6,9.8,link3–dyn_a,9000.0,,1,239,7,7,4,302,30.0,charge0.3
-3,mang_vat,9,True,,,1,12.9,180.3,link2–dyn_a,9000.0,,1,244,0,0,4,243,9.4,charge0.3
-3,mang_vat,10,True,,,1,16.8,100.9,link3–dyn_a,27.6,link1–held,1,234,0,0,2,151,9.4,charge0.1
-3,mang_vat,11,False,bị đâm right_link–dyn_a lúc 2.5 s (-29 mm),bi_dam,1,13.9,-29.1,left_link–dyn_a,27.2,link5–tool_link,0,,0,0,1,97,30.0,cross0.1
-3,lap_luc_qua,0,False,bị đâm tool_link–dyn_a lúc 1.7 s (-42 mm),bi_dam,1,14.2,-41.7,left_link–dyn_a,28.2,link5–tool_link,0,,0,0,2,76,30.0,cross0.1
-3,lap_luc_qua,1,False,bị đâm link3–dyn_a lúc 2.5 s (-76 mm),bi_dam,1,17.1,-75.7,link3–dyn_a,9000.0,,0,,0,0,1,38,9.4,cross0.1
-3,lap_luc_qua,2,True,,,1,12.4,9.1,tool_link–dyn_a,9000.0,,0,,0,0,1,29,9.4,cross0.1
-3,lap_luc_qua,3,False,bị đâm tool_link–dyn_a lúc 2.4 s (-33 mm),bi_dam,1,14.2,-32.9,right_link–dyn_a,9000.0,,0,,0,0,1,23,30.0,cross0.1
-3,lap_luc_qua,4,True,,,1,15.8,28.0,left_link–dyn_a,26.9,link5–tool_link,0,,0,0,1,25,9.4,cross0.1
-3,lap_luc_qua,5,False,bị đâm link5–dyn_a lúc 2.0 s (-81 mm),bi_dam,1,17.3,-80.5,link4–dyn_a,27.7,link5–tool_link,0,,0,0,1,119,9.4,cross0.1
-3,lap_luc_qua,6,False,bị đâm link5–dyn_a lúc 1.5 s (-12 mm),bi_dam,1,11.7,-11.9,link5–dyn_a,9000.0,,0,,0,0,1,29,30.0,cross0.1
-3,lap_luc_qua,7,True,,,1,15.4,31.2,link6–dyn_a,27.0,link5–tool_link,0,,0,0,2,97,30.0,cross0.1
-3,lap_luc_qua,8,True,,,1,13.1,127.4,link1–dyn_a,26.2,link5–tool_link,0,,0,0,2,97,30.0,cross0.1
-3,lap_luc_qua,9,False,bị đâm link6–dyn_a lúc 1.9 s (-57 mm),bi_dam,1,11.7,-57.1,tool_link–dyn_a,9000.0,,0,,0,0,1,23,30.0,cross0.1
-3,lap_luc_qua,10,False,bị đâm link5–dyn_a lúc 1.7 s (-68 mm),bi_dam,1,12.2,-68.2,link5–dyn_a,9000.0,,0,,0,0,4,187,9.4,cross0.1
-3,lap_luc_qua,11,True,,,1,12.1,2.9,link3–dyn_a,26.9,link5–tool_link,0,,0,0,1,31,9.4,cross0.1
-3,lao_vao,0,True,,,1,15.5,18.3,link3–dyn_a,9000.0,,1,254,0,0,4,231,9.4,charge0.3
-3,lao_vao,1,True,,,1,17.0,38.9,link3–dyn_a,26.9,link5–tool_link,1,254,0,0,3,272,9.4,charge0.2
-3,lao_vao,2,True,,,1,19.0,18.2,link3–dyn_a,28.2,link5–tool_link,1,244,0,0,3,303,9.4,charge0.3
-3,lao_vao,3,True,,,1,17.9,6.1,link2–dyn_a,27.3,link5–tool_link,1,244,0,0,3,520,30.0,charge0.3
-3,lao_vao,4,False,bị đâm link3–dyn_a lúc 1.4 s (-35 mm),bi_dam,1,14.7,-34.6,link3–dyn_a,9000.0,,0,,0,0,1,35,9.4,charge0.2
-3,lao_vao,5,True,,,1,9.0,4.8,link3–dyn_a,9000.0,,1,254,0,0,3,265,9.4,charge0.2
-3,lao_vao,6,True,,,1,17.7,13.5,link3–dyn_a,26.9,link5–tool_link,1,234,0,0,3,296,9.4,charge0.2
-3,lao_vao,7,True,,,1,17.9,142.4,link3–dyn_a,9000.0,,1,224,0,0,4,225,30.0,charge0.2
-3,lao_vao,8,True,,,1,18.5,42.3,link2–dyn_a,26.9,link5–tool_link,1,254,0,0,2,243,9.4,charge0.3
-3,lao_vao,9,False,bị đâm link3–dyn_a lúc 1.0 s (-39 mm),bi_dam,1,12.5,-39.1,link3–dyn_a,9000.0,,0,,2,2,2,303,9.4,charge0.2
-3,lao_vao,10,True,,,1,22.5,93.3,link1–dyn_a,18.8,link1–link6,1,234,0,0,3,281,30.0,charge0.3
-3,lao_vao,11,True,,,1,19.0,13.4,link2–dyn_a,9000.0,,1,244,0,0,4,372,9.4,charge0.3
-3,nguoi,0,True,,,1,14.5,127.4,link2–dyn_a,9000.0,,1,254,508,126,2,233,9.4,
-3,nguoi,1,True,,,1,12.5,102.6,left_link–dyn_a,26.9,link5–tool_link,1,254,465,66,3,233,30.0,
-3,nguoi,2,False,bị đâm left_link–dyn_a lúc 2.8 s (-7 mm),bi_dam,1,16.8,-6.9,left_link–dyn_a,26.9,link5–tool_link,0,,567,259,3,293,9.4,
-3,nguoi,3,True,,,1,17.3,45.1,right_link–dyn_a,26.9,link5–tool_link,1,254,523,267,3,204,30.0,
-3,nguoi,4,True,,,1,14.5,97.5,left_link–dyn_a,9000.0,,1,229,488,144,2,246,30.0,
-3,nguoi,5,True,,,1,13.2,170.0,left_link–dyn_a,9000.0,,0,,554,99,3,245,9.4,
-3,nguoi,6,True,,,1,14.0,60.6,left_link–dyn_a,27.1,link5–tool_link,0,,419,180,1,59,9.4,
-3,nguoi,7,False,bị đâm right_link–dyn_a lúc 2.9 s (-15 mm),bi_dam,1,14.2,-14.7,right_link–dyn_a,26.9,link5–tool_link,1,254,496,222,3,280,30.0,
-3,nguoi,8,True,,,1,15.4,108.3,link1–dyn_a,9000.0,,1,229,435,101,3,233,30.0,
-3,nguoi,9,True,,,1,14.4,80.4,link3–dyn_a,9000.0,,1,224,349,153,4,253,30.0,
-3,nguoi,10,True,,,1,15.9,18.6,right_link–dyn_a,9000.0,,1,224,433,185,6,244,30.0,
-3,nguoi,11,True,,,1,16.7,45.0,link3–dyn_a,9000.0,,1,229,418,206,3,205,9.4,
-3,may_cham,0,True,,,1,13.5,128.3,link1–dyn_a,26.9,link5–tool_link,0,,0,0,1,29,30.0,charge0.3
-3,may_cham,1,True,,,1,17.1,127.2,link1–dyn_a,9000.0,,0,,0,0,1,24,30.0,charge0.3
-3,may_cham,2,False,bị đâm link5–dyn_a lúc 2.6 s (-45 mm),bi_dam,1,12.3,-44.9,link6–dyn_a,9000.0,,0,,0,0,1,91,30.0,cross0.2
-3,may_cham,3,True,,,1,16.0,96.4,right_link–dyn_a,26.7,link5–tool_link,1,258,0,0,2,264,9.4,stop0.1
-3,may_cham,4,False,bị đâm tool_link–dyn_a lúc 2.5 s (-10 mm),bi_dam,1,12.8,-10.2,link6–dyn_a,9000.0,,0,,0,0,1,23,30.0,cross0.3
-3,may_cham,5,True,,,1,14.4,128.4,link3–dyn_a,9000.0,,2,258,0,0,7,726,9.4,stop0.3
-3,may_cham,6,True,,,1,18.1,30.6,link3–dyn_a,26.5,base_link–link3,0,,0,0,3,596,9.4,cross0.1
-3,may_cham,7,True,,,1,14.5,31.9,left_link–dyn_a,26.9,link5–tool_link,0,,0,0,2,280,30.0,charge0.2
-3,may_cham,8,False,bị đâm link3–dyn_a lúc 1.8 s (-45 mm),bi_dam,1,15.1,-44.6,link3–dyn_a,27.5,link5–tool_link,1,258,20,18,8,406,9.4,charge0.3
-3,may_cham,9,True,,,1,15.2,131.8,link3–dyn_a,27.8,link5–tool_link,1,248,0,0,3,576,9.4,stop0.3
-3,may_cham,10,True,,,1,11.6,176.0,link1–dyn_a,9000.0,,1,258,0,0,2,406,9.4,charge0.2
-3,may_cham,11,True,,,1,18.2,39.6,tool_link–dyn_a,26.9,link5–tool_link,0,,0,0,1,23,30.0,cross0.3
-3,treo,0,False,"ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?); không tới đích (mã ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?), lệch 55°, 10 s)",,ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?),9.5,45.3,tool_link–dyn_hop,9000.0,,0,,0,0,2,317,9.4,
-3,treo,1,True,,,1,12.8,30.8,right_link–dyn_hop,9000.0,,0,,0,0,3,281,9.4,
-3,treo,2,True,,,1,13.6,30.1,left_link–dyn_hop,18.2,link5–tool_link,0,,0,0,2,303,30.0,cross0.2+
-3,treo,3,False,"ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?); không tới đích (mã ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?), lệch 33°, 8 s)",,ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?),8.2,4.5,tool_link–dyn_hop,26.9,link5–tool_link,0,,0,0,1,701,30.0,
-3,treo,4,False,"ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?); bị đâm link5–dyn_a lúc 1.4 s (-55 mm); không tới đích (mã ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?), lệch 112°, 7 s)",bi_dam,ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?),7.0,-54.8,tool_link–dyn_a,9000.0,,0,,0,0,0,0,9.4,cross0.2+
-3,treo,5,False,"ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?); không tới đích (mã ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?), lệch 53°, 8 s)",,ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?),8.2,60.0,tool_link–dyn_hop,9000.0,,0,,0,0,1,356,30.0,
-3,treo,6,True,,,1,12.9,33.9,tool_link–dyn_a,27.7,link5–tool_link,0,,0,0,2,303,30.0,cross0.2+
-3,treo,7,True,,,1,13.3,29.9,right_link–dyn_hop,28.3,link5–tool_link,0,,0,0,2,696,30.0,
-3,treo,8,True,,,1,14.9,18.9,left_link–dyn_hop,9000.0,,0,,0,0,2,281,30.0,
-3,treo,9,True,,,1,11.4,29.0,right_link–dyn_hop,28.9,link5–tool_link,0,,0,0,2,844,30.0,
-3,treo,10,False,"ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?); bị đâm left_link–dyn_a lúc 0.9 s (-22 mm); không tới đích (mã ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?), lệch 67°, 8 s)",bi_dam,ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?),7.6,-21.8,left_link–dyn_a,27.3,link5–tool_link,0,,0,0,0,0,30.0,cross0.2+
-3,treo,11,True,,,1,12.5,28.7,right_link–dyn_hop,9000.0,,0,,0,0,2,782,30.0,
-3,ban_tinh,0,True,,,1,12.0,28.9,held–dyn_hop,25.1,link5–tool_link,0,,0,0,2,131,9.4,
-3,ban_tinh,1,True,,,1,11.3,32.3,held–dyn_hop,9000.0,,0,,0,0,2,144,30.0,
-3,ban_tinh,2,True,,,1,9.3,29.5,left_link–dyn_hop,29.3,link5–tool_link,0,,0,0,2,136,30.0,
-3,ban_tinh,3,True,,,1,8.8,30.4,right_link–dyn_hop,26.9,link5–tool_link,0,,0,0,2,127,30.0,
-3,ban_tinh,4,True,,,1,12.2,22.8,held–dyn_hop,28.5,link5–tool_link,0,,0,0,2,145,30.0,
-3,ban_tinh,5,True,,,1,9.9,29.4,right_link–dyn_hop,9000.0,,0,,0,0,2,136,9.4,
-3,ban_tinh,6,True,,,1,10.1,28.6,held–dyn_hop,26.9,link5–tool_link,0,,0,0,2,119,9.4,
-3,ban_tinh,7,True,,,1,8.3,17.7,held–dyn_hop,9000.0,,0,,0,0,2,147,30.0,
-3,ban_tinh,8,True,,,1,9.2,16.6,right_link–dyn_hop,28.1,link5–tool_link,0,,0,0,2,130,30.0,
-3,ban_tinh,9,True,,,1,10.9,29.5,right_link–dyn_hop,9000.0,,0,,0,0,2,130,9.4,
-3,ban_tinh,10,True,,,1,9.6,30.5,held–dyn_hop,9000.0,,0,,0,0,2,147,30.0,
-3,ban_tinh,11,True,,,1,7.5,31.2,left_link–dyn_hop,9000.0,,0,,0,0,2,131,9.4,
-3,sat_canh,0,True,,,1,10.2,31.1,held–dyn_hop,29.5,link5–tool_link,0,,0,0,2,119,9.4,
-3,sat_canh,1,True,,,1,9.8,18.6,tool_link–dyn_hop,26.6,link5–tool_link,0,,0,0,2,92,30.0,
-3,sat_canh,2,True,,,1,10.9,20.5,held–dyn_hop,28.3,link5–tool_link,0,,0,0,2,131,9.4,
-3,sat_canh,3,True,,,1,9.7,30.6,left_link–dyn_hop,26.9,link5–tool_link,0,,0,0,2,134,30.0,
-3,sat_canh,4,True,,,1,9.5,31.5,left_link–dyn_hop,9000.0,,0,,0,0,2,148,9.4,
-3,sat_canh,5,True,,,1,8.1,29.2,left_link–dyn_hop,23.5,link5–tool_link,0,,0,0,2,132,9.4,
-3,sat_canh,6,True,,,1,10.4,17.4,right_link–dyn_hop,26.9,link5–tool_link,0,,0,0,2,135,30.0,
-3,sat_canh,7,True,,,1,8.2,31.8,held–dyn_hop,29.1,link5–tool_link,0,,0,0,2,147,9.4,
-3,sat_canh,8,True,,,1,9.2,28.9,held–dyn_hop,26.5,link5–tool_link,0,,0,0,2,131,30.0,
-3,sat_canh,9,True,,,1,10.9,31.3,left_link–dyn_hop,9000.0,,0,,0,0,2,133,9.4,
-3,sat_canh,10,True,,,1,7.7,28.2,right_link–dyn_hop,9000.0,,0,,0,0,1,23,9.4,
-3,sat_canh,11,True,,,1,5.7,20.6,held–dyn_hop,28.7,link5–tool_link,0,,0,0,1,23,30.0,
-3,dich_bi_chan,0,True,,,-12,47.7,44.2,link3–dyn_hop,9000.0,,0,,0,0,1,134,30.0,
-3,dich_bi_chan,1,True,,,-12,48.6,216.0,link3–dyn_hop,27.0,link5–tool_link,0,,0,0,1,135,30.0,
-3,dich_bi_chan,2,True,,,-12,47.9,133.7,link1–dyn_hop,9000.0,,0,,0,0,1,142,9.4,
-3,dich_bi_chan,3,True,,,-12,48.4,75.7,link3–dyn_hop,26.5,link5–tool_link,0,,0,0,1,130,9.4,
-3,dich_bi_chan,4,True,,,-12,48.6,112.0,link1–dyn_hop,9000.0,,0,,0,0,1,162,30.0,
-3,dich_bi_chan,5,True,,,-12,47.8,161.9,link3–dyn_hop,29.1,link5–tool_link,0,,0,0,1,152,9.4,
-3,dich_bi_chan,6,True,,,-12,48.0,218.0,link3–dyn_hop,9000.0,,0,,0,0,1,152,9.4,
-3,dich_bi_chan,7,True,,,-12,47.7,116.1,tool_link–dyn_hop,9000.0,,0,,0,0,1,152,9.4,
-3,dich_bi_chan,8,True,,,-12,47.8,247.0,tool_link–dyn_hop,28.3,link5–tool_link,0,,0,0,1,95,9.4,
-3,dich_bi_chan,9,True,,,-12,48.3,137.9,tool_link–dyn_hop,9000.0,,0,,0,0,1,121,9.4,
-3,dich_bi_chan,10,True,,,-12,48.0,123.0,tool_link–dyn_hop,26.9,link5–tool_link,0,,0,0,1,152,30.0,
-3,dich_bi_chan,11,True,,,-12,47.9,140.2,tool_link–dyn_hop,28.2,link5–tool_link,0,,0,0,1,129,30.0,
-3,ha_thap,0,True,,,-3,5.0,148.3,link3–dyn_a,16.2,link5–tool_link,1,254,0,0,1,238,30.0,
-3,ha_thap,1,True,,,-3,5.6,127.7,link5–dyn_a,27.1,link5–tool_link,1,254,0,0,3,321,30.0,
-3,ha_thap,2,True,,,-3,4.9,73.6,link1–dyn_a,9000.0,,1,254,0,0,1,196,9.4,
-3,ha_thap,3,True,,,-3,5.8,148.8,link3–dyn_a,25.5,link5–tool_link,1,254,0,0,1,147,9.4,
-3,ha_thap,4,True,,,-3,4.8,86.7,link1–dyn_a,9000.0,,1,254,0,0,2,231,9.4,
-3,ha_thap,5,True,,,-3,4.7,128.3,tool_link–dyn_a,9000.0,,1,254,0,0,1,231,9.4,
-3,ha_thap,6,True,,,-3,4.0,109.3,tool_link–dyn_a,9000.0,,1,254,0,0,2,256,9.4,
-3,ha_thap,7,True,,,-3,5.4,122.4,link3–dyn_a,9000.0,,1,254,0,0,2,307,9.4,
-3,ha_thap,8,True,,,-3,4.2,109.9,link3–dyn_a,9000.0,,1,254,0,0,2,291,30.0,
-3,ha_thap,9,True,,,-3,4.3,104.8,right_link–dyn_a,9000.0,,1,254,0,0,2,230,30.0,
-3,ha_thap,10,True,,,-3,5.2,130.7,tool_link–dyn_a,27.4,link5–tool_link,1,254,0,0,2,330,9.4,
-3,ha_thap,11,True,,,-3,7.3,69.6,link1–dyn_a,26.0,link5–tool_link,1,254,0,0,8,334,9.4,
+4,dong,0,True,,,1,10.3,192.7,link1–dyn_a,27.0,link5–tool_link,1,244,0,0,3,187,9.4,charge0.3
+4,dong,1,False,bị đâm right_link–dyn_a lúc 2.0 s (-16 mm),bi_dam,1,12.8,-16.5,right_link–dyn_a,9000.0,,0,,0,0,1,93,9.4,cross0.1
+4,dong,2,True,,,1,21.1,133.0,link3–dyn_a,26.9,link5–tool_link,1,224,0,0,4,358,30.0,stop0.2
+4,dong,3,True,,,1,12.5,60.2,link1–dyn_a,27.0,link5–tool_link,1,254,0,0,2,218,30.0,cross0.2
+4,dong,4,True,,,1,14.1,108.4,link1–dyn_a,27.4,link5–tool_link,2,254,0,0,3,236,30.0,stop0.2
+4,dong,5,True,,,1,15.6,88.6,link1–dyn_a,26.3,link5–tool_link,1,234,0,0,3,243,9.4,cross0.2
+4,dong,6,True,,,1,13.6,52.2,link3–dyn_a,9000.0,,1,254,0,0,4,254,9.4,stop0.3
+4,dong,7,True,,,1,18.9,158.1,link3–dyn_a,9000.0,,1,224,0,0,4,422,30.0,stop0.2
+4,dong,8,True,,,1,13.7,123.8,link3–dyn_a,26.9,link5–tool_link,2,254,0,0,4,318,30.0,charge0.3
+4,dong,9,True,,,1,22.8,53.4,link3–dyn_a,26.9,link5–tool_link,1,254,0,0,2,250,30.0,stop0.2
+4,dong,10,True,,,1,17.7,20.0,tool_link–dyn_a,26.9,link5–tool_link,1,254,0,0,5,167,9.4,cross0.1
+4,dong,11,True,,,1,14.0,165.4,link2–dyn_a,22.7,link5–tool_link,1,239,0,0,3,232,9.4,stop0.3
+4,hai_ben,0,True,,,1,15.8,138.6,link2–dyn_a,26.3,link5–tool_link,1,254,0,0,2,256,9.4,cross0.2+charge0.2
+4,hai_ben,1,False,bị đâm link5–dyn_b lúc 2.1 s (-49 mm),bi_dam,1,13.1,-49.0,link6–dyn_b,29.4,link5–tool_link,0,,0,0,1,126,9.4,cross0.1+cross0.2
+4,hai_ben,2,True,,,1,19.3,58.8,tool_link–dyn_b,9000.0,,1,254,0,0,9,255,9.4,stop0.2+cross0.1
+4,hai_ben,3,True,,,1,12.9,20.6,link3–dyn_b,29.2,link5–tool_link,1,214,1,1,3,288,9.4,cross0.1+charge0.3
+4,hai_ben,4,True,,,1,12.8,27.5,link6–dyn_a,24.6,link5–tool_link,0,,0,0,2,303,9.4,stop0.2+charge0.2
+4,hai_ben,5,True,,,1,14.0,77.1,right_link–dyn_a,9000.0,,1,254,0,0,2,222,30.0,charge0.2+cross0.1
+4,hai_ben,6,True,,,1,17.2,61.1,link1–dyn_a,9000.0,,1,254,1,1,4,367,9.4,cross0.3+charge0.2
+4,hai_ben,7,True,,,1,18.3,123.0,link3–dyn_b,29.9,link5–tool_link,1,234,0,0,3,222,9.4,charge0.2+cross0.3
+4,hai_ben,8,True,,,1,13.3,132.2,link1–dyn_a,9000.0,,1,219,1,1,3,227,9.4,charge0.3+charge0.1
+4,hai_ben,9,True,,,1,11.7,126.2,right_link–dyn_b,9000.0,,0,,0,0,3,289,30.0,charge0.2+stop0.3
+4,hai_ben,10,True,,,1,13.2,68.8,tool_link–dyn_b,9000.0,,2,254,9,9,6,315,9.4,stop0.3+charge0.2
+4,hai_ben,11,True,,,1,24.7,92.7,link3–dyn_b,29.3,link5–tool_link,1,229,0,0,4,281,9.4,charge0.2+stop0.2
+4,dong_tinh,0,True,,,1,12.8,173.9,right_link–dyn_a,28.6,link5–tool_link,2,254,0,0,3,328,30.0,stop0.3
+4,dong_tinh,1,True,,,1,18.1,103.9,tool_link–dyn_a,27.0,link5–tool_link,1,454,0,0,5,119,30.0,stop0.1
+4,dong_tinh,2,True,,,1,14.3,62.6,link1–dyn_a,9000.0,,1,229,0,0,4,241,9.4,cross0.2
+4,dong_tinh,3,True,,,1,16.3,78.5,link3–dyn_a,27.2,link5–tool_link,1,254,0,0,2,303,30.0,charge0.2
+4,dong_tinh,4,True,,,1,21.1,155.0,link1–dyn_a,27.4,link5–tool_link,1,264,0,0,3,234,30.0,stop0.1
+4,dong_tinh,5,True,,,1,8.9,120.7,tool_link–dyn_a,9000.0,,1,254,0,0,2,303,30.0,charge0.3
+4,dong_tinh,6,True,,,1,13.0,165.4,link3–dyn_a,11.5,link3–v1,1,244,0,0,4,218,9.4,cross0.3
+4,dong_tinh,7,True,,,1,11.6,127.2,link2–dyn_a,27.1,link5–tool_link,1,239,0,0,4,223,30.0,cross0.3
+4,dong_tinh,8,True,,,1,9.6,73.4,link1–dyn_a,26.9,link5–tool_link,1,254,0,0,3,303,30.0,cross0.2
+4,dong_tinh,9,True,,,1,20.7,59.6,link3–dyn_a,28.0,link3–v0,1,224,0,0,3,276,30.0,charge0.2
+4,dong_tinh,10,True,,,1,9.2,177.8,tool_link–dyn_a,9000.0,,1,254,0,0,3,300,30.0,cross0.3
+4,dong_tinh,11,True,,,1,13.7,103.0,link6–dyn_a,13.0,left_link–v1,1,254,0,0,4,181,30.0,charge0.1
+4,doi_y,0,True,,,1,12.1,69.6,tool_link–dyn_a,26.9,link5–tool_link,0,,0,0,3,217,30.0,
+4,doi_y,1,True,,,1,13.3,75.2,link6–dyn_a,27.2,link5–tool_link,0,,0,0,2,230,30.0,
+4,doi_y,2,True,,,1,11.6,85.7,tool_link–dyn_a,27.1,link5–tool_link,0,,0,0,2,97,30.0,
+4,doi_y,3,True,,,1,18.3,49.5,link1–dyn_a,27.1,link5–tool_link,1,254,5,5,7,285,9.4,
+4,doi_y,4,True,,,1,15.0,32.1,right_link–dyn_a,9000.0,,1,254,0,0,7,305,9.4,
+4,doi_y,5,True,,,1,12.1,64.8,tool_link–dyn_a,27.4,link5–tool_link,0,,0,0,2,284,9.4,
+4,doi_y,6,True,,,1,14.5,66.5,link3–dyn_a,27.0,link5–tool_link,1,219,7,7,2,234,30.0,
+4,doi_y,7,True,,,1,22.7,0.2,link4–dyn_a,11.7,base_link–link3,1,214,0,0,5,303,9.4,
+4,doi_y,8,True,,,1,13.2,89.9,link3–dyn_a,27.3,link5–tool_link,1,254,0,0,3,206,30.0,
+4,doi_y,9,True,,,1,13.1,57.7,tool_link–dyn_a,26.7,link5–tool_link,1,254,1,1,5,233,9.4,
+4,doi_y,10,True,,,1,18.1,83.8,link1–dyn_a,26.9,link5–tool_link,1,214,0,0,3,226,9.4,
+4,doi_y,11,True,,,1,14.3,85.2,tool_link–dyn_a,26.7,link5–tool_link,1,254,0,0,3,318,9.4,
+4,mat_khung,0,True,,,1,9.3,118.2,tool_link–dyn_a,26.6,link5–tool_link,2,254,0,0,4,414,30.0,charge0.3
+4,mat_khung,1,True,,,1,17.4,156.4,link3–dyn_a,28.5,link5–tool_link,1,254,0,0,2,104,30.0,charge0.1
+4,mat_khung,2,True,,,1,16.3,28.6,link2–dyn_a,9000.0,,1,234,0,0,6,346,9.4,stop0.2
+4,mat_khung,3,False,bị đâm link3–dyn_a lúc 0.9 s (-36 mm),bi_dam,1,20.0,-35.7,link3–dyn_a,28.1,link5–tool_link,0,,0,0,2,97,9.4,charge0.2
+4,mat_khung,4,True,,,1,16.3,67.6,link3–dyn_a,27.6,link5–tool_link,1,219,17,17,2,345,30.0,charge0.2
+4,mat_khung,5,True,,,1,13.9,33.5,link1–dyn_a,9000.0,,1,254,0,0,3,495,30.0,stop0.3
+4,mat_khung,6,True,,,1,12.7,15.1,link3–dyn_a,28.4,link5–tool_link,1,254,0,0,3,577,30.0,stop0.2
+4,mat_khung,7,False,bị đâm link3–dyn_a lúc 1.7 s (-22 mm),bi_dam,1,15.4,-22.3,link3–dyn_a,9000.0,,1,254,0,0,2,307,30.0,stop0.3
+4,mat_khung,8,True,,,1,10.5,139.6,link1–dyn_a,9000.0,,2,404,0,0,3,231,30.0,charge0.2
+4,mat_khung,9,True,,,1,14.4,48.0,link1–dyn_a,9000.0,,0,,0,0,12,286,9.4,charge0.2
+4,mat_khung,10,True,,,1,16.6,42.2,link1–dyn_a,26.9,link5–tool_link,1,254,16,16,4,327,30.0,cross0.3
+4,mat_khung,11,True,,,1,12.0,130.9,link3–dyn_a,26.9,link5–tool_link,1,229,0,0,3,196,30.0,charge0.2
+4,mang_vat,0,True,,,1,10.0,155.0,tool_link–dyn_a,25.9,link5–tool_link,1,254,0,0,4,307,9.4,charge0.2
+4,mang_vat,1,True,,,1,12.9,63.2,link3–dyn_a,28.9,link5–tool_link,1,254,0,0,3,321,30.0,cross0.2
+4,mang_vat,2,True,,,1,11.8,104.7,link3–dyn_a,9000.0,,1,234,0,0,3,229,30.0,cross0.3
+4,mang_vat,3,False,bị đâm link3–dyn_a lúc 2.6 s (-8 mm),bi_dam,1,20.8,-7.6,link3–dyn_a,27.1,link5–tool_link,1,254,0,0,2,267,30.0,stop0.3
+4,mang_vat,4,True,,,1,10.7,82.7,link3–dyn_a,22.2,link1–held,2,254,24,24,3,368,9.4,charge0.3
+4,mang_vat,5,True,,,1,10.6,65.7,link1–dyn_a,27.5,link5–tool_link,1,254,0,0,3,240,30.0,cross0.2
+4,mang_vat,6,True,,,1,18.8,69.5,link3–dyn_a,27.0,link5–tool_link,1,234,0,0,3,281,30.0,charge0.3
+4,mang_vat,7,True,,,1,11.2,62.6,link1–dyn_a,21.3,link5–tool_link,1,234,19,19,5,362,30.0,cross0.3
+4,mang_vat,8,True,,,1,9.9,10.6,link3–dyn_a,28.6,link5–tool_link,2,254,30,30,3,340,30.0,stop0.3
+4,mang_vat,9,True,,,1,17.2,88.6,link1–dyn_a,28.5,link5–tool_link,1,234,0,0,2,206,30.0,charge0.3
+4,mang_vat,10,True,,,1,15.0,120.6,held–dyn_a,29.0,link5–tool_link,2,254,0,0,4,218,30.0,stop0.2
+4,mang_vat,11,True,,,1,16.2,240.8,tool_link–dyn_a,9000.0,,1,229,0,0,3,189,9.4,charge0.3
+4,lap_luc_qua,0,True,,,1,9.3,120.3,link3–dyn_a,9000.0,,1,254,0,0,1,51,9.4,cross0.1
+4,lap_luc_qua,1,False,bị đâm left_link–dyn_a lúc 1.8 s (-12 mm),bi_dam,1,12.0,-11.5,left_link–dyn_a,26.9,link5–tool_link,0,,0,0,1,23,9.4,cross0.1
+4,lap_luc_qua,2,False,bị đâm link5–dyn_a lúc 1.6 s (-35 mm),bi_dam,1,12.0,-35.3,link5–dyn_a,26.9,link5–tool_link,0,,0,0,1,27,30.0,cross0.1
+4,lap_luc_qua,3,False,bị đâm right_link–dyn_a lúc 1.9 s (-40 mm),bi_dam,1,12.0,-39.8,left_link–dyn_a,9000.0,,0,,0,0,1,24,30.0,cross0.1
+4,lap_luc_qua,4,False,bị đâm link5–dyn_a lúc 1.8 s (-6 mm),bi_dam,1,13.0,-6.3,tool_link–dyn_a,27.0,link5–tool_link,0,,0,0,1,28,30.0,cross0.1
+4,lap_luc_qua,5,True,,,1,10.7,73.6,link6–dyn_a,9000.0,,0,,0,0,1,144,30.0,cross0.1
+4,lap_luc_qua,6,False,bị đâm tool_link–dyn_a lúc 2.1 s (-60 mm),bi_dam,1,14.1,-59.9,link5–dyn_a,28.3,link5–tool_link,0,,0,0,1,28,9.4,cross0.1
+4,lap_luc_qua,7,False,bị đâm right_link–dyn_a lúc 2.4 s (-13 mm),bi_dam,1,17.5,-12.7,right_link–dyn_a,9000.0,,0,,0,0,2,73,9.4,cross0.1
+4,lap_luc_qua,8,True,,,1,11.2,58.3,right_link–dyn_a,9000.0,,0,,0,0,3,187,30.0,cross0.1
+4,lap_luc_qua,9,True,,,1,13.7,12.4,right_link–dyn_a,9000.0,,0,,0,0,3,187,30.0,cross0.1
+4,lap_luc_qua,10,True,,,1,11.3,19.7,left_link–dyn_a,27.5,link5–tool_link,0,,0,0,2,192,30.0,cross0.1
+4,lap_luc_qua,11,True,,,1,17.0,104.4,link1–dyn_a,26.4,link5–tool_link,0,,0,0,1,23,9.4,cross0.1
+4,lao_vao,0,True,,,1,14.3,15.0,link4–dyn_a,9000.0,,0,,0,0,2,303,9.4,charge0.2
+4,lao_vao,1,True,,,1,13.6,15.5,link1–dyn_a,26.9,link5–tool_link,1,239,0,0,2,276,9.4,charge0.3
+4,lao_vao,2,True,,,1,19.9,51.1,link3–dyn_a,9000.0,,1,224,0,0,3,258,9.4,charge0.2
+4,lao_vao,3,True,,,1,18.2,28.7,link2–dyn_a,29.8,link5–tool_link,1,254,0,0,2,215,9.4,charge0.2
+4,lao_vao,4,True,,,1,10.3,28.4,link3–dyn_a,26.0,link5–tool_link,1,244,0,0,3,255,9.4,charge0.3
+4,lao_vao,5,False,bị đâm link3–dyn_a lúc 1.6 s (-12 mm),bi_dam,1,15.3,-12.3,link3–dyn_a,25.0,link5–tool_link,1,254,0,0,2,307,9.4,charge0.3
+4,lao_vao,6,True,,,1,21.9,48.2,link3–dyn_a,27.0,link5–tool_link,1,244,0,0,4,419,9.4,charge0.3
+4,lao_vao,7,True,,,1,9.3,32.8,link4–dyn_a,9000.0,,1,254,0,0,3,303,30.0,charge0.2
+4,lao_vao,8,True,,,1,14.6,81.2,link4–dyn_a,9000.0,,1,239,5,5,3,287,9.4,charge0.3
+4,lao_vao,9,True,,,1,21.7,49.0,link2–dyn_a,9000.0,,1,234,0,0,3,281,9.4,charge0.3
+4,lao_vao,10,True,,,1,13.5,47.0,link2–dyn_a,27.0,link5–tool_link,0,,0,0,3,303,9.4,charge0.2
+4,lao_vao,11,True,,,1,15.9,57.6,link2–dyn_a,29.1,link5–tool_link,1,254,0,0,2,303,30.0,charge0.2
+4,nguoi,0,True,,,1,16.5,47.6,left_link–dyn_a,26.9,link5–tool_link,1,229,462,161,4,281,30.0,
+4,nguoi,1,True,,,1,13.6,104.5,link1–dyn_a,9000.0,,1,254,445,130,2,98,9.4,
+4,nguoi,2,True,,,1,12.6,121.0,tool_link–dyn_a,27.0,link5–tool_link,1,254,382,111,3,238,30.0,
+4,nguoi,3,True,,,1,14.1,75.0,link1–dyn_a,28.7,link5–tool_link,1,254,468,148,4,240,9.4,
+4,nguoi,4,True,,,1,12.8,81.7,right_link–dyn_a,9000.0,,0,,471,102,1,35,30.0,
+4,nguoi,5,False,bị đâm link3–dyn_a lúc 5.6 s (-23 mm),bi_dam,1,18.7,-22.6,link3–dyn_a,9000.0,,1,229,384,191,4,375,30.0,
+4,nguoi,6,True,,,1,12.4,179.5,link1–dyn_a,9000.0,,1,229,384,92,3,227,9.4,
+4,nguoi,7,True,,,1,14.5,144.6,left_link–dyn_a,9000.0,,1,254,544,10,1,28,9.4,
+4,nguoi,8,False,bị đâm link3–dyn_a lúc 1.7 s (-25 mm),bi_dam,1,14.2,-25.5,link3–dyn_a,9000.0,,0,,192,184,2,439,30.0,
+4,nguoi,9,True,,,1,10.4,133.9,tool_link–dyn_a,27.1,link5–tool_link,1,254,446,96,3,235,30.0,
+4,nguoi,10,True,,,1,14.0,4.1,right_link–dyn_a,9000.0,,0,,627,256,2,214,9.4,
+4,nguoi,11,True,,,1,13.4,93.0,tool_link–dyn_a,26.9,link5–tool_link,0,,186,129,1,35,30.0,
+4,may_cham,0,True,,,1,15.2,74.8,link1–dyn_a,26.9,link5–tool_link,0,,0,0,2,353,9.4,stop0.1
+4,may_cham,1,True,,,1,14.2,61.1,link1–dyn_a,19.0,link5–tool_link,1,258,0,0,2,789,9.4,stop0.3
+4,may_cham,2,True,,,1,13.4,24.8,link3–dyn_a,26.9,link5–tool_link,2,258,0,0,2,719,9.4,stop0.3
+4,may_cham,3,False,bị đâm link3–dyn_a lúc 1.7 s (-25 mm),bi_dam,1,15.3,-25.0,link3–dyn_a,27.3,link5–tool_link,0,,0,0,1,121,9.4,charge0.3
+4,may_cham,4,True,,,1,20.8,66.8,tool_link–dyn_a,27.5,link1–tool_link,0,,0,0,5,224,9.4,stop0.1
+4,may_cham,5,False,bị đâm link5–dyn_a lúc 1.9 s (-69 mm),bi_dam,1,9.4,-69.2,link5–dyn_a,9000.0,,0,,0,0,1,28,30.0,cross0.3
+4,may_cham,6,False,bị đâm tool_link–dyn_a lúc 1.7 s (-1 mm),bi_dam,1,9.9,-1.3,tool_link–dyn_a,9000.0,,1,258,27,27,3,548,9.4,cross0.3
+4,may_cham,7,True,,,1,14.2,13.3,left_link–dyn_a,9000.0,,0,,0,0,1,23,30.0,cross0.3
+4,may_cham,8,True,,,1,15.6,87.7,link6–dyn_a,9000.0,,0,,0,0,7,138,30.0,cross0.1
+4,may_cham,9,True,,,1,11.5,141.5,link6–dyn_a,25.6,link5–tool_link,1,258,0,0,2,785,9.4,cross0.3
+4,may_cham,10,False,bị đâm link5–dyn_a lúc 2.2 s (-64 mm),bi_dam,1,11.6,-64.3,link5–dyn_a,9000.0,,0,,0,0,1,26,30.0,cross0.3
+4,may_cham,11,True,,,1,18.5,101.0,tool_link–dyn_a,27.3,link5–tool_link,0,,0,0,1,23,9.4,stop0.1
+4,treo,0,True,,,1,15.3,24.3,link3–dyn_a,15.4,link5–tool_link,0,,0,0,2,321,30.0,cross0.2+
+4,treo,1,True,,,1,13.3,28.8,left_link–dyn_hop,27.5,link5–tool_link,0,,0,0,3,325,9.4,
+4,treo,2,True,,,1,16.2,34.0,left_link–dyn_hop,27.0,link5–tool_link,0,,0,0,2,562,30.0,
+4,treo,3,True,,,1,14.2,30.2,right_link–dyn_hop,27.0,link5–tool_link,0,,0,0,3,281,30.0,
+4,treo,4,True,,,1,14.1,15.7,right_link–dyn_hop,26.9,link5–tool_link,0,,0,0,3,281,30.0,
+4,treo,5,True,,,1,15.5,48.6,link3–dyn_hop,26.9,link1–right_link,0,,0,0,2,303,9.4,cross0.2+
+4,treo,6,False,"TỰ ĐÂM right_link–dyn_hop lúc 2.6 s (-12 mm); không tới đích (mã -1, lệch 18°, 83 s)",tu_dam,-1,83.4,-11.5,right_link–dyn_hop,27.6,link5–tool_link,0,,0,0,1,563,30.0,
+4,treo,7,False,"ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?); bị đâm link6–dyn_a lúc 1.7 s (-63 mm); không tới đích (mã ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?), lệch 111°, 7 s)",bi_dam,ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?),6.6,-62.8,tool_link–dyn_a,9000.0,,0,,0,0,0,0,30.0,cross0.2+
+4,treo,8,True,,,1,14.2,30.1,left_link–dyn_hop,9000.0,,0,,0,0,3,345,30.0,
+4,treo,9,True,,,1,12.8,12.2,right_link–dyn_hop,9000.0,,0,,0,0,3,281,30.0,
+4,treo,10,True,,,1,13.1,27.8,right_link–dyn_hop,27.1,link5–tool_link,0,,0,0,2,443,9.4,
+4,treo,11,True,,,1,14.7,27.7,left_link–dyn_hop,27.7,link5–tool_link,0,,0,0,2,422,9.4,
+4,ban_tinh,0,True,,,1,10.9,30.9,right_link–dyn_hop,9000.0,,0,,0,0,2,148,30.0,
+4,ban_tinh,1,True,,,1,8.7,20.8,tool_link–dyn_hop,26.9,link5–tool_link,0,,0,0,2,150,9.4,
+4,ban_tinh,2,True,,,1,10.6,27.2,held–dyn_hop,27.3,link5–tool_link,0,,0,0,2,144,30.0,
+4,ban_tinh,3,True,,,1,11.3,29.7,held–dyn_hop,26.9,link5–tool_link,0,,0,0,2,145,30.0,
+4,ban_tinh,4,True,,,1,9.4,32.1,right_link–dyn_hop,27.0,link5–tool_link,0,,0,0,2,111,30.0,
+4,ban_tinh,5,True,,,1,10.4,29.2,held–dyn_hop,30.0,link5–tool_link,0,,0,0,2,130,30.0,
+4,ban_tinh,6,True,,,1,10.2,26.8,left_link–dyn_hop,9000.0,,0,,0,0,2,134,9.4,
+4,ban_tinh,7,True,,,1,9.7,24.3,held–dyn_hop,28.2,link5–tool_link,0,,0,0,2,172,9.4,
+4,ban_tinh,8,True,,,1,11.9,13.8,left_link–dyn_hop,26.9,link5–tool_link,0,,0,0,2,144,30.0,
+4,ban_tinh,9,True,,,1,9.5,28.8,right_link–dyn_hop,9000.0,,0,,0,0,2,133,9.4,
+4,ban_tinh,10,True,,,1,7.8,34.9,right_link–dyn_hop,26.4,link5–tool_link,0,,0,0,2,150,30.0,
+4,ban_tinh,11,True,,,1,11.8,18.9,right_link–dyn_hop,28.6,link5–tool_link,0,,0,0,2,131,9.4,
+4,sat_canh,0,True,,,1,9.1,30.2,right_link–dyn_hop,9000.0,,0,,0,0,2,131,9.4,
+4,sat_canh,1,True,,,1,11.0,34.3,left_link–dyn_hop,26.9,link5–tool_link,0,,0,0,2,146,9.4,
+4,sat_canh,2,True,,,1,9.0,29.0,tool_link–dyn_hop,26.7,link5–tool_link,0,,0,0,2,148,9.4,
+4,sat_canh,3,True,,,1,6.1,26.1,left_link–dyn_hop,28.8,link5–tool_link,0,,0,0,1,33,9.4,
+4,sat_canh,4,True,,,1,8.8,32.3,left_link–dyn_hop,9000.0,,0,,0,0,2,159,30.0,
+4,sat_canh,5,True,,,1,9.1,29.6,held–dyn_hop,9000.0,,0,,0,0,2,145,9.4,
+4,sat_canh,6,True,,,1,11.6,18.5,held–dyn_hop,27.0,link5–tool_link,0,,0,0,2,130,9.4,
+4,sat_canh,7,True,,,1,10.4,28.8,right_link–dyn_hop,9000.0,,0,,0,0,2,142,30.0,
+4,sat_canh,8,True,,,1,8.2,29.4,left_link–dyn_hop,9000.0,,0,,0,0,2,145,9.4,
+4,sat_canh,9,True,,,1,10.9,31.9,held–dyn_hop,9000.0,,0,,0,0,2,130,30.0,
+4,sat_canh,10,True,,,1,11.2,29.9,held–dyn_hop,9000.0,,0,,0,0,2,146,30.0,
+4,sat_canh,11,True,,,1,9.6,28.8,held–dyn_hop,9000.0,,0,,0,0,2,152,9.4,
+4,dich_bi_chan,0,True,,,-12,49.0,66.5,link1–dyn_hop,27.1,link5–tool_link,0,,0,0,1,109,30.0,
+4,dich_bi_chan,1,True,,,-12,48.6,69.9,tool_link–dyn_hop,27.6,link5–tool_link,0,,0,0,1,136,9.4,
+4,dich_bi_chan,2,True,,,-12,48.4,132.4,left_link–dyn_hop,9000.0,,0,,0,0,1,130,9.4,
+4,dich_bi_chan,3,True,,,-12,48.0,118.2,link1–dyn_hop,9000.0,,0,,0,0,1,78,9.4,
+4,dich_bi_chan,4,True,,,-12,48.1,141.9,left_link–dyn_hop,9000.0,,0,,0,0,1,142,9.4,
+4,dich_bi_chan,5,True,,,-12,48.7,135.0,tool_link–dyn_hop,28.2,link5–tool_link,0,,0,0,1,136,30.0,
+4,dich_bi_chan,6,True,,,-12,48.1,103.9,link6–dyn_hop,27.0,link5–tool_link,0,,0,0,1,136,30.0,
+4,dich_bi_chan,7,True,,,-12,48.0,130.4,tool_link–dyn_hop,29.1,link5–tool_link,0,,0,0,1,145,9.4,
+4,dich_bi_chan,8,True,,,-12,48.3,146.4,link3–dyn_hop,26.9,link5–tool_link,0,,0,0,1,180,9.4,
+4,dich_bi_chan,9,True,,,-12,49.5,122.2,tool_link–dyn_hop,9000.0,,0,,0,0,1,130,9.4,
+4,dich_bi_chan,10,True,,,-12,47.5,176.7,right_link–dyn_hop,9000.0,,0,,0,0,1,159,30.0,
+4,dich_bi_chan,11,True,,,-12,47.8,179.0,link6–dyn_hop,27.1,link5–tool_link,0,,0,0,1,153,30.0,
+4,ha_thap,0,True,,,-3,5.3,86.4,link1–dyn_a,9000.0,,1,254,0,0,3,347,9.4,
+4,ha_thap,1,True,,,-3,6.7,188.9,tool_link–dyn_a,9000.0,,1,254,0,0,4,305,9.4,
+4,ha_thap,2,True,,,-3,5.0,117.8,tool_link–dyn_a,26.9,link5–tool_link,1,254,0,0,2,243,30.0,
+4,ha_thap,3,True,,,-3,3.9,138.3,tool_link–dyn_a,9000.0,,0,,0,0,1,104,30.0,
+4,ha_thap,4,True,,,-3,4.3,161.6,link3–dyn_a,27.1,link5–tool_link,1,254,4,4,2,307,9.4,
+4,ha_thap,5,True,,,-3,2.7,98.6,tool_link–dyn_a,27.1,link5–tool_link,1,254,0,0,2,218,30.0,
+4,ha_thap,6,True,,,-3,8.1,129.2,link3–dyn_a,9000.0,,1,254,0,0,2,369,9.4,
+4,ha_thap,7,True,,,-3,3.9,230.6,right_link–dyn_a,9000.0,,1,254,0,0,3,250,30.0,
+4,ha_thap,8,True,,,-3,5.1,125.1,right_link–dyn_a,26.6,link5–tool_link,1,254,0,0,1,209,30.0,
+4,ha_thap,9,True,,,-3,6.4,124.2,left_link–dyn_a,9000.0,,1,254,0,0,2,246,9.4,
+4,ha_thap,10,True,,,-3,5.6,81.1,link2–dyn_a,9000.0,,1,324,0,0,2,240,9.4,
+4,ha_thap,11,True,,,-3,8.1,75.8,tool_link–dyn_a,9000.0,,1,254,0,0,3,233,9.4,
+5,dong,0,True,,,1,9.3,112.7,link1–dyn_a,27.7,link5–tool_link,2,254,0,0,3,254,30.0,charge0.3
+5,dong,1,True,,,1,13.6,100.5,link1–dyn_a,26.9,link5–tool_link,2,254,0,0,4,208,30.0,stop0.2
+5,dong,2,True,,,1,11.9,101.6,tool_link–dyn_a,9000.0,,2,254,16,16,4,299,9.4,charge0.3
+5,dong,3,True,,,1,11.7,99.0,link5–dyn_a,26.9,link5–tool_link,0,,0,0,1,34,30.0,charge0.2
+5,dong,4,True,,,1,11.1,118.6,link2–dyn_a,9000.0,,1,244,1,1,3,250,9.4,cross0.3
+5,dong,5,True,,,1,19.8,51.5,link1–dyn_a,26.9,link5–tool_link,1,239,0,0,3,191,30.0,charge0.1
+5,dong,6,False,bị đâm link5–dyn_a lúc 1.9 s (-10 mm),bi_dam,1,22.4,-9.8,link5–dyn_a,26.9,link5–tool_link,0,,0,0,1,177,9.4,stop0.2
+5,dong,7,True,,,1,13.8,122.8,link3–dyn_a,26.9,link5–tool_link,2,254,0,0,3,230,30.0,stop0.2
+5,dong,8,True,,,1,18.1,81.5,link1–dyn_a,27.0,link5–tool_link,2,254,0,0,4,404,9.4,charge0.3
+5,dong,9,True,,,1,15.1,66.6,link2–dyn_a,29.1,link5–tool_link,1,239,0,0,5,281,9.4,cross0.3
+5,dong,10,True,,,1,15.9,169.1,link3–dyn_a,28.8,link5–tool_link,1,234,0,0,3,215,9.4,stop0.2
+5,dong,11,True,,,1,13.8,195.9,link1–dyn_a,9000.0,,1,239,0,0,3,234,9.4,stop0.3
+5,hai_ben,0,True,,,1,14.1,0.8,link6–dyn_b,26.2,link5–tool_link,0,,0,0,1,108,30.0,charge0.2+stop0.3
+5,hai_ben,1,False,TỰ ĐÂM link3–dyn_a lúc 2.5 s (-87 mm),tu_dam,1,12.0,-86.6,link4–dyn_a,22.1,base_link–link3,0,,3,3,2,390,30.0,cross0.2+cross0.3
+5,hai_ben,2,True,,,1,13.8,172.7,link6–dyn_a,9000.0,,1,254,0,0,3,274,9.4,charge0.1+charge0.3
+5,hai_ben,3,True,,,1,15.5,129.0,tool_link–dyn_a,9000.0,,1,214,0,0,3,298,9.4,cross0.2+charge0.1
+5,hai_ben,4,True,,,1,19.8,22.2,tool_link–dyn_a,9000.0,,0,,0,0,1,38,9.4,cross0.1+stop0.1
+5,hai_ben,5,True,,,1,22.9,74.9,link1–dyn_b,26.9,link5–tool_link,1,254,1,1,2,240,9.4,charge0.3+cross0.3
+5,hai_ben,6,True,,,1,15.7,133.7,link3–dyn_a,27.0,link5–tool_link,1,254,0,0,4,177,9.4,charge0.1+stop0.1
+5,hai_ben,7,True,,,1,13.2,179.5,link3–dyn_a,9000.0,,2,254,0,0,5,375,30.0,charge0.3+charge0.3
+5,hai_ben,8,True,,,1,15.1,122.9,tool_link–dyn_a,27.0,link5–tool_link,1,234,0,0,5,286,9.4,cross0.2+stop0.2
+5,hai_ben,9,False,bị đâm link6–dyn_b lúc 2.4 s (-64 mm),bi_dam,1,17.4,-63.6,tool_link–dyn_a,26.9,link5–tool_link,0,,0,0,1,123,30.0,cross0.3+stop0.1
+5,hai_ben,10,True,,,1,16.4,27.2,tool_link–dyn_a,27.0,link5–tool_link,1,254,0,0,4,252,30.0,cross0.2+stop0.1
+5,hai_ben,11,True,,,1,9.3,80.8,tool_link–dyn_a,9000.0,,0,,0,0,2,303,9.4,stop0.2+cross0.2
+5,dong_tinh,0,True,,,1,17.3,106.7,link3–dyn_a,9000.0,,1,254,0,0,2,219,30.0,charge0.2
+5,dong_tinh,1,True,,,1,20.6,85.8,link1–dyn_a,9000.0,,1,254,0,0,5,202,9.4,cross0.1
+5,dong_tinh,2,True,,,1,13.0,165.2,link1–dyn_a,28.5,link5–tool_link,1,234,0,0,6,281,9.4,stop0.3
+5,dong_tinh,3,True,,,1,19.4,78.4,link3–dyn_a,26.9,link5–tool_link,1,234,0,0,5,281,30.0,stop0.3
+5,dong_tinh,4,True,,,1,14.9,96.8,link1–dyn_a,9000.0,,1,229,0,0,4,274,9.4,stop0.2
+5,dong_tinh,5,True,,,1,11.7,170.0,link3–dyn_a,27.7,link5–tool_link,1,229,0,0,3,205,9.4,charge0.2
+5,dong_tinh,6,True,,,1,18.0,179.2,tool_link–dyn_a,9000.0,,1,214,0,0,2,77,9.4,stop0.1
+5,dong_tinh,7,True,,,1,14.9,91.2,link1–dyn_a,13.5,right_link–v0,1,224,0,0,3,346,9.4,cross0.2
+5,dong_tinh,8,False,bị đâm link5–dyn_a lúc 4.6 s (-3 mm),bi_dam,1,18.8,-2.9,link5–dyn_a,25.4,link5–tool_link,1,234,0,0,4,503,30.0,stop0.2
+5,dong_tinh,9,True,,,1,19.3,111.5,link1–dyn_a,12.6,right_link–v1,1,254,0,0,4,230,30.0,stop0.2
+5,dong_tinh,10,True,,,1,14.7,15.9,link3–dyn_a,12.4,link3–v1,1,254,0,0,3,288,9.4,cross0.2
+5,dong_tinh,11,True,,,1,14.4,95.3,link1–dyn_a,9000.0,,2,254,0,0,4,289,30.0,charge0.3
+5,doi_y,0,True,,,1,18.1,135.8,link3–dyn_a,9000.0,,2,254,0,0,4,256,9.4,
+5,doi_y,1,True,,,1,12.9,41.4,link6–dyn_a,27.0,link5–tool_link,0,,0,0,1,106,9.4,
+5,doi_y,2,True,,,1,14.2,41.1,link1–dyn_a,26.9,link5–tool_link,1,239,0,0,4,224,30.0,
+5,doi_y,3,True,,,1,19.7,122.9,link6–dyn_a,27.1,link5–tool_link,0,,0,0,7,194,9.4,
+5,doi_y,4,True,,,1,13.6,78.3,right_link–dyn_a,9000.0,,1,214,0,0,4,188,9.4,
+5,doi_y,5,True,,,1,12.1,158.1,right_link–dyn_a,9000.0,,1,224,0,0,4,271,9.4,
+5,doi_y,6,True,,,1,13.6,75.7,link1–dyn_a,9000.0,,1,254,0,0,4,234,9.4,
+5,doi_y,7,False,bị đâm left_link–dyn_a lúc 1.1 s (-37 mm),bi_dam,1,8.5,-36.7,left_link–dyn_a,9000.0,,0,,0,0,1,78,30.0,
+5,doi_y,8,True,,,1,16.1,172.9,link1–dyn_a,26.7,link5–tool_link,1,224,0,0,3,210,30.0,
+5,doi_y,9,True,,,1,15.5,63.3,tool_link–dyn_a,9000.0,,1,219,0,0,2,120,30.0,
+5,doi_y,10,True,,,1,14.5,29.2,link3–dyn_a,9000.0,,1,254,0,0,2,268,30.0,
+5,doi_y,11,True,,,1,16.9,69.4,link1–dyn_a,9000.0,,1,264,0,0,3,226,30.0,
+5,mat_khung,0,True,,,1,10.5,87.3,link2–dyn_a,9000.0,,1,244,31,31,5,368,30.0,cross0.3
+5,mat_khung,1,True,,,1,13.8,107.3,link1–dyn_a,29.7,link5–tool_link,1,254,0,0,2,230,30.0,charge0.2
+5,mat_khung,2,True,,,1,15.0,41.1,right_link–dyn_a,28.1,link5–tool_link,1,454,0,0,3,176,30.0,stop0.1
+5,mat_khung,3,True,,,1,14.3,170.8,tool_link–dyn_a,9000.0,,2,254,0,0,5,407,30.0,stop0.2
+5,mat_khung,4,True,,,1,14.1,100.3,link1–dyn_a,28.3,link5–tool_link,1,234,0,0,3,305,30.0,charge0.3
+5,mat_khung,5,True,,,1,15.5,63.2,link1–dyn_a,27.0,link5–tool_link,1,274,0,0,3,249,30.0,charge0.1
+5,mat_khung,6,True,,,1,18.5,21.0,tool_link–dyn_a,9000.0,,1,254,0,0,5,316,9.4,stop0.1
+5,mat_khung,7,True,,,1,16.3,134.8,link1–dyn_a,27.0,link5–tool_link,1,239,1,1,3,280,9.4,charge0.3
+5,mat_khung,8,True,,,1,11.9,183.6,link3–dyn_a,9000.0,,1,254,0,0,2,234,9.4,cross0.2
+5,mat_khung,9,True,,,1,18.9,103.6,link1–dyn_a,26.9,link5–tool_link,0,,0,0,3,151,9.4,charge0.1
+5,mat_khung,10,False,bị đâm link3–dyn_a lúc 2.3 s (-25 mm),bi_dam,1,19.0,-25.1,link3–dyn_a,9000.0,,0,,0,0,1,23,9.4,stop0.1
+5,mat_khung,11,True,,,1,18.6,64.8,link1–dyn_a,9000.0,,1,209,0,0,4,281,30.0,cross0.2
+5,mang_vat,0,True,,,1,17.8,150.1,link1–dyn_a,9000.0,,1,244,0,0,3,183,9.4,stop0.3
+5,mang_vat,1,True,,,1,18.9,9.9,link3–dyn_a,9000.0,,1,244,0,0,6,281,9.4,charge0.3
+5,mang_vat,2,True,,,1,16.9,105.3,link1–dyn_a,9000.0,,2,254,0,0,4,307,30.0,charge0.2
+5,mang_vat,3,True,,,1,15.8,140.1,link3–dyn_a,9000.0,,1,254,0,0,4,126,9.4,stop0.1
+5,mang_vat,4,True,,,1,17.8,94.8,link3–dyn_a,28.9,link5–tool_link,1,254,0,0,3,276,9.4,charge0.3
+5,mang_vat,5,True,,,1,18.2,31.9,held–dyn_a,9000.0,,1,219,5,5,4,281,30.0,stop0.2
+5,mang_vat,6,True,,,1,19.9,110.4,link3–dyn_a,26.6,link5–tool_link,1,214,0,0,2,192,9.4,charge0.1
+5,mang_vat,7,True,,,1,17.7,147.9,link3–dyn_a,27.3,link5–tool_link,1,234,0,0,3,281,30.0,charge0.3
+5,mang_vat,8,True,,,1,9.7,47.8,link6–dyn_a,28.8,link5–tool_link,0,,0,0,3,303,30.0,cross0.2
+5,mang_vat,9,True,,,1,16.0,117.3,link3–dyn_a,9000.0,,2,254,0,0,5,422,9.4,charge0.2
+5,mang_vat,10,True,,,1,15.5,91.4,link3–dyn_a,9000.0,,0,,0,0,1,62,30.0,charge0.1
+5,mang_vat,11,True,,,1,13.2,77.5,link3–dyn_a,28.3,link5–tool_link,1,244,0,0,4,245,9.4,cross0.3
+5,lap_luc_qua,0,True,,,1,10.5,124.0,tool_link–dyn_a,9000.0,,0,,0,0,1,61,9.4,cross0.1
+5,lap_luc_qua,1,False,bị đâm link5–dyn_a lúc 2.2 s (-56 mm),bi_dam,1,12.4,-56.2,link5–dyn_a,9000.0,,0,,0,0,1,30,9.4,cross0.1
+5,lap_luc_qua,2,False,bị đâm link3–dyn_a lúc 1.8 s (-64 mm),bi_dam,1,19.0,-64.5,link3–dyn_a,26.9,link5–tool_link,0,,0,0,1,248,30.0,cross0.1
+5,lap_luc_qua,3,True,,,1,12.2,62.5,link3–dyn_a,9000.0,,0,,0,0,1,23,30.0,cross0.1
+5,lap_luc_qua,4,False,bị đâm tool_link–dyn_a lúc 1.8 s (-32 mm),bi_dam,1,11.0,-32.4,right_link–dyn_a,27.0,link5–tool_link,0,,0,0,1,29,30.0,cross0.1
+5,lap_luc_qua,5,True,,,1,14.2,9.5,tool_link–dyn_a,29.5,link5–tool_link,0,,0,0,1,23,30.0,cross0.1
+5,lap_luc_qua,6,False,bị đâm tool_link–dyn_a lúc 2.1 s (-10 mm),bi_dam,1,12.5,-10.2,tool_link–dyn_a,9000.0,,0,,0,0,1,24,30.0,cross0.1
+5,lap_luc_qua,7,True,,,1,9.6,143.7,link5–dyn_a,27.0,link5–tool_link,0,,0,0,1,90,9.4,cross0.1
+5,lap_luc_qua,8,False,"bị đâm link5–dyn_a lúc 1.6 s (-71 mm); không tới đích (mã -1, lệch 105°, 45 s)",bi_dam,-1,45.3,-71.2,link6–dyn_a,9000.0,,0,,0,0,0,0,30.0,cross0.1
+5,lap_luc_qua,9,True,,,1,13.0,30.7,tool_link–dyn_a,26.9,link5–tool_link,0,,0,0,1,23,30.0,cross0.1
+5,lap_luc_qua,10,False,bị đâm link5–dyn_a lúc 1.5 s (-81 mm),bi_dam,1,13.7,-81.5,link6–dyn_a,29.5,link5–tool_link,0,,0,0,2,66,30.0,cross0.1
+5,lap_luc_qua,11,False,bị đâm right_link–dyn_a lúc 2.6 s (-21 mm),bi_dam,1,11.6,-20.9,right_link–dyn_a,9000.0,,0,,0,0,2,188,9.4,cross0.1
+5,lao_vao,0,True,,,1,18.2,36.8,link1–dyn_a,9000.0,,1,254,0,0,2,321,30.0,charge0.2
+5,lao_vao,1,True,,,1,18.4,32.8,link3–dyn_a,28.7,link5–tool_link,1,234,13,13,4,368,30.0,charge0.2
+5,lao_vao,2,True,,,1,15.2,57.7,link3–dyn_a,27.0,link5–tool_link,1,254,0,0,2,279,9.4,charge0.2
+5,lao_vao,3,True,,,1,19.7,32.7,link2–dyn_a,27.0,link5–tool_link,1,224,0,0,3,242,30.0,charge0.2
+5,lao_vao,4,True,,,1,18.5,39.1,link2–dyn_a,27.8,link5–tool_link,1,224,0,0,3,286,30.0,charge0.2
+5,lao_vao,5,True,,,1,15.7,73.1,link2–dyn_a,25.9,link5–tool_link,1,254,0,0,2,258,9.4,charge0.3
+5,lao_vao,6,False,bị đâm link3–dyn_a lúc 2.7 s (-26 mm),bi_dam,1,15.0,-26.3,link3–dyn_a,26.2,link5–tool_link,2,254,3,3,4,273,30.0,charge0.3
+5,lao_vao,7,True,,,1,16.5,54.2,link1–dyn_a,9000.0,,1,234,0,0,3,279,30.0,charge0.3
+5,lao_vao,8,True,,,1,10.4,44.3,link3–dyn_a,27.2,link5–tool_link,1,254,0,0,2,290,9.4,charge0.3
+5,lao_vao,9,True,,,1,15.2,38.6,link3–dyn_a,9000.0,,1,239,0,0,3,422,9.4,charge0.3
+5,lao_vao,10,True,,,1,20.7,67.3,link2–dyn_a,28.8,link5–tool_link,1,244,0,0,4,341,30.0,charge0.3
+5,lao_vao,11,True,,,1,14.7,97.7,link3–dyn_a,9000.0,,2,319,2,2,5,274,30.0,charge0.3
+5,nguoi,0,False,bị đâm right_link–dyn_a lúc 2.9 s (-18 mm),bi_dam,1,14.5,-18.0,left_link–dyn_a,9000.0,,1,254,529,268,3,259,9.4,
+5,nguoi,1,True,,,1,14.8,41.2,link1–dyn_a,9000.0,,0,,564,243,1,45,30.0,
+5,nguoi,2,True,,,1,15.8,64.7,link3–dyn_a,28.5,link5–tool_link,0,,618,203,2,135,9.4,
+5,nguoi,3,True,,,1,15.2,186.6,link3–dyn_a,27.9,link5–tool_link,1,234,591,57,2,281,9.4,
+5,nguoi,4,True,,,1,13.6,130.4,link1–dyn_a,9000.0,,1,254,532,86,2,247,9.4,
+5,nguoi,5,False,bị đâm right_link–dyn_a lúc 3.8 s (-0 mm),bi_dam,1,14.6,-0.5,right_link–dyn_a,27.1,link5–tool_link,1,254,397,191,4,368,30.0,
+5,nguoi,6,True,,,1,14.0,162.1,tool_link–dyn_a,9000.0,,1,224,534,68,3,39,9.4,
+5,nguoi,7,True,,,1,15.9,163.5,link1–dyn_a,27.0,link5–tool_link,1,254,411,90,3,224,30.0,
+5,nguoi,8,True,,,1,15.1,63.6,left_link–dyn_a,9000.0,,0,,620,197,3,196,9.4,
+5,nguoi,9,True,,,1,15.2,69.6,right_link–dyn_a,9000.0,,1,254,764,266,1,26,9.4,
+5,nguoi,10,True,,,1,14.0,15.3,link3–dyn_a,26.9,link5–tool_link,1,254,488,212,2,197,9.4,
+5,nguoi,11,False,bị đâm tool_link–dyn_a lúc 5.7 s (-1 mm),bi_dam,1,20.4,-1.3,tool_link–dyn_a,9000.0,,1,224,492,270,4,288,30.0,
+5,may_cham,0,True,,,1,10.7,75.3,left_link–dyn_a,19.9,link1–right_link,1,258,32,19,5,610,9.4,cross0.3
+5,may_cham,1,True,,,1,11.8,150.9,left_link–dyn_a,9000.0,,1,258,0,0,3,504,9.4,cross0.2
+5,may_cham,2,True,,,1,14.4,81.6,link5–dyn_a,9000.0,,0,,0,0,5,907,30.0,stop0.2
+5,may_cham,3,True,,,1,10.9,76.1,link1–dyn_a,26.9,link5–tool_link,1,258,25,25,2,367,9.4,cross0.3
+5,may_cham,4,True,,,1,14.4,13.2,left_link–dyn_a,27.4,link5–tool_link,0,,0,0,1,153,9.4,stop0.2
+5,may_cham,5,True,,,1,18.8,36.3,link3–dyn_a,9000.0,,0,,0,0,1,24,30.0,charge0.1
+5,may_cham,6,True,,,1,10.6,68.1,tool_link–dyn_a,9000.0,,1,258,0,0,3,523,9.4,cross0.2
+5,may_cham,7,True,,,1,14.5,37.7,link3–dyn_a,9000.0,,2,258,5,5,6,689,9.4,charge0.3
+5,may_cham,8,False,bị đâm link6–dyn_a lúc 2.5 s (-20 mm),bi_dam,1,17.8,-19.9,tool_link–dyn_a,9000.0,,0,,0,0,1,26,30.0,stop0.3
+5,may_cham,9,False,bị đâm link3–dyn_a lúc 2.4 s (-5 mm),bi_dam,1,14.5,-4.8,link3–dyn_a,9000.0,,0,,20,12,4,482,30.0,stop0.3
+5,may_cham,10,False,bị đâm link6–dyn_a lúc 3.5 s (-21 mm),bi_dam,1,21.3,-20.8,tool_link–dyn_a,9000.0,,0,,0,0,1,34,30.0,stop0.2
+5,may_cham,11,False,bị đâm link5–dyn_a lúc 2.3 s (-30 mm),bi_dam,1,15.2,-29.8,link6–dyn_a,9000.0,,1,258,0,0,3,421,30.0,charge0.2
+5,treo,0,True,,,1,15.0,30.8,right_link–dyn_hop,9000.0,,0,,0,0,2,674,9.4,
+5,treo,1,True,,,1,15.4,26.6,tool_link–dyn_a,14.1,link1–right_link,0,,0,0,2,321,30.0,cross0.2+
+5,treo,2,False,bị đâm link5–dyn_a lúc 1.2 s (-80 mm),bi_dam,1,18.4,-80.4,link6–dyn_a,9000.0,,0,,0,0,1,85,30.0,cross0.2+
+5,treo,3,True,,,1,17.6,25.1,link3–dyn_hop,26.2,link5–tool_link,0,,0,0,2,289,30.0,cross0.2+
+5,treo,4,False,"ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?); bị đâm tool_link–dyn_a lúc 1.0 s (-72 mm); không tới đích (mã ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?), lệch 97°, 7 s)",bi_dam,ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?),7.4,-71.7,link6–dyn_a,9000.0,,0,,0,0,0,0,9.4,cross0.2+
+5,treo,5,True,,,1,13.0,32.1,right_link–dyn_hop,26.9,link5–tool_link,0,,0,0,2,558,30.0,
+5,treo,6,True,,,1,14.6,26.2,right_link–dyn_hop,26.9,link5–tool_link,0,,0,0,2,303,9.4,cross0.2+
+5,treo,7,True,,,1,15.8,29.1,left_link–dyn_hop,26.7,link5–tool_link,0,,0,0,2,600,30.0,
+5,treo,8,False,"ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?); bị đâm tool_link–dyn_a lúc 1.0 s (-26 mm); không tới đích (mã ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?), lệch 82°, 7 s)",bi_dam,ngoại lệ TimeoutError: hết thời gian chờ MoveIt (move_group có đang chạy không?),7.1,-25.7,right_link–dyn_a,9000.0,,0,,0,0,0,0,30.0,cross0.2+
+5,treo,9,True,,,1,15.8,52.6,tool_link–dyn_a,9000.0,,0,,0,0,3,303,9.4,cross0.2+
+5,treo,10,False,"không tới đích (mã -12, lệch 82°, 54 s)",,-12,54.3,28.4,tool_link–dyn_a,29.7,link5–tool_link,0,,0,0,2,303,9.4,cross0.2+
+5,treo,11,True,,,1,13.4,30.9,right_link–dyn_hop,27.0,link5–tool_link,0,,0,0,2,440,30.0,
+5,ban_tinh,0,True,,,1,9.4,28.7,held–dyn_hop,9000.0,,0,,0,0,2,152,9.4,
+5,ban_tinh,1,True,,,1,8.3,29.5,left_link–dyn_hop,9000.0,,0,,0,0,2,139,30.0,
+5,ban_tinh,2,True,,,1,11.6,28.3,held–dyn_hop,26.9,link5–tool_link,0,,0,0,2,128,9.4,
+5,ban_tinh,3,True,,,1,10.2,28.0,right_link–dyn_hop,26.9,link5–tool_link,0,,0,0,2,152,30.0,
+5,ban_tinh,4,True,,,1,10.1,30.9,right_link–dyn_hop,27.0,link5–tool_link,0,,0,0,2,128,30.0,
+5,ban_tinh,5,True,,,1,9.8,28.2,right_link–dyn_hop,27.3,link5–tool_link,0,,0,0,2,135,9.4,
+5,ban_tinh,6,True,,,1,10.8,32.8,right_link–dyn_hop,9000.0,,0,,0,0,2,141,9.4,
+5,ban_tinh,7,True,,,1,10.8,32.2,left_link–dyn_hop,9000.0,,0,,0,0,2,130,9.4,
+5,ban_tinh,8,True,,,1,9.5,32.1,left_link–dyn_hop,27.0,link5–tool_link,0,,0,0,2,141,30.0,
+5,ban_tinh,9,True,,,1,10.2,27.6,right_link–dyn_hop,27.0,link5–tool_link,0,,0,0,2,130,9.4,
+5,ban_tinh,10,True,,,1,12.0,15.8,held–dyn_hop,26.9,link5–tool_link,0,,0,0,2,142,30.0,
+5,ban_tinh,11,True,,,1,11.2,28.2,right_link–dyn_hop,28.1,link5–tool_link,0,,0,0,2,148,30.0,
+5,sat_canh,0,True,,,1,10.1,19.2,left_link–dyn_hop,9000.0,,0,,0,0,2,130,30.0,
+5,sat_canh,1,True,,,1,9.7,19.0,left_link–dyn_hop,9000.0,,0,,0,0,2,114,9.4,
+5,sat_canh,2,True,,,1,8.5,32.3,left_link–dyn_hop,26.9,link5–tool_link,0,,0,0,2,137,30.0,
+5,sat_canh,3,True,,,1,9.6,19.5,held–dyn_hop,9000.0,,0,,0,0,2,129,30.0,
+5,sat_canh,4,True,,,1,9.3,19.2,right_link–dyn_hop,9000.0,,0,,0,0,2,109,30.0,
+5,sat_canh,5,True,,,1,4.7,20.6,held–dyn_hop,26.9,link5–tool_link,0,,0,0,1,23,9.4,
+5,sat_canh,6,True,,,1,9.9,19.2,left_link–dyn_hop,27.0,link5–tool_link,0,,0,0,2,130,30.0,
+5,sat_canh,7,True,,,1,8.7,30.7,held–dyn_hop,9000.0,,0,,0,0,2,131,9.4,
+5,sat_canh,8,True,,,1,10.3,14.7,tool_link–dyn_hop,24.9,link5–tool_link,0,,0,0,2,160,30.0,
+5,sat_canh,9,True,,,1,9.7,29.4,right_link–dyn_hop,9000.0,,0,,0,0,2,143,9.4,
+5,sat_canh,10,True,,,1,10.2,30.2,left_link–dyn_hop,27.0,link5–tool_link,0,,0,0,2,145,30.0,
+5,sat_canh,11,True,,,1,12.1,31.9,right_link–dyn_hop,27.4,link5–tool_link,0,,0,0,2,131,30.0,
+5,dich_bi_chan,0,True,,,-12,48.9,57.8,link3–dyn_hop,9000.0,,0,,0,0,1,136,9.4,
+5,dich_bi_chan,1,True,,,-12,49.1,75.8,left_link–dyn_hop,28.4,link5–tool_link,0,,0,0,1,139,9.4,
+5,dich_bi_chan,2,True,,,-12,48.3,130.8,link3–dyn_hop,9000.0,,0,,0,0,1,130,30.0,
+5,dich_bi_chan,3,True,,,-12,48.7,145.3,link1–dyn_hop,9000.0,,0,,0,0,1,130,9.4,
+5,dich_bi_chan,4,True,,,-12,48.4,92.3,link3–dyn_hop,9000.0,,0,,0,0,1,130,9.4,
+5,dich_bi_chan,5,True,,,-12,48.1,89.7,tool_link–dyn_hop,26.9,link5–tool_link,0,,0,0,1,153,30.0,
+5,dich_bi_chan,6,True,,,-12,49.6,202.0,link1–dyn_hop,26.9,link5–tool_link,0,,0,0,1,130,9.4,
+5,dich_bi_chan,7,True,,,-12,48.2,193.9,link3–dyn_hop,29.6,link5–tool_link,0,,0,0,1,147,30.0,
+5,dich_bi_chan,8,True,,,-12,48.5,63.0,right_link–dyn_hop,9000.0,,0,,0,0,1,131,9.4,
+5,dich_bi_chan,9,True,,,-12,49.1,115.6,link3–dyn_hop,9000.0,,0,,0,0,1,130,9.4,
+5,dich_bi_chan,10,True,,,-12,49.2,122.1,link3–dyn_hop,26.9,link5–tool_link,0,,0,0,1,130,30.0,
+5,dich_bi_chan,11,True,,,-12,48.0,114.4,right_link–dyn_hop,9000.0,,0,,0,0,1,145,30.0,
+5,ha_thap,0,True,,,-3,4.4,105.6,link1–dyn_a,9000.0,,1,254,0,0,3,252,9.4,
+5,ha_thap,1,True,,,-3,5.7,182.7,link3–dyn_a,9000.0,,1,229,0,0,1,189,30.0,
+5,ha_thap,2,True,,,-3,4.5,103.5,left_link–dyn_a,28.1,link5–tool_link,1,254,0,0,2,272,9.4,
+5,ha_thap,3,True,,,-3,13.5,163.8,link1–dyn_a,27.2,link5–tool_link,1,254,0,0,2,214,9.4,
+5,ha_thap,4,True,,,-3,7.2,162.4,right_link–dyn_a,28.8,link5–tool_link,1,254,0,0,4,194,9.4,
+5,ha_thap,5,True,,,-3,5.6,38.6,tool_link–dyn_a,9000.0,,1,254,0,0,2,287,30.0,
+5,ha_thap,6,True,,,-3,3.1,144.9,left_link–dyn_a,9000.0,,1,219,0,0,3,199,30.0,
+5,ha_thap,7,True,,,-3,5.1,147.9,tool_link–dyn_a,9000.0,,1,254,0,0,2,307,30.0,
+5,ha_thap,8,True,,,-3,5.3,118.2,link1–dyn_a,26.8,link5–tool_link,1,309,0,0,2,230,30.0,
+5,ha_thap,9,True,,,-3,5.6,71.3,right_link–dyn_a,9000.0,,1,254,0,0,4,300,9.4,
+5,ha_thap,10,True,,,-3,5.3,40.3,link1–dyn_a,9000.0,,0,,0,0,1,194,30.0,
+5,ha_thap,11,True,,,-3,3.3,95.3,tool_link–dyn_a,27.0,link5–tool_link,1,254,0,0,2,255,9.4,
