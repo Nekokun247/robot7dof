@@ -69,7 +69,7 @@ class DepthBudget:
     """
     CAPS = (0.0, 12.0, 8.0)
 
-    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False, protect=False, latency=False, unified=False, reliable=False, recovery=False):
+    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False, protect=False, latency=False, unified=False, reliable=False, recovery=False, guarded=False):
         self.windowed = dynamic and windowed
         self.balanced = self.windowed and balanced
         self.redistribute = self.balanced and redistribute
@@ -82,7 +82,10 @@ class DepthBudget:
         self.reliable = self.unified and reliable
         self.clean_fast_window = False
         self.recovery = self.reliable and recovery
-        self.fast_mode = FastSerialPolicy(self.recovery)
+        self.guarded = self.recovery and guarded
+        self.healthy_intervals = 0
+        # Require measured dispatch overhead for a serial trial, as in T25.
+        self.fast_mode = FastSerialPolicy(self.recovery and not self.guarded)
         self.last_hd_registration = None
         self.obstacle_until = 0.
         self.obstacle_level = 0
@@ -105,6 +108,7 @@ class DepthBudget:
 
     def _stress_locked(self, level):
         if self.rapid:
+            self.healthy_intervals = 0
             self.burst = max(level, self.burst)
             self.recovered = 0
             self.headroom = False
@@ -226,7 +230,14 @@ class DepthBudget:
                     self._stress_locked(2)
                 elif self.burst:
                     self.recovered += 1
-                    if self.recovered >= 5:
+                    # Only accelerate recovery after three fresh, regularly
+                    # spaced outputs. A backlog draining at once is not recovery.
+                    if self.guarded:
+                        healthy = (age <= .030 and .020 <= output_dt <= .040
+                                   and now >= self.obstacle_until and self.level == 0)
+                        self.healthy_intervals = self.healthy_intervals + 1 if healthy else 0
+                    if self.recovered >= 5 or self.healthy_intervals >= 3:
+                        self.healthy_intervals = 0
                         self.burst -= 1
                         self.recovered = 0
 
@@ -318,13 +329,17 @@ class DepthBudget:
         # Keep the unified cadence gate (including recovery probes).
         # Escalate only while Fast input is active, without latching a
         # burst or charging a missed HD opportunity to the next period.
-        if (self.recovery and self.last_output is not None
+        if (self.recovery and not self.guarded and self.last_output is not None
                 and 0 <= now - self.last <= .045 and now - self.last_output > .045):
             return 3
         if self.rapid and self.last_output is not None and now - self.last_output > .067:
             return 3
         obstacle = self.obstacle_level if self.latency and now < self.obstacle_until else 0
-        return max(self.level, self.burst, obstacle)
+        # One late period is advisory. Never mask a severe lease, a
+        # missing output beyond two periods or an actual overwrite.
+        warning = (self.guarded and self.last_output is not None
+                   and 0 <= now - self.last <= .045 and now - self.last_output > .045)
+        return max(self.level, self.burst, obstacle, 2 if warning else 0)
 
     def pressure(self, now):
         with self.lock:

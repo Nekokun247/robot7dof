@@ -156,13 +156,18 @@ class SafeTcpServer(TcpServer):
         timeout = self.declare_parameter("unity_scene_wait_s", 0.0).value
         if not math.isfinite(timeout) or timeout < 0:
             raise ValueError("unity_scene_wait_s must be finite and nonnegative")
+        required = self.declare_parameter("unity_require_scene", False).value is True
         if not timeout:
+            if required:
+                raise ValueError("unity_require_scene requires positive unity_scene_wait_s")
             return
         from moveit_msgs.srv import GetPlanningScene
         client = self.create_client(GetPlanningScene, "/get_planning_scene")
         try:
             if client.wait_for_service(timeout_sec=timeout):
                 self.get_logger().info("/get_planning_scene ready before Unity startup")
+            elif rclpy.ok() and required:
+                raise TimeoutError(f"/get_planning_scene unavailable after {timeout:g}s, Unity port remains closed")
             elif rclpy.ok():
                 self.logwarn(f"/get_planning_scene unavailable after {timeout:g}s, starting Unity in degraded mode")
         finally:

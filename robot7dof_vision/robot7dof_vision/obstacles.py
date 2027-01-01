@@ -920,8 +920,9 @@ class Tracker:
                  occ_frac=0.03, occ_hold_s=60.0, occ_grow_mm=15.0, occ_absorb_mm=20.0,
                  free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5, contam_frac=0.02,
                  hold_s=0.3, free_s=0.2, empty_frac=0.15, e0_win_s=1.0, ring_px=6,
-                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False, reassociate=False, robust=False, efficient=False, coherent=False, reliable=False, recovery=False):
+                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False, reassociate=False, robust=False, efficient=False, coherent=False, reliable=False, recovery=False, guarded=False):
         self.recovery = recovery and reliable and coherent and efficient and robust and reassociate
+        self.guarded = guarded and self.recovery
         self.reliable = reliable
         self._retired = deque(maxlen=32)
         self.restored = 0
@@ -1267,16 +1268,22 @@ class Tracker:
                         or o.occluded or near[oi] >= self.contam_frac):
                     continue
                 delta = bases[oi] - tr["p_raw"]
-                if (not np.linalg.norm(delta) < radius or np.dot(delta, tr["v"]) > 0):
+                distance = float(np.linalg.norm(delta))
+                # Below 5 mm the direction of a clipped centroid is noisy.
+                # Require a clean, unique stop with stable footprint axes.
+                stopped = (self.guarded and o.touches_edge
+                           and distance < min(.005, 2*self.r_pos)
+                           and abs(_wrap_half_pi(o.yaw_rad-tr["obs"].yaw_rad)) <= math.radians(5))
+                if not distance < radius or (not stopped and np.dot(delta, tr["v"]) > 0):
                     continue
-                if o.touches_edge:
+                if o.touches_edge and not stopped:
                     # Two clipped boxes need consistent axes and extent.
                     # A changed silhouette is not enough to restore an ID.
                     evidence = _edge_extent_evidence(o, tr["raw_R"], tr["raw_size"], delta)
                     if evidence is None or evidence[1] > .25 * evidence[0]:
                         continue
                 a, b = o.size_mm, tr["raw_size"]
-                if not all(abs(x-y) <= min(10., .2*y)
+                if not all(abs(x-y) <= min(5. if stopped else 10., .2*y)
                            for x, y in zip((*sorted(a[:2]), a[2]), (*sorted(b[:2]), b[2]))):
                     continue
                 choices.setdefault(ti, []).append(oi)
@@ -1603,6 +1610,7 @@ class Tracker:
             # correction, but bound the influence of a single >4 sigma
             # edge innovation on velocity. Repeated motion still updates.
             velocity_gain = K1
+            limited = False
             coherent_motion = False
             edge_evidence = None
             if (self._coherent and raw.touches_edge and prev.touches_edge
@@ -1619,6 +1627,13 @@ class Tracker:
                     # acceleration/reversal as silhouette growth alone.
                     raw_delta = base_o - tr["p_raw"]
                     coherent_now = disp_raw >= .012 and extent_raw <= .25 * disp_raw
+                    if self.guarded and coherent_now:
+                        # Large changes perpendicular to motion also make
+                        # translation ambiguous (T26-B, clipped ID 181).
+                        old_axes = sorted(tr["raw_size"][:2])
+                        new_axes = sorted(raw.size_mm[:2])
+                        coherent_now = all(abs(a-b) <= max(10., .12*a)
+                                           for a,b in zip(old_axes, new_axes))
                     coherent_motion = (coherent_now and previous_delta is not None
                                        and float(raw_delta @ previous_delta) >= .7 * disp_raw * float(np.linalg.norm(previous_delta)))
                     if self.recovery and coherent_now:
@@ -1649,7 +1664,7 @@ class Tracker:
                 # two sigma. Coherent displacement bypasses this guard.
                 sigma = 2. if self.recovery and edge_evidence is not None else 4.
                 velocity_gain *= sigma / math.sqrt(nis)
-                self.edge_updates += 1
+                limited = True
             if (self._edge_shape and not self._coherent and raw.touches_edge and prev.touches_edge
                     and tr["seen"] >= self.confirm and not tr["miss"] and not prev.occluded
                     and nis > 4. and dt_obs <= .1 and tr.get("raw_xy") is not None
@@ -1671,6 +1686,21 @@ class Tracker:
                     factor = max(.25, 1. - extent_raw / math.sqrt(y2))
                     velocity_gain = min(velocity_gain, K1 * factor)
                     self.edge_shape_updates += 1
+            if (self.guarded and raw.touches_edge and prev.touches_edge
+                    and not prev.occluded and not coherent_motion
+                    and tr["seen"] >= self.confirm and dt_obs <= .15 and y2 > 0.
+                    and float((tr["v"] + velocity_gain*y) @ y) > 0.):
+                # NIS can be small after a miss or a covariance inflation.
+                # Limit a single unsupported velocity correction to two
+                # measurement sigmas per nominal frame. Use the actual gain
+                # in the Joseph update below. Do not clip position or speed.
+                horizon = max(dt_obs, self.default_dt, 1e-3)
+                bound = 2. * r_eff / (horizon * math.sqrt(y2))
+                if abs(velocity_gain) > bound:
+                    velocity_gain = math.copysign(bound, velocity_gain)
+                    limited = True
+            if limited:
+                self.edge_updates += 1
             p_new = p_pred + K0 * y
             v_new = tr["v"] + velocity_gain * y
             spd = float(np.linalg.norm(v_new))
@@ -1749,6 +1779,14 @@ class Tracker:
                 l_new = self._smooth_dim(l_med, sz_prev[0], fast_init=fast_init, fast_grow=raw.touches_edge)
                 w_new = self._smooth_dim(w_med, sz_prev[1], fast_init=fast_init, fast_grow=raw.touches_edge)
                 h_new = self._smooth_dim(h_med, sz_prev[2], fast_init=fast_init)
+
+            if (self.guarded and raw.touches_edge and prev.touches_edge
+                    and not prev.occluded and not swapped_90 and tr["seen"] >= self.confirm):
+                # A trailing median may still shrink the box when the
+                # current silhouette has already expanded again. Require
+                # support from both median and current frame for shrinkage.
+                l_new = max(l_new, min(sz_prev[0], sz_raw[0]))
+                w_new = max(w_new, min(sz_prev[1], sz_raw[1]))
 
             # Chuẩn hóa nguyên tử về L >= W (đồng bộ lịch sử, trung vị trước, vận tốc nở và góc yaw)
             l_med_prev, w_med_prev, h_med_prev = tr["l_med"], tr["w_med"], tr["h_med"]
