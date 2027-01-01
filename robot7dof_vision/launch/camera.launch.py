@@ -119,6 +119,9 @@ def setup(context):
     v0415 = lc("vision_v0415") == "true"
     v0416 = lc("vision_v0416") == "true"
     v0417 = lc("vision_v0417") == "true"
+    v0418 = lc("vision_v0418") == "true"
+    if v0418 and not v0417:
+        raise RuntimeError("vision_v0418 requires vision_v0417")
     if v0417 and not v0416:
         raise RuntimeError("vision_v0417 requires vision_v0416")
     if v0416 and not v0415:
@@ -220,7 +223,7 @@ def setup(context):
     # ---- lọc độ sâu (+ căn bằng phần mềm khi align:=sw)
     if shared:
         actions.append(Node(package="robot7dof_vision", executable="depth_pipeline", name="depth_pipeline", additional_env=worker_env,
-                            parameters=[dict(isolated=isolated, dynamic_obstacles=dynamic, band_schedstat_every=int(lc("band_schedstat_every")), vision_v0417=v0417, vision_v0416=v0416, vision_v0415=v0415, vision_v0414=v0414, vision_v0412=v0412, vision_v0411=v0411, vision_v049=v049, vision_v0410=v0410,
+                            parameters=[dict(isolated=isolated, dynamic_obstacles=dynamic, band_schedstat_every=int(lc("band_schedstat_every")), vision_v0418=v0418, vision_v0417=v0417, vision_v0416=v0416, vision_v0415=v0415, vision_v0414=v0414, vision_v0412=v0412, vision_v0411=v0411, vision_v049=v049, vision_v0410=v0410,
                                              vision_v048=lc("vision_v048") == "true", filter_config=lc("filter_params"), register=align == "sw",
                                              inv_offset=float(lc("inv_offset")) if lc("inv_offset") else INV_OFFSET[profile],
                                              auto_offset=lc("auto_offset") == "true", hd_rate=float(lc("hd_rate")),
@@ -268,6 +271,7 @@ def setup(context):
             od["vision_v0411"] = v0411
             od["vision_v0414"] = v0414
             od["vision_v0417"] = v0417
+            od["vision_v0418"] = v0418
             od["vision_v0416"] = v0416
             od["vision_v0415"] = v0415
             od["vision_v0413"] = v0413
@@ -326,6 +330,8 @@ def generate_launch_description():
          DeclareLaunchArgument("obstacles", default_value="false"),
          DeclareLaunchArgument("vision_evidence_dir", default_value="",
                                description="Optional directory for anomalous hop frames"),
+         DeclareLaunchArgument("vision_v0418", default_value="false", choices=["true", "false"],
+                               description="T25 obstacle evidence, motion and Fast pressure guards"),
          DeclareLaunchArgument("vision_v0417", default_value="false", choices=["true", "false"],
                                description="T24 unified HD cadence and deadline-aware Fast/Obstacle"),
          DeclareLaunchArgument("vision_v0416", default_value="false", choices=["true", "false"],

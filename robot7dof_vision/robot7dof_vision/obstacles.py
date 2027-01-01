@@ -451,7 +451,8 @@ class Obstacle:
 
 
 class ObstacleDetector:
-    def __init__(self, bg: Background, params: DetectParams = None, workspace_mask=None, *, compact=False):
+    def __init__(self, bg: Background, params: DetectParams = None, workspace_mask=None, *, compact=False, reliable=False):
+        self.reliable = reliable
         self.compact = compact
         self.bg = bg
         self.p = params or DetectParams()
@@ -637,6 +638,14 @@ class ObstacleDetector:
             m = cv2.morphologyEx(m, cv2.MORPH_OPEN, _rect_kernel(int(self.p.open_px)))
         if self.p.close_px > 1:
             m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, _rect_kernel(int(self.p.close_px)))
+        if self.reliable:
+            # Closing may bridge a narrow, measured floor gap or refill a robot cut.
+            # Missing depth alone is not evidence of free space.
+            sl = (slice(y0, y1), slice(x0, x1))
+            blocked = ~self.base_valid[sl] | self.empty_patch(depth16, sl)
+            if exclude is not None:
+                blocked |= ex_roi != 0
+            m[blocked] = 0
         return m
 
     def candidates(self, depth16, exclude=None):
@@ -911,7 +920,8 @@ class Tracker:
                  occ_frac=0.03, occ_hold_s=60.0, occ_grow_mm=15.0, occ_absorb_mm=20.0,
                  free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5, contam_frac=0.02,
                  hold_s=0.3, free_s=0.2, empty_frac=0.15, e0_win_s=1.0, ring_px=6,
-                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False, reassociate=False, robust=False, efficient=False, coherent=False):
+                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False, reassociate=False, robust=False, efficient=False, coherent=False, reliable=False):
+        self.reliable = reliable
         self._retired = deque(maxlen=32)
         self.restored = 0
         self.reassociate = reassociate
@@ -1115,12 +1125,32 @@ class Tracker:
             tr["free"] = 0
             tr["free_t"] = 0.0
             tr["obs"].occluded = False
+            if self.reliable:
+                self._forget_support(tr)
+                tr.pop("suspect_since", None)
+                tr.pop("lost_motion", None)
+                tr["clear_count"] = 0
             if self._coherent:
                 tr.pop("coherent_delta", None)
                 tr.pop("raw_stamp", None)
 
+    @staticmethod
+    def _shape_break(a, b):
+        # Compare corresponding axes even across the OBB quarter-turn ambiguity.
+        return any(abs(x-y) >= 25. and max(x, y) > 1.6 * min(x, y)
+                   for x, y in zip((*sorted(a[:2]), a[2]), (*sorted(b[:2]), b[2])))
+
+    @staticmethod
+    def _forget_support(tr):
+        tr.update(free=0, free_t=0., e0=0)
+        for key in ("e_hist", "sz_free", "v_free", "coherent_delta"):
+            tr.pop(key, None)
+
     def _freeze_occluded(self, tr, t_now):
         """Giữ nguyên track bị che: không tăng miss, không đổi hình, đứng yên."""
+        if self.reliable:
+            tr["obs"].age_s = max(0., t_now - tr["t0"])
+            tr["omega"] = tr["obs"].omega_rad_s = 0.
         tr["miss"] = 0
         tr["t"] = t_now
         tr["v"] = np.zeros(3)
@@ -1154,6 +1184,11 @@ class Tracker:
         ok = self.occluded_fraction(ghost, occ_mask) >= self.occ_frac
         if raw_base is not None:
             ok = ok and float(np.linalg.norm(raw_base - p_pred)) <= 0.5e-3 * float(np.hypot(size[0], size[1]))
+        if self.reliable and (not ok or t_now - tr["t_vis"] > .15):
+            # An unobserved moving object must not inherit a static 60 s lease.
+            tr["lost_motion"] = True
+            self._freeze_occluded(tr, t_now)
+            return
         if ok:
             tr["p"], tr["obs"] = p_pred, ghost
             tr["p00"], tr["p01"], tr["p11"] = p00, p01, p11
@@ -1267,6 +1302,15 @@ class Tracker:
         finally:
             self._projection_cache = None
 
+    def evidence(self, obs, published, stamp):
+        """Only called by diagnostic subscribers, never part of scene input."""
+        return dict(raw=[o.to_dict() for o in obs],
+                    tracks=[dict(id=t["id"], source=t.get("source", "new"),
+                                 visible_age_s=round(max(0., stamp-t["t_vis"]), 4),
+                                 verified=self._verified(t), box=t["obs"].to_dict())
+                            for t in self.tracks],
+                    published_ids=[i for i, _ in published])
+
     def _update(self, obs, stamp=None, occlusion=None, empty_fn=None):
         """occlusion: mặt nạ bool (cỡ ảnh) thân robot, hoặc None (không có mặt nạ: không giữ/không xác nhận).
         empty_fn(sl) -> bool: điểm thấy nền trống trong khung cắt sl (ObstacleDetector.empty_patch); None = chỉ dùng quy tắc
@@ -1288,6 +1332,7 @@ class Tracker:
             self._retired.clear()
             for tr in self.tracks:
                 tr["interrupted"] = True
+        accepted = set()
         previous_update = self._last_t
         self._last_t = t_now
 
@@ -1311,8 +1356,13 @@ class Tracker:
                 near_frac = [self.occluded_fraction(o, near, dilate=kernel) for o in obs]
             for ti, tr in enumerate(self.tracks):
                 cover[ti] = self.occluded_fraction(tr["obs"], occlusion)
+                limit = self.occ_hold_moving_s if tr.get("lost_motion") else self.occ_hold_s
+                if self.reliable and t_now - tr["t_vis"] > limit and self._verified(tr):
+                    # Also expire proof used by the contamination path. A new
+                    # detection remains eligible for normal measurement.
+                    self._forget_support(tr)
                 if (self._verified(tr) and not tr["moving"] and cover[ti] >= self.occ_frac
-                        and (t_now - tr.get("t_vis", tr["t"])) <= self.occ_hold_s):
+                        and (t_now - tr.get("t_vis", tr["t"])) <= limit):
                     if empty_fn is not None and not tr.get("rel"):
                         ne, na = self.empty_count(tr["obs"], occlusion, empty_fn)
                         tr["rel"] = ne > tr.get("e0", 0) + self.empty_frac * na
@@ -1391,6 +1441,15 @@ class Tracker:
             # Consume prior evidence before any miss/hold/contaminated path can
             # continue. Only a clean measured update may establish a new one.
             previous_delta = tr.pop("coherent_delta", None) if self._coherent else None
+            if self.reliable:
+                tr["source"] = "hold"
+                # A coast is not a measured update, even if associated.
+                if not self._verified(tr) and (ti not in matched_tr or dt > .2):
+                    self._forget_support(tr)
+                if ti in matched_tr or ti in occ or occlusion is None or empty_fn is None:
+                    tr["clear_count"] = 0
+                if ti not in matched_tr:
+                    tr.pop("suspect_since", None)
             if ti in occ and empty_fn is None and ti not in matched_tr and cover.get(ti, 0.0) < self.occ_hold_frac:
                 occ.discard(ti)                      # phần lớn khối thấy được mà trống: vật đã bị lấy đi
                 tr["obs"].occluded = False
@@ -1413,6 +1472,8 @@ class Tracker:
                     continue
             hit = matched_tr.get(ti)
             if occlusion is not None and self._hidden_moving(tr, None if hit is None else obs[hit], cover[ti], t_now):
+                if self.reliable:
+                    tr["source"] = "hidden"
                 self._coast_hidden(tr, None if hit is None else obs_bases[hit], (p_pred, p00_p, p01_p, p11_p), occlusion, t_now)
                 continue
             if ti not in matched_tr:
@@ -1423,6 +1484,20 @@ class Tracker:
                 tr["move_streak"] = 0
                 tr["stop_streak"] = 0
                 d = self.miss_vel_decay ** (dt / max(self.default_dt, 1e-3))
+                if self.reliable:
+                    tr["source"] = "miss"
+                    if t_now - tr["t_obs"] > .10:
+                        if tr["moving"]:
+                            tr["lost_motion"] = True
+                        d = 0.
+                        tr["omega"] = 0.
+                    clear = False
+                    if occlusion is not None and empty_fn is not None and cover[ti] < self.free_frac:
+                        ne, area = self.empty_count(tr["obs"], occlusion, empty_fn)
+                        clear = (area >= 40 and ne >= .95 * area
+                                 and ne > tr.get("e0", 0) + self.empty_frac * area)
+                    tr["clear_count"] = (tr.get("clear_count", 0) + 1
+                                         if clear and dt <= .10 else 0)
                 tr["v"] = tr["v"] * d
                 tr["p00"], tr["p01"], tr["p11"] = p00_p, p01_p * d, p11_p
                 if tr["moving"]:
@@ -1441,9 +1516,20 @@ class Tracker:
             if (near_frac is not None and self._verified(tr) and not tr["moving"]
                     and near_frac[oi] >= self.contam_frac and self._grows(raw, tr["obs"])):
                 # thân robot dính vào vật (xem __init__): giữ khối cũ, không tính miss
-                self._freeze_occluded(tr, t_now)
-                tr["obs"].occluded = False
-                continue
+                if self.reliable:
+                    tr.setdefault("suspect_since", t_now)
+                    if self._shape_break(raw.size_mm, tr.get("suspect_size", raw.size_mm)) or dt > .2:
+                        tr["suspect_since"] = t_now
+                    tr["suspect_size"] = tuple(raw.size_mm)
+                    tr["source"] = "contaminated"
+                if (not self.reliable or t_now - tr["suspect_since"] < .3
+                        or self.occluded_fraction(raw, occlusion) >= self.free_frac):
+                    self._freeze_occluded(tr, t_now)
+                    if not self.reliable:
+                        tr["obs"].occluded = False
+                    continue
+            if self.reliable:
+                tr.pop("suspect_since", None)
             base_o = obs_bases[oi]
             prev = tr["obs"]
             dt_obs = max(1e-3, min(t_now - tr["t_obs"], 1.0))
@@ -1628,6 +1714,10 @@ class Tracker:
             ], dtype=float)
             sv_new = np.clip(0.45 * ds_mps + 0.55 * sv_prev, -self.max_speed, self.max_speed)
             edge_grow = max(0.0, float(max(sv_new[0], sv_new[1])) * 0.5) if raw.touches_edge else 0.0
+            # A stationary centroid with a fluctuating silhouette is not
+            # evidence of translation. Keep the geometry update independently.
+            if self.reliable and raw_disp < .0025:
+                edge_grow = 0.
             eff_spd = spd + edge_grow
 
             disp = float(np.linalg.norm(p_new - tr["p_anchor"]))
@@ -1645,6 +1735,30 @@ class Tracker:
                 moving = (seen == 2 and cand_mov) or (seen > 2 and move_streak >= 2)
                 if not moving and spd < 0.5 * self.v_deadband and move_streak == 0:
                     tr["p_anchor"] = 0.1 * p_new + 0.9 * tr["p_anchor"]
+            if self.reliable:
+                clean = near_frac is None or near_frac[oi] < self.contam_frac
+                shock = self._shape_break(raw.size_mm, tr.get("last_size", prev.size_mm))
+                tr.update(last_size=tuple(raw.size_mm), source="measured" if clean else "near_robot")
+                if shock:
+                    # A merge/split changes the centroid without proving translation.
+                    # Keep the measured obstacle, discard inherited motion and support.
+                    tr["source"] = "shape_break"
+                    p_new = base_o.copy()
+                    tr["p_anchor"] = p_new.copy()
+                    v_new, sv_new = np.zeros(3), np.zeros(3)
+                    tr["omega"] = p01_new = 0.
+                    p00_new, p11_new = self.r_pos ** 2, .16
+                    vel_std = .4
+                    moving, move_streak, stop_streak = False, 0, 0
+                if shock or (tr["moving"] and not moving) or tr.get("lost_motion"):
+                    tr.pop("lost_motion", None)
+                    self._forget_support(tr)
+                if (clean and not shock and occlusion is not None
+                        and not self._shape_break(raw.size_mm, sz_new)
+                        and self.occluded_fraction(raw, occlusion) < self.free_frac):
+                    accepted.add(ti)
+                elif not self._verified(tr):
+                    self._forget_support(tr)
             if moving:
                 tr["was_moving"] = True
                 tr["p_anchor"] = p_new.copy()
@@ -1682,7 +1796,8 @@ class Tracker:
         # 3b. Xác nhận tự do: thấy rõ (khớp phát hiện), có mặt nạ robot và khối bao gần như không chạm mặt nạ
         if occlusion is not None:
             for ti, tr in enumerate(self.tracks):
-                if ti in matched_tr and ti not in occ and cover.get(ti, 1.0) < self.free_frac:
+                if (ti in matched_tr and ti not in occ and cover.get(ti, 1.0) < self.free_frac
+                        and (not self.reliable or ti in accepted)):
                     if tr.get("free", 0) > 0:
                         tr["free_t"] = tr.get("free_t", 0.0) + min(max(t_now - tr.get("t_free", t_now), 0.0), 0.2)
                     tr["free"] = tr.get("free", 0) + 1
@@ -1732,7 +1847,9 @@ class Tracker:
 
         live, expired = [], []
         for tr in self.tracks:
-            if tr["miss"] <= self.hold or t_now - tr["t_obs"] < self.hold_s - 1e-6:
+            if self.reliable and tr.get("clear_count", 0) >= 2:
+                expired.append(tr)
+            elif tr["miss"] <= self.hold or t_now - tr["t_obs"] < self.hold_s - 1e-6:
                 live.append(tr)
             else:
                 expired.append(tr)

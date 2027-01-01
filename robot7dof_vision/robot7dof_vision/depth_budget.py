@@ -51,7 +51,7 @@ class DepthBudget:
     """
     CAPS = (0.0, 12.0, 8.0)
 
-    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False, protect=False, latency=False, unified=False):
+    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False, protect=False, latency=False, unified=False, reliable=False):
         self.windowed = dynamic and windowed
         self.balanced = self.windowed and balanced
         self.redistribute = self.balanced and redistribute
@@ -61,6 +61,8 @@ class DepthBudget:
         self.protect = self.early and protect
         self.latency = self.protect and latency
         self.unified = self.latency and unified
+        self.reliable = self.unified and reliable
+        self.clean_fast_window = False
         self.fast_mode = FastSerialPolicy()
         self.last_hd_registration = None
         self.obstacle_until = 0.
@@ -94,7 +96,13 @@ class DepthBudget:
             return False
         with self.lock:
             self.warning_until = now + 1. / 30
-            self._stress_locked(3 if age >= 1. / 30 else 2)
+            # A late callback alone need not cap HD at 8 Hz if Fast is
+            # keeping up. Never downgrade an existing pressure or lease.
+            mild = (self.reliable and age < 1. / 30 and self.clean_fast_window
+                    and self.last_output is not None and 0 <= now - self.last_output <= .045
+                    and now >= self.obstacle_until and not self.invalid
+                    and not self.overwrites and not self.slow)
+            self._stress_locked(3 if age >= 1. / 30 else (1 if mild else 2))
         return True
 
     def report_obstacle(self, level, now):
@@ -221,6 +229,7 @@ class DepthBudget:
             rate = self.outputs / elapsed
             loss = self.overwrites / max(1, self.inputs)
             late = self.slow / max(1, self.outputs)
+            self.clean_fast_window = rate >= 28 and not (self.overwrites or self.slow or self.invalid)
             self.window = dict(fast_hz=rate, fast_overwrite_fraction=loss,
                                fast_late_fraction=late, fast_input_hz=self.inputs/elapsed)
             # A slow source alone cannot be repaired by starving HD.
@@ -253,6 +262,8 @@ class DepthBudget:
                 self.stamp = None
             if accepted and (self.stamp is None or advancing):
                 self.stamp = stamp
+            if gap:
+                self.clean_fast_window = False
             self.last = now
             if self.rapid and (gap or not accepted or not advancing or age >= .035
                                or (self.last_output is not None and now - self.last_output > .067)):

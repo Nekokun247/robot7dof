@@ -168,6 +168,9 @@ class ObstacleDetectorNode(Node):
         self.v0415 = self.declare_parameter("vision_v0415", False).value
         self.v0416 = self.declare_parameter("vision_v0416", False).value
         self.v0417 = self.declare_parameter("vision_v0417", False).value
+        self.v0418 = self.declare_parameter("vision_v0418", False).value
+        if self.v0418 and not self.v0417:
+            raise ValueError("vision_v0418 requires vision_v0417")
         if self.v0417 and not self.v0416:
             raise ValueError("vision_v0417 requires vision_v0416")
         if self.v0416 and not self.v0415:
@@ -281,6 +284,8 @@ class ObstacleDetectorNode(Node):
             self.pub_pressure = self.create_publisher(UInt8, "/vision/obstacle_pressure", qos)
         self.pub_json = self.create_publisher(String, "/obstacles/json", 10)
         self.pub_mk = self.create_publisher(MarkerArray, "/obstacles/markers", 10)
+        if self.v0418:
+            self.pub_evidence = self.create_publisher(String, "/obstacles/evidence", qos_profile_sensor_data)
         self.pub_mask = self.create_publisher(Image, "/obstacles/mask", qos_profile_sensor_data)
         self.pub_robot_mask = self.create_publisher(Image, "/obstacles/robot_mask", qos_profile_sensor_data)
         self.det = None
@@ -294,9 +299,9 @@ class ObstacleDetectorNode(Node):
         self._t_incomplete = None      # mốc ảnh bắt đầu thiếu khâu; -inf = chưa từng đủ
         self._ever_complete = False
 
-        self.perf.metadata.update(vision_v0417=self.v0417, vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
+        self.perf.metadata.update(vision_v0418=self.v0418, vision_v0417=self.v0417, vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
         self.tracker = Tracker(
-            local_dilation=v0410, reassociate=self.v0414, robust=self.v0415, efficient=self.v0416, coherent=self.v0417,
+            local_dilation=v0410, reassociate=self.v0414, robust=self.v0415, efficient=self.v0416, coherent=self.v0417, reliable=self.v0418,
             match_m=float(p("match_m")),
             confirm=int(p("confirm")),
             confirm_moving=int(p("confirm_moving")),
@@ -614,7 +619,7 @@ class ObstacleDetectorNode(Node):
         sig = bg.meta.get("depth_bias")
         if sig is not None and sig != depth_bias_signature():
             self.get_logger().warning("bản đồ hiệu chỉnh độ sâu (depth_flatfield) đã đổi sau khi chụp ảnh nền: hãy chụp lại nền")
-        self.det = ObstacleDetector(bg, self.params(), ws, compact=self.v0416)
+        self.det = ObstacleDetector(bg, self.params(), ws, compact=self.v0416, reliable=self.v0418)
         self.tracker.set_camera(bg.K, bg.D, (self.det.e1, self.det.e2, self.det.n))
         refit = " (khớp lại theo cách mới)" if bg.meta.get("plane_refit") else ""
         refit += f"; vùng làm việc {roi}" if ws is not None else "; chưa khoanh vùng làm việc (pick_workspace)"
@@ -855,6 +860,14 @@ class ObstacleDetectorNode(Node):
         self.notify_pressure(msg.header, time.perf_counter() - t0)
         if self.pub_mask.get_subscription_count() and self.det.last_mask is not None:
             self.pub_mask.publish(array_to_msg(self.det.last_mask, "mono8", msg.header))
+        if getattr(self, "v0418", False) and self.pub_evidence.get_subscription_count():
+            # Optional rosbag stream. Preserve capture identity across all masks
+            # and separate tracker state from the actual published subset.
+            stamp = msg.header.stamp
+            payload = dict(capture_ns=int(stamp.sec)*1000000000 + int(stamp.nanosec),
+                           frame_id=msg.header.frame_id, robot_complete=bool(self._robot_complete),
+                           **self.tracker.evidence(obs, tracked, t_track))
+            self.pub_evidence.publish(String(data=json.dumps(payload, separators=(",", ":"))))
         end = time.perf_counter()
         evidence = scheduler_probe.finish(probe, "obstacle")
         if self.v0412 and self.perf.enabled():
