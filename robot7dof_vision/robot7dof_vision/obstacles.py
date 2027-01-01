@@ -920,9 +920,10 @@ class Tracker:
                  occ_frac=0.03, occ_hold_s=60.0, occ_grow_mm=15.0, occ_absorb_mm=20.0,
                  free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5, contam_frac=0.02,
                  hold_s=0.3, free_s=0.2, empty_frac=0.15, e0_win_s=1.0, ring_px=6,
-                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False, reassociate=False, robust=False, efficient=False, coherent=False, reliable=False, recovery=False, guarded=False):
+                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False, reassociate=False, robust=False, efficient=False, coherent=False, reliable=False, recovery=False, guarded=False, adaptive=False):
         self.recovery = recovery and reliable and coherent and efficient and robust and reassociate
         self.guarded = guarded and self.recovery
+        self.adaptive = adaptive and self.guarded
         self.reliable = reliable
         self._retired = deque(maxlen=32)
         self.restored = 0
@@ -934,7 +935,7 @@ class Tracker:
         self.edge_coherent_updates = 0
         self._projection_cache = None
         self.edge_shape_updates = 0
-        self.edge_updates = self.shape_conflicts = 0
+        self.interior_updates = self.edge_updates = self.shape_conflicts = 0
         self.repairs = 0
         self.local_dilation = local_dilation
         self.match = float(match_m)
@@ -1145,7 +1146,7 @@ class Tracker:
     @staticmethod
     def _forget_support(tr):
         tr.update(free=0, free_t=0., e0=0)
-        for key in ("e_hist", "sz_free", "v_free", "coherent_delta"):
+        for key in ("e_hist", "sz_free", "v_free", "coherent_delta", "interior_velocity"):
             tr.pop(key, None)
 
     def _freeze_occluded(self, tr, t_now):
@@ -1269,9 +1270,9 @@ class Tracker:
                     continue
                 delta = bases[oi] - tr["p_raw"]
                 distance = float(np.linalg.norm(delta))
-                # Below 5 mm the direction of a clipped centroid is noisy.
+                # Below 5 mm the direction of a centroid displacement is noisy.
                 # Require a clean, unique stop with stable footprint axes.
-                stopped = (self.guarded and o.touches_edge
+                stopped = (self.guarded and (o.touches_edge or self.adaptive)
                            and distance < min(.005, 2*self.r_pos)
                            and abs(_wrap_half_pi(o.yaw_rad-tr["obs"].yaw_rad)) <= math.radians(5))
                 if not distance < radius or (not stopped and np.dot(delta, tr["v"]) > 0):
@@ -1364,7 +1365,7 @@ class Tracker:
         """occlusion: mặt nạ bool (cỡ ảnh) thân robot, hoặc None (không có mặt nạ: không giữ/không xác nhận).
         empty_fn(sl) -> bool: điểm thấy nền trống trong khung cắt sl (ObstacleDetector.empty_patch); None = chỉ dùng quy tắc
         tỷ lệ che occ_hold_frac."""
-        self.edge_updates = self.shape_conflicts = 0
+        self.interior_updates = self.edge_updates = self.shape_conflicts = 0
         self.repairs = self.restored = self.edge_shape_updates = self.edge_coherent_updates = 0
         if stamp is None:
             self._clock += self.default_dt
@@ -1701,6 +1702,33 @@ class Tracker:
                     limited = True
             if limited:
                 self.edge_updates += 1
+            if self.adaptive:
+                # Require consecutive clean full views for motion evidence.
+                # Store a raw secant, never a predicted/held displacement.
+                prior = tr.pop("interior_velocity", None)
+                if (not raw.touches_edge and not prev.touches_edge and not prev.occluded
+                        and not raw.occluded and not tr["miss"] and ti not in occ
+                        and previous_update is not None and tr.get("raw_stamp") == previous_update
+                        and .001 < t_now - previous_update <= .1
+                        and (near_frac is None or near_frac[oi] < self.contam_frac)):
+                    measured = (base_o - tr["p_raw"]) / dt_obs
+                    stable = all(abs(a-b) <= max(10., .12*b) for a,b in zip(
+                        (*sorted(raw.size_mm[:2]), raw.size_mm[2]),
+                        (*sorted(tr["raw_size"][:2]), tr["raw_size"][2])))
+                    consistent = (stable and prior is not None
+                                  and float(prior @ measured) > 0.
+                                  and math.dist(prior, measured) <= 3*r_eff/dt_obs)
+                    if stable:
+                        tr["interior_velocity"] = measured
+                    if tr["seen"] >= self.confirm and not consistent and y2 > 0.:
+                        # Preserve braking up to zero projected velocity.
+                        # Limit only unsupported acceleration past that point.
+                        norm = math.sqrt(y2)
+                        braking = max(0., -float(tr["v"] @ y) / norm)
+                        bound = (braking + 2*r_eff / max(dt_obs, self.default_dt)) / norm
+                        if velocity_gain > bound:
+                            velocity_gain = bound
+                            self.interior_updates += 1
             p_new = p_pred + K0 * y
             v_new = tr["v"] + velocity_gain * y
             spd = float(np.linalg.norm(v_new))
@@ -1780,7 +1808,8 @@ class Tracker:
                 w_new = self._smooth_dim(w_med, sz_prev[1], fast_init=fast_init, fast_grow=raw.touches_edge)
                 h_new = self._smooth_dim(h_med, sz_prev[2], fast_init=fast_init)
 
-            if (self.guarded and raw.touches_edge and prev.touches_edge
+            if (self.guarded and ((raw.touches_edge and prev.touches_edge) or
+                                  (self.adaptive and not raw.touches_edge and not prev.touches_edge))
                     and not prev.occluded and not swapped_90 and tr["seen"] >= self.confirm):
                 # A trailing median may still shrink the box when the
                 # current silhouette has already expanded again. Require

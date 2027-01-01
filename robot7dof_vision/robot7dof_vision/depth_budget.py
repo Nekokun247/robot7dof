@@ -6,14 +6,28 @@ class FastSerialPolicy:
     """Conservative trial; decide using completed CPU AND elapsed work.
     Used exclusively by the Fast filter worker, never by registration.
     """
-    def __init__(self, recovery=False):
+    def __init__(self, recovery=False, adaptive=False):
+        self.adaptive = adaptive
+        self.stall_trial = False
         self.recovery = recovery
         self.light = 0
         self.ready = 0
         self.cooldown = 0
         self.serial_ok = False
 
-    def choose(self, pressure, queue_ms):
+    def choose(self, pressure, queue_ms, age_s=None):
+        if self.adaptive:
+            import math
+            trial, self.stall_trial = self.stall_trial, False
+            # T28 live profile: reserve up to 70 ms for detection + DDS,
+            # 18 ms for serial filtering and 10 ms for depth publication.
+            if (age_s is None or not math.isfinite(age_s) or not 0 <= age_s <= .102
+                    or not math.isfinite(queue_ms) or queue_ms < 0):
+                self.ready = 0
+                self.serial_ok = False
+                return False
+            if trial and pressure >= 3 and queue_ms <= 1000. / 30 and not self.cooldown:
+                return True
         if pressure < 2 or queue_ms > 10.:
             self.serial_ok = False
             self.ready = 0
@@ -27,6 +41,11 @@ class FastSerialPolicy:
         import math
         valid = (cpu_ms is not None and math.isfinite(cpu_ms)
                  and math.isfinite(wall_ms) and cpu_ms >= 0 and wall_ms >= 0)
+        # One trial after a slow parallel frame with cheap total CPU work.
+        # A slow serial trial still causes the normal 30-frame cooldown.
+        self.stall_trial = (self.adaptive and valid and not serial and not self.cooldown
+                            and 0 < cpu_ms <= 12. and wall_ms >= 33.
+                            and wall_ms - cpu_ms >= 20.)
         if self.recovery:
             self.light = (min(2, self.light + 1) if valid and not self.cooldown
                           and cpu_ms <= 8. and wall_ms <= 16. else 0)
@@ -50,10 +69,12 @@ class FastSerialPolicy:
         if not self.recovery:
             self.reset()
             return
+        self.stall_trial = False
         self.light = self.ready = 0
         self.serial_ok = False
 
     def reset(self):
+        self.stall_trial = False
         self.light = 0
         self.ready = 0
         self.serial_ok = False
@@ -69,7 +90,7 @@ class DepthBudget:
     """
     CAPS = (0.0, 12.0, 8.0)
 
-    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False, protect=False, latency=False, unified=False, reliable=False, recovery=False, guarded=False):
+    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False, protect=False, latency=False, unified=False, reliable=False, recovery=False, guarded=False, adaptive=False):
         self.windowed = dynamic and windowed
         self.balanced = self.windowed and balanced
         self.redistribute = self.balanced and redistribute
@@ -85,7 +106,8 @@ class DepthBudget:
         self.guarded = self.recovery and guarded
         self.healthy_intervals = 0
         # Require measured dispatch overhead for a serial trial, as in T25.
-        self.fast_mode = FastSerialPolicy(self.recovery and not self.guarded)
+        self.adaptive = self.guarded and adaptive
+        self.fast_mode = FastSerialPolicy(self.recovery and not self.guarded, self.adaptive)
         self.last_hd_registration = None
         self.obstacle_until = 0.
         self.obstacle_level = 0
@@ -154,9 +176,9 @@ class DepthBudget:
             self.last_hd_registration = now
             return False
 
-    def serial_filter(self, fast, pressure, work_ms, queue_ms=0.):
+    def serial_filter(self, fast, pressure, work_ms, queue_ms=0., age_s=None):
         if self.unified and fast:
-            return self.fast_mode.choose(pressure, queue_ms)
+            return self.fast_mode.choose(pressure, queue_ms, age_s)
         if not self.latency:
             return not fast and pressure >= 3
         # Parallel remains faster in a dense/noisy scene; only trade parallelism

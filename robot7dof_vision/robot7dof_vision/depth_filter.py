@@ -358,10 +358,10 @@ class DepthFilterNode(Node):
             self.cv.notify_all()
         self.worker.join()
 
-    def _decision(self, header, reason):
+    def _decision(self, header, reason, **metrics):
         self.perf.count(reason)
         if self.budget is not None and self.budget.unified:
-            self.perf.decision(header, reason, pressure_level=self.budget.pressure(time.monotonic()))
+            self.perf.decision(header, reason, pressure_level=self.budget.pressure(time.monotonic()), **metrics)
 
     def _accept_capture(self, header, *, output=False, reserve_s=0.0):
         stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
@@ -557,7 +557,11 @@ class DepthFilterNode(Node):
                 self.budget.fast_mode.dropped()
             self._decision(header, "filter_budget_skip")
             return
+        trace = bool(stage) and getattr(self.budget, "adaptive", False)
+        lock_start = time.perf_counter() if trace else None
         with self._filt_lock:
+            if trace:
+                stage["filter_lock_wait_ms"] = (time.perf_counter() - lock_start) * 1000
             # Recheck after possible parameter/offset lock contention.
             if not self._accept_capture(header, output=True, reserve_s=self.filter_reserve_s):
                 if self.k > 1 and self.budget is not None and self.budget.rapid:
@@ -588,7 +592,10 @@ class DepthFilterNode(Node):
                 pressure = self.budget.pressure(time.monotonic())
                 if stage:
                     stage["admission_pressure"] = pressure
-                serial = self.budget.serial_filter(self.k > 1, pressure, self.filt.last_work_ms, (time.perf_counter()-queued)*1000)
+                adaptive = self.k > 1 and getattr(self.budget, "adaptive", False)
+                age = self.get_clock().now().nanoseconds * 1e-9 - stamp if adaptive else None
+                serial = self.budget.serial_filter(self.k > 1, pressure, self.filt.last_work_ms,
+                                                   (time.perf_counter()-queued)*1000, age)
                 if serial:
                     self.perf.count("hd_serial_probe" if self.k == 1 else "fast_serial_recovery")
                 runqueue = True
@@ -608,7 +615,10 @@ class DepthFilterNode(Node):
         if not self._accept_capture(header, output=True):
             if self.budget is not None and self.k > 1:
                 self.budget.overrun()
-            self._decision(header, "stale_filter_output_skip")
+            if trace:
+                stage.update(scheduler_probe.finish(probe, "filter_worker"))
+                stage["filter_ms"] = (t2 - t1) * 1000
+            self._decision(header, "stale_filter_output_skip", **(stage if trace else {}))
             if self.budget is not None and self.budget.unified and self.k > 1:
                 self.budget.fast_mode.reset()
             with self._filt_lock:
@@ -618,7 +628,10 @@ class DepthFilterNode(Node):
         if not self._accept_capture(header, output=True):
             if self.budget is not None and self.k > 1:
                 self.budget.overrun()
-            self._decision(header, "stale_filter_output_skip")
+            if trace:
+                stage.update(scheduler_probe.finish(probe, "filter_worker"))
+                stage["filter_ms"] = (t2 - t1) * 1000
+            self._decision(header, "stale_filter_output_skip", **(stage if trace else {}))
             if self.budget is not None and self.budget.unified and self.k > 1:
                 self.budget.fast_mode.reset()
             with self._filt_lock:

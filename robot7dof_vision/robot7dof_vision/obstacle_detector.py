@@ -171,6 +171,9 @@ class ObstacleDetectorNode(Node):
         self.v0418 = self.declare_parameter("vision_v0418", False).value
         self.v0419 = self.declare_parameter("vision_v0419", False).value
         self.v0420 = self.declare_parameter("vision_v0420", False).value
+        self.v0421 = self.declare_parameter("vision_v0421", False).value
+        if self.v0421 and not self.v0420:
+            raise ValueError("vision_v0421 requires vision_v0420")
         if self.v0420 and not self.v0419:
             raise ValueError("vision_v0420 requires vision_v0419")
         if self.v0419 and not self.v0418:
@@ -305,9 +308,9 @@ class ObstacleDetectorNode(Node):
         self._t_incomplete = None      # mốc ảnh bắt đầu thiếu khâu; -inf = chưa từng đủ
         self._ever_complete = False
 
-        self.perf.metadata.update(vision_v0420=self.v0420, vision_v0419=self.v0419, vision_v0418=self.v0418, vision_v0417=self.v0417, vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
+        self.perf.metadata.update(vision_v0421=self.v0421, vision_v0420=self.v0420, vision_v0419=self.v0419, vision_v0418=self.v0418, vision_v0417=self.v0417, vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
         self.tracker = Tracker(
-            local_dilation=v0410, reassociate=self.v0414, robust=self.v0415, efficient=self.v0416, coherent=self.v0417, reliable=self.v0418, recovery=self.v0419, guarded=self.v0420,
+            local_dilation=v0410, reassociate=self.v0414, robust=self.v0415, efficient=self.v0416, coherent=self.v0417, reliable=self.v0418, recovery=self.v0419, guarded=self.v0420, adaptive=self.v0421,
             match_m=float(p("match_m")),
             confirm=int(p("confirm")),
             confirm_moving=int(p("confirm_moving")),
@@ -743,12 +746,12 @@ class ObstacleDetectorNode(Node):
                                        throttle_duration_sec=5.0)
         self._robot_complete = complete
 
-    def notify_pressure(self, header, compute):
+    def notify_pressure(self, header, compute, *, reserve=0.):
         if not getattr(self, "v0416", False):
             return
         stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
         age = self.get_clock().now().nanoseconds * 1e-9 - stamp
-        level = obstacle_pressure(age if stamp > 0 and age >= 0 else 0., compute)
+        level = obstacle_pressure(age + reserve if stamp > 0 and age >= 0 else 0., compute)
         now = time.monotonic()
         if level and (level > self._pressure_sent_level or now - self._pressure_sent_at >= .075):
             try:
@@ -770,6 +773,10 @@ class ObstacleDetectorNode(Node):
         if self._work_budget.reserve(tail) < reserve_before:
             self.perf.count("obstacle_tail_reserve_recovery" if tail else "obstacle_full_reserve_recovery")
         if admitted:
+            # Feed back the expected completion age before expensive work.
+            # The measured-age checks and publication deadline remain in force.
+            if getattr(self, "v0421", False) and age + self._work_budget.reserve(tail) >= .150:
+                self.notify_pressure(header, 0., reserve=self._work_budget.reserve(tail))
             return True
         reason = "obstacle_track_budget_skip" if tail else "obstacle_input_budget_skip"
         self.perf.count(reason)
@@ -891,6 +898,8 @@ class ObstacleDetectorNode(Node):
         if self.v0415:
             evidence.update(edge_velocity_updates=self.tracker.edge_updates,
                             shape_conflicts=self.tracker.shape_conflicts)
+        if getattr(self, "v0421", False):
+            evidence["interior_velocity_updates"] = self.tracker.interior_updates
         if self.v0416:
             evidence["edge_shape_updates"] = self.tracker.edge_shape_updates
         if getattr(self, "v0417", False):

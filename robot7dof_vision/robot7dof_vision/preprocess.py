@@ -384,6 +384,7 @@ class BandedDepthFilter:
         self.last_stats = {}
         self.candidate_filter = None
         self.direct_mm = False
+        self.trace_join = False
         self.measure_work = False
         self.last_work_ms = None
         self._shared_lut = None
@@ -480,11 +481,17 @@ class BandedDepthFilter:
                     pending.append(self.pool.submit(run, i, time.perf_counter()))
             for i in range(len(self.cuts) if serial else 1):
                 merge(run(i, time.perf_counter()))
+            trace = metrics is not None and pending and self.trace_join
+            if trace:
+                join_cpu = time.thread_time_ns()
             joined = time.perf_counter()
             for job in pending:
                 merge(job.result())
             if metrics is not None:
                 metrics["band_join_ms"] = (time.perf_counter() - joined) * 1000 if pending else 0.
+                if trace:
+                    cpu_ms = (time.thread_time_ns() - join_cpu) / 1e6
+                    metrics["band_join_offcpu_ms"] = max(0., metrics["band_join_ms"] - cpu_ms)
                 metrics["band_serial"] = int(serial)
                 if self.measure_work:
                     metrics.update(band_work_cpu_ms=work_cpu, band_schedstat_sample=int(runqueue))
