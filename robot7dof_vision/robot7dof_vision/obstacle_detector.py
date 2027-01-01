@@ -169,6 +169,9 @@ class ObstacleDetectorNode(Node):
         self.v0416 = self.declare_parameter("vision_v0416", False).value
         self.v0417 = self.declare_parameter("vision_v0417", False).value
         self.v0418 = self.declare_parameter("vision_v0418", False).value
+        self.v0419 = self.declare_parameter("vision_v0419", False).value
+        if self.v0419 and not self.v0418:
+            raise ValueError("vision_v0419 requires vision_v0418")
         if self.v0418 and not self.v0417:
             raise ValueError("vision_v0418 requires vision_v0417")
         if self.v0417 and not self.v0416:
@@ -299,9 +302,9 @@ class ObstacleDetectorNode(Node):
         self._t_incomplete = None      # mốc ảnh bắt đầu thiếu khâu; -inf = chưa từng đủ
         self._ever_complete = False
 
-        self.perf.metadata.update(vision_v0418=self.v0418, vision_v0417=self.v0417, vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
+        self.perf.metadata.update(vision_v0419=self.v0419, vision_v0418=self.v0418, vision_v0417=self.v0417, vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
         self.tracker = Tracker(
-            local_dilation=v0410, reassociate=self.v0414, robust=self.v0415, efficient=self.v0416, coherent=self.v0417, reliable=self.v0418,
+            local_dilation=v0410, reassociate=self.v0414, robust=self.v0415, efficient=self.v0416, coherent=self.v0417, reliable=self.v0418, recovery=self.v0419,
             match_m=float(p("match_m")),
             confirm=int(p("confirm")),
             confirm_moving=int(p("confirm_moving")),
@@ -833,6 +836,10 @@ class ObstacleDetectorNode(Node):
         detect_start = time.perf_counter()
         obs = self.det.detect(d16, ex, project=False)
         detect_done = time.perf_counter()
+        # Warn before tracking/publishing can further delay feedback.
+        # Reuse the existing bounded, severity-aware pressure publisher.
+        if getattr(self, "v0419", False) and detect_done - t0 >= .033:
+            self.notify_pressure(msg.header, detect_done - t0)
         # Never update tracker/hold state with a frame that cannot plausibly
         # complete before the capture deadline. No empty result is synthesized.
         if not self._deadline_admit(msg.header, tail=True):

@@ -547,14 +547,14 @@ class DepthFilterNode(Node):
             if self.k > 1 and self.budget is not None and self.budget.rapid:
                 self.budget.stalled()
             if self.budget is not None and self.budget.unified and self.k > 1:
-                self.budget.fast_mode.reset()
+                self.budget.fast_mode.dropped()
             self._decision(header, "stale_filter_queue_skip")
             return
         if not self._accept_capture(header, output=True, reserve_s=self.filter_reserve_s):
             if self.k > 1 and self.budget is not None and self.budget.rapid:
                 self.budget.stalled()
             if self.budget is not None and self.budget.unified and self.k > 1:
-                self.budget.fast_mode.reset()
+                self.budget.fast_mode.dropped()
             self._decision(header, "filter_budget_skip")
             return
         with self._filt_lock:
@@ -563,7 +563,7 @@ class DepthFilterNode(Node):
                 if self.k > 1 and self.budget is not None and self.budget.rapid:
                     self.budget.stalled()
                 if self.budget is not None and self.budget.unified and self.k > 1:
-                    self.budget.fast_mode.reset()
+                    self.budget.fast_mode.dropped()
                 self._decision(header, "filter_budget_skip")
                 return
             stamp = header.stamp.sec + header.stamp.nanosec * 1e-9

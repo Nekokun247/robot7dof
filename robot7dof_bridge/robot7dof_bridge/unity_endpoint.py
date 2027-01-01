@@ -151,6 +151,23 @@ class SafeTcpServer(TcpServer):
             self.preview_counts = {}
             self.preview_timer = self.create_timer(10., self.report_preview)
 
+    def wait_for_scene(self):
+        """Optional discovery barrier before accepting Unity connections."""
+        timeout = self.declare_parameter("unity_scene_wait_s", 0.0).value
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("unity_scene_wait_s must be finite and nonnegative")
+        if not timeout:
+            return
+        from moveit_msgs.srv import GetPlanningScene
+        client = self.create_client(GetPlanningScene, "/get_planning_scene")
+        try:
+            if client.wait_for_service(timeout_sec=timeout):
+                self.get_logger().info("/get_planning_scene ready before Unity startup")
+            elif rclpy.ok():
+                self.logwarn(f"/get_planning_scene unavailable after {timeout:g}s, starting Unity in degraded mode")
+        finally:
+            self.destroy_client(client)
+
     def report_preview(self):
         with self.preview_lock:
             counts, self.preview_counts = self.preview_counts, {}
@@ -203,9 +220,11 @@ def main(args=None):
         sys.exit("chưa có gói ros_tcp_endpoint trong workspace (nhánh main-ros2 của Unity-Technologies/ROS-TCP-Endpoint)")
     rclpy.init(args=args)
     server = SafeTcpServer("UnityEndpoint")
-    server.start()
     try:
-        server.setup_executor()
+        server.wait_for_scene()
+        if rclpy.ok():
+            server.start()
+            server.setup_executor()
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

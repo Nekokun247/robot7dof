@@ -26,7 +26,7 @@ from .engine_backend import (POLICY, prediction_policy, backend_details, require
                              engine_io, precision_inspection, result_stage_ms)
 from .yolo_env import import_yolo
 
-PATCH_VERSION = "0.4.18"
+PATCH_VERSION = "0.4.19"
 DIRECTORY = Path.home() / ".ros/robot7dof_vision/yolo"
 
 

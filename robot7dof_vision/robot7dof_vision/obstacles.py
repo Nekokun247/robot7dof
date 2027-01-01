@@ -920,7 +920,8 @@ class Tracker:
                  occ_frac=0.03, occ_hold_s=60.0, occ_grow_mm=15.0, occ_absorb_mm=20.0,
                  free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5, contam_frac=0.02,
                  hold_s=0.3, free_s=0.2, empty_frac=0.15, e0_win_s=1.0, ring_px=6,
-                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False, reassociate=False, robust=False, efficient=False, coherent=False, reliable=False):
+                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False, reassociate=False, robust=False, efficient=False, coherent=False, reliable=False, recovery=False):
+        self.recovery = recovery and reliable and coherent and efficient and robust and reassociate
         self.reliable = reliable
         self._retired = deque(maxlen=32)
         self.restored = 0
@@ -1242,6 +1243,47 @@ class Tracker:
             a = self.h_alpha
         return float(a * med_v + (1.0 - a) * prev_v)
 
+    def _recover_motion(self, obs, bases, now, cover, near, pairs):
+        """Recover only an isolated reversal after a short gap, in camera metres.
+
+        The CV prediction can overshoot the object when it stops or turns.
+        Never displace an ordinary candidate or use a held/contaminated box.
+        """
+        blocked_t = {ti for _, ti, _ in pairs}
+        blocked_o = {oi for _, _, oi in pairs}
+        choices, owners = {}, {}
+        for ti, tr in enumerate(self.tracks):
+            gap = now - tr["t_obs"]
+            if (ti in blocked_t or cover[ti] >= self.free_frac or not tr["moving"]
+                    or tr["seen"] < self.confirm or tr["obs"].occluded
+                    or tr.get("clear_count")
+                    or tr.get("raw_stamp") != tr["t_obs"] or tr["t_vis"] != tr["t_obs"]
+                    or not 0 < gap <= .15 or not (tr["miss"] or gap >= .06)):
+                continue
+            radius = min(self.match, self.max_speed * gap)
+            for oi, o in enumerate(obs):
+                if (oi in blocked_o or o.kind != tr["obs"].kind
+                        or o.touches_edge != tr["obs"].touches_edge
+                        or o.occluded or near[oi] >= self.contam_frac):
+                    continue
+                delta = bases[oi] - tr["p_raw"]
+                if (not np.linalg.norm(delta) < radius or np.dot(delta, tr["v"]) > 0):
+                    continue
+                if o.touches_edge:
+                    # Two clipped boxes need consistent axes and extent.
+                    # A changed silhouette is not enough to restore an ID.
+                    evidence = _edge_extent_evidence(o, tr["raw_R"], tr["raw_size"], delta)
+                    if evidence is None or evidence[1] > .25 * evidence[0]:
+                        continue
+                a, b = o.size_mm, tr["raw_size"]
+                if not all(abs(x-y) <= min(10., .2*y)
+                           for x, y in zip((*sorted(a[:2]), a[2]), (*sorted(b[:2]), b[2]))):
+                    continue
+                choices.setdefault(ti, []).append(oi)
+                owners[oi] = owners.get(oi, 0) + 1
+        return {ti: ids[0] for ti, ids in choices.items()
+                if len(ids) == 1 and owners[ids[0]] == 1}
+
     def _restore_static_ids(self, expired, now):
         """Retain identity only, never publish or filter from expired poses."""
         # Expiry order can differ from capture order after occlusion.
@@ -1436,6 +1478,12 @@ class Tracker:
                 self.repairs = _resolve_conflicts(pairs, matched_tr, used_obs, 1.5 * self.match)
 
         # 3. Cập nhật track khớp và track tạm mất
+        recovered = {}
+        if (self.recovery and near_frac is not None and len(used_obs) < len(obs)
+                and len(matched_tr) < len(self.tracks)):
+            recovered = self._recover_motion(obs, obs_bases, t_now, cover, near_frac, pairs)
+            matched_tr.update(recovered)
+            used_obs.update(recovered.values())
         for ti, tr in enumerate(self.tracks):
             dt, p_pred, p00_p, p01_p, p11_p = preds[ti]
             # Consume prior evidence before any miss/hold/contaminated path can
@@ -1573,6 +1621,21 @@ class Tracker:
                     coherent_now = disp_raw >= .012 and extent_raw <= .25 * disp_raw
                     coherent_motion = (coherent_now and previous_delta is not None
                                        and float(raw_delta @ previous_delta) >= .7 * disp_raw * float(np.linalg.norm(previous_delta)))
+                    if self.recovery and coherent_now:
+                        # Opposite displacements can cancel when a clipped
+                        # centroid jumps and returns. Bound the velocity gain
+                        # by the two-interval secant projected onto innovation.
+                        # Keep position gain and the Joseph covariance below.
+                        prior_dt = tr.get("edge_dt")
+                        if (previous_delta is not None and prior_dt and y2 > 1e-12
+                                and float(raw_delta @ previous_delta)
+                                <= -.8 * disp_raw * float(np.linalg.norm(previous_delta))):
+                            net = previous_delta + raw_delta
+                            if np.linalg.norm(net) <= .5 * max(disp_raw, np.linalg.norm(previous_delta)):
+                                secant = net / (prior_dt + dt_obs)
+                                gain = float((secant - tr["v"]) @ y) / y2
+                                velocity_gain = min(velocity_gain, max(0., gain))
+                        tr["edge_dt"] = dt_obs
                     self.edge_coherent_updates += int(coherent_motion)
                     tr["coherent_delta"] = raw_delta.copy() if coherent_now else None
                 else:
@@ -1582,7 +1645,10 @@ class Tracker:
             if (self.robust and not coherent_motion and raw.touches_edge and prev.touches_edge
                     and tr["seen"] >= self.confirm and not tr["miss"]
                     and not prev.occluded and nis > 16. and dt_obs <= .1):
-                velocity_gain *= 4. / math.sqrt(nis)
+                # T26: a first unconfirmed boundary jump gets at most
+                # two sigma. Coherent displacement bypasses this guard.
+                sigma = 2. if self.recovery and edge_evidence is not None else 4.
+                velocity_gain *= sigma / math.sqrt(nis)
                 self.edge_updates += 1
             if (self._edge_shape and not self._coherent and raw.touches_edge and prev.touches_edge
                     and tr["seen"] >= self.confirm and not tr["miss"] and not prev.occluded
@@ -1739,10 +1805,11 @@ class Tracker:
                 clean = near_frac is None or near_frac[oi] < self.contam_frac
                 shock = self._shape_break(raw.size_mm, tr.get("last_size", prev.size_mm))
                 tr.update(last_size=tuple(raw.size_mm), source="measured" if clean else "near_robot")
-                if shock:
-                    # A merge/split changes the centroid without proving translation.
+                if shock or ti in recovered:
+                    # Neither a merge/split nor a reversal across missing
+                    # frames establishes a current velocity.
                     # Keep the measured obstacle, discard inherited motion and support.
-                    tr["source"] = "shape_break"
+                    tr["source"] = "shape_break" if shock else "reacquired"
                     p_new = base_o.copy()
                     tr["p_anchor"] = p_new.copy()
                     v_new, sv_new = np.zeros(3), np.zeros(3)
@@ -1750,7 +1817,7 @@ class Tracker:
                     p00_new, p11_new = self.r_pos ** 2, .16
                     vel_std = .4
                     moving, move_streak, stop_streak = False, 0, 0
-                if shock or (tr["moving"] and not moving) or tr.get("lost_motion"):
+                if shock or ti in recovered or (tr["moving"] and not moving) or tr.get("lost_motion"):
                     tr.pop("lost_motion", None)
                     self._forget_support(tr)
                 if (clean and not shock and occlusion is not None

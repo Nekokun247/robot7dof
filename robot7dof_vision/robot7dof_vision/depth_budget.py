@@ -6,7 +6,9 @@ class FastSerialPolicy:
     """Conservative trial; decide using completed CPU AND elapsed work.
     Used exclusively by the Fast filter worker, never by registration.
     """
-    def __init__(self):
+    def __init__(self, recovery=False):
+        self.recovery = recovery
+        self.light = 0
         self.ready = 0
         self.cooldown = 0
         self.serial_ok = False
@@ -16,12 +18,18 @@ class FastSerialPolicy:
             self.serial_ok = False
             self.ready = 0
             return False
-        return not self.cooldown and (self.serial_ok or self.ready >= 3)
+        # Severe pressure often begins suddenly. Use two immediately
+        # preceding cheap frames, even if pressure was low at that time.
+        trial = self.recovery and pressure >= 3 and self.light >= 2
+        return not self.cooldown and (self.serial_ok or self.ready >= 3 or trial)
 
     def observe(self, serial, cpu_ms, wall_ms):
         import math
         valid = (cpu_ms is not None and math.isfinite(cpu_ms)
                  and math.isfinite(wall_ms) and cpu_ms >= 0 and wall_ms >= 0)
+        if self.recovery:
+            self.light = (min(2, self.light + 1) if valid and not self.cooldown
+                          and cpu_ms <= 8. and wall_ms <= 16. else 0)
         if self.cooldown:
             self.cooldown -= 1
         if serial:
@@ -36,7 +44,17 @@ class FastSerialPolicy:
             eligible = valid and cpu_ms <= 12. and cpu_ms + 4. <= wall_ms <= 22.
             self.ready = min(3, self.ready + 1) if eligible and not self.cooldown else 0
 
+    def dropped(self):
+        # A skipped frame is not a failed serial trial. Require fresh
+        # samples, but do not restart or erase a prior failure cooldown.
+        if not self.recovery:
+            self.reset()
+            return
+        self.light = self.ready = 0
+        self.serial_ok = False
+
     def reset(self):
+        self.light = 0
         self.ready = 0
         self.serial_ok = False
         self.cooldown = 30
@@ -51,7 +69,7 @@ class DepthBudget:
     """
     CAPS = (0.0, 12.0, 8.0)
 
-    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False, protect=False, latency=False, unified=False, reliable=False):
+    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False, protect=False, latency=False, unified=False, reliable=False, recovery=False):
         self.windowed = dynamic and windowed
         self.balanced = self.windowed and balanced
         self.redistribute = self.balanced and redistribute
@@ -63,7 +81,8 @@ class DepthBudget:
         self.unified = self.latency and unified
         self.reliable = self.unified and reliable
         self.clean_fast_window = False
-        self.fast_mode = FastSerialPolicy()
+        self.recovery = self.reliable and recovery
+        self.fast_mode = FastSerialPolicy(self.recovery)
         self.last_hd_registration = None
         self.obstacle_until = 0.
         self.obstacle_level = 0
@@ -296,6 +315,12 @@ class DepthBudget:
             return len(self.caps) - 1
         # HD may run before Fast observes the next input. Protect that
         # interval even if the Fast worker is blocked in native filtering.
+        # Keep the unified cadence gate (including recovery probes).
+        # Escalate only while Fast input is active, without latching a
+        # burst or charging a missed HD opportunity to the next period.
+        if (self.recovery and self.last_output is not None
+                and 0 <= now - self.last <= .045 and now - self.last_output > .045):
+            return 3
         if self.rapid and self.last_output is not None and now - self.last_output > .067:
             return 3
         obstacle = self.obstacle_level if self.latency and now < self.obstacle_until else 0
