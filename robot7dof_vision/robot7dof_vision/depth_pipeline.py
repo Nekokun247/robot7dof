@@ -51,6 +51,9 @@ class DepthIngress(Node):
         self.v0419 = self.declare_parameter("vision_v0419", False).value
         self.v0420 = self.declare_parameter("vision_v0420", False).value
         self.v0421 = self.declare_parameter("vision_v0421", False).value
+        self.v0422 = self.declare_parameter("vision_v0422", False).value
+        if self.v0422 and not self.v0421:
+            raise ValueError("vision_v0422 requires vision_v0421")
         if self.v0421 and not self.v0420:
             raise ValueError("vision_v0421 requires vision_v0420")
         if self.v0420 and not self.v0419:
@@ -86,7 +89,7 @@ class DepthIngress(Node):
             self.project_native = project
         self.perf = PerfProbe(self)
         self.perf.compact_frames = self.v0416
-        self.perf.metadata.update(dynamic_obstacles=self.dynamic, vision_v049=self.v049, vision_v0421=self.v0421, vision_v0420=self.v0420, vision_v0419=self.v0419, vision_v0418=self.v0418, vision_v0417=self.v0417, vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=self.v0410)
+        self.perf.metadata.update(dynamic_obstacles=self.dynamic, vision_v049=self.v049, vision_v0422=self.v0422, vision_v0421=self.v0421, vision_v0420=self.v0420, vision_v0419=self.v0419, vision_v0418=self.v0418, vision_v0417=self.v0417, vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=self.v0410)
         self.perf.metadata.update(raw_subscriptions=1, depth_lanes=2,
                                   mode="isolated" if self.isolated else "shared_ingress")
         self.lanes = []
@@ -114,7 +117,7 @@ class DepthIngress(Node):
                 raise ValueError("isolated depth requires capture guard")
             from std_msgs.msg import UInt8
             from rclpy.clock import Clock, ClockType
-            budget = DepthBudget(dynamic=self.dynamic, windowed=self.v048, balanced=self.v049, redistribute=self.v0410, fast_priority=self.v0411, rapid=self.v0412, early=self.v0414, protect=self.v0415, latency=self.v0416, unified=self.v0417, reliable=self.v0418, recovery=self.v0419, guarded=self.v0420, adaptive=self.v0421)
+            budget = DepthBudget(dynamic=self.dynamic, windowed=self.v048, balanced=self.v049, redistribute=self.v0410, fast_priority=self.v0411, rapid=self.v0412, early=self.v0414, protect=self.v0415, latency=self.v0416, unified=self.v0417, reliable=self.v0418, recovery=self.v0419, guarded=self.v0420, adaptive=self.v0421, lifecycle=self.v0422)
             if self.v0416:
                 def on_obstacle_pressure(msg):
                     if msg.data in (2, 3):
@@ -142,7 +145,7 @@ class DepthIngress(Node):
                 lane.band_schedstat_every = self.band_schedstat_every
                 lane.band_frame = 0
                 lane.perf.compact_frames = self.v0416
-                lane.perf.metadata.update(vision_v0421=self.v0421, vision_v0420=self.v0420, vision_v0419=self.v0419, vision_v0418=self.v0418, vision_v0417=self.v0417, vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=self.v0410, direct_mm=self.v0410,
+                lane.perf.metadata.update(vision_v0422=self.v0422, vision_v0421=self.v0421, vision_v0420=self.v0420, vision_v0419=self.v0419, vision_v0418=self.v0418, vision_v0417=self.v0417, vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=self.v0410, direct_mm=self.v0410,
                                           band_schedstat_every=self.band_schedstat_every if self.v0416 else 1,
                                           vision_v049=self.v049, native_temporal=self.v049,
                                           native_min2=self.v049 and lane.k == 2)

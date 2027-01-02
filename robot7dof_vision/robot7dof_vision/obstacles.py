@@ -920,10 +920,12 @@ class Tracker:
                  occ_frac=0.03, occ_hold_s=60.0, occ_grow_mm=15.0, occ_absorb_mm=20.0,
                  free_frac=0.01, resid_px=25, resid_frac=0.6, occ_hold_frac=0.5, contam_frac=0.02,
                  hold_s=0.3, free_s=0.2, empty_frac=0.15, e0_win_s=1.0, ring_px=6,
-                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False, reassociate=False, robust=False, efficient=False, coherent=False, reliable=False, recovery=False, guarded=False, adaptive=False):
+                 occ_hold_moving_s=5.0, whole_frac=0.85, local_dilation=False, reassociate=False, robust=False, efficient=False, coherent=False, reliable=False, recovery=False, guarded=False, adaptive=False, lifecycle=False):
         self.recovery = recovery and reliable and coherent and efficient and robust and reassociate
         self.guarded = guarded and self.recovery
         self.adaptive = adaptive and self.guarded
+        self.lifecycle = lifecycle and self.adaptive
+        self.clear_expired = self.tentative_suppressed = 0
         self.reliable = reliable
         self._retired = deque(maxlen=32)
         self.restored = 0
@@ -1111,7 +1113,7 @@ class Tracker:
         return int(np.count_nonzero((patch > 0) & ~occ_mask[sl] & empty_fn(sl))), area
 
     def _verified(self, tr):
-        return tr.get("free", 0) >= self.confirm and tr.get("free_t", 0.0) >= self.free_s - 1e-3
+        return (not self.lifecycle or tr.get("confirmed", False)) and tr.get("free", 0) >= self.confirm and tr.get("free_t", 0.0) >= self.free_s - 1e-3
 
     @staticmethod
     def _inside_footprint(o, base_pt, margin_m):
@@ -1128,6 +1130,9 @@ class Tracker:
             tr["free"] = 0
             tr["free_t"] = 0.0
             tr["obs"].occluded = False
+            if self.lifecycle:
+                tr["hit_streak"] = 0
+                tr.pop("empty_baseline", None)
             if self.reliable:
                 self._forget_support(tr)
                 tr.pop("suspect_since", None)
@@ -1299,7 +1304,8 @@ class Tracker:
             self._retired = deque((x for x in self._retired if 0 < now - x[0] <= 1.), maxlen=32)
         for tr in expired:
             o = tr["obs"]
-            if (tr["seen"] >= self.confirm and not tr.get("was_moving")
+            if ((tr.get("confirmed", False) and tr.get("clear_count", 0) < 2
+                 if self.lifecycle else tr["seen"] >= self.confirm) and not tr.get("was_moving")
                     and not tr.get("interrupted") and not o.occluded and now - tr["t_obs"] <= 1.):
                 self._retired.append((tr["t_obs"], tr["id"], o))
         if not self._retired:
@@ -1311,7 +1317,8 @@ class Tracker:
         for tr in self.tracks:
             o = tr["obs"]
             # Count competing live tracks even before they confirm.
-            eligible = (not tr["miss"] and tr["seen"] == self.confirm and not tr.get("was_moving")
+            eligible = (not tr["miss"] and (tr.get("just_confirmed", False) if self.lifecycle
+                        else tr["seen"] == self.confirm) and not tr.get("was_moving")
                         and not tr.get("interrupted") and not tr["move_streak"]
                         and not o.occluded and tr["t_obs"] == now)
             for stamp, oid, old in self._retired:
@@ -1336,7 +1343,8 @@ class Tracker:
     def _published(self):
         out = []
         for t in self.tracks:
-            if t["seen"] >= (self.confirm_moving if t["moving"] else self.confirm):
+            if (t.get("confirmed", False) if self.lifecycle else
+                    t["seen"] >= (self.confirm_moving if t["moving"] else self.confirm)):
                 o = t["obs"]
                 if o.poly_px is None and self.K is not None and self.D is not None:
                     o.poly_px, o.foot_px = _project_box_px(o.center_cam, o.R_cam, o.size_mm, self.K, self.D)
@@ -1357,7 +1365,10 @@ class Tracker:
         return dict(raw=[o.to_dict() for o in obs],
                     tracks=[dict(id=t["id"], source=t.get("source", "new"),
                                  visible_age_s=round(max(0., stamp-t["t_vis"]), 4),
-                                 verified=self._verified(t), box=t["obs"].to_dict())
+                                 verified=self._verified(t),
+                                 **(dict(confirmed=t["confirmed"], measurement_streak=t["hit_streak"],
+                                         clear_count=t.get("clear_count", 0)) if self.lifecycle else {}),
+                                 box=t["obs"].to_dict())
                             for t in self.tracks],
                     published_ids=[i for i, _ in published])
 
@@ -1367,6 +1378,7 @@ class Tracker:
         tỷ lệ che occ_hold_frac."""
         self.interior_updates = self.edge_updates = self.shape_conflicts = 0
         self.repairs = self.restored = self.edge_shape_updates = self.edge_coherent_updates = 0
+        self.clear_expired = self.tentative_suppressed = 0
         if stamp is None:
             self._clock += self.default_dt
             t_now = self._clock
@@ -1464,6 +1476,10 @@ class Tracker:
                         # Retain a shape-consistent ID when a joined blob splits.
                         # Bound the shape term for real changes in visible extent.
                         cost += min(self.match / 2, .25 * dsz)
+                        if self.lifecycle and self._shape_break(o.size_mm, tr.get("last_size", tr["obs"].size_mm)):
+                            # Prefer a compatible observation when a split/merge offers alternatives.
+                            # A sole changed observation is still eligible.
+                            cost += min(self.match / 2, .015)
                         if tr["miss"]:
                             cost += min(3, tr["miss"]) * self.r_pos
                     pairs.append((cost, ti, oi))
@@ -1497,6 +1513,10 @@ class Tracker:
             # Consume prior evidence before any miss/hold/contaminated path can
             # continue. Only a clean measured update may establish a new one.
             previous_delta = tr.pop("coherent_delta", None) if self._coherent else None
+            if self.lifecycle:
+                prior_streak = tr["hit_streak"]
+                tr["hit_streak"] = 0  # every non-measured path breaks continuity
+                tr["just_confirmed"] = False
             if self.reliable:
                 tr["source"] = "hold"
                 # A coast is not a measured update, even if associated.
@@ -1533,7 +1553,7 @@ class Tracker:
                 self._coast_hidden(tr, None if hit is None else obs_bases[hit], (p_pred, p00_p, p01_p, p11_p), occlusion, t_now)
                 continue
             if ti not in matched_tr:
-                if self.reassociate and tr["seen"] < self.confirm:
+                if self.reassociate and (not tr.get("confirmed", False) if self.lifecycle else tr["seen"] < self.confirm):
                     tr["interrupted"] = True
                 tr["miss"] += 1
                 tr["t"] = t_now
@@ -1550,8 +1570,13 @@ class Tracker:
                     clear = False
                     if occlusion is not None and empty_fn is not None and cover[ti] < self.free_frac:
                         ne, area = self.empty_count(tr["obs"], occlusion, empty_fn)
+                        baseline = tr.get("e0", 0)
+                        if self.lifecycle and not tr.get("was_moving") and not tr["obs"].touches_edge:
+                            # A miss clears free-support proof, not the last measured
+                            # empty fraction. Do not interpret a hollow object as removal.
+                            baseline = max(baseline, tr.get("empty_baseline", 0.) * area)
                         clear = (area >= 40 and ne >= .95 * area
-                                 and ne > tr.get("e0", 0) + self.empty_frac * area)
+                                 and ne > baseline + self.empty_frac * area)
                     tr["clear_count"] = (tr.get("clear_count", 0) + 1
                                          if clear and dt <= .10 else 0)
                 tr["v"] = tr["v"] * d
@@ -1872,11 +1897,15 @@ class Tracker:
                 clean = near_frac is None or near_frac[oi] < self.contam_frac
                 shock = self._shape_break(raw.size_mm, tr.get("last_size", prev.size_mm))
                 tr.update(last_size=tuple(raw.size_mm), source="measured" if clean else "near_robot")
-                if shock or ti in recovered:
+                tentative_restart = (self.lifecycle and not tr["confirmed"]
+                                     and (not prior_streak or tr["miss"]
+                                          or t_now - tr["t_obs"] > .100001))
+                if shock or ti in recovered or tentative_restart:
                     # Neither a merge/split nor a reversal across missing
                     # frames establishes a current velocity.
                     # Keep the measured obstacle, discard inherited motion and support.
-                    tr["source"] = "shape_break" if shock else "reacquired"
+                    tr["source"] = ("shape_break" if shock else
+                                    "tentative_reacquired" if tentative_restart else "reacquired")
                     p_new = base_o.copy()
                     tr["p_anchor"] = p_new.copy()
                     v_new, sv_new = np.zeros(3), np.zeros(3)
@@ -1884,9 +1913,18 @@ class Tracker:
                     p00_new, p11_new = self.r_pos ** 2, .16
                     vel_std = .4
                     moving, move_streak, stop_streak = False, 0, 0
-                if shock or ti in recovered or (tr["moving"] and not moving) or tr.get("lost_motion"):
+                if self.lifecycle and (shock or ti in recovered or tentative_restart or moving or tr["obs"].touches_edge):
+                    tr.pop("empty_baseline", None)
+                if shock or ti in recovered or tentative_restart or (tr["moving"] and not moving) or tr.get("lost_motion"):
                     tr.pop("lost_motion", None)
                     self._forget_support(tr)
+                if self.lifecycle:
+                    consecutive = (prior_streak > 0 and not shock and ti not in recovered
+                                   and not tr["miss"] and 0 < t_now - tr["t_obs"] <= .100001)
+                    tr["hit_streak"] = prior_streak + 1 if consecutive else 1
+                    needed = self.confirm_moving if moving and consecutive else self.confirm
+                    if not tr["confirmed"] and tr["hit_streak"] >= needed:
+                        tr["confirmed"] = tr["just_confirmed"] = True
                 if (clean and not shock and occlusion is not None
                         and not self._shape_break(raw.size_mm, sz_new)
                         and self.occluded_fraction(raw, occlusion) < self.free_frac):
@@ -1939,7 +1977,10 @@ class Tracker:
                     tr["sz_free"], tr["v_free"] = tuple(float(v) for v in tr["obs"].size_mm), tr["v"].copy()
                     if empty_fn is not None:
                         eh = tr.setdefault("e_hist", deque())
-                        eh.append((t_now, self.empty_count(tr["obs"], occlusion, empty_fn)[0]))
+                        empty, area = self.empty_count(tr["obs"], occlusion, empty_fn)
+                        eh.append((t_now, empty))
+                        if self.lifecycle and area >= 40 and not tr["moving"] and not tr["obs"].touches_edge:
+                            tr["empty_baseline"] = empty / area
                         while eh[0][0] < t_now - self.e0_win_s:
                             eh.popleft()
                         tr["e0"] = min(q[1] for q in eh)
@@ -1976,18 +2017,25 @@ class Tracker:
                     "p00": self.r_pos ** 2, "p01": 0.0, "p11": 0.16,
                     "t": t_now, "t_obs": t_now, "t0": t_now, "t_vis": t_now, "free": 0, "seen": 1, "miss": 0,
                     "moving": False, "move_streak": 0, "stop_streak": 0, "omega": 0.0,
+                    **(dict(hit_streak=1, confirmed=self.confirm <= 1,
+                            just_confirmed=self.confirm <= 1,
+                            source="near_robot" if near_frac is not None and near_frac[oi] >= self.contam_frac
+                            else "measured") if self.lifecycle else {}),
                 })
                 self.next_id += 1
 
         live, expired = [], []
         for tr in self.tracks:
             if self.reliable and tr.get("clear_count", 0) >= 2:
+                self.clear_expired += 1
                 expired.append(tr)
             elif tr["miss"] <= self.hold or t_now - tr["t_obs"] < self.hold_s - 1e-6:
                 live.append(tr)
             else:
                 expired.append(tr)
         self.tracks = live
+        if self.lifecycle:
+            self.tentative_suppressed = sum(not tr["confirmed"] for tr in live)
         if self.reassociate:
             self._restore_static_ids(expired, t_now)
         return self._published()

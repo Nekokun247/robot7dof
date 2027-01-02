@@ -15,13 +15,21 @@ class Tracks:
         self.previous = {}
         self.pairs = self.gaps = self.duplicates = self.overflow = 0
         self.max_speed_step = 0.
+        self.previous_states = {}
+        self.transition_pairs = self.state_pairs = 0
+        self.max_transition_step = 0.
+        self.max_all_state_step = 0.
 
     def observe(self, items, stamp):
         current = {}
         self.frames += 1
         counted = set()
+        states = {}
+        ambiguous_states = set()
         for obj in items:
             key = obj.get("id")
+            if type(key) is int and key in counted:
+                ambiguous_states.add(key)
             if type(key) is int and key not in counted:
                 counted.add(key)
                 if key not in self.static_frames and len(self.static_frames) >= 10000:
@@ -33,6 +41,16 @@ class Tracks:
                     self.static_frames[key] += 1
                     if obj.get("occluded") or obj.get("is_moving"):
                         self.nonstatic.add(key)
+            # Separate state transitions from moving-to-moving continuity.
+            # Ignore ambiguous duplicate IDs and occlusion, not the static zero velocity.
+            v = obj.get("vel_world_mps")
+            if (type(key) is int and not obj.get("occluded")
+                    and isinstance(v, list) and len(v) == 3
+                    and all(type(c) in (float, int) and math.isfinite(c) for c in v)):
+                if key in states:
+                    states[key] = None
+                else:
+                    states[key] = (stamp, bool(obj.get("is_moving")), v)
             if obj.get("occluded") or not obj.get("is_moving"):
                 continue
             key, v = obj.get("id"), obj.get("vel_world_mps")
@@ -57,13 +75,32 @@ class Tracks:
                     self.gaps += 1
             current[key] = stamp, v
         self.previous = current
+        states = {k: v for k, v in states.items() if v is not None and k not in ambiguous_states}
+        for key, (ts, moving, velocity) in states.items():
+            if key not in self.previous_states:
+                continue
+            prev, was_moving, old_v = self.previous_states[key]
+            if 0 < ts - prev <= .2:
+                step = math.dist(velocity, old_v)
+                if math.isfinite(step):
+                    self.state_pairs += 1
+                    self.max_all_state_step = max(self.max_all_state_step, step)
+                    if moving != was_moving:
+                        self.transition_pairs += 1
+                        self.max_transition_step = max(self.max_transition_step, step)
+        self.previous_states = states
 
     def summary(self):
         # Exclude tracks truncated by either benchmark boundary. These are
         # published samples, including tracker hold, not independent detections.
         short = {k: n for k, n in self.static_frames.items() if k not in self.nonstatic
                  and self.first_static[k] > 1 and self.last_static[k] < self.frames and n <= 15}
-        return dict(short_static_ids=len(short), short_static_samples=sum(short.values()),
+        return dict(published_unique_ids=len(self.static_frames),
+                    all_state_pairs=self.state_pairs,
+                    max_all_state_step_mps=self.max_all_state_step if self.state_pairs else None,
+                    state_transition_pairs=self.transition_pairs,
+                    max_transition_step_mps=self.max_transition_step if self.transition_pairs else None,
+                    short_static_ids=len(short), short_static_samples=sum(short.values()),
                     short_static_examples=list(short)[:32], static_overflow=self.static_overflow,
                     visible_moving_ids=len(self.visible),
                     single_frame_ids=sum(n == 1 for n in self.visible.values()),

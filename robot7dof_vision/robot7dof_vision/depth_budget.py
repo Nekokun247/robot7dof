@@ -90,7 +90,7 @@ class DepthBudget:
     """
     CAPS = (0.0, 12.0, 8.0)
 
-    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False, protect=False, latency=False, unified=False, reliable=False, recovery=False, guarded=False, adaptive=False):
+    def __init__(self, dynamic=False, windowed=False, balanced=False, redistribute=False, fast_priority=False, rapid=False, early=False, protect=False, latency=False, unified=False, reliable=False, recovery=False, guarded=False, adaptive=False, lifecycle=False):
         self.windowed = dynamic and windowed
         self.balanced = self.windowed and balanced
         self.redistribute = self.balanced and redistribute
@@ -107,6 +107,7 @@ class DepthBudget:
         self.healthy_intervals = 0
         # Require measured dispatch overhead for a serial trial, as in T25.
         self.adaptive = self.guarded and adaptive
+        self.lifecycle = self.adaptive and lifecycle
         self.fast_mode = FastSerialPolicy(self.recovery and not self.guarded, self.adaptive)
         self.last_hd_registration = None
         self.obstacle_until = 0.
@@ -186,6 +187,18 @@ class DepthBudget:
         if fast:
             return pressure >= 2 and work_ms is not None and 0 <= work_ms <= 12.
         return pressure >= 3 or (pressure == 2 and work_ms is not None and 0 <= work_ms <= 32.)
+
+    def hd_stall(self, now):
+        """Advisory, before HD registration; bounded by the single cadence gate."""
+        if not self.lifecycle:
+            return False
+        with self.lock:
+            active = self.last is not None and 0 <= now - self.last <= .045
+            if not active or self.last_output is None:
+                return False
+            gap = now - self.last_output
+            warning = self.warning_until is not None and now < self.warning_until
+            return gap > .067 or (gap > .045 and warning)
 
     def yield_hd(self, now, queue_s):
         """Check again AFTER registration, before starting the HD band workers.

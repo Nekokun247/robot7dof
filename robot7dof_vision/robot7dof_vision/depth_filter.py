@@ -398,7 +398,8 @@ class DepthFilterNode(Node):
         unified_hd = self.k == 1 and self.budget is not None and self.budget.unified
         # Only the cadence gate can defer an eligible HD frame in v0.4.17.
         # Bound admission, not output: a stalled worker/expired capture still cannot publish.
-        reason = self._rate_gate.check(stamp, now, rate, max_wait_s=.25) if unified_hd else self._rate_gate.check(stamp, now, rate)
+        reason = self._rate_gate.check(stamp, now, rate, max_wait_s=.25,
+                                       defer=self.budget.hd_stall(now)) if unified_hd else self._rate_gate.check(stamp, now, rate)
         if unified_hd and self._rate_gate.forced:
             self.perf.count("hd_cadence_recovery")
         if reason:

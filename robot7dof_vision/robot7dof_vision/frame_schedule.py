@@ -23,8 +23,9 @@ class CaptureRateGate:
         self.rate = None
         self.last_admitted = None
         self.forced = False
+        self.deferred = False
 
-    def check(self, stamp, now, rate_hz, *, max_wait_s=None):
+    def check(self, stamp, now, rate_hz, *, max_wait_s=None, defer=False):
         self.forced = False
         stamped = stamp > 0.0
         if stamped and self.last_stamp is not None:
@@ -35,12 +36,14 @@ class CaptureRateGate:
                     return "backward_skip"
                 self.due = None  # camera/clock epoch changed
                 self.last_admitted = None
+                self.deferred = False
         if stamped:
             self.last_stamp = stamp
         t = stamp if stamped else now
         if self.mode != stamped:
             self.due = None
             self.last_admitted = None
+            self.deferred = False
         elif self.rate != rate_hz and self.due is not None:
             if self.adaptive and rate_hz > 0:
                 # Retain the unspent fraction of the previous period. Resetting
@@ -54,11 +57,21 @@ class CaptureRateGate:
         self.mode, self.rate = stamped, rate_hz
         if rate_hz <= 0.0:
             self.due = t
+            self.deferred = False
             self.last_admitted = now
             return None
         period = 1.0 / rate_hz
+        # An advisory stall may delay an otherwise eligible HD frame, but
+        # does not consume its phase or refresh last_admitted. Always permit
+        # initial/epoch frames and stop delaying at the existing cadence bound.
+        if (defer and max_wait_s is not None and self.last_admitted is not None
+                and 0 <= now - self.last_admitted < max(max_wait_s, period)
+                and (self.due is None or t + .15 * period >= self.due)):
+            self.deferred = True
+            return "hd_fast_stall_skip"
         if self.due is None or t >= self.due + period:
             self.due = t + period
+            self.deferred = False
             self.last_admitted = now
             return None
         if t + 0.15 * period < self.due:
@@ -67,11 +80,13 @@ class CaptureRateGate:
             if (max_wait_s is not None and self.last_admitted is not None
                     and now - self.last_admitted >= max(max_wait_s, period)):
                 self.due = t + period
+                self.deferred = False
                 self.last_admitted = now
                 self.forced = True
                 return None
             return "rate_skip"
-        self.due += period
+        self.due = t + period if self.deferred else self.due + period
+        self.deferred = False
         self.last_admitted = now
         return None
 

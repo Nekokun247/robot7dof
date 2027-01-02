@@ -172,6 +172,9 @@ class ObstacleDetectorNode(Node):
         self.v0419 = self.declare_parameter("vision_v0419", False).value
         self.v0420 = self.declare_parameter("vision_v0420", False).value
         self.v0421 = self.declare_parameter("vision_v0421", False).value
+        self.v0422 = self.declare_parameter("vision_v0422", False).value
+        if self.v0422 and not self.v0421:
+            raise ValueError("vision_v0422 requires vision_v0421")
         if self.v0421 and not self.v0420:
             raise ValueError("vision_v0421 requires vision_v0420")
         if self.v0420 and not self.v0419:
@@ -308,9 +311,9 @@ class ObstacleDetectorNode(Node):
         self._t_incomplete = None      # mốc ảnh bắt đầu thiếu khâu; -inf = chưa từng đủ
         self._ever_complete = False
 
-        self.perf.metadata.update(vision_v0421=self.v0421, vision_v0420=self.v0420, vision_v0419=self.v0419, vision_v0418=self.v0418, vision_v0417=self.v0417, vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
+        self.perf.metadata.update(vision_v0422=self.v0422, vision_v0421=self.v0421, vision_v0420=self.v0420, vision_v0419=self.v0419, vision_v0418=self.v0418, vision_v0417=self.v0417, vision_v0416=self.v0416, vision_v0415=self.v0415, vision_v0414=self.v0414, vision_v0413=self.v0413, vision_v0412=self.v0412, vision_v0411=self.v0411, vision_v0410=v0410, local_dilation=v0410)
         self.tracker = Tracker(
-            local_dilation=v0410, reassociate=self.v0414, robust=self.v0415, efficient=self.v0416, coherent=self.v0417, reliable=self.v0418, recovery=self.v0419, guarded=self.v0420, adaptive=self.v0421,
+            local_dilation=v0410, reassociate=self.v0414, robust=self.v0415, efficient=self.v0416, coherent=self.v0417, reliable=self.v0418, recovery=self.v0419, guarded=self.v0420, adaptive=self.v0421, lifecycle=self.v0422,
             match_m=float(p("match_m")),
             confirm=int(p("confirm")),
             confirm_moving=int(p("confirm_moving")),
@@ -898,6 +901,9 @@ class ObstacleDetectorNode(Node):
         if self.v0415:
             evidence.update(edge_velocity_updates=self.tracker.edge_updates,
                             shape_conflicts=self.tracker.shape_conflicts)
+        if getattr(self, "v0422", False):
+            evidence.update(tentative_suppressed=self.tracker.tentative_suppressed,
+                            clear_expired=self.tracker.clear_expired)
         if getattr(self, "v0421", False):
             evidence["interior_velocity_updates"] = self.tracker.interior_updates
         if self.v0416:
